@@ -22,6 +22,7 @@ import type {
 import type { EventId, SessionEvent, SessionId, TraceId, TurnId } from "@zcode/contracts";
 import {
   AgentType,
+  CompactPhase,
   CompactTimelineStatus,
   CompactTrigger,
   CoreErrorType,
@@ -919,7 +920,34 @@ function synthesizeCompactPart(
   }
   if (emittedCompactOperations.has(operationId)) return true;
   emittedCompactOperations.add(operationId);
-  push(compactEventType(compact.status), compact.payload, turnId);
+  // Bug 原因：不传事件时间戳时会退化为 baseMs+push 序号，compact marker 的
+  // createdAt 落在轮启动附近而不是真实压缩时刻（轮中压缩在 UI 上会显示错误时间）。
+  const startedAtMs = finiteTimeMs(compact.payload.startedAt);
+  const endedAtMs = finiteTimeMs(compact.payload.endedAt);
+  const eventType = compactEventType(compact.status);
+  // 终态 part 是原地 upsert 的最终快照，live 则是 Started→终态两条事件，行 createdAt
+  // 取 Started 时刻。有完整区间时还原同一对事件，让冷恢复 marker 时间与 live 一致；
+  // skipped 未进入 active 生命周期（live 只发终态），维持单事件。
+  if (
+    (eventType === SessionEventType.CompactCompleted ||
+      eventType === SessionEventType.CompactFailed) &&
+    compact.status !== CompactTimelineStatus.Skipped &&
+    startedAtMs !== undefined &&
+    endedAtMs !== undefined &&
+    startedAtMs < endedAtMs
+  ) {
+    push(
+      SessionEventType.CompactStarted,
+      { ...compact.payload, status: CompactTimelineStatus.Started },
+      turnId,
+      startedAtMs,
+    );
+    push(eventType, compact.payload, turnId, endedAtMs);
+    return true;
+  }
+  const lifecycleTimestampMs =
+    eventType === SessionEventType.CompactStarted ? startedAtMs : (endedAtMs ?? startedAtMs);
+  push(eventType, compact.payload, turnId, lifecycleTimestampMs);
   return true;
 }
 
@@ -1187,7 +1215,24 @@ function modelChangeToModelOf(message: MessageWithParts): HydratedTimelineModel 
 
 // preface 轮开轮门槛：只含 model_change/session_fork 宿主等不可渲染内容的 assistant
 // 消息不开轮，避免合成出只有「已工作」壳的空轮。
+// Bug 原因：轮内 compact 载体（semantics.kind=timeline_event，无 anchor）也命中本门槛时，
+// 会合成出 hydrate 幻影轮；其 TurnStarted 按 sourceLess 基线落出多余「正在使用」marker，
+// 而内存 turn_started 事件整体后置于 supplements，marker 就被顶到真实用户消息上方
+// （见 docs/specs/cold-hydration-running-turn-marker-order.md）。轮内 compact 的 marker
+// 由生命周期事件自身投影，宿主不需要开轮；standalone_turn（手动 /compact）保持旧行为，
+// 仍由 preface model-only 轮生成 canonical marker。
+const IN_TURN_COMPACT_PHASES = new Set<string>([
+  CompactPhase.MidTurn,
+  CompactPhase.Reactive,
+  CompactPhase.PreRequest,
+]);
+
+function compactPartHoldsInTurnBoundary(part: { phase?: CompactPhase }): boolean {
+  return IN_TURN_COMPACT_PHASES.has(String(part.phase));
+}
+
 function assistantMessageHasSynthesizableContent(message: MessageWithParts): boolean {
+  const timelineEventHost = message.info.semantics?.kind === "timeline_event";
   return message.parts.some((part) => {
     switch (part.type) {
       case "text":
@@ -1201,11 +1246,14 @@ function assistantMessageHasSynthesizableContent(message: MessageWithParts): boo
       case "tool":
         return !shouldHideInvalidToolCallFromProduct(part.tool, part.metadata);
       case "subtask":
-      case "compaction":
         return true;
+      case "compaction":
+        return !(timelineEventHost && compactPartHoldsInTurnBoundary(part));
       case "timeline":
         return (
-          part.timelineType === "context_compaction" || part.timelineType === "goal_verification"
+          part.timelineType === "goal_verification" ||
+          (part.timelineType === "context_compaction" &&
+            !(timelineEventHost && compactPartHoldsInTurnBoundary(part)))
         );
       default:
         return false;

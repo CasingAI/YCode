@@ -789,6 +789,9 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
     input.messages,
   );
   const supplements: SessionEvent[] = [];
+  // 运行中 authority 轮保留的 compact operationId：组装时按它丢弃同 key 的合成副本，
+  // 防止 marker 双写（见下方 boundary 分支注释）。
+  const authorityCompactKeys = new Set<string>();
   const prefixEventsByTurnId = new Map<string, SessionEvent[]>();
   const boundaryEventsByTurnId = new Map<string, SessionEvent[]>();
   const boundaryKeys = durableBoundaryKeys(durableMessages, durableGoalEntries);
@@ -838,6 +841,22 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
     }
     const boundary = durableBoundaryKeyForEvent(event);
     if (boundary) {
+      const boundaryEventTurnId = event.turnId ? String(event.turnId) : null;
+      // Bug 原因：运行中（authority）轮的 compact 生命周期事件带真实 turnId、时间戳与
+      // 轮内顺序，是压缩 marker 落位的唯一权威；按 operationId key 命中 durable part 时
+      // 旧逻辑把它丢弃，顶替的合成副本挂在 hydrate 幻影轮且时间戳失真，marker 因此
+      // 上浮到用户消息上方（docs/specs/cold-hydration-running-turn-marker-order.md）。
+      // 这里保留内存事件（supplements 按内存序追加，轮内位置不丢），组装时再丢弃
+      // 同 key 的合成副本；非 authority 轮维持「transcript 合成权威」的现状。
+      if (
+        boundary.kind === "compact" &&
+        boundaryEventTurnId !== null &&
+        authorityTurnIds.has(boundaryEventTurnId)
+      ) {
+        if (boundary.key) authorityCompactKeys.add(boundary.key);
+        supplements.push(event);
+        return;
+      }
       if (boundary.key && boundaryKeys[boundary.kind].has(boundary.key)) {
         recordDiagnostic(diagnostics, "cold_merge.durable_event_suppressed", event);
         return;
@@ -911,11 +930,28 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
     recordDiagnostic(diagnostics, "cold_merge.unclassified_event_preserved", event);
   });
 
+  // authority 轮的 compact 已由内存事件保序顶替（见 boundary 分支），同 key 的合成
+  // 副本必须丢弃：合成副本挂 hydrate 幻影轮，保留会让 marker 重复落位。
+  const durableEventsForAssembly =
+    authorityCompactKeys.size === 0
+      ? durableEvents
+      : durableEvents.filter((event) => {
+          if (
+            event.type !== SessionEventType.CompactStarted &&
+            event.type !== SessionEventType.CompactCompleted &&
+            event.type !== SessionEventType.CompactFailed
+          ) {
+            return true;
+          }
+          const key = stringField(event.payload, "operationId");
+          return !(key !== null && authorityCompactKeys.has(key));
+        });
+
   return {
     diagnostics: [...diagnostics.values()],
     events: resequence(
       insertAtDurableTurnBoundaries({
-        durableEvents,
+        durableEvents: durableEventsForAssembly,
         trailingEvents: supplements,
         turnPrefixEvents: prefixEventsByTurnId,
         turnTailEvents: boundaryEventsByTurnId,
