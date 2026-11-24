@@ -48,6 +48,121 @@ function usePrefersReducedMotion() {
   return prefersReducedMotion;
 }
 
+interface RailRowProps {
+  item: ConversationTurnNavigatorItem;
+  itemIndex: number;
+  itemCount: number;
+  active: boolean;
+  /**
+   * 与悬停行的距离（0 为本行，undefined 表示当前无悬停）。下发衍生距离
+   * 而不是 visualFocusItemIndex 本身：悬停切换时只有 ±2 行的 props 变化，
+   * 其余行在 memo 浅比较上全部 bailout，避免整棵 rail 随悬停全量重渲染。
+   */
+  focusDistance?: number;
+  showScrollActiveColor: boolean;
+  prefersReducedMotion: boolean;
+  onJumpToQuery: ConversationTurnNavigatorProps["onJumpToQuery"];
+  onInteractionRequest: (itemIndex: number) => void;
+  onInteractionClear: () => void;
+}
+
+const RailRow = memo(function RailRow({
+  item,
+  itemIndex,
+  itemCount,
+  active,
+  focusDistance,
+  showScrollActiveColor,
+  prefersReducedMotion,
+  onJumpToQuery,
+  onInteractionRequest,
+  onInteractionClear,
+}: RailRowProps) {
+  const { intl } = useZCodeIntl();
+  // helper 以「悬停行下标」为入参；本组件只持有相对距离，用本行下标合成
+  // 等价入参，distance 判定与抽取前完全一致。
+  const visualState = resolveConversationTurnNavigatorBarVisualState({
+    itemIndex,
+    visualFocusItemIndex: focusDistance === undefined ? undefined : itemIndex - focusDistance,
+  });
+  return (
+    <HoverCard closeDelay={80} openDelay={120}>
+      <HoverCardTrigger asChild>
+        <button
+          type="button"
+          aria-current={active ? "location" : undefined}
+          aria-label={intl.formatMessage(
+            { id: "chat.turnNavigator.jumpToQuery" },
+            { index: String(itemIndex + 1) },
+          )}
+          aria-posinset={itemIndex + 1}
+          aria-setsize={itemCount}
+          data-testid={testId(TID_V4_TURN_NAVIGATOR_ITEM, item.key)}
+          data-item-index={itemIndex}
+          data-turn-id={item.turnId}
+          data-query-row-id={item.rowId}
+          data-active={active ? "true" : "false"}
+          data-running={item.isRunning ? "true" : "false"}
+          data-visual-color-tone={visualState.colorTone}
+          data-visual-scale={String(visualState.scaleX)}
+          data-visual-tone={visualState.tone}
+          onBlur={onInteractionClear}
+          onClick={() =>
+            onJumpToQuery(
+              { rowId: item.rowId, turnId: item.turnId },
+              prefersReducedMotion ? "auto" : "smooth",
+            )
+          }
+          onFocus={() => onInteractionRequest(itemIndex)}
+          onPointerEnter={() => onInteractionRequest(itemIndex)}
+          onPointerLeave={onInteractionClear}
+          className="flex h-2.5 w-9 items-center justify-start rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-input-border-focused focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+        >
+          <span
+            className={cn(
+              "block h-0.5 w-3 origin-left rounded-full transition-[height,opacity,transform,background-color] duration-150 ease-out motion-reduce:transition-none",
+              visualState.colorTone === "focus" && "bg-foreground",
+              visualState.colorTone === "muted" &&
+                (showScrollActiveColor ? "bg-foreground" : "bg-foreground-subtlest"),
+            )}
+            style={{
+              opacity: showScrollActiveColor
+                ? 0.9
+                : item.isRunning
+                  ? Math.max(visualState.opacity, 0.72)
+                  : visualState.opacity,
+              transform: `scaleX(${visualState.scaleX})`,
+            }}
+          />
+        </button>
+      </HoverCardTrigger>
+      <HoverCardContent
+        align="start"
+        side="right"
+        sideOffset={8}
+        data-testid={testId(TID_V4_TURN_NAVIGATOR_TOOLTIP, item.key)}
+        className="w-80 max-w-[calc(100vw-2rem)] border border-popover-border bg-popover p-3 text-popover-foreground shadow-lg"
+      >
+        <div className="space-y-2">
+          <p className="line-clamp-2 whitespace-pre-line text-ui-base font-medium leading-5">
+            {item.userPreview}
+          </p>
+          <p
+            className={cn(
+              "line-clamp-3 whitespace-pre-line text-ui-base leading-5",
+              item.assistantPreviewKind === "text"
+                ? "text-popover-foreground/80"
+                : "text-foreground-subtle",
+            )}
+          >
+            {item.assistantPreview}
+          </p>
+        </div>
+      </HoverCardContent>
+    </HoverCard>
+  );
+});
+
 function ConversationTurnNavigatorImpl({
   items,
   scrollOffsetPx,
@@ -101,6 +216,12 @@ function ConversationTurnNavigatorImpl({
     overscan: 6,
   });
   const virtualRows = railVirtualizer.getVirtualItems();
+  // RailRow 的悬停/焦点回调必须引用稳定，否则 memo 浅比较失效，悬停退化为全量重渲染。
+  const handleInteractionRequest = useCallback(
+    (itemIndex: number) => setInteractionItemIndex(itemIndex),
+    [],
+  );
+  const handleInteractionClear = useCallback(() => setInteractionItemIndex(undefined), []);
 
   useEffect(() => {
     if (activeItemIndex < 0 || items.length < 2) return;
@@ -143,91 +264,29 @@ function ConversationTurnNavigatorImpl({
             const item = items[itemIndex];
             if (!item) return null;
             const active = itemIndex === activeItemIndex;
-            const visualState = resolveConversationTurnNavigatorBarVisualState({
-              itemIndex,
-              visualFocusItemIndex,
-            });
-            const showScrollActiveColor = visualFocusItemIndex === undefined && active;
+            const focusDistance =
+              visualFocusItemIndex === undefined
+                ? undefined
+                : Math.abs(itemIndex - visualFocusItemIndex);
+            const inPeakRange = focusDistance === undefined || focusDistance <= 2;
             return (
               <div
                 key={item.key}
                 className="absolute left-0 top-0 h-2.5 w-9"
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
-                <HoverCard closeDelay={80} openDelay={120}>
-                  <HoverCardTrigger asChild>
-                    <button
-                      type="button"
-                      aria-current={active ? "location" : undefined}
-                      aria-label={intl.formatMessage(
-                        { id: "chat.turnNavigator.jumpToQuery" },
-                        { index: String(itemIndex + 1) },
-                      )}
-                      aria-posinset={itemIndex + 1}
-                      aria-setsize={items.length}
-                      data-testid={testId(TID_V4_TURN_NAVIGATOR_ITEM, item.key)}
-                      data-item-index={itemIndex}
-                      data-turn-id={item.turnId}
-                      data-query-row-id={item.rowId}
-                      data-active={active ? "true" : "false"}
-                      data-running={item.isRunning ? "true" : "false"}
-                      data-visual-color-tone={visualState.colorTone}
-                      data-visual-scale={String(visualState.scaleX)}
-                      data-visual-tone={visualState.tone}
-                      onBlur={() => setInteractionItemIndex(undefined)}
-                      onClick={() =>
-                        onJumpToQuery(
-                          { rowId: item.rowId, turnId: item.turnId },
-                          prefersReducedMotion ? "auto" : "smooth",
-                        )
-                      }
-                      onFocus={() => setInteractionItemIndex(itemIndex)}
-                      onPointerEnter={() => setInteractionItemIndex(itemIndex)}
-                      onPointerLeave={() => setInteractionItemIndex(undefined)}
-                      className="flex h-2.5 w-9 items-center justify-start rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-input-border-focused focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                    >
-                      <span
-                        className={cn(
-                          "block h-0.5 w-3 origin-left rounded-full transition-[height,opacity,transform,background-color] duration-150 ease-out motion-reduce:transition-none",
-                          visualState.colorTone === "focus" && "bg-foreground",
-                          visualState.colorTone === "muted" &&
-                            (showScrollActiveColor ? "bg-foreground" : "bg-foreground-subtlest"),
-                        )}
-                        style={{
-                          opacity: showScrollActiveColor
-                            ? 0.9
-                            : item.isRunning
-                              ? Math.max(visualState.opacity, 0.72)
-                              : visualState.opacity,
-                          transform: `scaleX(${visualState.scaleX})`,
-                        }}
-                      />
-                    </button>
-                  </HoverCardTrigger>
-                  <HoverCardContent
-                    align="start"
-                    side="right"
-                    sideOffset={8}
-                    data-testid={testId(TID_V4_TURN_NAVIGATOR_TOOLTIP, item.key)}
-                    className="w-80 max-w-[calc(100vw-2rem)] border border-popover-border bg-popover p-3 text-popover-foreground shadow-lg"
-                  >
-                    <div className="space-y-2">
-                      <p className="line-clamp-2 whitespace-pre-line text-ui-base font-medium leading-5">
-                        {item.userPreview}
-                      </p>
-                      <p
-                        className={cn(
-                          "line-clamp-3 whitespace-pre-line text-ui-base leading-5",
-                          item.assistantPreviewKind === "text"
-                            ? "text-popover-foreground/80"
-                            : "text-foreground-subtle",
-                        )}
-                      >
-                        {item.assistantPreview}
-                      </p>
-                    </div>
-                  </HoverCardContent>
-                </HoverCard>
+                <RailRow
+                  item={item}
+                  itemIndex={itemIndex}
+                  itemCount={items.length}
+                  active={active}
+                  focusDistance={inPeakRange ? focusDistance : undefined}
+                  showScrollActiveColor={inPeakRange && visualFocusItemIndex === undefined && active}
+                  prefersReducedMotion={prefersReducedMotion}
+                  onJumpToQuery={onJumpToQuery}
+                  onInteractionRequest={handleInteractionRequest}
+                  onInteractionClear={handleInteractionClear}
+                />
               </div>
             );
           })}

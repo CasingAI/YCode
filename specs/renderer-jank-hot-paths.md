@@ -29,6 +29,7 @@
 
 - v4 时间线的悬停层（行内 Tooltip / HoverCard / 选区提示）触发打开或关闭时，React 重渲染范围必须限于悬停层自身子树；不得因悬停态落入父组件 state 或根部 Provider 导致时间线大范围重渲染。
 - 悬停层内容组件必须 memo 隔离，trigger 侧不得在渲染路径上依赖会高频变化的 store 字段。
+- Turn Navigator rail 行为 memo 子组件（`RailRow`），悬停态以衍生原始 props（与悬停行的距离、布尔量、稳定回调）下发，不以 `visualFocusItemIndex` 本身下发；距离超出视觉影响范围（>2）的行裁剪为无悬停形态，保证悬停切换时仅受影响行重渲染。
 
 ### 常驻动画与采样
 
