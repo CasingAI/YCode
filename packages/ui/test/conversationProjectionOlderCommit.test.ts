@@ -239,7 +239,9 @@ test("缓冲期间 rewind 裁掉窗口首行：整批丢弃并要求按新游标
   assert.notEqual(harness.store.getState().pendingOlder, null);
 
   // rewind 裁到窗口首行之前：已加载的行全被移除，缓冲那一页的游标随之失效。
+  // delta 帧按渲染帧缓冲提交（specs/renderer-jank-hot-paths.md），等帧边界落定再断言。
   harness.deliverRowRemoved(100);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(harness.store.getState().snapshot?.rows.window, []);
 
   const result = harness.store.commitPendingOlder();

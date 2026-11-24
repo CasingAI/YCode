@@ -55,6 +55,14 @@ const CONVERSATION_ROWS_RANGE_FETCH_LIMIT = PROTOCOL_V4_LIMITS.rowsRangeMaxLimit
 const ACCEPTED_INPUT_PROJECTION_GRACE_MS = 2_000;
 const ACCEPTED_INPUT_COMMAND_TYPES = new Set(["sendText"]);
 
+/**
+ * 流式 delta 帧在缓冲内的最长滞留。
+ *
+ * 正常路径由 rAF 在下一渲染帧边界提交；rAF 被长任务饿死时由本上限到期强制提交，
+ * 保证投影延迟有界（specs/renderer-jank-hot-paths.md）。
+ */
+const PENDING_DELTA_FLUSH_CAP_MS = 100;
+
 /** 退避耗尽时展示给用户的 lastError（无底层 error 对象可引用的换代路径）。 */
 const RUNTIME_RECYCLED_ERROR = "ZCode agent runtime 已被回收，重连未成功";
 
@@ -516,6 +524,20 @@ export class ConversationProjectionStore {
       })
     | null = null;
   private closed = false;
+  /**
+   * 流式 delta 帧缓冲：同一渲染帧内到达的多帧合并为一次 apply + 一次 setState。
+   *
+   * 只缓冲规则 2 主路径的 online delta 帧；snapshot / state-only / initial /
+   * recovery / 重复 / 断档全部直通，行为与未缓冲时一致。缓冲不改变应用顺序
+   * 与接受判定：入缓冲前的衔接守卫按「已提交 seq 或缓冲尾 seq」判定；flush 时
+   * 按到达顺序把各帧 deltas 顺序折叠（applyConversationDeltas 语义与逐帧等价）。
+   * 页面不可见时不启用缓冲（rAF 停摆会让投影无限期滞后）。设计依据见
+   * specs/renderer-jank-hot-paths.md。
+   */
+  private pendingDeltaFrames: ConversationTopicFrame[] = [];
+  private pendingDeltaFlushScheduled = false;
+  private pendingDeltaFlushHandle: number | null = null;
+  private pendingDeltaFlushDeadline: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     readonly topic: string,
@@ -589,6 +611,8 @@ export class ConversationProjectionStore {
     if (this.closed) return;
     const generation = ++this.generation;
     this.discardRecovery();
+    // 新订阅即将建立新 base：未提交缓冲属于旧订阅链路，整批丢弃。
+    this.clearPendingDeltaFrames();
     const snapshot = options.forceSnapshot ? null : this.state.snapshot;
     const connectStartedAt = options.rendererPrepareStartedAt ?? monotonicNow();
     const subscribeStartedAt = monotonicNow();
@@ -747,6 +771,8 @@ export class ConversationProjectionStore {
     if (this.closed) return;
     this.clearRuntimeRecycleRetry();
     this.discardRecovery();
+    // 旧 runtime 已死，缓冲帧所属订阅链路一并失效。
+    this.clearPendingDeltaFrames();
     this.awaitingInitial = null;
     this.subscriptionHasAppliedBase = false;
     this.generation += 1;
@@ -792,6 +818,8 @@ export class ConversationProjectionStore {
    *
    * 埋点旁路：measure 只包这一层同步执行（含 apply 与 listeners notify），
    * 不参与订阅、批处理和应用顺序；未启动诊断时 measure 直接执行原函数。
+   * 流式合并缓冲的提交发生在渲染帧边界（flushPendingDeltaFrames），不在本次
+   * measure 范围内。
    */
   handleFrame(
     frame: ConversationTopicFrame,
@@ -864,6 +892,9 @@ export class ConversationProjectionStore {
   ): void {
     if (frame.payload.kind === "snapshot") {
       const hadAppliedBase = this.subscriptionHasAppliedBase;
+      // snapshot 是权威尾窗：未提交的 delta 缓冲基于旧 base，继续应用会破坏一致性，
+      // 这里整体丢弃，由 snapshot 原子替换（specs/renderer-jank-hot-paths.md）。
+      this.clearPendingDeltaFrames();
       logSubagentProjectionTransition(
         this.topic,
         this.state.snapshot,
@@ -912,7 +943,7 @@ export class ConversationProjectionStore {
     }
     const current = this.state.snapshot;
     // 规则 2s：out-of-band 状态直推（state-only 帧）先行分流。
-    // 零宽度 `(N,N]` 是该通道的合法形状，不是重复帧——必须在规则 2a 之前处理。
+    // 零宽度 `(N,N]` 是该通道的合法形状，不是重复帧——必须在规则 2a 的丢弃守卫之前处理。
     // seq 水位不动（仍是 N），只推进 sandbox 键；revision 不更新的一律丢弃。
     if (current && isSandboxStateOnlyFrame(frame, current)) {
       if (!isNewerSandboxPatch(frame, current)) {
@@ -930,18 +961,25 @@ export class ConversationProjectionStore {
       if (context.recovery) this.markRecoveryFrameSeen();
       return;
     }
+    // 衔接守卫的水位基准：缓冲未提交时，后继帧必须与缓冲尾衔接，而不是与已提交
+    // seq 衔接——否则缓冲期间的正常连发帧会被误判成断档而触发重订阅。
+    const pendingTailSeq = this.pendingDeltaFrames.at(-1)?.toSeq;
+    const effectiveSeq = pendingTailSeq ?? current?.seq;
     // 规则 2a：迟到/重复 logical frame 永远静默丢弃。若它是 ACK 后的 aligned
-    // recovery `(N,N]`，则只收口 flight，不重复 apply。
-    if (current && frame.toSeq <= current.seq) {
+    // recovery `(N,N]`，则只收口 flight，不重复 apply。已缓冲未提交区间的重放
+    // 同样落在这里（toSeq 未超过缓冲尾）。
+    if (effectiveSeq !== undefined && frame.toSeq <= effectiveSeq) {
       if (context.recovery) this.markRecoveryFrameSeen();
       return;
     }
-    if (!current || frame.fromSeq !== current.seq) {
+    if (effectiveSeq === undefined || frame.fromSeq !== effectiveSeq) {
       // 规则 2：断档不猜。状态本身仍是 seq=current.seq 时刻的一致投影（这帧没碰它），
       // 所以 base 仍合法——重订阅让服务端裁决续传或全量；若断档发生在 subscribe 的
       // resume 续传帧上（服务端已裁决过一次仍不衔接），丢 base 强制 snapshot 防循环。
+      // 未提交缓冲基于同一旧链路，一并丢弃，由恢复流按已提交水位重新裁决。
+      this.clearPendingDeltaFrames();
       logger.warn(
-        `[v4-store] ${this.topic} 帧断档 fromSeq=${frame.fromSeq} local=${current?.seq ?? "none"}，重订阅`,
+        `[v4-store] ${this.topic} 帧断档 fromSeq=${frame.fromSeq} local=${effectiveSeq ?? "none"}，重订阅`,
       );
       if (context.subscribeMode !== null) {
         // fresh subscribe 的 resume initial 仍断档，换代订阅强制 snapshot；active
@@ -952,6 +990,11 @@ export class ConversationProjectionStore {
       }
       return;
     }
+    // 流式合并：非直通的 online delta 帧先入缓冲，同一渲染帧边界合并应用一次。
+    // 缓冲被拒绝（recovery / initial / 页面不可见等）时走下方同步单帧路径，行为不变。
+    if (this.tryBufferDeltaFrame(frame, context)) return;
+    // effectiveSeq 守卫已保证缓冲为空时 current 非空（fromSeq 与已提交 seq 衔接）。
+    if (!current) return;
     const applied = applyConversationDeltas(current, frame.payload.deltas);
     // seq 是快照对齐水位，delta 帧应用完推进到帧右端点。
     const next = { ...applied, seq: frame.toSeq };
@@ -980,6 +1023,119 @@ export class ConversationProjectionStore {
     this.reconcileAcceptedInputProjection(next);
     this.observeModelTransition(next, context.online);
     if (context.recovery) this.markRecoveryFrameSeen();
+  }
+
+  /**
+   * 判定并缓冲一个走完衔接守卫的 delta 帧。返回 false 表示不缓冲，调用方继续
+   * 同步单帧应用：recovery / initial（建立 applied base）帧必须同步落状态；
+   * 页面不可见时 rAF 停摆，直接应用避免投影滞后。
+   */
+  private tryBufferDeltaFrame(
+    frame: ConversationTopicFrame,
+    context: {
+      subscribeMode: "snapshot" | "resume" | null;
+      recovery: boolean;
+      online: boolean;
+    },
+  ): boolean {
+    if (context.recovery || context.subscribeMode !== null || !context.online) return false;
+    if (typeof document !== "undefined" && document.hidden) return false;
+    const wasEmpty = this.pendingDeltaFrames.length === 0;
+    this.pendingDeltaFrames.push(frame);
+    if (wasEmpty) this.schedulePendingDeltaFlush();
+    return true;
+  }
+
+  /** 缓冲首帧入队时调度提交：渲染帧边界（rAF）为主，100ms 上限兜底。 */
+  private schedulePendingDeltaFlush(): void {
+    if (this.pendingDeltaFlushScheduled) return;
+    this.pendingDeltaFlushScheduled = true;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      this.pendingDeltaFlushHandle = window.requestAnimationFrame(() => {
+        this.pendingDeltaFlushHandle = null;
+        this.flushPendingDeltaFrames();
+      });
+    } else {
+      // 测试与无 DOM 环境：退化为微任务，仍在同一逻辑帧内合并。
+      queueMicrotask(() => {
+        this.pendingDeltaFlushScheduled = false;
+        this.flushPendingDeltaFrames();
+      });
+    }
+    this.pendingDeltaFlushDeadline = setTimeout(() => {
+      this.pendingDeltaFlushDeadline = null;
+      this.flushPendingDeltaFrames();
+    }, PENDING_DELTA_FLUSH_CAP_MS);
+  }
+
+  /**
+   * 提交缓冲：把缓冲内各帧 deltas 按到达顺序折叠成一次 apply + 一次 setState。
+   *
+   * 语义与逐帧应用等价：applyConversationDeltas 按序折叠；seq 推进到缓冲最右帧的
+   * toSeq；目录失效与 reconnectsTail 在合并后的 delta 集合上求值一次；reconcile 与
+   * 模型跃迁观察每轮提交只跑一次。落状态与通知都在这一次调用里完成。
+   */
+  private flushPendingDeltaFrames(): void {
+    const frames = this.pendingDeltaFrames;
+    this.clearPendingDeltaSchedule();
+    this.pendingDeltaFrames = [];
+    if (frames.length === 0 || this.closed) return;
+    const current = this.state.snapshot;
+    // current 为空只可能是 base 被外部清掉（如 snapshot 路径已先清缓冲）；防御性早退。
+    if (!current) return;
+    const mergedDeltas = frames.flatMap((buffered) =>
+      buffered.payload.kind === "deltas" ? buffered.payload.deltas : [],
+    );
+    const applied = applyConversationDeltas(current, mergedDeltas);
+    // seq 是快照对齐水位，合并提交推进到缓冲最右帧的右端点。
+    const lastFrame = frames.at(-1);
+    if (!lastFrame) return;
+    const next = { ...applied, seq: lastFrame.toSeq };
+    logSubagentProjectionTransition(this.topic, current, next, "deltas");
+    // 中部窗口的新行归属：upsert/delta 命中未加载 rowId 在 apply.ts 已是 no-op；
+    // 只有 row.appended 会恒落尾——它天然只属于连尾部的窗口。中部窗口收到 append
+    // 说明订阅流已推进到该行之后，本窗口不再是中部：直接连回尾部，避免中部阅读
+    // 被流式新行持续顶走这个状态永远不同步。
+    const reconnectsTail = mergedDeltas.some((delta) => delta.op === "row.appended");
+    this.setState({
+      snapshot: next,
+      // 目录项是文件，row.removed 的裁剪边界对它没有意义（文件不会被 rewind 删掉），
+      // 而 ListPlans 仍会把它们数进去：裁剪后交给下面那次失效触发的重读决定结果。
+      // 合并提交时任一缓冲帧触发失效即失效一次。
+      ...(frames.some((buffered) => shouldInvalidatePlanDirectory(buffered))
+        ? { planDirectoryRevision: this.state.planDirectoryRevision + 1 }
+        : {}),
+      // real-user query 增删（row.appended/row.upserted 命中 realUser userInput，
+      // 或 row.removed 截断分支）递增导航目录 revision，触发目录重查。
+      ...(frames.some((buffered) => shouldInvalidateQueryDirectory(buffered))
+        ? { queryDirectoryRevision: this.state.queryDirectoryRevision + 1 }
+        : {}),
+      ...(reconnectsTail && !this.state.contiguousToTail ? { contiguousToTail: true } : {}),
+    });
+    this.subscriptionHasAppliedBase = true;
+    this.reconcileOptimistic(next);
+    this.reconcileAcceptedInputProjection(next);
+    // 缓冲只接受 online 帧（见 tryBufferDeltaFrame），提交按 online 语义通知跃迁。
+    this.observeModelTransition(next, true);
+  }
+
+  /** 取消尚未触发的缓冲提交调度（rAF + 上限 timer）。 */
+  private clearPendingDeltaSchedule(): void {
+    this.pendingDeltaFlushScheduled = false;
+    if (this.pendingDeltaFlushHandle !== null) {
+      window.cancelAnimationFrame(this.pendingDeltaFlushHandle);
+      this.pendingDeltaFlushHandle = null;
+    }
+    if (this.pendingDeltaFlushDeadline !== null) {
+      clearTimeout(this.pendingDeltaFlushDeadline);
+      this.pendingDeltaFlushDeadline = null;
+    }
+  }
+
+  /** 丢弃未提交缓冲而不应用：snapshot 整换、断档重订阅、换代重连、恢复流与关闭时调用。 */
+  private clearPendingDeltaFrames(): void {
+    this.clearPendingDeltaSchedule();
+    this.pendingDeltaFrames = [];
   }
 
   private observeModelTransition(snapshot: ConversationSnapshot, online: boolean): void {
@@ -1016,6 +1172,9 @@ export class ConversationProjectionStore {
 
   private requestRecovery(recoveryEvent = false): void {
     if (this.closed) return;
+    // 恢复流按已提交水位从服务端重新裁决：未提交缓冲一并丢弃，防止恢复期间迟到
+    // 提交把断档区间拼进 base。
+    this.clearPendingDeltaFrames();
     const subscriptionId = this.state.subscriptionId;
     if (!subscriptionId) {
       void this.connect({ forceSnapshot: true });
@@ -1167,6 +1326,7 @@ export class ConversationProjectionStore {
     // 直接 fresh subscribe，保留旧 snapshot 直到新 snapshot 原子替换。
     this.generation += 1;
     this.discardRecovery();
+    this.clearPendingDeltaFrames();
     this.awaitingInitial = null;
     this.subscriptionHasAppliedBase = false;
     this.setState({ status: "connecting", subscriptionId: null });
@@ -1908,6 +2068,7 @@ export class ConversationProjectionStore {
     this.modelTransitionListeners.clear();
     this.fetchingOlder = false;
     this.discardRecovery();
+    this.clearPendingDeltaFrames();
     this.awaitingInitial = null;
     this.subscriptionHasAppliedBase = false;
     this.generation++;
