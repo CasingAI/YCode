@@ -50,7 +50,9 @@ export interface TaskNotificationPayload {
     | "failed"
     | "permission_request"
     | "elicitation_request"
-    | "feedback_update";
+    | "feedback_update"
+    /** 归档后仍有后台工作在运行；点击打开资源管理器，不受窗口聚焦抑制（archive-running-session-gate.md）。 */
+    | "background_retained";
   requestId?: string;
   title: string;
   body: string;

@@ -3,6 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ZCodeTaskMeta } from "@zcode/shared";
 import { toast } from "@/components/ui/toast.js";
+import { useOptionalPlatform } from "@/hooks/usePlatform.js";
+import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
+import {
+  archiveTaskWithRunningGate,
+  resolveArchiveGatePlan,
+} from "@/lib/archiveRunningGate.js";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { useLocalWorkspaceScopes } from "@/hooks/useLocalWorkspaceScopes.js";
@@ -72,6 +78,7 @@ export function WorkspacePinnedTasksSection({
   }) => void;
 }) {
   const { intl } = useZCodeIntl();
+  const platform = useOptionalPlatform();
   const baseServices = useBaseWorkspaceServices();
   const scopedWorkspaceTabs = useLocalWorkspaceScopes({
     workspaceTabs,
@@ -220,31 +227,53 @@ export function WorkspacePinnedTasksSection({
         return;
       }
       const { item, services } = current;
-      void services.zcodeTaskService
-        .archiveTask({
+      const performArchive = async () => {
+        const meta = await services.zcodeTaskService.archiveTask({
           taskId: item.taskId,
           workspacePath: item.workspacePath,
           ...(item.workspaceIdentity ? { workspaceIdentity: item.workspaceIdentity } : {}),
-        })
-        .then((meta) => {
-          removeTaskStateRef.current(item.workspacePath, item.taskId, item.workspaceIdentity);
-          if (item.workspaceIdentity) {
-            useRemotePinnedTaskStore
-              .getState()
-              .removeTask(item.workspacePath, item.taskId, item.workspaceIdentity);
-            useRemoteTimelineTaskStore
-              .getState()
-              .removeTask(item.workspacePath, item.taskId, item.workspaceIdentity);
-          }
-          applyTaskQueryCacheMutation({
-            previousTask: item,
-            nextTask: meta,
-            previousState: { pinned: true, archived: false },
-            nextState: { pinned: false, archived: true },
-          });
         });
+        removeTaskStateRef.current(item.workspacePath, item.taskId, item.workspaceIdentity);
+        if (item.workspaceIdentity) {
+          useRemotePinnedTaskStore
+            .getState()
+            .removeTask(item.workspacePath, item.taskId, item.workspaceIdentity);
+          useRemoteTimelineTaskStore
+            .getState()
+            .removeTask(item.workspacePath, item.taskId, item.workspaceIdentity);
+        }
+        applyTaskQueryCacheMutation({
+          previousTask: item,
+          nextTask: meta,
+          previousState: { pinned: true, archived: false },
+          nextState: { pinned: false, archived: true },
+        });
+        return meta;
+      };
+      // 归档闸门（archive-running-session-gate.md）：不活跃走原直接归档，
+      // 活跃会话先弹知情确认；列表行缺 activity sidecar 时自动按不活跃降级。
+      if (resolveArchiveGatePlan(item).kind === "archive-direct") {
+        void performArchive();
+        return;
+      }
+      void archiveTaskWithRunningGate({
+        task: item,
+        taskId: item.taskId,
+        taskTitle: item.title ?? "",
+        formatMessage: intlRef.current.formatMessage,
+        requestChoice: useConfirmDialogStore.getState().requestChoice,
+        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        platform,
+        archiveTask: performArchive,
+        stopGeneration: () =>
+          services.zcodeTaskService.stopGeneration({
+            taskId: item.taskId,
+            workspacePath: item.workspacePath,
+            ...(item.workspaceIdentity ? { workspaceIdentity: item.workspaceIdentity } : {}),
+          }),
+      });
     },
-    [getCurrentPinnedItemContext],
+    [getCurrentPinnedItemContext, platform],
   );
   const selectPinnedItem = useCallback((itemKey: string) => {
     const item = itemByKeyRef.current.get(itemKey);

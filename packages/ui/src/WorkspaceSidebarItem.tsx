@@ -89,6 +89,9 @@ import {
   scanWindowsReservedDeviceNameFiles,
 } from "@/lib/workspaceRemovalSafety.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
+import { useOptionalPlatform } from "@/hooks/usePlatform.js";
+import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
+import { archiveTaskWithRunningGate } from "@/lib/archiveRunningGate.js";
 import { toast } from "@/components/ui/toast.js";
 
 export type SortableBindings = Pick<ReturnType<typeof useSortable>, "attributes" | "listeners">;
@@ -207,6 +210,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
     tab.remoteTarget,
   );
   const confirmDialog = useConfirmDialog();
+  const platform = useOptionalPlatform();
   const baseServices = useBaseWorkspaceServices();
   const zcodeTaskService = services.zcodeTaskService;
   const taskItemsRef = useRef(taskItems);
@@ -632,27 +636,54 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
         return null;
       }
       const previousTask = findCurrentTaskItem(taskId);
-      const meta = await zcodeTaskService.archiveTask({
-        taskId,
-        workspacePath: tab.workspacePath,
-        ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
-      });
-      removeTaskState(tab.workspacePath, taskId, tab.workspaceIdentity);
-      if (tab.workspaceIdentity) {
-        useRemoteTimelineTaskStore
-          .getState()
-          .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
-        useRemotePinnedTaskStore
-          .getState()
-          .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
+      const performArchive = async () => {
+        const meta = await zcodeTaskService.archiveTask({
+          taskId,
+          workspacePath: tab.workspacePath,
+          ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
+        });
+        removeTaskState(tab.workspacePath, taskId, tab.workspaceIdentity);
+        if (tab.workspaceIdentity) {
+          useRemoteTimelineTaskStore
+            .getState()
+            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
+          useRemotePinnedTaskStore
+            .getState()
+            .removeTask(tab.workspacePath, taskId, tab.workspaceIdentity);
+        }
+        applyTaskQueryCacheMutation({
+          previousTask: previousTask ?? meta,
+          nextTask: meta,
+          previousState: { pinned: false, archived: false },
+          nextState: { pinned: false, archived: true },
+        });
+        return meta;
+      };
+      // 归档闸门（archive-running-session-gate.md）：活跃会话先知情确认，
+      // 不活跃或列表行缺 activity sidecar 时保持原直接归档行为。
+      if (!previousTask) {
+        return performArchive();
       }
-      applyTaskQueryCacheMutation({
-        previousTask: previousTask ?? meta,
-        nextTask: meta,
-        previousState: { pinned: false, archived: false },
-        nextState: { pinned: false, archived: true },
+      const outcome = await archiveTaskWithRunningGate({
+        task: previousTask,
+        taskId,
+        taskTitle: previousTask.title ?? "",
+        formatMessage: intl.formatMessage,
+        requestChoice: useConfirmDialogStore.getState().requestChoice,
+        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        platform,
+        archiveTask: performArchive,
+        stopGeneration: () =>
+          zcodeTaskService.stopGeneration({
+            taskId,
+            workspacePath: tab.workspacePath,
+            ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
+          }),
       });
-      return meta;
+      if (outcome === "cancelled") {
+        return null;
+      }
+      return findCurrentTaskItem(taskId) ?? null;
     },
     [
       removeTaskState,
@@ -661,6 +692,8 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
       tab.workspacePath,
       findCurrentTaskItem,
       zcodeTaskService,
+      intl,
+      platform,
     ],
   );
 

@@ -2,6 +2,7 @@ import { app, BrowserWindow, Notification } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 import type { TaskNotificationPayload } from "@zcode/shared";
 import { formatZodError, PlatformChannels, taskNotificationPayloadSchema } from "@zcode/shared";
+import { openResourceManager } from "./resourceManagerWindow.js";
 
 const TASK_NOTIFICATION_DEDUPE_WINDOW_MS = 3000;
 const MAX_ACTIVE_TASK_NOTIFICATIONS = 100;
@@ -96,11 +97,13 @@ export function dispatchTaskNotification(options: {
     return false;
   }
 
-  if (isAnyAppWindowFocused()) {
+  const { taskId, status, requestId, title, body } = result.data;
+  // background_retained 是用户刚点完归档的即时反馈，此刻应用必然聚焦；
+  // 沿用聚焦抑制会让这条通知永远弹不出来，所以它显式绕过（archive-running-session-gate.md）。
+  if (status !== "background_retained" && isAnyAppWindowFocused()) {
     return false;
   }
 
-  const { taskId, status, requestId, title, body } = result.data;
   const notificationTitle = title.trim();
   const notificationBody = body.trim();
   if (!notificationTitle || !notificationBody) {
@@ -142,6 +145,16 @@ export function dispatchTaskNotification(options: {
     }
 
     focusTaskNotificationWindow(senderWindow);
+    // 归档残留通知不回传 TaskNotificationClick：任务已归档，renderer 按 taskId
+    // 回跳查不到目标；它的出口是资源管理器（清理后台残留的唯一定位入口）。
+    if (status === "background_retained") {
+      openResourceManager();
+      options.logger.info("[show-task-notification] notification click opened resource manager", {
+        taskId,
+        windowId: senderWindow.id,
+      });
+      return;
+    }
     senderWindow.webContents.send(PlatformChannels.TaskNotificationClick, taskId);
     options.logger.info("[show-task-notification] notification click handled", {
       taskId,

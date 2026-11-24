@@ -634,6 +634,13 @@ const zhCN: Record<string, string> = {
   "taskList.deleteAllArchivedError": "操作或列表刷新失败，请刷新后检查剩余任务。",
   "confirmDialog.taskArchiveTitle": "归档这个任务？",
   "confirmDialog.taskArchiveDescription": "任务“{taskTitle}”会移入归档列表，之后仍可恢复。",
+  "confirmDialog.archiveRunningTitle": "会话仍在运行",
+  "confirmDialog.archiveRunningDescription":
+    "“{taskTitle}”正在生成回复。归档不会自动停止后台工作，已归档的会话仍会占用资源。",
+  "confirmDialog.archiveStopAndArchive": "停止并归档",
+  "confirmDialog.archiveKeepRunning": "归档并保留运行",
+  "confirmDialog.archiveBackgroundOnlyDescription":
+    "“{taskTitle}”仍有后台工作在运行，归档不会停止它们，可稍后在资源管理器中清理。",
   "confirmDialog.projectRemoveTitle": "移除这个项目？",
   "confirmDialog.projectRemoveDescription":
     "项目“{projectName}”会从侧边栏移除，但不会删除磁盘上的文件。",
@@ -2303,6 +2310,9 @@ const zhCN: Record<string, string> = {
   "notification.error": "任务出错",
   "notification.permissionRequired": "需要你的确认",
   "notification.inputRequired": "需要你的回复",
+  "notification.backgroundRetainedTitle": "仍在后台运行",
+  "notification.backgroundRetainedBody":
+    "“{taskTitle}”归档后仍有后台工作在运行，点击打开资源管理器清理。",
   "notification.command": "命令：{command}",
   "notification.file": "文件：{paths}",
   "settings.closeToTrayOnWindows": "关闭窗口时隐藏到托盘",

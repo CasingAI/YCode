@@ -14,6 +14,12 @@ import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import { Cloud, Ellipsis, Folder, GitBranch, LoaderIcon } from "lucide-react";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
+import { useOptionalPlatform } from "@/hooks/usePlatform.js";
+import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
+import {
+  archiveTaskWithRunningGate,
+  resolveArchiveGatePlan,
+} from "@/lib/archiveRunningGate.js";
 import {
   resolveWorkspaceHeaderTitleClassName,
   resolveWorkspaceHeaderTitleSectionAppRegionClassName,
@@ -177,6 +183,7 @@ export function WorkspaceHeaderTitleSection({
   });
   const archivedTasks = headerArchivedTaskList.items;
   const activeTaskMeta = resolvedActiveTaskMeta ?? null;
+  const platform = useOptionalPlatform();
   const isPinned = Boolean(
     activeTaskId && pinnedTasks.some((task) => task.taskId === activeTaskId),
   );
@@ -395,50 +402,74 @@ export function WorkspaceHeaderTitleSection({
 
     // Header 更多菜单之前点击“归档任务”会直接执行，
     // 和 Sidebar 的二次确认心智不一致，用户容易在查看菜单时误触归档。
-    // 这里统一先走现成 ConfirmDialog，再复用原有归档链路。
-    const confirmed = await confirmDialog({
-      title: intl.formatMessage({ id: "confirmDialog.taskArchiveTitle" }),
-      description: intl.formatMessage(
-        { id: "confirmDialog.taskArchiveDescription" },
-        {
-          taskTitle:
-            activeTaskMeta?.title?.trim() ||
-            activeTaskTitle?.trim() ||
-            intl.formatMessage({ id: "taskList.untitled" }),
-        },
-      ),
-      confirmLabel: intl.formatMessage({ id: "taskList.archive" }),
-    });
-    if (!confirmed) {
-      return;
-    }
-
-    handleCancelRenameTask();
-    void services.zcodeTaskService
-      .archiveTask({
+    // 这里沿用通用确认兜底不活跃会话；活跃会话改走归档闸门（archive-running-session-gate.md），
+    // 给「停止并归档 / 归档并保留运行」的知情选项。
+    const taskTitle =
+      activeTaskMeta?.title?.trim() ||
+      activeTaskTitle?.trim() ||
+      intl.formatMessage({ id: "taskList.untitled" });
+    const performArchive = async () => {
+      handleCancelRenameTask();
+      const meta = await services.zcodeTaskService.archiveTask({
         taskId: resolvedTaskActionTaskId,
         workspacePath: workspaceAbsPath,
         ...(workspaceIdentity ? { workspaceIdentity } : {}),
-      })
-      .then((meta) => {
-        // Header 更多菜单不能只依赖 zcodeTaskMetaMerge：归档后只有旧列表状态被更新。
-        // 这里改成和 Sidebar 一样同步清理运行态与 sqlite cache，避免 Header 操作后列表不刷新。
-        removeTaskState(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-        if (workspaceIdentity) {
-          useRemotePinnedTaskStore
-            .getState()
-            .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-          useRemoteTimelineTaskStore
-            .getState()
-            .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-        }
-        applyTaskQueryCacheMutation({
-          previousTask: buildHeaderTaskSnapshot(meta),
-          nextTask: meta,
-          previousState: { pinned: isPinned, archived: false },
-          nextState: { pinned: false, archived: true },
-        });
       });
+      // Header 更多菜单不能只依赖 zcodeTaskMetaMerge：归档后只有旧列表状态被更新。
+      // 这里改成和 Sidebar 一样同步清理运行态与 sqlite cache，避免 Header 操作后列表不刷新。
+      removeTaskState(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
+      if (workspaceIdentity) {
+        useRemotePinnedTaskStore
+          .getState()
+          .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
+        useRemoteTimelineTaskStore
+          .getState()
+          .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
+      }
+      applyTaskQueryCacheMutation({
+        previousTask: buildHeaderTaskSnapshot(meta),
+        nextTask: meta,
+        previousState: { pinned: isPinned, archived: false },
+        nextState: { pinned: false, archived: true },
+      });
+    };
+
+    const gateTask =
+      activeTaskMeta && activeTaskMeta.taskId === resolvedTaskActionTaskId
+        ? activeTaskMeta
+        : null;
+    if (!gateTask || resolveArchiveGatePlan(gateTask).kind === "archive-direct") {
+      const confirmed = await confirmDialog({
+        title: intl.formatMessage({ id: "confirmDialog.taskArchiveTitle" }),
+        description: intl.formatMessage(
+          { id: "confirmDialog.taskArchiveDescription" },
+          { taskTitle },
+        ),
+        confirmLabel: intl.formatMessage({ id: "taskList.archive" }),
+      });
+      if (!confirmed) {
+        return;
+      }
+      await performArchive();
+      return;
+    }
+
+    await archiveTaskWithRunningGate({
+      task: gateTask,
+      taskId: resolvedTaskActionTaskId,
+      taskTitle,
+      formatMessage: intl.formatMessage,
+      requestChoice: useConfirmDialogStore.getState().requestChoice,
+      requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+      platform,
+      archiveTask: performArchive,
+      stopGeneration: () =>
+        services.zcodeTaskService.stopGeneration({
+          taskId: resolvedTaskActionTaskId,
+          workspacePath: workspaceAbsPath,
+          ...(workspaceIdentity ? { workspaceIdentity } : {}),
+        }),
+    });
   };
 
   const handleUnarchiveTask = () => {

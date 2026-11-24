@@ -705,6 +705,13 @@ const enUS: Record<string, string> = {
   "confirmDialog.taskArchiveTitle": "Archive this task?",
   "confirmDialog.taskArchiveDescription":
     "Task “{taskTitle}” will move to the archive list and can still be restored later.",
+  "confirmDialog.archiveRunningTitle": "Session still running",
+  "confirmDialog.archiveRunningDescription":
+    "“{taskTitle}” is still generating a reply. Archiving does not stop background work; archived sessions keep consuming resources.",
+  "confirmDialog.archiveStopAndArchive": "Stop and archive",
+  "confirmDialog.archiveKeepRunning": "Archive and keep running",
+  "confirmDialog.archiveBackgroundOnlyDescription":
+    "“{taskTitle}” still has background work running. Archiving will not stop it; you can clean it up later in the resource manager.",
   "confirmDialog.projectRemoveTitle": "Remove this project?",
   "confirmDialog.projectRemoveDescription":
     "Project “{projectName}” will be removed from the sidebar, but files on disk will remain untouched.",
@@ -2464,6 +2471,9 @@ const enUS: Record<string, string> = {
   "notification.error": "Task error occurred",
   "notification.permissionRequired": "Your confirmation is needed",
   "notification.inputRequired": "Your response is needed",
+  "notification.backgroundRetainedTitle": "Still running in the background",
+  "notification.backgroundRetainedBody":
+    "“{taskTitle}” still has background work running after being archived. Click to open the resource manager.",
   "notification.command": "Command: {command}",
   "notification.file": "File: {paths}",
   "settings.closeToTrayOnWindows": "Hide to tray when closing window",

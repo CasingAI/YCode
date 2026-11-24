@@ -126,6 +126,7 @@ export const taskNotificationPayloadSchema = z.object({
     "permission_request",
     "elicitation_request",
     "feedback_update",
+    "background_retained",
   ]),
   requestId: nonEmptyStringSchema.optional(),
   title: z.string(),

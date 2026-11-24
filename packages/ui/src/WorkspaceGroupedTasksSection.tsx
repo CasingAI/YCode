@@ -34,6 +34,12 @@ import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import { getPathLeaf } from "@/lib/path.js";
 import { resolveTaskFileTreeTargetFromTabs } from "@/lib/taskFileTreeTarget.js";
 import { toast } from "@/components/ui/toast.js";
+import { useOptionalPlatform } from "@/hooks/usePlatform.js";
+import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
+import {
+  archiveTaskWithRunningGate,
+  resolveArchiveGatePlan,
+} from "@/lib/archiveRunningGate.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
@@ -561,6 +567,7 @@ export function WorkspaceGroupedTasksSection({
   onOpenAutomations?: () => void;
 }) {
   const { intl } = useZCodeIntl();
+  const platform = useOptionalPlatform();
   const baseServices = useBaseWorkspaceServices();
   const sessionsById = useRemoteWorkspaceSessionStore((state) => state.sessionsById);
   const sessionIdByWorkspaceIdentity = useRemoteWorkspaceSessionStore(
@@ -1104,53 +1111,83 @@ export function WorkspaceGroupedTasksSection({
         return;
       }
 
-      const closingTaskKey = taskKey(task);
-      setArchivingTaskKeys((current) => {
-        if (current.has(closingTaskKey)) {
-          return current;
-        }
-        return new Set(current).add(closingTaskKey);
-      });
-
-      void workspaceServices.services.zcodeTaskService
-        .archiveTask({
+      const performArchive = async () => {
+        const meta = await workspaceServices.services.zcodeTaskService.archiveTask({
           taskId: task.taskId,
           workspacePath: task.workspacePath,
           ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
-        })
-        .then((meta) => {
-          // grouped 的后台 refresh 可能携带归档前的 membership，直接覆盖乐观删除。
-          // 归档成功后主动换代 membership；渲染层在权威列表确认消失前继续屏蔽该 task。
-          bumpTaskListMembershipVersion();
-          removeTaskState(task.workspacePath, task.taskId, task.workspaceIdentity);
-          if (task.workspaceIdentity) {
-            useRemoteTimelineTaskStore
-              .getState()
-              .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
-            useRemotePinnedTaskStore
-              .getState()
-              .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
+        });
+        // grouped 的后台 refresh 可能携带归档前的 membership，直接覆盖乐观删除。
+        // 归档成功后主动换代 membership；渲染层在权威列表确认消失前继续屏蔽该 task。
+        bumpTaskListMembershipVersion();
+        removeTaskState(task.workspacePath, task.taskId, task.workspaceIdentity);
+        if (task.workspaceIdentity) {
+          useRemoteTimelineTaskStore
+            .getState()
+            .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
+          useRemotePinnedTaskStore
+            .getState()
+            .removeTask(task.workspacePath, task.taskId, task.workspaceIdentity);
+        }
+        applyTaskQueryCacheMutation({
+          previousTask: task,
+          nextTask: meta,
+          previousState: { pinned: false, archived: false },
+          nextState: { pinned: false, archived: true },
+        });
+        return meta;
+      };
+      const onArchiveFailed = () => {
+        setArchivingTaskKeys((current) => {
+          if (!current.has(taskKey(task))) {
+            return current;
           }
-          applyTaskQueryCacheMutation({
-            previousTask: task,
-            nextTask: meta,
-            previousState: { pinned: false, archived: false },
-            nextState: { pinned: false, archived: true },
-          });
-        })
-        .catch(() => {
+          const next = new Set(current);
+          next.delete(taskKey(task));
+          return next;
+        });
+        toast(intl.formatMessage({ id: "taskList.archiveFailed" }));
+      };
+      // 归档闸门（archive-running-session-gate.md）：不活跃走原直接归档；
+      // 活跃会话先弹知情确认，取消时不进入 archiving 乐观态。
+      if (resolveArchiveGatePlan(task).kind === "archive-direct") {
+        const closingTaskKey = taskKey(task);
+        setArchivingTaskKeys((current) => {
+          if (current.has(closingTaskKey)) {
+            return current;
+          }
+          return new Set(current).add(closingTaskKey);
+        });
+        performArchive().catch(onArchiveFailed);
+        return;
+      }
+      void archiveTaskWithRunningGate({
+        task,
+        taskId: task.taskId,
+        taskTitle: task.title ?? "",
+        formatMessage: intl.formatMessage,
+        requestChoice: useConfirmDialogStore.getState().requestChoice,
+        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        platform,
+        archiveTask: async () => {
+          const closingTaskKey = taskKey(task);
           setArchivingTaskKeys((current) => {
-            if (!current.has(closingTaskKey)) {
+            if (current.has(closingTaskKey)) {
               return current;
             }
-            const next = new Set(current);
-            next.delete(closingTaskKey);
-            return next;
+            return new Set(current).add(closingTaskKey);
           });
-          toast(intl.formatMessage({ id: "taskList.archiveFailed" }));
-        });
+          return performArchive();
+        },
+        stopGeneration: () =>
+          workspaceServices.services.zcodeTaskService.stopGeneration({
+            taskId: task.taskId,
+            workspacePath: task.workspacePath,
+            ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+          }),
+      }).catch(onArchiveFailed);
     },
-    [intl, removeTaskState, workspaceServiceLookup],
+    [intl, removeTaskState, workspaceServiceLookup, platform],
   );
 
   const handleRenameGroup = useCallback(
