@@ -1,5 +1,10 @@
 import { createRoot } from "react-dom/client";
-import type { DiskIoSnapshot, ResourceUsageSnapshot } from "@zcode/shared";
+import type {
+  DiskIoSnapshot,
+  ResourceUsageSnapshot,
+  SessionBackgroundWorksCleanupRequest,
+  SessionBackgroundWorksCleanupResult,
+} from "@zcode/shared";
 import "@zcode/ui/styles.css";
 import {
   ResourceManagerApp,
@@ -16,6 +21,9 @@ declare global {
       getDiskIoSnapshot: () => Promise<DiskIoSnapshot>;
       setSamplingActive: (active: boolean) => void;
       setRefreshInterval: (intervalMs: number) => void;
+      cleanupSessionBackgroundWorks: (
+        request: SessionBackgroundWorksCleanupRequest,
+      ) => Promise<SessionBackgroundWorksCleanupResult>;
     };
   }
 }
@@ -66,6 +74,11 @@ if (root) {
         }
         getDiskIoSnapshot={
           window.resourceManager ? () => window.resourceManager!.getDiskIoSnapshot() : undefined
+        }
+        cleanupSessionBackgroundWorks={
+          window.resourceManager
+            ? (request) => window.resourceManager!.cleanupSessionBackgroundWorks(request)
+            : undefined
         }
       />
     </ZCodeIntlProvider>,

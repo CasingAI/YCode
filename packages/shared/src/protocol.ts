@@ -324,6 +324,12 @@ export interface ResourceUsageProcess {
   sessionId?: string;
   /** 会话标题；用于资源管理器进程行展示 */
   sessionTitle?: string;
+  /**
+   * 发起会话是否已归档（archive-running-session-gate.md）。
+   * 归档不停止后台工作，已归档会话的独占进程正是资源管理器里要清理的残留；
+   * 旧 Host 缺字段按 false 处理。
+   */
+  sessionArchived?: boolean;
 }
 
 /** Host 侧采样得到的外部进程行（Agent / MCP / 终端等），由 main 合并进快照 */
@@ -357,6 +363,30 @@ export interface ResourceUsageSnapshot {
    * 只要为 pending/stale/failed，YCode 合计与趋势就不能把它当作真实完整结果。
    */
   samplingStatus?: ResourceUsageSamplingStatus;
+}
+
+/** 逐项后台工作结算结果：cancelled = CLI ACK accepted；rejected = CLI 业务拒绝 */
+export interface SessionBackgroundWorkCleanupOutcome {
+  workId: string;
+  outcome: "cancelled" | "rejected" | "failed";
+  /** rejected 时携带 CLI 回传的 reasonCode（fault.command.backgroundWorkCancelRejected.*） */
+  reasonCode?: string;
+}
+
+/**
+ * 会话后台工作结算（取消）请求：经 Host → CLI cancelBackgroundWork 命令链路结算，
+ * 不裸杀进程。workIds 省略 = 该会话全部运行中后台工作。
+ */
+export interface SessionBackgroundWorksCleanupRequest {
+  sessionId: string;
+  workIds?: string[];
+}
+
+/** 结算总体状态：done = 逐项 outcome 齐全；unsupported/unavailable/failed 为降级语义 */
+export interface SessionBackgroundWorksCleanupResult {
+  status: "done" | "unsupported" | "unavailable" | "failed";
+  error?: string;
+  results?: SessionBackgroundWorkCleanupOutcome[];
 }
 
 export interface AppSettings {

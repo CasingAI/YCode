@@ -31,6 +31,9 @@ export type {
   ResourceUsageSnapshot,
   ResourceUsageSamplingStatus,
   HostResourceUsageSamplingStatus,
+  SessionBackgroundWorkCleanupOutcome,
+  SessionBackgroundWorksCleanupRequest,
+  SessionBackgroundWorksCleanupResult,
   RemoteTargetSnapshot,
   RemoteWorkspaceSessionEntry,
   PersistedWorkspaceSessionEntry,
@@ -273,6 +276,7 @@ export * from "./background-task-control-merge.js";
 export * from "./background-task-controls.js";
 export * from "./background-task-notifications.js";
 export * from "./background-bash-jobs.js";
+export * from "./session-background-works.js";
 export * from "./zcode-agent-model-state.js";
 export * from "./task-realtime.js";
 export { formatTimestamp, formatLogPrefix } from "./log-format.js";

@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type DiskIoSnapshot,
   type ResourceUsageCategory,
   type ResourceUsageSnapshot,
+  type SessionBackgroundWorksCleanupRequest,
+  type SessionBackgroundWorksCleanupResult,
 } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/index.js";
 import { ResourceManagerHeader, type ResourceManagerTab } from "./ResourceManagerHeader.js";
@@ -13,7 +15,10 @@ import {
 } from "./ResourceManagerOverviewFooter.js";
 import { createResourceManagerSample, type ResourceManagerSample } from "./resourceOverviewView.js";
 import { DiskIoTab } from "./DiskIoTab.js";
-import { groupResourceUsage } from "./resourceUsageView.js";
+import {
+  groupArchivedSessionUsage,
+  groupResourceUsage,
+} from "./resourceUsageView.js";
 
 export interface ResourceManagerAppProps {
   /** 缺省表示桥接不可用（例如非桌面环境） */
@@ -22,6 +27,10 @@ export interface ResourceManagerAppProps {
   getDiskIoSnapshot?: () => Promise<DiskIoSnapshot>;
   setSamplingActive?: (active: boolean) => void;
   setRefreshInterval?: (intervalMs: number) => void;
+  /** 归档会话残留的后台工作结算（archive-running-session-gate.md）；缺省不显示清理入口。 */
+  cleanupSessionBackgroundWorks?: (
+    request: SessionBackgroundWorksCleanupRequest,
+  ) => Promise<SessionBackgroundWorksCleanupResult>;
   /** 显式初始周期（测试或嵌入场景）；桌面窗口默认读取自己的持久化选择。 */
   refreshIntervalMs?: number;
   /** 初始 tab，默认 CPU */
@@ -55,6 +64,7 @@ export function ResourceManagerApp({
   getDiskIoSnapshot,
   setSamplingActive,
   setRefreshInterval,
+  cleanupSessionBackgroundWorks,
   refreshIntervalMs: initialRefreshIntervalMs,
   initialTab = "cpu",
 }: ResourceManagerAppProps) {
@@ -137,9 +147,99 @@ export function ResourceManagerApp({
   }, [getSnapshot, refreshIntervalMs]);
 
   const groups = useMemo(() => groupResourceUsage(snapshot?.processes ?? []), [snapshot]);
+  const archivedSessions = useMemo(
+    () => groupArchivedSessionUsage(snapshot?.processes ?? []),
+    [snapshot],
+  );
   const toggleGroup = useCallback((category: ResourceUsageCategory) => {
     setExpanded((current) => ({ ...current, [category]: !current[category] }));
   }, []);
+
+  // 清理是异步结算（逐项 cancelBackgroundWork RPC），pending 期间禁用对应按钮；
+  // 结果反馈 6 秒后自动消失，成功后下一轮采样自然反映残留消失。
+  const [cleanupPendingSessionIds, setCleanupPendingSessionIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    tone: "ok" | "warn" | "error";
+    text: string;
+  } | null>(null);
+  const cleanupNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (cleanupNoticeTimerRef.current) clearTimeout(cleanupNoticeTimerRef.current);
+    };
+  }, []);
+  const showCleanupNotice = useCallback(
+    (notice: { tone: "ok" | "warn" | "error"; text: string }) => {
+      if (cleanupNoticeTimerRef.current) clearTimeout(cleanupNoticeTimerRef.current);
+      setCleanupNotice(notice);
+      cleanupNoticeTimerRef.current = setTimeout(() => {
+        setCleanupNotice(null);
+        cleanupNoticeTimerRef.current = null;
+      }, 6_000);
+    },
+    [],
+  );
+  const handleCleanupSession = useCallback(
+    (sessionId: string) => {
+      if (!cleanupSessionBackgroundWorks) return;
+      setCleanupPendingSessionIds((current) => new Set(current).add(sessionId));
+      cleanupSessionBackgroundWorks({ sessionId })
+        .then((result: SessionBackgroundWorksCleanupResult) => {
+          if (result.status === "done") {
+            const cancelled = result.results?.filter((item) => item.outcome === "cancelled")
+              .length ?? 0;
+            showCleanupNotice(
+              cancelled > 0
+                ? {
+                    tone: "ok",
+                    text: intl.formatMessage(
+                      { id: "resourceManager.cleanupDone" },
+                      { count: cancelled },
+                    ),
+                  }
+                : { tone: "ok", text: intl.formatMessage({ id: "resourceManager.cleanupNothing" }) },
+            );
+          } else if (result.status === "unsupported") {
+            showCleanupNotice({
+              tone: "warn",
+              text: intl.formatMessage({ id: "resourceManager.cleanupUnsupported" }),
+            });
+          } else if (result.status === "unavailable") {
+            showCleanupNotice({
+              tone: "warn",
+              text: intl.formatMessage({ id: "resourceManager.cleanupUnavailable" }),
+            });
+          } else {
+            showCleanupNotice({
+              tone: "error",
+              text: intl.formatMessage(
+                { id: "resourceManager.cleanupFailed" },
+                { error: result.error ?? result.status },
+              ),
+            });
+          }
+        })
+        .catch((error: unknown) => {
+          showCleanupNotice({
+            tone: "error",
+            text: intl.formatMessage(
+              { id: "resourceManager.cleanupFailed" },
+              { error: error instanceof Error ? error.message : String(error) },
+            ),
+          });
+        })
+        .finally(() => {
+          setCleanupPendingSessionIds((current) => {
+            const next = new Set(current);
+            next.delete(sessionId);
+            return next;
+          });
+        });
+    },
+    [cleanupSessionBackgroundWorks, intl, showCleanupNotice],
+  );
 
   return (
     <main
@@ -167,6 +267,10 @@ export function ResourceManagerApp({
           groups={groups}
           expanded={expanded}
           onToggleGroup={toggleGroup}
+          archivedSessions={archivedSessions}
+          cleanupPendingSessionIds={cleanupPendingSessionIds}
+          onCleanupSession={handleCleanupSession}
+          cleanupNotice={cleanupNotice}
           overviewFooter={
             selectedTab === "cpu" ? (
               <ResourceManagerCpuFooter

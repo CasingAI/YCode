@@ -82,6 +82,8 @@ import {
   type OffPeakRequestAuthBuilder,
 } from "@zcode/services/node";
 import { createHostResourceUsageResponder } from "./hostResourceUsage.js";
+import { createHostArchivedSessionCache } from "./hostArchivedSessions.js";
+import { createHostSessionBackgroundWorkResponder } from "./hostSessionBackgroundWork.js";
 import {
   assertBoundSessionDispatchable,
   resolveOffPeakDispatchKind,
@@ -1682,10 +1684,25 @@ let activeLocalResourceTelemetry: IDisposable | null = null;
  * 连同整棵后代树一起终止。正常/异常退出都由 OS 关闭句柄并回收残留成员。
  */
 let hostJobMembership: WindowsJobMembership | undefined;
+/**
+ * 本地 Host 绑定的 workspace 上下文（InitLocal 带入）：归档缓存与后台工作清理
+ * 都要按 workspace 路由任务索引与 CLI 连接；远端 workspace 不经此路径。
+ */
+let localHostWorkspace: { workspacePath: string; workspaceIdentity?: string } | undefined;
 // 资源管理器采样只在 main 请求时执行一次，Host 不维护任何周期定时器。
+const hostArchivedSessionCache = createHostArchivedSessionCache({
+  getTaskService: () => activeServices?.getOptional(IZCodeTaskService),
+  getWorkspace: () => localHostWorkspace,
+});
 const hostResourceUsageResponder = createHostResourceUsageResponder({
   getAgentService: () => activeServices?.getOptional(IZCodeAgentService),
   getInclusionPids: () => hostJobMembership?.listPids(),
+  isSessionArchived: (sessionId) => hostArchivedSessionCache.isArchived(sessionId),
+  postMessage: (message) => parentPort?.postMessage(message),
+});
+const hostSessionBackgroundWorkResponder = createHostSessionBackgroundWorkResponder({
+  getAgentService: () => activeServices?.getOptional(IZCodeAgentService),
+  getWorkspace: () => localHostWorkspace,
   postMessage: (message) => parentPort?.postMessage(message),
 });
 let activeSessionRealtimePort: ReturnType<typeof createTaskRealtimeBridgeForHostInit> = null;
@@ -2726,6 +2743,11 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     return;
   }
 
+  if (msg.type === HostMessageTypes.SessionBackgroundWorksCleanupRequest) {
+    void hostSessionBackgroundWorkResponder.handleRequest(msg);
+    return;
+  }
+
   if (msg.type === HostMessageTypes.FeedbackLogArchiveResult) {
     const pending = pendingFeedbackLogArchiveRequests.get(msg.requestId);
     if (!pending) {
@@ -3176,6 +3198,13 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
       databaseStartup.coordinator.publish();
       return;
     }
+    // 归档缓存与后台工作清理按该 workspace 路由；InitLocal 只到达一次（上面 databaseStartup 幂等闸门）。
+    localHostWorkspace = msg.workspacePath
+      ? {
+          workspacePath: msg.workspacePath,
+          ...(msg.workspaceIdentity ? { workspaceIdentity: msg.workspaceIdentity } : {}),
+        }
+      : undefined;
     let basePortClosed = false;
     port.once("close", () => {
       basePortClosed = true;

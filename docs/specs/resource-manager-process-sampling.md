@@ -4,9 +4,9 @@
 
 - YCode 自行从操作系统读取 PID、PPID 和资源指标，递归纳入本地宿主派生的 shell、Node.js、Python、构建 worker、Agent、MCP 与工具进程；不要求用户项目上报 PID、接入协议或修改代码。
 - 统计口径必须统一：Host 派生过且仍存活的进程，不因中间父进程退出、PPID 断链或 root 已结束而缺席。Windows 上由 Host 自持的 Host 生命周期 Job Object 维护成员身份，成员与 PPID 树并集纳入；成员身份只决定“算不算 YCode”，CPU/内存仍取自进程表。
-- 统计与清理是同一 Job 的两项独立责任：资源管理器只读成员 PID，不触发清理、不决定清理时机；清理只在 Host 进程真正退出时由操作系统关闭句柄触发，见 `host-process-containment-cleanup.md`。
+- 统计与清理是同一 Job 的两项独立责任：资源管理器只读成员 PID，资源采样链路不触发清理、不决定清理时机；Host 生命周期 Job 的清理只在 Host 进程真正退出时由操作系统关闭句柄触发，见 `host-process-containment-cleanup.md`。会话级残留后台工作的「停止」是另一条链路：经 `CleanupSessionBackgroundWorks` invoke → Host → CLI `cancelBackgroundWork` 命令结算，不杀进程，见 `archive-running-session-gate.md`。
 - 总量按实际 PID 去重。终端及工具派生的外部程序属于 YCode 工作负载，不能仅因映像名不同而排除。远端进程不加到本机总量，已存在的共享系统服务不因被调用而自动归属。
-- 来源会话只是展示信息，不是采集后代或纳入总量的前提。Host 回帖必须接受已有的可选 sessionId、sessionTitle；不能因某个后代带会话字段而拒绝整份资源快照。
+- 来源会话只是展示信息，不是采集后代或纳入总量的前提。Host 回帖必须接受已有的可选 sessionId、sessionTitle；不能因某个后代带会话字段而拒绝整份资源快照。会话是否已归档（`sessionArchived`）由 Host 侧归档缓存标注：懒加载 + 30 秒 TTL + `workspace_task_list_changed` 事件宽松失效，查询失败保留旧值按未归档处理；旧 Host 缺字段时 main 与 UI 均按 false 兼容。
 - 采样失败、仍在等待或回退旧样本时，整机指标继续展示；YCode 应用合计、进度条和趋势不得把缺失数据当作真实零或完整总量。进程分组中存在未采样成员时，分组合计同样使用占位。页面显示明确的不完整采样说明。
 - 保留已有分组、排序、终端能力、会话标注和刷新周期。PID 列表仅代表当前已发现进程，不宣称是不完整时的全部派生进程数。
 

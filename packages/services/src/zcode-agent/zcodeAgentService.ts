@@ -11,6 +11,9 @@ import {
 import { randomUUID } from "node:crypto";
 import { ensureIndependentPlanSupport } from "./independentPlanSupport.js";
 import { requestSkillReferenceCatalog } from "./skillReferenceCatalogRequest.js";
+import { createHostCommandEnvelope } from "./zcodeV4HostCommand.js";
+import { BACKGROUND_WORK_CANCEL_REJECTED_FAULT_PREFIX } from "@zcode/shared/zcode-protocol-v4";
+import type { SessionBackgroundWorkCleanupOutcome } from "@zcode/shared";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Emitter } from "@zcode/rpc";
@@ -235,10 +238,14 @@ import type {
   ZCodeAgentSessionsIndexSubscribeParams,
   ZCodeAgentWorkspaceConfigSubscribeParams,
   ZCodeAgentSessionArtifactCleanupParams,
+  ZCodeAgentSessionBackgroundWorksParams,
+  ZCodeAgentSessionBackgroundWorksCancelParams,
 } from "./zcodeAgent.js";
 import {
   backgroundBashOutputResultSchema,
   v4BackgroundBashOutputParamsSchema,
+  v4SessionBackgroundWorksParamsSchema,
+  v4SessionBackgroundWorksResultSchema,
   sandboxConsoleParamsSchema,
   sandboxConsoleResultSchema,
   sandboxStatusParamsSchema,
@@ -5567,6 +5574,82 @@ export function createZCodeAgentService(
         }
         throw error;
       }
+    },
+
+    async sessionBackgroundWorksV4(params: ZCodeAgentSessionBackgroundWorksParams) {
+      if (!readTrustedZCodeAgentV4Connection(params))
+        throw new Error("fault.sessionBackgroundWorks.connectionUntrusted");
+      const wireParams = v4SessionBackgroundWorksParamsSchema.parse({
+        sessionId: params.sessionId,
+      });
+      try {
+        const client = await getReadOnlyClient(params, "existing-only");
+        return await client.request(
+          V4_METHODS.sessionBackgroundWorks,
+          wireParams,
+          v4SessionBackgroundWorksResultSchema,
+        );
+      } catch (error) {
+        if (isProtocolMethodNotFoundError(error)) return { kind: "unsupported" as const };
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          error.code === ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE
+        ) {
+          return { kind: "unavailable" as const };
+        }
+        throw error;
+      }
+    },
+
+    async cancelSessionBackgroundWorksV4(params: ZCodeAgentSessionBackgroundWorksCancelParams) {
+      if (!readTrustedZCodeAgentV4Connection(params))
+        throw new Error("fault.sessionBackgroundWorksCancel.connectionUntrusted");
+      const outcomes: SessionBackgroundWorkCleanupOutcome[] = [];
+      // 逐项串行：CLI 侧 CommandInbox 按会话串行 admission，逐项 await 与其一致；
+      // 单项抛错（连接断/超时）只把该项记 failed，不中断整批。
+      for (const workId of params.workIds) {
+        try {
+          const ack = await this.sendConversationCommandV4({
+            workspacePath: params.workspacePath,
+            ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+            ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
+            envelope: createHostCommandEnvelope({
+              type: "cancelBackgroundWork",
+              payload: { workId },
+              sessionId: params.sessionId,
+            }),
+          });
+          // accepted/duplicate/noop 都是幂等成功（已取消/已收口）；
+          // CLI 业务拒绝（不存在/已终结）带 backgroundWorkCancelRejected 前缀 reasonCode。
+          if (ack.status === "accepted" || ack.status === "duplicate" || ack.status === "noop") {
+            outcomes.push({ workId, outcome: "cancelled" });
+          } else if (
+            ack.reasonCode?.startsWith(BACKGROUND_WORK_CANCEL_REJECTED_FAULT_PREFIX)
+          ) {
+            outcomes.push({
+              workId,
+              outcome: "rejected",
+              ...(ack.reasonCode ? { reasonCode: ack.reasonCode } : {}),
+            });
+          } else {
+            outcomes.push({
+              workId,
+              outcome: "failed",
+              ...(ack.reasonCode ? { reasonCode: ack.reasonCode } : {}),
+            });
+          }
+        } catch (error) {
+          outcomes.push({
+            workId,
+            outcome: "failed",
+            ...(error instanceof Error && error.message
+              ? { reasonCode: error.message }
+              : {}),
+          });
+        }
+      }
+      return outcomes;
     },
 
     async sandboxConsoleV4(params: ZCodeAgentSandboxConsoleParams) {

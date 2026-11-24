@@ -40,6 +40,7 @@ import { createHostLogRelay } from "./hostLogRelay.js";
 import {
   registerHostAgentProcess,
   registerHostProcess,
+  resolveSessionBackgroundWorksCleanupResult,
   unregisterHostAgentProcess,
   unregisterHostProcess,
 } from "./resourceManagerWindow.js";
@@ -343,6 +344,11 @@ export function spawnHostProcess(
 
     if (result.data.type === HostResponseTypes.ResourceUsageSnapshotResult) {
       resolveHostResourceUsageResult(label, result.data);
+      return;
+    }
+
+    if (result.data.type === HostResponseTypes.SessionBackgroundWorksCleanupResult) {
+      resolveSessionBackgroundWorksCleanupResult(label, result.data);
       return;
     }
 

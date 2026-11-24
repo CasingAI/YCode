@@ -1966,6 +1966,38 @@ export class TaskIndexRepo {
   }
 
   /**
+   * 已归档（未删除）task id 的轻量全量集合（archive-running-session-gate.md）。
+   * 仿 listDeletedTaskIds 只取 task_id 一列；归档集合用于资源采样的会话标注，
+   * 不投影完整 meta（listArchivedTasks 全列在万级行时不适合采样热路径）。
+   */
+  async listArchivedTaskIds(params: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    provider?: ZCodeProvider;
+  }): Promise<string[]> {
+    await this.ensureReady();
+    const workspaceKeyValue = workspaceKey({
+      workspacePath: params.workspacePath,
+      workspaceIdentity: params.workspaceIdentity,
+    });
+    const rows = this.getDatabase()
+      .prepare(
+        `SELECT task_id
+        FROM tasks
+        WHERE workspace_key = @workspace_key
+          AND archived = 1
+          AND deleted = 0
+          AND (@provider IS NULL OR provider = @provider)
+        ORDER BY task_id`,
+      )
+      .all({
+        workspace_key: workspaceKeyValue,
+        provider: params.provider ?? null,
+      }) as Array<{ task_id: string }>;
+    return rows.map((row) => row.task_id);
+  }
+
+  /**
    * 列出某条 automation 产生的所有 cron session（用于 automation 详情展开、关联查询）。
    * 走 cron_automation_id 索引列，只返回未删除的 session，按创建时间倒序。
    */

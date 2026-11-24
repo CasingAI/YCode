@@ -2,6 +2,7 @@
 import { app, BrowserWindow, webContents as electronWebContents } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
   formatZCodeAgentProcessName,
@@ -12,7 +13,10 @@ import {
   formatZCodeUtilityProcessName,
   type ResourceUsageProcess,
   type ResourceUsageSnapshot,
+  type SessionBackgroundWorksCleanupRequest,
+  type SessionBackgroundWorksCleanupResult,
   HostMessageTypes,
+  type HostSessionBackgroundWorksCleanupResultResponse,
   type ZCodeProvider,
 } from "@zcode/shared";
 import { logger } from "./logger.js";
@@ -277,6 +281,116 @@ export function unregisterHostProcess(label: string): void {
   hostProcesses.delete(label);
   hostAgentProcesses.delete(label);
   forgetHostResourceUsage(label);
+}
+
+// ---------------------------------------------------------------------------
+// 会话后台工作清理（archive-running-session-gate.md）
+// ---------------------------------------------------------------------------
+
+/**
+ * 清理结算涉及逐项 cancelBackgroundWork RPC（串行），给足多项工作的总时限；
+ * 到点用已收集的回帖汇总交付，不打断仍在途的 Host（迟到回帖按旧 requestId 丢弃）。
+ */
+const SESSION_CLEANUP_TIMEOUT_MS = 15_000;
+
+interface PendingSessionCleanupFanout {
+  remainingLabels: Set<string>;
+  responses: HostSessionBackgroundWorksCleanupResultResponse[];
+  timer: ReturnType<typeof setTimeout>;
+  settle: (result: SessionBackgroundWorksCleanupResult) => void;
+}
+
+const pendingSessionCleanups = new Map<string, PendingSessionCleanupFanout>();
+
+/** 会话归属唯一：至多一个 Host 能枚举到该会话的运行中后台工作。 */
+function mergeSessionCleanupResponses(
+  responses: HostSessionBackgroundWorksCleanupResultResponse[],
+): SessionBackgroundWorksCleanupResult {
+  const nonEmptyDone = responses.find(
+    (response) => response.status === "done" && (response.results?.length ?? 0) > 0,
+  );
+  if (nonEmptyDone) {
+    return {
+      status: "done",
+      ...(nonEmptyDone.results ? { results: nonEmptyDone.results } : {}),
+    };
+  }
+  if (responses.some((response) => response.status === "unsupported")) {
+    return { status: "unsupported" };
+  }
+  if (responses.some((response) => response.status === "unavailable")) {
+    return { status: "unavailable" };
+  }
+  const failed = responses.find((response) => response.status === "failed");
+  if (failed) {
+    return { status: "failed", ...(failed.error ? { error: failed.error } : {}) };
+  }
+  // 其余全部是空结果的 done：会话当前没有任何运行中后台工作，按成功收口。
+  return { status: "done", results: [] };
+}
+
+function settleSessionCleanup(requestId: string, fanout: PendingSessionCleanupFanout): void {
+  if (pendingSessionCleanups.get(requestId) !== fanout) return;
+  pendingSessionCleanups.delete(requestId);
+  clearTimeout(fanout.timer);
+  fanout.settle(mergeSessionCleanupResponses(fanout.responses));
+}
+
+/**
+ * 资源管理器发起的会话后台工作结算请求：广播给全部存活 window Host。
+ * Host 自己判会话归属（枚举为空即回空结果），main 按 requestId 汇总唯一归属结果。
+ * 没有存活 Host 时按 unavailable 交付——清理语义是请求结算，不是本地伪造成功。
+ */
+export function requestSessionBackgroundWorksCleanup(
+  request: SessionBackgroundWorksCleanupRequest,
+): Promise<SessionBackgroundWorksCleanupResult> {
+  const children = [...hostProcesses.entries()];
+  if (children.length === 0) {
+    return Promise.resolve({ status: "unavailable" });
+  }
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const fanout: PendingSessionCleanupFanout = {
+      remainingLabels: new Set(children.map(([label]) => label)),
+      responses: [],
+      timer: setTimeout(() => {
+        logger.warn(`session background works cleanup timed out requestId=${requestId}`);
+        settleSessionCleanup(requestId, fanout);
+      }, SESSION_CLEANUP_TIMEOUT_MS),
+      settle: resolve,
+    };
+    pendingSessionCleanups.set(requestId, fanout);
+    for (const [label, child] of children) {
+      try {
+        child.postMessage({
+          type: HostMessageTypes.SessionBackgroundWorksCleanupRequest,
+          requestId,
+          sessionId: request.sessionId,
+          ...(request.workIds ? { workIds: request.workIds } : {}),
+        });
+      } catch {
+        // Host 已退出：从等待名单移除；全部退出时按已收回帖（可能为空）汇总。
+        fanout.remainingLabels.delete(label);
+        if (fanout.remainingLabels.size === 0) {
+          settleSessionCleanup(requestId, fanout);
+        }
+      }
+    }
+  });
+}
+
+/** desktopHostProcess 收到 Host 清理回帖时调用 */
+export function resolveSessionBackgroundWorksCleanupResult(
+  label: string,
+  result: HostSessionBackgroundWorksCleanupResultResponse,
+): void {
+  const fanout = pendingSessionCleanups.get(result.requestId);
+  if (!fanout || !fanout.remainingLabels.has(label)) return;
+  fanout.remainingLabels.delete(label);
+  fanout.responses.push(result);
+  if (fanout.remainingLabels.size === 0) {
+    settleSessionCleanup(result.requestId, fanout);
+  }
 }
 
 export function registerHostAgentProcess(label: string, process: RegisteredAgentProcess): void {

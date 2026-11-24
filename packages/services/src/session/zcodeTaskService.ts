@@ -416,6 +416,16 @@ export interface IZCodeTaskService {
   }): Promise<string[]>;
 
   /**
+   * 读取 workspace 下已归档（未删除）task id 的轻量全量集合。
+   * 消费面：Host 资源采样给进程行补 sessionArchived 标注（archive-running-session-gate.md）。
+   * 只 SELECT task_id，不投影完整 meta；采样循环配合 Host 内缓存使用，不逐轮查 sqlite。
+   */
+  listArchivedTaskIds(params: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+  }): Promise<string[]>;
+
+  /**
    * 按当前打开的 workspace scopes 聚合查询任务列表，真相源为 tasks-index.sqlite。
    * 消费面：全文搜索（searchable_text/snippets）与 remoteTimelineTaskStore 补充链路；
    * 无搜索列表行走 listTasks/listPinnedTasks/listArchivedTasks，workspace 行由

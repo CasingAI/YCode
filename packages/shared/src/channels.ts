@@ -9,7 +9,12 @@ import type {
   SaveCliMcpToUserDirectoryRequest,
 } from "./index.js";
 import type { OAuthStateRegistration } from "./oauth.js";
-import type { AppSettings, Locale } from "./protocol.js";
+import type {
+  AppSettings,
+  Locale,
+  SessionBackgroundWorksCleanupRequest,
+  SessionBackgroundWorksCleanupResult,
+} from "./protocol.js";
 import type {
   StorageCleanRequest,
   StorageCleanResult,
@@ -299,6 +304,8 @@ export const PlatformChannels = {
   SetResourceManagerRefreshInterval: "zcode:set-resource-manager-refresh-interval",
   /** 获取 Main 内存中的磁盘 I/O 累计指标与有界历史；不启动或停止采集。 */
   GetDiskIoSnapshot: "zcode:get-disk-io-snapshot",
+  /** 资源管理器：请求结算（取消）指定会话残留的后台工作；经 Host → CLI 命令链路，非裸杀进程。 */
+  CleanupSessionBackgroundWorks: "zcode:cleanup-session-background-works",
   /** 打开资源管理器窗口（其他窗口触发） */
   OpenResourceManager: "zcode:open-resource-manager",
   /** 资源管理器「存储」tab：开始扫描本机 .zcode 占用（main 持有 StorageService，Worker 线程遍历） */
@@ -572,6 +579,8 @@ export const HostMessageTypes = {
   /** main → host：资源管理器请求 Host 采样其后代进程（Agent / MCP / 终端）的 CPU 与内存 */
   ResourceUsageSnapshotRequest: "resource-usage-snapshot-request",
   ResourceUsageSnapshotCancel: "resource-usage-snapshot-cancel",
+  /** main → host：资源管理器请求结算（取消）指定会话残留的后台工作（经 CLI 命令链路） */
+  SessionBackgroundWorksCleanupRequest: "session-background-works-cleanup-request",
 } as const;
 
 /** host process → main process 的反馈消息类型 */
@@ -613,6 +622,8 @@ export const HostResponseTypes = {
   SessionCreateTelemetry: "session-create-telemetry",
   /** host → main：资源管理器采样结果（按 requestId 关联） */
   ResourceUsageSnapshotResult: "resource-usage-snapshot-result",
+  /** host → main：会话后台工作结算结果（按 requestId 关联；逐项 outcome） */
+  SessionBackgroundWorksCleanupResult: "session-background-works-cleanup-result",
   /** host 内当前正在执行 prompt 的 agent session 数量变化 */
   AgentRunningTaskCountChanged: "agent-running-task-count-changed",
   /** host 内指定 workspace 当前仍未 terminal 的 task 数量变化 */
@@ -795,6 +806,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.GetDiskIoSnapshot]: {
     request: void;
     response: DiskIoSnapshot;
+  };
+  [PlatformChannels.CleanupSessionBackgroundWorks]: {
+    request: SessionBackgroundWorksCleanupRequest;
+    response: SessionBackgroundWorksCleanupResult;
   };
   [PlatformChannels.SetResourceUsageSamplingActive]: {
     request: boolean;

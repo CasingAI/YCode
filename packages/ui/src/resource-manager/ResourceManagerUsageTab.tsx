@@ -1,12 +1,19 @@
 import type { ReactNode } from "react";
 import type { ResourceUsageCategory, ResourceUsageSnapshot } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/index.js";
-import { UNSAMPLED_PLACEHOLDER, UsageGroup, UsageMeter } from "./resourceUsageParts.js";
+import { cn } from "@/components/lib/utils.js";
+import {
+  ArchivedSessionCleanupList,
+  UNSAMPLED_PLACEHOLDER,
+  UsageGroup,
+  UsageMeter,
+} from "./resourceUsageParts.js";
 import {
   clampPercent,
   formatBytes,
   formatPercent,
   isResourceUsageSnapshotComplete,
+  type ResourceUsageArchivedSessionView,
   type ResourceUsageGroupView,
 } from "./resourceUsageView.js";
 
@@ -74,6 +81,10 @@ export function ResourceManagerUsageTab({
   groups,
   expanded,
   onToggleGroup,
+  archivedSessions,
+  cleanupPendingSessionIds,
+  onCleanupSession,
+  cleanupNotice,
   overviewFooter,
 }: {
   metric: "cpu" | "memory";
@@ -82,6 +93,12 @@ export function ResourceManagerUsageTab({
   groups: ResourceUsageGroupView[];
   expanded: Record<ResourceUsageCategory, boolean>;
   onToggleGroup: (category: ResourceUsageCategory) => void;
+  /** 已归档会话的残留聚合；空数组时不渲染清理块 */
+  archivedSessions: ResourceUsageArchivedSessionView[];
+  cleanupPendingSessionIds: ReadonlySet<string>;
+  onCleanupSession: (sessionId: string) => void;
+  /** 最近一次清理操作的行内结果反馈；null 表示无 */
+  cleanupNotice: { tone: "ok" | "warn" | "error"; text: string } | null;
   overviewFooter: ReactNode;
 }) {
   const { intl } = useZCodeIntl();
@@ -132,6 +149,32 @@ export function ResourceManagerUsageTab({
             })}
           </span>
         </div>
+        {archivedSessions.length > 0 ? (
+          <>
+            <ArchivedSessionCleanupList
+              sessions={archivedSessions}
+              metric={metric}
+              pendingSessionIds={cleanupPendingSessionIds}
+              onCleanupSession={onCleanupSession}
+            />
+            {cleanupNotice ? (
+              <div
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-ui-sm",
+                  cleanupNotice.tone === "ok"
+                    ? "border-border bg-card text-foreground-subtle"
+                    : cleanupNotice.tone === "warn"
+                      ? "border-warning/30 bg-card text-warning"
+                      : "border-destructive/30 bg-card text-destructive",
+                )}
+                data-testid="resource-manager-cleanup-notice"
+                role="status"
+              >
+                {cleanupNotice.text}
+              </div>
+            ) : null}
+          </>
+        ) : null}
         {groups.map((group) => (
           <UsageGroup
             key={group.category}

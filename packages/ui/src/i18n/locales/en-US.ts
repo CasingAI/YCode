@@ -6407,6 +6407,17 @@ const enUS: Record<string, string> = {
   "resourceManager.column.process": "Process",
   "resourceManager.column.pid": "PID",
   "resourceManager.processSession": "Session: {title}",
+  // Archived session leftovers cleanup (archive-running-session-gate.md)
+  "resourceManager.archivedSessions": "Archived sessions",
+  "resourceManager.archivedBadge": "Archived",
+  "resourceManager.archivedSessionSummary": "{count} processes · {usage}",
+  "resourceManager.cleanupAction": "Stop background work",
+  "resourceManager.cleanupPending": "Stopping…",
+  "resourceManager.cleanupDone": "Requested to stop {count} background work items",
+  "resourceManager.cleanupNothing": "No running background work",
+  "resourceManager.cleanupUnsupported": "The current agent does not support this action",
+  "resourceManager.cleanupUnavailable": "Agent runtime is unavailable",
+  "resourceManager.cleanupFailed": "Failed to stop: {error}",
 
   // Bottom resource overview bar
   "resourceManager.cpuFooter.summary": "CPU overview",

@@ -3,6 +3,8 @@ import { localTtftNow, localTtftFactsSchema } from "@zcode/shared/zcode-protocol
 import {
   backgroundBashOutputResultSchema,
   v4BackgroundBashOutputParamsSchema,
+  v4SessionBackgroundWorksParamsSchema,
+  v4SessionBackgroundWorksResultSchema,
   sandboxConsoleResultSchema,
   sandboxConsoleParamsSchema,
   sandboxStatusResultSchema,
@@ -10,6 +12,7 @@ import {
   type BackgroundBashOutputResult,
   type SandboxConsoleResult,
   type SandboxStatusResult,
+  type V4SessionBackgroundWorksResult,
 } from "@zcode/shared/zcode-protocol-v4";
 // V4 conversation 网关（host 通道层 CLI 侧）。
 // 职责：per-session ConversationTopicPublisher 注册表 + flushWindowMs 定时调度
@@ -2311,6 +2314,21 @@ export class ConversationV4Gateway {
     return backgroundBashOutputResultSchema.parse(
       await this.host.readBackgroundBashOutput(sessionId, workId),
     );
+  }
+
+  /**
+   * 会话运行中后台工作清单（archive-running-session-gate.md）。
+   * 只读、零 hydrate：同步读会话投影快照的 backgroundWorks，只回运行中条目，
+   * 供资源管理器清理动作逐项发 cancelBackgroundWork。未加载/未订阅的会话返回
+   * 空清单——残留后台工作的会话必然 live；不在这里触发冷恢复，观察查询不拖起重活。
+   */
+  async sessionBackgroundWorks(rawParams: unknown): Promise<V4SessionBackgroundWorksResult> {
+    const { sessionId } = v4SessionBackgroundWorksParamsSchema.parse(rawParams);
+    const snapshot = this.publishers.get(sessionId)?.getSnapshot();
+    const works = (snapshot?.backgroundWorks ?? [])
+      .filter((work) => work.status === "running")
+      .map((work) => ({ workId: work.workId, kind: work.kind, status: work.status }));
+    return v4SessionBackgroundWorksResultSchema.parse({ kind: "works", works });
   }
 
   async sessionStorageUsage(rawParams: unknown): Promise<V4ConversationSessionStorageResult> {

@@ -718,6 +718,19 @@ export function createZCodeAgentConnectionScope(
         withTrustedConnection(params, forwardedConnection(params)),
       );
     },
+    async sessionBackgroundWorksV4(params) {
+      assertReady();
+      return base.sessionBackgroundWorksV4(
+        withTrustedConnection(params, forwardedConnection(params)),
+      );
+    },
+    async cancelSessionBackgroundWorksV4(params) {
+      assertReady();
+      // 写路径与读路径同样不能自造可信上下文；由 facade 注入后转交 base service。
+      return base.cancelSessionBackgroundWorksV4(
+        withTrustedConnection(params, forwardedConnection(params)),
+      );
+    },
     async conversationSessionStorageUsageV4(params) {
       assertReady();
       return base.conversationSessionStorageUsageV4(

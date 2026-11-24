@@ -1,4 +1,9 @@
-import type { BackgroundBashOutputResult, SessionDebugSnapshot } from "@zcode/shared";
+import type {
+  BackgroundBashOutputResult,
+  SessionBackgroundWorkCleanupOutcome,
+  SessionDebugSnapshot,
+  V4SessionBackgroundWorksResult,
+} from "@zcode/shared";
 import type { SandboxConsoleResult, SandboxStatusResult } from "@zcode/shared/zcode-protocol-v4";
 /* eslint-disable max-lines -- ZCode agent service 接口集中声明 protocol/session/workspace 方法，拆分会增加 service descriptor 迁移成本。 */
 import type { Event, IDisposable } from "@zcode/rpc";
@@ -462,6 +467,17 @@ export interface ZCodeAgentBackgroundBashOutputParams extends ZCodeAgentSessionT
   workId: string;
 }
 
+/** 会话运行中后台工作清单查询（archive-running-session-gate.md）：只读、无状态。 */
+export type ZCodeAgentSessionBackgroundWorksParams = ZCodeAgentSessionTarget;
+
+/**
+ * 逐项结算（取消）会话后台工作（archive-running-session-gate.md）：
+ * 经 cancelBackgroundWork 命令链路请求 CLI 结算，不裸杀进程；逐项串行提交。
+ */
+export interface ZCodeAgentSessionBackgroundWorksCancelParams extends ZCodeAgentSessionTarget {
+  workIds: string[];
+}
+
 /** 沙盒控制台只读快照：存在性 + 执行行 + console 窗口（阶段7只读面）。 */
 export type ZCodeAgentSandboxConsoleParams = ZCodeAgentSessionTarget;
 
@@ -831,6 +847,20 @@ export interface IZCodeAgentService {
   backgroundBashOutputV4(
     params: ZCodeAgentBackgroundBashOutputParams,
   ): Promise<BackgroundBashOutputResult>;
+  /**
+   * 会话运行中后台工作清单（archive-running-session-gate.md）。
+   * 只读、零 hydrate；旧 CLI 不支持该方法时回 unsupported，由调用方按空清单处理。
+   */
+  sessionBackgroundWorksV4(
+    params: ZCodeAgentSessionBackgroundWorksParams,
+  ): Promise<V4SessionBackgroundWorksResult>;
+  /**
+   * 逐项结算（取消）会话后台工作（archive-running-session-gate.md）。
+   * 每项独立回 outcome，不因单项失败中断整批；写路径失败回 failed。
+   */
+  cancelSessionBackgroundWorksV4(
+    params: ZCodeAgentSessionBackgroundWorksCancelParams,
+  ): Promise<SessionBackgroundWorkCleanupOutcome[]>;
   /** 沙盒控制台只读快照（阶段7只读面；宿主无能力回 unsupported，实例没了回 alive:false）。 */
   sandboxConsoleV4(params: ZCodeAgentSandboxConsoleParams): Promise<SandboxConsoleResult>;
   /** 沙盒活实例存在性投影（状态面板「沙盒」分区门控用轻量查询）。 */

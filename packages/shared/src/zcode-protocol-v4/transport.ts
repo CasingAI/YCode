@@ -327,6 +327,9 @@ export const V4_METHODS = {
   conversationPlans: "v4/conversation/plans",
   conversationFileChanges: "v4/conversation/fileChanges",
   backgroundBashOutput: "v4/conversation/backgroundBashOutput",
+  // 会话运行中后台工作清单（只读、无状态、超时重发安全）：资源管理器清理动作
+  // 用它拿 workId 后逐项发 cancelBackgroundWork；新方法天然偏斜安全——旧桌面不会调用它。
+  sessionBackgroundWorks: "v4/session/backgroundWorks",
   // 沙盒控制台只读快照（存在性 + 执行行 + console 窗口）：只读、无状态、超时重发安全。
   // 新方法天然偏斜安全——旧桌面根本不会调用它。
   sandboxConsole: "v4/conversation/sandboxConsole",
@@ -379,6 +382,12 @@ export const v4BackgroundBashOutputParamsSchema = z.strictObject({
   workId: z.string().min(1),
 });
 export type V4BackgroundBashOutputParams = z.infer<typeof v4BackgroundBashOutputParamsSchema>;
+
+/** 会话运行中后台工作清单查询（archive-running-session-gate.md）：只读、无状态。 */
+export const v4SessionBackgroundWorksParamsSchema = z.strictObject({
+  sessionId: z.string().min(1),
+});
+export type V4SessionBackgroundWorksParams = z.infer<typeof v4SessionBackgroundWorksParamsSchema>;
 
 export const v4ConnectionFlowStateSchema = z.enum(["saturated", "drained", "closed"]);
 export type V4ConnectionFlowState = z.infer<typeof v4ConnectionFlowStateSchema>;

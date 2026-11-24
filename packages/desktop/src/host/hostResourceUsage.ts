@@ -21,6 +21,8 @@ interface CreateHostResourceUsageResponderOptions {
   getBuiltinPluginPids?: () => ReadonlyMap<number, string>;
   /** 统计用 Job 的存活成员；缺失或查询失败时只按 PPID 树归属。 */
   getInclusionPids?: () => readonly number[] | undefined;
+  /** 会话是否已归档；缺失时进程行不标注（旧 main 兼容缺字段）。 */
+  isSessionArchived?: (sessionId: string) => boolean;
   now?: () => number;
 }
 
@@ -92,9 +94,18 @@ export function createHostResourceUsageResponder(
             : {}),
         })
       : [];
+    // 归档标注是最后一层展示信息：归属器不管归档事实，这里按 sessionId 统一补。
+    const annotated =
+      options.isSessionArchived && processes.some((row) => row.sessionId)
+        ? processes.map((row) =>
+            row.sessionId && options.isSessionArchived?.(row.sessionId)
+              ? { ...row, sessionArchived: true }
+              : row,
+          )
+        : processes;
     // 采样失败、或进程表里根本没有 Host 自身时，不能把空表当成成功的完整结果。
     const complete = !failed && samples !== undefined && samples.has(hostPid);
-    postResult(message.requestId, processes, complete ? "complete" : "failed");
+    postResult(message.requestId, annotated, complete ? "complete" : "failed");
   }
 
   return {

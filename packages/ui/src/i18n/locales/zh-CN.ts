@@ -6120,6 +6120,17 @@ const zhCN: Record<string, string> = {
   "resourceManager.column.process": "进程",
   "resourceManager.column.pid": "PID",
   "resourceManager.processSession": "会话：{title}",
+  // 归档会话残留清理（archive-running-session-gate.md）
+  "resourceManager.archivedSessions": "已归档会话",
+  "resourceManager.archivedBadge": "已归档",
+  "resourceManager.archivedSessionSummary": "{count} 个进程 · {usage}",
+  "resourceManager.cleanupAction": "停止后台工作",
+  "resourceManager.cleanupPending": "正在停止…",
+  "resourceManager.cleanupDone": "已请求停止 {count} 项后台工作",
+  "resourceManager.cleanupNothing": "没有运行中的后台工作",
+  "resourceManager.cleanupUnsupported": "当前 Agent 版本不支持该操作",
+  "resourceManager.cleanupUnavailable": "Agent 运行时不可用",
+  "resourceManager.cleanupFailed": "停止失败：{error}",
 
   // 底部资源概览栏
   "resourceManager.cpuFooter.summary": "CPU 概览",

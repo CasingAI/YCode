@@ -448,6 +448,30 @@ export type HostResourceUsageSnapshotRequestMessage = z.infer<
   typeof hostResourceUsageSnapshotRequestMessageSchema
 >;
 
+/**
+ * 会话后台工作结算请求（renderer → main invoke 载荷）：Host 在 CLI 进程内定位会话、
+ * 枚举运行中后台工作，再逐项经 cancelBackgroundWork 命令链路请求结算——只结算不裸杀进程。
+ * workIds 省略 = 该会话全部运行中后台工作；显式列表用于停止单项。
+ */
+export const sessionBackgroundWorksCleanupRequestSchema = z
+  .object({
+    sessionId: nonEmptyStringSchema,
+    workIds: z.array(nonEmptyStringSchema).min(1).optional(),
+  })
+  .strict();
+
+/**
+ * main → host 消息对：在 renderer 载荷之上加路由身份（type + requestId）。
+ */
+export const hostSessionBackgroundWorksCleanupRequestMessageSchema =
+  sessionBackgroundWorksCleanupRequestSchema.extend({
+    type: z.literal("session-background-works-cleanup-request"),
+    requestId: nonEmptyStringSchema,
+  });
+export type HostSessionBackgroundWorksCleanupRequestMessage = z.infer<
+  typeof hostSessionBackgroundWorksCleanupRequestMessageSchema
+>;
+
 import {
   storageHostRequestSchema,
   storageHostResultSchema,
@@ -476,6 +500,7 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   hostResourceUsageSnapshotRequestMessageSchema,
+  hostSessionBackgroundWorksCleanupRequestMessageSchema,
   z
     .object({
       type: z.literal("resource-usage-snapshot-cancel"),
@@ -968,6 +993,8 @@ export const hostResourceUsageProcessSchema = z
     // 与 zcode-protocol 的会话字段一致，不额外加长度上限，避免长标题导致整份快照被拒绝。
     sessionId: nonEmptyStringSchema.optional(),
     sessionTitle: nonEmptyStringSchema.optional(),
+    // 会话是否已归档；旧 Host 缺省按 false 处理，不影响整份快照校验。
+    sessionArchived: z.boolean().optional(),
   })
   .strict();
 
@@ -985,6 +1012,30 @@ export type HostResourceUsageSnapshotResultResponse = z.infer<
   typeof hostResourceUsageSnapshotResultResponseSchema
 >;
 
+/** 逐项结算结果：cancelled = CLI ACK accepted；rejected = CLI 业务拒绝（reasonCode 在场）。 */
+export const hostSessionBackgroundWorkCleanupOutcomeSchema = z
+  .object({
+    workId: nonEmptyStringSchema,
+    outcome: z.enum(["cancelled", "rejected", "failed"]),
+    reasonCode: nonEmptyStringSchema.optional(),
+  })
+  .strict();
+
+export const hostSessionBackgroundWorksCleanupResultResponseSchema = z
+  .object({
+    type: z.literal("session-background-works-cleanup-result"),
+    requestId: nonEmptyStringSchema,
+    // done：逐项 outcome 齐全；unsupported：旧 CLI 无枚举/取消方法；
+    // unavailable：CLI 运行时不可达；failed：会话定位失败等整体失败。
+    status: z.enum(["done", "unsupported", "unavailable", "failed"]),
+    error: nonEmptyStringSchema.optional(),
+    results: z.array(hostSessionBackgroundWorkCleanupOutcomeSchema).optional(),
+  })
+  .strict();
+export type HostSessionBackgroundWorksCleanupResultResponse = z.infer<
+  typeof hostSessionBackgroundWorksCleanupResultResponseSchema
+>;
+
 export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   storageHostRequestSchema,
   z
@@ -994,6 +1045,7 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   hostResourceUsageSnapshotResultResponseSchema,
+  hostSessionBackgroundWorksCleanupResultResponseSchema,
   hostRemoteWorkspaceConnectionLogResponseSchema,
   hostRemoteWorkspaceConnectedResponseSchema,
   hostRemoteWorkspaceConnectFailedResponseSchema,

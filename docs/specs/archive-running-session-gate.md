@@ -6,8 +6,8 @@
 
 本规范分两个阶段消除这个盲区：
 
-1. **归档闸门（本阶段实现）**：归档仍在运行的会话时，明确告知"归档不会停止后台工作"，并给用户选择；选择保留后台工作时发一次性系统通知，点击直达资源管理器。
-2. **资源管理器会话清理（后续阶段）**：资源管理器新增按会话聚合视图与清理动作。见末节。
+1. **归档闸门（已实现）**：归档仍在运行的会话时，明确告知"归档不会停止后台工作"，并给用户选择；选择保留后台工作时发一次性系统通知，点击直达资源管理器。
+2. **资源管理器会话清理（已实现）**：资源管理器新增按会话聚合视图与清理动作。见末节。
 
 ## 产品规则
 
@@ -24,7 +24,7 @@
   - 取消（取消按钮 / Esc / 遮罩点击）：不归档。
 - 仅有后台工作（回合不在跑）时，确认框只告知事实：「归档不会停止后台工作，可稍后在资源管理器中清理」，用户确认后归档并发残留通知；取消则不动。
 - 闸门是展示层拦截，落在各归档入口的共享 helper 中；`IZCodeTaskService` 不感知闸门。入口共用同一决策函数，不允许各入口自判活跃状态。
-- 后台工作的枚举与逐项停止（`cancelBackgroundWork { workId }`）不在闸门范围：任务列表场景拿不到未打开会话的 workId，停止能力由后续阶段的资源管理器承接。
+- 后台工作的枚举与逐项停止不在闸门范围：任务列表场景拿不到未打开会话的 workId，停止能力由资源管理器承接（见末节）。
 
 ### 残留通知
 
@@ -81,19 +81,57 @@
 - `stopGeneration` 失败不阻断归档：归档继续，后台状态以 sessions-index 为准。
 - 通知 payload 校验失败、平台不支持通知：只丢失通知，不影响归档结果。
 
-## 资源管理器会话清理（后续阶段，未实现）
+## 资源管理器会话清理（已实现）
 
-- 进程行已带 `sessionId`/`sessionTitle`（`resource-manager-process-session-attribution.md`）；Host 采样时并行查询归档会话集合，给带会话的进程行补可选 `sessionArchived` 标注（`hostResourceUsageProcessSchema` / `ResourceUsageProcess` 扩展可选字段）。
-- UI 分组（`groupResourceUsage`）在现有三分类之上新增会话聚合视图：带 `sessionId` 的行按会话聚组，组头显示标题、进程数、CPU/内存合计与归档徽标。
-- 会话组操作「停止后台工作」：经新 IPC（资源管理器窗口 preload 当前只有 4 个采样方法，无任何任务服务通道）→ main → Host 既有任务路由，逐项 `cancelBackgroundWork`。停止必须走任务结算路径，不按 PID 直杀。
-- 「一键清理」：清单确认后批量结算所有已归档会话的后台工作。
-- 修订 `resource-manager-process-sampling.md` 的只读边界：采样仍只读；清理是用户显式触发的独立动作，经任务路由结算，不由采样器执行。
-- 闲置宿主关闭（Host 级 `taskkill /T` 或正常退出路径）需要 owner/lease 与 attachment 语义对齐，单独设计后再实现。
+### 产品规则
 
-## 验证
+- 清理 = 请求结算，不是杀进程：UI 的「停止后台工作」经 `CleanupSessionBackgroundWorks` invoke → main 广播 → Host → CLI `cancelBackgroundWork { workId }` 命令链路逐项结算；执行树与 Host 生命周期 Job 的清理语义不变。
+- 范围只限 YCode 派生进程的后台工作；枚举不到的工作项不会被猜测或按 PID 直杀。
+- 只有资源管理器窗口能发起清理 invoke（main 校验 sender 窗口身份，同 `GetDiskIoSnapshot` 样板）。
+- 会话归属唯一：Host 在 CLI 进程内按 `envelope.sessionId` 定位会话；枚举为空即视为「不归本 Host」，回空结果而不盲发 cancel——main 会把请求广播给全部存活 window Host，由归属 Host 的结果胜出。
+- 旧 CLI / 旧 Host 降级：枚举方法缺失回 `unsupported`、运行时不可达回 `unavailable`、整体失败回 `failed`，UI 以行内反馈呈现，不伪造成功。
+- 闲置宿主关闭（Host 级回收）需要 owner/lease 与 attachment 语义对齐，单独设计后再实现，不在本阶段。
+
+### 状态所有者
+
+| 事实 | 所有者 |
+| --- | --- |
+| 运行中后台工作清单（workId/kind/status） | CLI v4-gateway `sessionBackgroundWorks`（publishers 快照零 hydrate 读） |
+| 逐项结算 ACK（accepted/rejected + reasonCode） | CLI `cancelBackgroundWork` handler + core |
+| 归档会话 id 集合 | 任务索引 SQLite（`archived=1 AND deleted=0`）；Host 内 `hostArchivedSessions` 只缓存投影（30s TTL + `workspace_task_list_changed` 宽松失效） |
+| 进程行的 `sessionArchived` 标注 | Host 采样 responder（`hostResourceUsage.ts`）按归档缓存写入；旧字段缺省按 false |
+| 清理请求 fan-out 与 requestId 汇总 | main `resourceManagerWindow.ts`（`requestSessionBackgroundWorksCleanup`，15s 超时按已收回帖汇总） |
+| 清理按钮 pending 态与结果反馈 | 资源管理器 renderer（`ResourceManagerApp` 本地 state） |
+
+### 事件顺序
+
+```text
+renderer「停止后台工作」
+  → invoke CleanupSessionBackgroundWorks { sessionId, workIds? }
+  → main 校验资源管理器窗口身份 + schema
+  → requestId 广播给全部存活 window Host
+  → 每个 Host: sessionBackgroundWorksV4 枚举（v4 读 RPC）
+      ├─ 非 works（unsupported/unavailable）→ 原样回帖
+      ├─ 枚举空 → done:[]（非归属 Host 出口）
+      └─ 命中 → 逐项 sendConversationCommandV4(cancelBackgroundWork)
+            accepted/duplicate/noop → cancelled；backgroundWorkCancelRejected.* → rejected；其余 → failed
+  → main 汇总：done(非空) > unsupported > unavailable > failed；15s 超时按已收回帖交付
+  → renderer 行内反馈（已停止 N 项 / 无运行中工作 / 降级原因）
+```
+
+### 协议落点
+
+- `HostMessageTypes.SessionBackgroundWorksCleanupRequest` / `HostResponseTypes.SessionBackgroundWorksCleanupResult`（`channels.ts`），schema 在 `validation.ts`（`sessionBackgroundWorksCleanupRequestSchema` + `hostSessionBackgroundWorksCleanupRequestMessageSchema` + result schema，均入 discriminatedUnion）。
+- CLI 只读枚举：`V4_METHODS.sessionBackgroundWorks`（`transport.ts`），结果 union 在 `packages/shared/src/session-background-works.ts`；Host 经 `IZCodeAgentService.sessionBackgroundWorksV4`。
+- 逐项结算收口在 `IZCodeAgentService.cancelSessionBackgroundWorksV4`（services 层拼信封与 ACK 收口，Host 不接触命令工厂）。
+- invoke：`PlatformChannels.CleanupSessionBackgroundWorks` + `PlatformChannelMap` + `desktopMainIpcPlatform.ts`（窗口身份校验）+ `preload/resourceManager.ts` + renderer 全局类型。
+- UI：`groupArchivedSessionUsage` 按会话聚合 `sessionArchived` 行；`ArchivedSessionCleanupList` 置顶渲染（无残留不渲染）；「一键清理」与单项「停止」共用同一入口（workIds 省略 = 全部）。
+
+### 验证
 
 1. `resolveArchiveGatePlan` 单测：无 sidecar、回合在跑、仅后台工作、两者皆有、全部不活跃 → 五种计划正确。
 2. 闸门编排单测：三出口结算（停止并归档调用 stopGeneration 与 archiveTask；保留运行调用 archiveTask 与通知；取消两者都不调）；后台工作缺席时不发通知。
 3. `taskNotificationPayloadSchema` 接受 `background_retained`；旧 status 行为不变。
 4. `desktopNotifications` 单测：`background_retained` 在窗口聚焦时仍展示；点击调用 `openResourceManager` 且不发送 `TaskNotificationClick`；其余 status 聚焦抑制与点击回传不变。
-5. `pnpm typecheck`、`pnpm lint` 与相关包测试。
+5. `groupArchivedSessionUsage` 单测：按会话聚合、内存降序、无 sessionArchived 时为空。
+6. `pnpm typecheck`、`pnpm lint` 与相关包测试。

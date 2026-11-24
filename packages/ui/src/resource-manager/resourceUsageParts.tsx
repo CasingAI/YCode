@@ -6,7 +6,12 @@ import { ChevronRight } from "lucide-react";
 import type { ResourceUsageProcess } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/index.js";
-import { formatBytes, formatPercent, type ResourceUsageGroupView } from "./resourceUsageView.js";
+import {
+  formatBytes,
+  formatPercent,
+  type ResourceUsageArchivedSessionView,
+  type ResourceUsageGroupView,
+} from "./resourceUsageView.js";
 
 export const UNSAMPLED_PLACEHOLDER = "—";
 
@@ -80,6 +85,89 @@ interface UsageGroupProps {
   emptyText: string;
   samplingText: string;
   columns: { process: string; pid: string; cpu: string; memory: string };
+}
+
+/**
+ * 已归档会话残留清理卡片（archive-running-session-gate.md）：
+ * 一行一个归档会话，展示进程数与资源合计，「停止后台工作」经
+ * Host → CLI cancelBackgroundWork 结算，不是杀进程；无会话可清时整块不渲染。
+ */
+export function ArchivedSessionCleanupList({
+  sessions,
+  metric,
+  pendingSessionIds,
+  onCleanupSession,
+}: {
+  sessions: ResourceUsageArchivedSessionView[];
+  metric: UsageMetric;
+  pendingSessionIds: ReadonlySet<string>;
+  onCleanupSession: (sessionId: string) => void;
+}) {
+  const { intl } = useZCodeIntl();
+  if (sessions.length === 0) return null;
+  return (
+    <div
+      className="shrink-0 overflow-hidden rounded-xl border border-card-border bg-card"
+      data-testid="resource-manager-archived-sessions"
+    >
+      <div className="flex h-7 items-center gap-2 border-b border-border px-3 text-ui-xs font-medium text-foreground-subtle">
+        <span>{intl.formatMessage({ id: "resourceManager.archivedSessions" })}</span>
+        <span className="rounded-sm bg-tag px-1.5 text-foreground-subtle">
+          {sessions.length}
+        </span>
+      </div>
+      {sessions.map((session) => {
+        const pending = pendingSessionIds.has(session.sessionId);
+        return (
+          <div
+            key={session.sessionId}
+            className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 border-b border-border px-3 py-2 last:border-b-0 md:grid-cols-[minmax(0,1fr)_auto_auto_auto]"
+            data-testid="resource-manager-archived-session-row"
+          >
+            <div className="min-w-0">
+              <div className="flex min-w-0 items-baseline gap-1.5">
+                <span
+                  className="min-w-0 truncate font-medium text-foreground"
+                  title={session.sessionTitle ?? session.sessionId}
+                >
+                  {session.sessionTitle?.trim() || session.sessionId}
+                </span>
+                <span
+                  className="shrink-0 rounded-sm bg-tag px-1.5 text-ui-xs text-foreground-subtle"
+                  data-testid="resource-manager-archived-badge"
+                >
+                  {intl.formatMessage({ id: "resourceManager.archivedBadge" })}
+                </span>
+              </div>
+              <div className="text-ui-xs text-foreground-subtlest">
+                {intl.formatMessage(
+                  { id: "resourceManager.archivedSessionSummary" },
+                  {
+                    count: session.processCount,
+                    usage:
+                      metric === "cpu"
+                        ? formatPercent(session.cpuPercent)
+                        : formatBytes(session.memoryBytes),
+                  },
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
+              disabled={pending}
+              onClick={() => onCleanupSession(session.sessionId)}
+              data-testid="resource-manager-cleanup-session"
+            >
+              {pending
+                ? intl.formatMessage({ id: "resourceManager.cleanupPending" })
+                : intl.formatMessage({ id: "resourceManager.cleanupAction" })}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 const ROW_GRID_CLASS =

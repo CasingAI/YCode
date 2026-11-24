@@ -5,6 +5,7 @@
 // 与旧 packages/shared/src/zcode-protocol 并存。
 export * from "./core.js";
 export * from "../background-bash-output.js";
+export * from "../session-background-works.js";
 export * from "../sandbox-console.js";
 export * from "./execution-model-identity.js";
 export * from "./rows.js";

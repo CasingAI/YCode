@@ -10,6 +10,7 @@ import {
   nonEmptyStringSchema,
   PlatformChannels,
   rendererLogPayloadSchema,
+  sessionBackgroundWorksCleanupRequestSchema,
   stringArraySchema,
   type DesktopCommandId,
   type ApplicationIconRequest,
@@ -31,6 +32,7 @@ import {
   openResourceManager,
   getResourceUsageSnapshot,
   getResourceManagerWindowId,
+  requestSessionBackgroundWorksCleanup,
   setResourceUsageSamplingActive,
   setResourceManagerRefreshInterval,
 } from "./resourceManagerWindow.js";
@@ -159,6 +161,20 @@ export function registerPlatformIpcHandlers(options: {
     }
     return getDiskIoTelemetrySnapshot();
   });
+  ipcMain.handle(
+    PlatformChannels.CleanupSessionBackgroundWorks,
+    (event, request: unknown) => {
+      // 清理是写路径：只有资源管理器窗口能发起，防止其他 renderer 借道取消任意会话工作。
+      const senderWindow = BrowserWindow.fromWebContents(event.sender);
+      if (!senderWindow || senderWindow.id !== getResourceManagerWindowId()) {
+        throw new Error(
+          "Session background works cleanup is only available to the resource manager window",
+        );
+      }
+      const validated = sessionBackgroundWorksCleanupRequestSchema.parse(request);
+      return requestSessionBackgroundWorksCleanup(validated);
+    },
+  );
   ipcMain.on(PlatformChannels.SetResourceUsageSamplingActive, (event, active: unknown) => {
     if (typeof active === "boolean") setResourceUsageSamplingActive(event.sender.id, active);
   });
