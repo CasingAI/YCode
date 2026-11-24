@@ -943,6 +943,9 @@ body {
     .cua-group-gradient-text {
       animation: none;
     }
+    .animated-gradient-text {
+      animation: none;
+    }
   }
 
   @keyframes gradient-flow {

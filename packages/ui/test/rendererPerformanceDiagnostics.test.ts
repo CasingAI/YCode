@@ -216,6 +216,8 @@ function startHarness(overrides: RendererPerformanceDiagnosticsOptions = {}): Ha
   const raf = createRaf();
   const summaries: RendererPerformanceSummaryV1[] = [];
   const handle = startRendererPerformanceDiagnostics({
+    // 生产默认不启动诊断：测试需要显式进入诊断模式。
+    enabled: true,
     windowMs: 1_000,
     now: clock.now,
     scheduler: scheduler.scheduler,
@@ -270,6 +272,7 @@ test("clock 抛错或返回非有限值时仍原样执行 run", () => {
   let clockMode: "throw" | "nan" | "ok" = "throw";
   const summaries: RendererPerformanceSummaryV1[] = [];
   const handle = startRendererPerformanceDiagnostics({
+    enabled: true,
     windowMs: 1_000,
     now: () => {
       if (clockMode === "throw") {
@@ -344,6 +347,7 @@ test("引用计数：首次 stop 不清理，归零才清理；旧 handle 不影
   const firstScheduler = createScheduler();
   const firstSummaries: RendererPerformanceSummaryV1[] = [];
   const first = startRendererPerformanceDiagnostics({
+    enabled: true,
     windowMs: 1_000,
     now: clock.now,
     scheduler: firstScheduler.scheduler,
@@ -352,7 +356,7 @@ test("引用计数：首次 stop 不清理，归零才清理；旧 handle 不影
     observerFactory: noopObserverFactory(),
     write: (summary) => firstSummaries.push(summary),
   });
-  const second = startRendererPerformanceDiagnostics({ windowMs: 9_999 });
+  const second = startRendererPerformanceDiagnostics({ enabled: true, windowMs: 9_999 });
 
   try {
     clock.set(0);
@@ -372,6 +376,7 @@ test("引用计数：首次 stop 不清理，归零才清理；旧 handle 不影
 
     const thirdSummaries: RendererPerformanceSummaryV1[] = [];
     const third = startRendererPerformanceDiagnostics({
+      enabled: true,
       windowMs: 1_000,
       now: clock.now,
       scheduler: firstScheduler.scheduler,
@@ -449,6 +454,7 @@ test("writer 抛错只丢当前窗口，下一窗口重新计数", () => {
   const clock = createClock();
   const scheduler = createScheduler();
   const handle = startRendererPerformanceDiagnostics({
+    enabled: true,
     windowMs: 1_000,
     now: clock.now,
     scheduler: scheduler.scheduler,

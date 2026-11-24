@@ -162,6 +162,7 @@ let appInitialized = false;
 const databaseStartupAdmission = new DatabaseStartupAdmission();
 // Renderer 性能诊断：每个非 update-status 窗口一个本地聚合器；
 // 只在可见且聚焦时采样，10s 窗口有活动才写一条 [ui-perf]。
+// 诊断模式默认仅 dev 构建启动，生产默认关闭（生产采集需显式传 enabled: true）。
 if (windowKind !== "update-status") {
   startRendererPerformanceDiagnostics();
 }

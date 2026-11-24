@@ -36,6 +36,7 @@
 - 空闲状态（无流式输出、无进行中操作）下，时间线不应有存活的 infinite CSS 动画；「正在生成」类动画以挂载条件收敛，随状态消失即卸载。
 - 动画属性优先使用 transform / opacity（合成器路径）；动画 paint 属性（背景渐变位移动画类）的新增需说明理由。
 - 性能诊断采样 rAF 循环仅在诊断模式显式开启时运行；生产默认不启动。可见性 / 聚焦闸门保留。
+- 2026-11 动画审计基线：styles.css 全部 10 处 infinite 动画均为临时态条件挂载（运行中 / 加载中 / 连接中 / 重试中），空闲无存活动画。其中 gradient-flow、cua-group-gradient-flow、markdown-image-loading-shimmer、wf-ws-shine 走 background-position（paint 路径，`background-clip: text` 扫光无合成器替代，保留并已在部分节点声明 `will-change`）；其余（alarm-ring、charge-sweep、operation-breathe、remote-connecting-breathe、wf-beat、wf-caret）走 transform / opacity。`animated-gradient-text` 与 `cua-group-gradient-text` 在 `prefers-reduced-motion: reduce` 下一并停用。
 
 ## 状态所有权
 

@@ -43,6 +43,9 @@ export interface RendererPerformanceDiagnosticsHandle {
 }
 
 export interface RendererPerformanceDiagnosticsOptions {
+  /**
+   * 诊断模式开关：显式传值优先生效；默认仅在 dev 构建启动，生产默认不启动。
+   */
   enabled?: boolean;
   windowMs?: number;
   slowThresholdMs?: number;
@@ -122,7 +125,11 @@ function createHandle(
 export function startRendererPerformanceDiagnostics(
   options: RendererPerformanceDiagnosticsOptions = {},
 ): RendererPerformanceDiagnosticsHandle {
-  if (options.enabled === false) {
+  // 生产默认不启动：诊断采样（rAF 循环 + PerformanceObserver + 定时器）是
+  // 开发期观测，常驻 rAF 会阻止渲染进程进入 idle。生产需要采集时由调用方
+  // 显式传 enabled: true（诊断模式）；可见性/聚焦闸门仍由 runtime 自持。
+  const enabled = options.enabled ?? isRendererPerformanceDevBuild();
+  if (!enabled) {
     return NOOP_HANDLE;
   }
   if (activeRuntime) {

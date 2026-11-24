@@ -289,6 +289,7 @@ function startDiagnostics(options?: { visible?: boolean }): DiagnosticsHarness {
     clearInterval: () => {},
   };
   const handle = startRendererPerformanceDiagnostics({
+    enabled: true,
     windowMs: 60_000,
     scheduler: noopScheduler,
     observerFactory: () => null,
