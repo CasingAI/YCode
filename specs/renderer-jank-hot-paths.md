@@ -79,3 +79,10 @@ delta 帧（规则 2 主路径）
 6. 悬停时间线行内 Tooltip / HoverCard：Profiler 捕获的重渲染范围限于悬停层自身；`pointerout`/`pointermove` 单次 EventDispatch < 50ms。
 7. 空闲会话（无流式输出）录制 10s：无常驻 rAF 动画任务，诊断采样循环未运行。
 8. 回归阈值（与 2026-11-24 基线 Trace 对照）：主线程 ≥50ms 长任务 < 10 个 / <1.5s；IPC 触发长任务 ≈0。
+
+## 遗留观察点（2026-11-24 基线中未归因闭环，待复录验证）
+
+以下两点在基线 Trace 中存在，但归因证据不完整；本 spec 治理项（流式合并、悬停收缩、诊断闸门）落地后需重新录制 Trace 确认：
+
+- pointerdown 单次 ~350ms 封顶尖刺：疑似点击时间线行触发的 `scrollToIndex` + 虚拟列表测量落在同一同步块（强制 layout 与 React commit 叠加）。未改代码：样本只有一次，且前三个治理项会改变其出现语境，先复录再定性。
+- 虚拟列表测量链路：长会话下 `measureElement` / resize observer 的累计成本未单独量化。若复录后长任务仍指向测量路径，再评估测量节流或预估高度策略。
