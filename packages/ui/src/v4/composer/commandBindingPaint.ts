@@ -109,41 +109,41 @@ export function isCommandBindingGroupAvailable(
   );
 }
 
-/**
- * 复原只在「草稿仍等于进入时的绑定默认」时执行：用户改过模型或思考深度就保留
- * 显式选择，只清着色快照，交给正常的 accepted 写回链路。
- */
+function hasUnchangedModelBinding(draft: CommandBindingDraftState): boolean {
+  return shouldDeclareCommandBindingExecution(draft, draft.modelSelection, draft.modelGroupIntent);
+}
+
 export function resolveCommandBindingRestore(
   draft: CommandBindingDraftState,
 ): ModelSelection | undefined {
-  const current = draft.commandBinding;
-  if (!current) return draft.modelSelection;
-  if (!current.binding && !current.groupBinding) return draft.modelSelection;
-  if (current.binding) {
-    return sameModelSelection(draft.modelSelection, current.binding)
-      ? current.snapshot
-      : draft.modelSelection;
-  }
-  // 组着色分支：草稿仍等于组绑定默认才复原进入前的选择，用户改过则保留显式选择。
-  return draft.modelGroupIntent && current.groupBinding
-    ? sameModelGroupIntent(draft.modelGroupIntent, current.groupBinding)
-      ? draft.modelSelection
-      : draft.modelSelection
-    : draft.modelSelection;
+  return hasUnchangedModelBinding(draft) ? draft.commandBinding?.snapshot : draft.modelSelection;
 }
 
-/**
- * 组复原（docs/specs/model-group.md）：草稿仍等于组绑定默认才回到进入前的组快照。
- */
 export function resolveCommandGroupBindingRestore(
   draft: CommandBindingDraftState,
 ): ModelGroupIntent | undefined {
-  const current = draft.commandBinding;
-  if (!current) return draft.modelGroupIntent;
-  if (!current.groupBinding) return draft.modelGroupIntent;
-  return draft.modelGroupIntent && sameModelGroupIntent(draft.modelGroupIntent, current.groupBinding)
-    ? current.groupSnapshot
+  return hasUnchangedModelBinding(draft)
+    ? draft.commandBinding?.groupSnapshot
     : draft.modelGroupIntent;
+}
+
+export function applyCommandBindingPaint<T extends CommandBindingDraftState>(
+  draft: T,
+  paint: CommandBindingPaint | undefined,
+  selection: ModelSelection | undefined,
+  mode: SubmissionMode | undefined,
+  groupIntent: ModelGroupIntent | undefined,
+): T {
+  const previous = draft.commandBinding;
+  // 绑定涉及模型时要同时替换具体模型和组；空快照表示清除，不能当成省略更新。
+  const replacesModel =
+    previous?.binding || previous?.groupBinding || paint?.binding || paint?.groupBinding;
+  return {
+    ...draft,
+    commandBinding: paint,
+    ...(replacesModel ? { modelSelection: selection, modelGroupIntent: groupIntent } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+  };
 }
 
 /**
@@ -185,7 +185,9 @@ export function resolveCommandMentionPaint(params: {
   if (!target) return { kind: "none" };
   const binding = findCommandModelBinding(slashCommands, commandName);
   // 组意图与具体模型互斥（docs/specs/model-group.md）：有组按组着色，不读具体模型。
-  const groupBinding = binding ? undefined : findCommandModelGroupBinding(slashCommands, commandName);
+  const groupBinding = binding
+    ? undefined
+    : findCommandModelGroupBinding(slashCommands, commandName);
   const modeBinding = findCommandModeBinding(slashCommands, commandName);
   if (!binding && !groupBinding && !modeBinding) return restore();
   // 已经为这条命令着色过（重挂载后正文芯片仍在、或用户手动改了模型/模式）：不重复快照，
@@ -209,16 +211,16 @@ export function resolveCommandMentionPaint(params: {
     kind: "paint",
     paint: {
       name: target,
-      ...(binding ? { binding, ...(modelSnapshot ? { snapshot: modelSnapshot } : {}) } : {}),
-      ...(groupBinding
-        ? { groupBinding, ...(groupSnapshot ? { groupSnapshot } : {}) }
-        : {}),
+      ...(binding ? { binding } : {}),
+      ...(groupBinding ? { groupBinding } : {}),
+      ...((binding || groupBinding) && modelSnapshot ? { snapshot: modelSnapshot } : {}),
+      ...((binding || groupBinding) && groupSnapshot ? { groupSnapshot } : {}),
       ...(modeBinding
         ? { modeBinding, ...(snapshotMode ? { modeSnapshot: snapshotMode } : {}) }
         : {}),
     },
-    selection: binding,
-    groupIntent: groupBinding,
+    selection: binding || groupBinding ? binding : modelSnapshot,
+    groupIntent: binding || groupBinding ? groupBinding : groupSnapshot,
     mode: modeBinding,
   };
 }

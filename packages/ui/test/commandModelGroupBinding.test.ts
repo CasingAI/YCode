@@ -64,7 +64,7 @@ test("插入组芯片：写组意图并快照进入前的选择", () => {
   });
   assert.deepEqual(decision, {
     kind: "paint",
-    paint: { name: "compact", groupBinding: GROUP },
+    paint: { name: "compact", groupBinding: GROUP, snapshot: BEFORE },
     selection: undefined,
     groupIntent: GROUP,
     mode: undefined,
@@ -86,9 +86,8 @@ test("删组芯片：回到进入前的选择与组快照", () => {
     commandName: null,
     slashCommands: groupCatalog(),
     draft: {
-      modelSelection: BEFORE,
       modelGroupIntent: GROUP,
-      commandBinding: { name: "compact", groupBinding: GROUP },
+      commandBinding: { name: "compact", groupBinding: GROUP, snapshot: BEFORE },
     },
     modelSelectionView: viewWithGroup(["model-group:free"]),
   });

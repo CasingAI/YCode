@@ -121,6 +121,25 @@ test("删除绑定后清空着色，草稿选择回到快照值", () => {
   });
 });
 
+test("重挂载后仍能读取压缩模型组绑定和原具体模型快照", () => {
+  const group = { groupId: "model-group:compact", groupNameSnapshot: "压缩组" };
+  withMemoryStorage(() => {
+    persistV4ComposerDraft(WORKSPACE, undefined, V4_DRAFT_SCOPE_ROOT, {
+      text: "/compact",
+      modelGroupIntent: group,
+      commandBinding: { name: "compact", groupBinding: group, snapshot: SNAPSHOT },
+    });
+    const draft = readV4ComposerDraft(WORKSPACE, undefined, V4_DRAFT_SCOPE_ROOT);
+    assert.deepEqual(draft?.commandBinding, {
+      name: "compact",
+      groupBinding: group,
+      snapshot: SNAPSHOT,
+    });
+    assert.deepEqual(draft?.modelGroupIntent, group);
+    assert.equal(draft?.modelSelection, undefined);
+  });
+});
+
 test("仅剩 commandBinding 的草稿不因清空正文而被整条删除", () => {
   withMemoryStorage(() => {
     persistV4ComposerDraft(WORKSPACE, undefined, V4_DRAFT_SCOPE_ROOT, {

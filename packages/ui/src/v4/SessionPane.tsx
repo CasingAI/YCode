@@ -326,7 +326,6 @@ import {
   resolveCommandBindingRestore,
   resolveCommandGroupBindingRestore,
   resolveCommandMentionPaint,
-  resolveCommandModeBindingRestore,
   shouldDeclareCommandBindingExecution,
 } from "@/v4/composer/commandBindingPaint.js";
 import {
@@ -1410,6 +1409,7 @@ export function SessionPane({
     replaceComposerDraft,
     updateComposerContent,
     setCommandBindingPaint,
+    clearCommandBinding,
     composerDraftRef,
   } = useDraftConfigControl({
     workspacePath,
@@ -1515,25 +1515,11 @@ export function SessionPane({
         decision.kind === "paint" ? decision.paint : undefined,
         decision.selection,
         decision.mode,
-        // 组意图（docs/specs/model-group.md）：组着色写组意图，发送时由 admission 钉死。
-        decision.kind === "paint" ? decision.groupIntent : undefined,
+        decision.groupIntent,
       );
     },
     [composerDraftRef, intl, modelSelectionView, setCommandBindingPaint, slashCommands],
   );
-  /**
-   * 发送被接纳后清着色：草稿回到进入前的选择与模式，本次命令的模型不留给下一条输入。
-   * 用户在发送前改过模型/思考深度/模式时保留他们的显式选择，只清快照。
-   */
-  const clearCommandBindingAfterAccepted = useCallback(() => {
-    if (!composerDraftRef.current.commandBinding) return;
-    setCommandBindingPaint(
-      undefined,
-      resolveCommandBindingRestore(composerDraftRef.current),
-      resolveCommandModeBindingRestore(composerDraftRef.current),
-      resolveCommandGroupBindingRestore(composerDraftRef.current),
-    );
-  }, [composerDraftRef, setCommandBindingPaint]);
   const composerSubmissionReady = useMemo(
     () => createComposerSubmissionConfig(draftConfig, modelSelectionView) !== null,
     [draftConfig, modelSelectionView],
@@ -3249,7 +3235,7 @@ export function SessionPane({
           ? { modelExecution: { selectionScope: "execution" as const } }
           : {};
       const settleCommandBinding = () => {
-        clearCommandBindingAfterAccepted();
+        clearCommandBinding();
       };
       /**
        * 新会话首发时 createSession 的 config 就是会话模型。仅本轮执行不能把绑定模型
@@ -3718,7 +3704,7 @@ export function SessionPane({
       dispatchCommand,
       recommendStartPlan,
       captureAcceptedModelSelection,
-      clearCommandBindingAfterAccepted,
+      clearCommandBinding,
       composerDraftRef,
       dispatchSlashCommand,
       ensureDraftModelReadyForSend,

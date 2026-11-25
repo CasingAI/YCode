@@ -18,6 +18,7 @@ import {
 } from "@zcode/shared";
 import { submissionModeSchema, type SubmissionMode } from "@zcode/shared/zcode-protocol-v4";
 import type { ComposerMentionPrefill } from "@/store/zcodeSessionStoreTypes.js";
+import type { CommandBindingPaint } from "@/v4/composer/commandBindingPaint.js";
 
 export interface V4ComposerDraft {
   text: string;
@@ -40,13 +41,7 @@ export interface V4ComposerDraft {
    * 持久化是为了重挂载后删芯片仍能回到进入前的选择，而不是停在绑定默认上。
    * 模型与模式各自独立快照：只绑一侧时另一侧字段缺省，复原时互不覆盖。
    */
-  commandBinding?: {
-    name: string;
-    binding?: ModelSelection;
-    snapshot?: ModelSelection;
-    modeBinding?: SubmissionMode;
-    modeSnapshot?: SubmissionMode;
-  };
+  commandBinding?: CommandBindingPaint;
   /** 首次分享导入等待公共新任务初始化；不能由空 Session snapshot 抢先填充。 */
   initializeFromNewTask?: true;
   updatedAt: number;
@@ -142,23 +137,35 @@ function readDraft(value: unknown): V4ComposerDraft | null {
   const snapshotResult = rawCommandBinding
     ? modelSelectionSchema.safeParse(rawCommandBinding.snapshot)
     : null;
+  const groupBindingResult = rawCommandBinding
+    ? modelGroupIntentSchema.safeParse(rawCommandBinding.groupBinding)
+    : null;
+  const groupSnapshotResult = rawCommandBinding
+    ? modelGroupIntentSchema.safeParse(rawCommandBinding.groupSnapshot)
+    : null;
   const modeBindingResult = rawCommandBinding
     ? submissionModeSchema.safeParse(rawCommandBinding.modeBinding)
     : null;
   const modeSnapshotResult = rawCommandBinding
     ? submissionModeSchema.safeParse(rawCommandBinding.modeSnapshot)
     : null;
-  const hasModelBinding = Boolean(bindingResult?.success);
-  const hasModeBinding = Boolean(modeBindingResult?.success);
   const commandBinding =
     rawCommandBinding &&
     typeof rawCommandBinding.name === "string" &&
     rawCommandBinding.name.trim() &&
-    (hasModelBinding || hasModeBinding)
+    (bindingResult?.success || groupBindingResult?.success || modeBindingResult?.success)
       ? {
           name: rawCommandBinding.name.trim(),
-          ...(bindingResult?.success ? { binding: bindingResult.data } : {}),
-          ...(snapshotResult?.success ? { snapshot: snapshotResult.data } : {}),
+          ...(bindingResult?.success
+            ? { binding: bindingResult.data }
+            : groupBindingResult?.success
+              ? { groupBinding: groupBindingResult.data }
+              : {}),
+          ...(snapshotResult?.success
+            ? { snapshot: snapshotResult.data }
+            : groupSnapshotResult?.success
+              ? { groupSnapshot: groupSnapshotResult.data }
+              : {}),
           ...(modeBindingResult?.success ? { modeBinding: modeBindingResult.data } : {}),
           ...(modeSnapshotResult?.success ? { modeSnapshot: modeSnapshotResult.data } : {}),
         }

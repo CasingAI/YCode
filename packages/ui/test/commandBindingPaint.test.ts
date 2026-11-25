@@ -3,6 +3,7 @@ import test from "node:test";
 import type { ModelSelection, ZCodeSlashCommand } from "@zcode/shared";
 import type { ModelSelectionView } from "@zcode/services";
 import {
+  applyCommandBindingPaint,
   findCommandModeBinding,
   findCommandModelBinding,
   isCommandBindingModelAvailable,
@@ -10,6 +11,7 @@ import {
   resolveCommandMentionPaint,
   resolveCommandModeBindingRestore,
   shouldDeclareCommandBindingExecution,
+  type CommandBindingDraftState,
 } from "../src/v4/composer/commandBindingPaint.js";
 
 // 命令绑定着色与发送声明（docs/specs/command-model-binding.md）的判定：
@@ -125,7 +127,12 @@ test("删芯片：仍等于绑定默认时回到进入前的选择", () => {
     },
     modelSelectionView: READY_VIEW,
   });
-  assert.deepEqual(decision, { kind: "restore", selection: BEFORE, groupIntent: undefined, mode: undefined });
+  assert.deepEqual(decision, {
+    kind: "restore",
+    selection: BEFORE,
+    groupIntent: undefined,
+    mode: undefined,
+  });
 });
 
 test("删芯片：用户改过档位后保留显式选择", () => {
@@ -138,7 +145,12 @@ test("删芯片：用户改过档位后保留显式选择", () => {
     },
     modelSelectionView: READY_VIEW,
   });
-  assert.deepEqual(decision, { kind: "restore", selection: OTHER, groupIntent: undefined, mode: undefined });
+  assert.deepEqual(decision, {
+    kind: "restore",
+    selection: OTHER,
+    groupIntent: undefined,
+    mode: undefined,
+  });
 });
 
 test("重挂载：同一条命令的芯片仍在时不重复快照", () => {
@@ -164,7 +176,12 @@ test("换成无绑定的命令：复原旧着色", () => {
     },
     modelSelectionView: READY_VIEW,
   });
-  assert.deepEqual(decision, { kind: "restore", selection: BEFORE, groupIntent: undefined, mode: undefined });
+  assert.deepEqual(decision, {
+    kind: "restore",
+    selection: BEFORE,
+    groupIntent: undefined,
+    mode: undefined,
+  });
 });
 
 test("模式绑定：插入切模式并快照，删芯片按是否改过复原", () => {
@@ -188,7 +205,7 @@ test("模式绑定：插入切模式并快照，删芯片按是否改过复原",
   assert.deepEqual(painted, {
     kind: "paint",
     paint: { name: "tidy", modeBinding: "yolo", modeSnapshot: "plan" },
-    selection: undefined,
+    selection: BEFORE,
     groupIntent: undefined,
     mode: "yolo",
   });
@@ -228,10 +245,54 @@ test("模型与模式各自独立：只绑模式不碰模型选择", () => {
   });
   assert.equal(decision.kind, "paint");
   if (decision.kind !== "paint") return;
-  assert.equal(decision.selection, undefined);
+  assert.equal(decision.selection, BEFORE);
   assert.equal(decision.groupIntent, undefined);
   assert.equal(decision.mode, "yolo");
   assert.deepEqual(decision.paint.snapshot, undefined);
+});
+
+test("压缩接纳收尾：恢复具体模型、模型组或明确空选择", () => {
+  const group = { groupId: "model-group:normal", groupNameSnapshot: "普通组" };
+  const originals: CommandBindingDraftState[] = [
+    { modelSelection: BEFORE },
+    { modelGroupIntent: group },
+    {},
+  ];
+  for (const original of originals) {
+    const paint = resolveCommandMentionPaint({
+      commandName: "compact",
+      slashCommands: catalog(),
+      draft: original,
+      modelSelectionView: READY_VIEW,
+    });
+    assert.equal(paint.kind, "paint");
+    const active = applyCommandBindingPaint(
+      original,
+      paint.paint,
+      paint.selection,
+      paint.mode,
+      paint.groupIntent,
+    );
+    assert.equal(active.modelSelection, BINDING);
+    assert.equal(active.modelGroupIntent, undefined);
+    const restored = resolveCommandMentionPaint({
+      commandName: null,
+      slashCommands: catalog(),
+      draft: active,
+      modelSelectionView: READY_VIEW,
+    });
+    assert.equal(restored.kind, "restore");
+    const next = applyCommandBindingPaint(
+      active,
+      undefined,
+      restored.selection,
+      restored.mode,
+      restored.groupIntent,
+    );
+    assert.equal(next.commandBinding, undefined);
+    assert.deepEqual(next.modelSelection, original.modelSelection);
+    assert.deepEqual(next.modelGroupIntent, original.modelGroupIntent);
+  }
 });
 
 test("复原目标：没有着色时等于当前选择", () => {

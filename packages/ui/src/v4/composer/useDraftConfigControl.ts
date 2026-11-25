@@ -35,6 +35,12 @@ import {
   V4_DRAFT_SCOPE_ROOT,
   type V4ComposerDraft,
 } from "@/v4/composer/composerDraftStore.js";
+import {
+  applyCommandBindingPaint,
+  resolveCommandBindingRestore,
+  resolveCommandGroupBindingRestore,
+  resolveCommandModeBindingRestore,
+} from "@/v4/composer/commandBindingPaint.js";
 import { resolveAppFollowupMode } from "@/v4/composer/followupModeSettings.js";
 import { resolveDraftEffectiveSelection } from "@/v4/composer/draftEffectiveSelection.js";
 import { logger } from "@/logger.js";
@@ -120,9 +126,7 @@ interface DraftConfigControl {
   /**
    * 命令芯片着色（docs/specs/command-model-binding.md）：一次性写入着色快照与草稿选择/模式。
    * 不是显式选择：不清理 initializeFromNewTask，也不参与 accepted 写回竞争；
-   * 复原/清除由调用方按「用户是否改过」决定传入的 selection 与 mode。
-   * selection / mode 缺省表示该侧不碰：只绑模式时模型保持原值，反之亦然。
-   * 组意图（docs/specs/model-group.md）：组着色时传 groupIntent 写组意图并清具体选择。
+   * 只有新、旧绑定涉及模型时才替换模型选择；未传模式时保留当前模式。
    */
   setCommandBindingPaint: (
     paint: V4ComposerDraft["commandBinding"],
@@ -130,6 +134,7 @@ interface DraftConfigControl {
     mode: V4ComposerDraft["mode"],
     groupIntent?: ModelGroupIntent,
   ) => void;
+  clearCommandBinding: () => void;
   handleDraftSelectModel: (modelProvider: string, model: string) => void;
   /** 选择模型组（docs/specs/model-group.md）：写组意图并清具体选择，两者互斥。 */
   handleDraftSelectModelGroup: (groupId: string, groupName: string) => void;
@@ -522,25 +527,23 @@ export function useDraftConfigControl(params: {
     ) => {
       // 着色直写 draft：绕过 updateDraftConfig 对 initializeFromNewTask 的显式选择语义，
       // 也不经过 completeNewModelSelection 补档（绑定里已带用户保存的档位）。
-      // selection / mode 缺省表示该侧不碰：只绑模式时模型保持原值，反之亦然。
-      // 复原时调用方按「是否改过」传入复原目标；未改过的一侧回到进入前快照。
-      // 组意图（docs/specs/model-group.md）：组着色写组意图并清具体选择，两者互斥。
-      updateComposerDraft((current) => ({
-        ...current,
-        commandBinding: paint,
-        ...(groupIntent
-          ? {
-              modelGroupIntent: groupIntent,
-              modelSelection: undefined,
-            }
-          : selection !== undefined
-            ? { modelSelection: selection }
-            : {}),
-        ...(mode !== undefined ? { mode } : {}),
-      }));
+      updateComposerDraft((current) =>
+        applyCommandBindingPaint(current, paint, selection, mode, groupIntent),
+      );
     },
     [updateComposerDraft],
   );
+
+  const clearCommandBinding = useCallback(() => {
+    const current = stateRef.current.draft;
+    if (!current.commandBinding) return;
+    setCommandBindingPaint(
+      undefined,
+      resolveCommandBindingRestore(current),
+      resolveCommandModeBindingRestore(current),
+      resolveCommandGroupBindingRestore(current),
+    );
+  }, [setCommandBindingPaint]);
 
   const handleDraftSelectThought = useCallback(
     (thought: string) => {
@@ -596,6 +599,7 @@ export function useDraftConfigControl(params: {
     promoteComposerDraft,
     captureAcceptedModelSelection,
     setCommandBindingPaint,
+    clearCommandBinding,
     handleDraftSelectModel,
     handleDraftSelectModelGroup,
     handleDraftSelectThought,
