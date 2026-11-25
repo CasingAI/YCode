@@ -2114,6 +2114,7 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
                   isActiveView={shellPrimaryView === "files"}
                   isDesktop={Boolean(isDesktop)}
                   isMacDesktop={Boolean(isMacDesktop)}
+                  isWindowsDesktop={Boolean(isWindowsDesktop)}
                 />
               </ScopedErrorBoundary>
             </div>

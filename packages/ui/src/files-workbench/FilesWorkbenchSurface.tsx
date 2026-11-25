@@ -33,6 +33,7 @@ import { useFilesEditorMenuCommands } from "@/files-workbench/useFilesEditorMenu
 import { useFilesEditorUntitled } from "@/files-workbench/useFilesEditorUntitled.js";
 import { useFilesEditorTabContextActions } from "@/files-workbench/useFilesEditorTabContextActions.js";
 import { filesActiveSavableBuffer } from "@/files-workbench/filesActiveSavableBuffer.js";
+import { filesFileManagerEditorId } from "@/files-workbench/filesEditorFileManagerReveal.js";
 import { FilesLargeTextDraftStatus } from "@/files-workbench/FilesLargeTextDraftStatus.js";
 import { FilesWorkbenchToolbar } from "@/files-workbench/FilesWorkbenchToolbar.js";
 import { FilesWorkbenchHeader } from "@/files-workbench/FilesWorkbenchHeader.js";
@@ -48,10 +49,12 @@ export function FilesWorkbenchSurface({
   isActiveView,
   isDesktop = false,
   isMacDesktop = false,
+  isWindowsDesktop = false,
 }: {
   isActiveView: boolean;
   isDesktop?: boolean;
   isMacDesktop?: boolean;
+  isWindowsDesktop?: boolean;
 }) {
   const { intl } = useZCodeIntl();
   const store = useFilesEditorStoreApi();
@@ -158,10 +161,14 @@ export function FilesWorkbenchSurface({
     onCopyPath,
     canRevealInFileTree,
     onRevealInFileTree,
+    getFileManagerRevealEditorId,
+    onRevealInFileManager,
   } = useFilesEditorTabContextActions({
     store,
     openBuffers,
     explorerOptions,
+    workspaceTabs,
+    fileManagerEditorId: filesFileManagerEditorId(isDesktop, isMacDesktop, isWindowsDesktop),
     closeViewsToRight: controller.closeViewsToRight,
     closeSavedViews: controller.closeSavedViews,
     closeAllViews: controller.closeAllViews,
@@ -284,6 +291,8 @@ export function FilesWorkbenchSurface({
           onCopyPath={onCopyPath}
           onRevealInFileTree={onRevealInFileTree}
           canRevealInFileTree={canRevealInFileTree}
+          getFileManagerRevealEditorId={getFileManagerRevealEditorId}
+          onRevealInFileManager={onRevealInFileManager}
           onMoveView={onMoveView}
           onSplit={onSplit}
           onAttachTextDocument={onAttachTextDocument}

@@ -853,9 +853,13 @@ nodes:
       - Web file top band
       - 另存为
       - 使用系统对话框
+      - 在资源管理器中显示
+      - 在 Finder 中显示
     codeSeeds:
       - file: packages/ui/src/files-workbench/FilesWorkbenchSurface.tsx
         symbol: FilesWorkbenchSurface
+      - file: packages/ui/src/files-workbench/FilesEditorTabContextMenu.tsx
+        symbol: FilesEditorTabContextMenu
       - file: packages/ui/src/files-workbench/FilesSaveAsDialog.tsx
         symbol: FilesSaveAsDialog
       - file: packages/ui/src/files-workbench/FilesWorkbenchSaveAsDialog.tsx
@@ -873,6 +877,9 @@ nodes:
     invariants:
       - Desktop uses its native application menu (macOS system menu or Windows/Linux menu button);
         Web exposes a File / Edit toolbar. Commands reuse the same workbench owner and editor target.
+      - Windows and macOS can reveal a local file from its tab context menu via the existing platform
+        file-selection command. Windows WSL requires a matched workspace identity and session;
+        the action does not change active editor or in-app tree selection.
       - Native Save As chooses a path only for the current Desktop local workspace; remote identities
         and sessions keep the built-in browser. Confirmation reuses the same save owner, and cancelled
         or stale native results never write files or stop the pending save queue.

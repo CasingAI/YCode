@@ -26,6 +26,8 @@ import type {
 import type { FilesEditorLayoutNode } from "@/files-workbench/filesEditorLayout.js";
 import type { FilesEditorStatusHandle } from "@/files-workbench/filesMonacoStatusHandle.js";
 import { getFixtureLocale, setFixtureLocale } from "./stubs/intl.js";
+import { fileManagerCalls } from "./stubs/platform.js";
+import { useFilesEditorTabContextActions } from "@/files-workbench/useFilesEditorTabContextActions.js";
 
 /**
  * 隔离夹具入口：挂载真实 FilesEditorGroupPane + 真实 filesEditorStore。
@@ -35,7 +37,15 @@ import { getFixtureLocale, setFixtureLocale } from "./stubs/intl.js";
  * 全部走生产源码；切换逻辑不在夹具里重写。
  */
 
-type Scenario = "markdown" | "split" | "mixed" | "many" | "split-many" | "large";
+type Scenario =
+  | "markdown"
+  | "split"
+  | "mixed"
+  | "many"
+  | "split-many"
+  | "large"
+  | "reveal"
+  | "reveal-web";
 
 const WORKSPACE: FilesWorkspaceRef = {
   workspacePath: "/workspace/demo",
@@ -85,6 +95,9 @@ type BufferSnapshot = {
 
 type Snapshot = {
   focusedGroupId: string;
+  explorerWorkspaceKey?: string;
+  revealPath?: string;
+  fileManagerCalls: typeof fileManagerCalls;
   groups: Array<{
     id: string;
     activeViewId?: string;
@@ -132,6 +145,16 @@ function Workbench({ scenario }: { scenario: Scenario }) {
   const saveCallsRef = useRef<SaveCall[]>([]);
   saveCallsRef.current = saveCallsRef.current ?? [];
   const saveCalls = saveCallsRef.current;
+  const tabActions = useFilesEditorTabContextActions({
+    store: api,
+    openBuffers: buffers,
+    explorerOptions: [],
+    workspaceTabs: [],
+    fileManagerEditorId: scenario === "reveal" ? "explorer" : undefined,
+    closeViewsToRight: () => {},
+    closeSavedViews: () => {},
+    closeAllViews: () => {},
+  });
   // 记录 GroupPane 上报的编辑器句柄；WeakMap 只用于给不可序列化的句柄编号。
   const handleEventsRef = useRef<EditorHandleEvent[]>([]);
   const handleIdsRef = useRef(new WeakMap<object, number>());
@@ -189,6 +212,17 @@ function Workbench({ scenario }: { scenario: Scenario }) {
         api.getState().splitViewToEdge(viewId, groupId, "right", "copy");
       }
       activateLargestGroupView(0);
+    } else if (scenario === "reveal" || scenario === "reveal-web") {
+      const workspace = { workspacePath: "/workspace/demo" };
+      for (const path of [TS_PATH, TXT_PATH, README_PATH]) {
+        api.getState().openBuffer(createTextFileBuffer({ workspace, path, text: "example" }));
+      }
+      api.getState().createUntitled(workspace);
+      activateLargestGroupView(0);
+      api.getState().setExplorerWorkspaceKey("ws-demo");
+      api.getState().setRevealPath(MD_PATH);
+      fileManagerCalls.length = 0;
+      window.__filesE2E!.toasts = [];
     } else if (scenario === "large") {
       api.getState().openBuffer(
         createLargeTextFileBuffer({
@@ -208,6 +242,9 @@ function Workbench({ scenario }: { scenario: Scenario }) {
         const groupIds = listGroupIds(state.layout.root);
         return {
           focusedGroupId: state.layout.focusedGroupId,
+          explorerWorkspaceKey: state.explorerWorkspaceKey,
+          revealPath: state.revealPath,
+          fileManagerCalls: [...fileManagerCalls],
           groups: groupIds.map((groupId) => {
             const group = state.layout.groups[groupId]!;
             return {
@@ -314,6 +351,8 @@ function Workbench({ scenario }: { scenario: Scenario }) {
               onCopyPath={() => {}}
               onRevealInFileTree={() => {}}
               canRevealInFileTree={() => false}
+              getFileManagerRevealEditorId={tabActions.getFileManagerRevealEditorId}
+              onRevealInFileManager={tabActions.onRevealInFileManager}
               onMoveView={(viewId, targetGroupId, targetIndex) =>
                 api.getState().moveViewToGroup(viewId, targetGroupId, targetIndex)
               }

@@ -7,6 +7,7 @@ import type {
 } from "@/files-workbench/filesEditorLayout.js";
 import { FilesEditorStatusBar } from "@/files-workbench/FilesEditorStatusBar.js";
 import { FilesEditorTabBar } from "@/files-workbench/FilesEditorTabBar.js";
+import type { FilesFileManagerEditorId } from "@/files-workbench/filesEditorFileManagerReveal.js";
 import type {
   FilesEditorStatusHandle,
   FilesEditorStatusState,
@@ -62,6 +63,8 @@ export function FilesEditorGroupPane({
   onCopyPath,
   onRevealInFileTree,
   canRevealInFileTree,
+  getFileManagerRevealEditorId,
+  onRevealInFileManager,
   onMoveView,
   onSplit,
   onAttachTextDocument,
@@ -97,6 +100,8 @@ export function FilesEditorGroupPane({
   onCopyPath: (buffer: FilesBuffer, kind: "absolute" | "relative") => void;
   onRevealInFileTree: (buffer: FilesBuffer) => void;
   canRevealInFileTree: (buffer: FilesBuffer) => boolean;
+  getFileManagerRevealEditorId?: (buffer: FilesBuffer) => FilesFileManagerEditorId | undefined;
+  onRevealInFileManager?: (buffer: FilesBuffer) => Promise<void>;
   onMoveView: (viewId: string, groupId: string, targetIndex?: number) => void;
   onSplit: (
     viewId: string,
@@ -337,6 +342,8 @@ export function FilesEditorGroupPane({
         onCopyPath={onCopyPath}
         onRevealInFileTree={onRevealInFileTree}
         canRevealInFileTree={canRevealInFileTree}
+        getFileManagerRevealEditorId={getFileManagerRevealEditorId}
+        onRevealInFileManager={onRevealInFileManager}
         onMoveView={onMoveView}
         onSplit={(viewId, groupId, edge) => onSplit(viewId, groupId, edge, "copy")}
         onCreateUntitled={onCreateUntitled}

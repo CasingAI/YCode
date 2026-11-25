@@ -5,6 +5,7 @@ import {
 } from "@/components/ui/context-menu.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { canSaveFilesBuffer } from "@/files-workbench/filesEditorModel.js";
+import type { FilesFileManagerEditorId } from "@/files-workbench/filesEditorFileManagerReveal.js";
 import type { FilesEditorSplitEdge } from "@/files-workbench/filesEditorLayout.js";
 import type { FilesBuffer } from "@/files-workbench/filesEditorTypes.js";
 
@@ -27,6 +28,8 @@ export function FilesEditorTabContextMenu({
   onCloseAll,
   onCopyPath,
   onRevealInFileTree,
+  fileManagerRevealEditorId,
+  onRevealInFileManager,
   onSplit,
 }: {
   viewId: string;
@@ -47,6 +50,8 @@ export function FilesEditorTabContextMenu({
   onCloseAll: () => void;
   onCopyPath: (buffer: FilesBuffer, kind: "absolute" | "relative") => void;
   onRevealInFileTree: (buffer: FilesBuffer) => void;
+  fileManagerRevealEditorId?: FilesFileManagerEditorId;
+  onRevealInFileManager?: (buffer: FilesBuffer) => Promise<void>;
   onSplit: (viewId: string, groupId: string, edge: FilesEditorSplitEdge) => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -101,6 +106,16 @@ export function FilesEditorTabContextMenu({
       >
         {intl.formatMessage({ id: "filesWorkbench.revealInFileTree" })}
       </ContextMenuItem>
+      {fileManagerRevealEditorId && onRevealInFileManager ? (
+        <ContextMenuItem onSelect={() => void onRevealInFileManager(buffer)}>
+          {intl.formatMessage({
+            id:
+              fileManagerRevealEditorId === "explorer"
+                ? "filesWorkbench.revealInFileExplorer"
+                : "filesWorkbench.revealInFinder",
+          })}
+        </ContextMenuItem>
+      ) : null}
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={() => onSplit(viewId, groupId, "right")}>
         {intl.formatMessage({ id: "filesWorkbench.splitRight" })}

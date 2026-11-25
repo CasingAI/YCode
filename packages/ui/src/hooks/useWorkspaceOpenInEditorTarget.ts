@@ -9,7 +9,7 @@ interface WorkspaceOpenInEditorScope {
   workspaceRemoteSessionId?: string;
 }
 
-function resolveWorkspaceOpenInEditorTarget(
+export function resolveWorkspaceOpenInEditorTarget(
   tabs: readonly WindowTabState[],
   scope: WorkspaceOpenInEditorScope,
 ) {

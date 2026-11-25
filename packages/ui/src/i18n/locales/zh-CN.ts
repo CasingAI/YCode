@@ -1563,6 +1563,8 @@ const zhCN: Record<string, string> = {
   "filesWorkbench.copyPath": "复制路径",
   "filesWorkbench.copyRelativePath": "复制相对路径",
   "filesWorkbench.revealInFileTree": "在文件树中定位",
+  "filesWorkbench.revealInFileExplorer": "在资源管理器中显示",
+  "filesWorkbench.revealInFinder": "在 Finder 中显示",
   "filesWorkbench.splitRight": "在右侧分屏",
   "filesWorkbench.splitDown": "在下方分屏",
   "filesWorkbench.resizeSplit": "调整编辑器组大小",

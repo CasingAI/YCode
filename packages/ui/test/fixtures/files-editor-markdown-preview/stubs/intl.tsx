@@ -1,5 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
+import zhCN from "@/i18n/locales/zh-CN.js";
+import enUS from "@/i18n/locales/en-US.js";
 
 // 只替换 i18n 服务边界：真实组件里的所有 formatMessage 调用照常执行。
 // 固定默认 zh-CN，并支持运行时切到最小 en-US，用于窄屏英文文案布局断言。
@@ -76,7 +78,11 @@ function formatMessage(
   descriptor: { id: string },
   values?: Record<string, string | number>,
 ): string {
-  let message = MESSAGES[locale][descriptor.id] ?? fallback(locale, descriptor.id);
+  const productionMessages: Record<string, string> = locale === "zh-CN" ? zhCN : enUS;
+  let message =
+    MESSAGES[locale][descriptor.id] ??
+    productionMessages[descriptor.id] ??
+    fallback(locale, descriptor.id);
   for (const [key, value] of Object.entries(values ?? {})) {
     message = message.replaceAll(`{${key}}`, String(value));
   }

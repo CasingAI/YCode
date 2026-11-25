@@ -3,6 +3,7 @@ import { Columns2, Rows2 } from "lucide-react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { resolveFilesWorkspaceDisambiguatedIds } from "@/files-workbench/filesEditorModel.js";
 import { FilesEditorTabItem } from "@/files-workbench/FilesEditorTabItem.js";
+import type { FilesFileManagerEditorId } from "@/files-workbench/filesEditorFileManagerReveal.js";
 import { FilesEditorTabSaveButton } from "@/files-workbench/FilesEditorTabSaveButton.js";
 import { FILES_EDITOR_VIEW_DRAG_MIME } from "@/files-workbench/filesEditorDragTypes.js";
 import type { FilesEditorSplitEdge } from "@/files-workbench/filesEditorLayout.js";
@@ -32,6 +33,8 @@ export function FilesEditorTabBar({
   onRevealInFileTree,
   canCloseSaved,
   canRevealInFileTree,
+  getFileManagerRevealEditorId,
+  onRevealInFileManager,
   onSplit,
   onMoveView,
   onCreateUntitled,
@@ -52,6 +55,8 @@ export function FilesEditorTabBar({
   onCopyPath: (buffer: FilesBuffer, kind: "absolute" | "relative") => void;
   onRevealInFileTree: (buffer: FilesBuffer) => void;
   canRevealInFileTree: (buffer: FilesBuffer) => boolean;
+  getFileManagerRevealEditorId?: (buffer: FilesBuffer) => FilesFileManagerEditorId | undefined;
+  onRevealInFileManager?: (buffer: FilesBuffer) => Promise<void>;
   canCloseSaved: boolean;
   onSplit: (viewId: string, groupId: string, edge: FilesEditorSplitEdge) => void;
   onMoveView: (viewId: string, groupId: string, targetIndex?: number) => void;
@@ -204,6 +209,8 @@ export function FilesEditorTabBar({
             onCloseAll={onCloseAll}
             onCopyPath={onCopyPath}
             onRevealInFileTree={onRevealInFileTree}
+            fileManagerRevealEditorId={getFileManagerRevealEditorId?.(entry.buffer)}
+            onRevealInFileManager={onRevealInFileManager}
             onSplit={onSplit}
             onMoveView={onMoveView}
             onHover={setHoveredViewId}

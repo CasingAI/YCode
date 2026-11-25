@@ -1689,6 +1689,8 @@ const enUS: Record<string, string> = {
   "filesWorkbench.copyPath": "Copy Path",
   "filesWorkbench.copyRelativePath": "Copy Relative Path",
   "filesWorkbench.revealInFileTree": "Reveal in File Tree",
+  "filesWorkbench.revealInFileExplorer": "Show in File Explorer",
+  "filesWorkbench.revealInFinder": "Show in Finder",
   "filesWorkbench.splitRight": "Split editor to the right",
   "filesWorkbench.splitDown": "Split editor down",
   "filesWorkbench.resizeSplit": "Resize editor group",

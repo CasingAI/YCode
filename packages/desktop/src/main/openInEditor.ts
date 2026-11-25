@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { shell } from "electron";
 import type { OpenInEditorOptions, OpenInEditorRemoteTarget } from "@zcode/shared";
 import { listWSLDistros } from "@zcode/server/remote/wsl-detect.js";
@@ -29,9 +29,9 @@ async function openPathViaShell(path: string): Promise<OpenInEditorResult> {
   return error ? { success: false, error } : { success: true };
 }
 
-function detectPathKind(path: string): PathKind {
+async function detectPathKind(path: string): Promise<PathKind> {
   try {
-    const stats = statSync(path);
+    const stats = await stat(path);
     if (stats.isFile()) {
       return "file";
     }
@@ -348,26 +348,21 @@ export async function openInEditor(
     return openWslPathInExplorer(appPath, path, options.remoteTarget, options.pathKind);
   }
 
-  const pathKind = detectPathKind(path);
-
-  if (editorId === "finder") {
+  if (editorId === "finder" || editorId === "explorer") {
+    const pathKind = await detectPathKind(path);
     if (pathKind === "file") {
+      // 本地文件走系统定位 API，避免 Explorer 委托后因退出码触发重复打开。
       shell.showItemInFolder(path);
       return { success: true };
+    }
+    // 文件被删除或换成目录时，不能把显式定位文件的请求降级成打开路径。
+    if (options?.pathKind === "file") {
+      return { success: false, error: "file is not available for reveal" };
     }
     return openPathViaShell(path);
   }
 
-  if (editorId === "explorer") {
-    if (pathKind !== "file") {
-      return openPathViaShell(path);
-    }
-
-    // Explorer 已委托打开请求后仍可能非零退出，按退出码回退会重复打开窗口。
-    // 本地文件直接使用系统定位 API，只发出一次打开所在目录并选中文件的请求。
-    shell.showItemInFolder(path);
-    return { success: true };
-  }
+  const pathKind = await detectPathKind(path);
 
   if (def.command) {
     try {

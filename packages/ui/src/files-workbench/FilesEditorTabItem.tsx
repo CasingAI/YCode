@@ -4,6 +4,7 @@ import { TID_FILES_EDITOR_TAB, testId } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu.js";
 import { FilesEditorTabContextMenu } from "@/files-workbench/FilesEditorTabContextMenu.js";
+import type { FilesFileManagerEditorId } from "@/files-workbench/filesEditorFileManagerReveal.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { FileDisplayIcon, resolveFileDisplayDescriptor } from "@/lib/fileDisplay.js";
 import {
@@ -47,6 +48,8 @@ export interface FilesEditorTabItemProps {
   onCloseAll: () => void;
   onCopyPath: (buffer: FilesBuffer, kind: "absolute" | "relative") => void;
   onRevealInFileTree: (buffer: FilesBuffer) => void;
+  fileManagerRevealEditorId?: FilesFileManagerEditorId;
+  onRevealInFileManager?: (buffer: FilesBuffer) => Promise<void>;
   onSplit: (viewId: string, groupId: string, edge: FilesEditorSplitEdge) => void;
   onMoveView: (viewId: string, groupId: string, targetIndex?: number) => void;
   onHover: (viewId?: string) => void;
@@ -83,6 +86,8 @@ export const FilesEditorTabItem = memo(function FilesEditorTabItem({
   onCloseAll,
   onCopyPath,
   onRevealInFileTree,
+  fileManagerRevealEditorId,
+  onRevealInFileManager,
   onSplit,
   onMoveView,
   onHover,
@@ -231,6 +236,8 @@ export const FilesEditorTabItem = memo(function FilesEditorTabItem({
         onCloseAll={onCloseAll}
         onCopyPath={onCopyPath}
         onRevealInFileTree={onRevealInFileTree}
+        fileManagerRevealEditorId={fileManagerRevealEditorId}
+        onRevealInFileManager={onRevealInFileManager}
         onSplit={onSplit}
       />
     </ContextMenu>

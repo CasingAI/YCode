@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { findChromium, loadPlaywright, startStaticServer } from "./harness.mjs";
 import { runCoreScenarios } from "./scenarios-core.mjs";
 import { runResponsiveScenarios } from "./scenarios-responsive.mjs";
+import { runFileManagerScenario } from "./scenario-file-manager.mjs";
 
 /**
  * 文件编辑器 Markdown 源码/预览切换的隔离交互验证入口。
@@ -96,7 +97,9 @@ async function main() {
 
     const mount = async (scenario) => {
       await page.evaluate((value) => window.__filesE2E.mount(value), scenario);
-      await page.waitForSelector('[data-files-e2e-ready="true"]', { timeout: 15_000 });
+      await page.waitForSelector(`[data-files-e2e-ready="true"][data-scenario="${scenario}"]`, {
+        timeout: 15_000,
+      });
     };
     const snapshot = () => page.evaluate(() => window.__filesE2E.snapshot());
     const pathInfo = (path) =>
@@ -111,6 +114,7 @@ async function main() {
     const context = { page, check, shot, mount, snapshot, pathInfo };
     await runCoreScenarios(context);
     await runResponsiveScenarios(context);
+    await runFileManagerScenario(context);
 
     const ignoredConsoleErrors = result.consoleErrors.filter(
       (message) =>

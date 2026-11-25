@@ -14,6 +14,7 @@ import type { Theme } from "@/useTheme.js";
 export function FilesEmptyShell({
   isDesktop,
   isMacDesktop,
+  isWindowsDesktop,
   onShowTasks,
   onShowFiles: _onShowFiles,
   onShowSettings,
@@ -21,6 +22,7 @@ export function FilesEmptyShell({
 }: {
   isDesktop?: boolean;
   isMacDesktop?: boolean;
+  isWindowsDesktop?: boolean;
   onShowTasks?: () => void;
   onShowFiles?: () => void;
   onShowSettings?: () => void;
@@ -111,6 +113,7 @@ export function FilesEmptyShell({
           isActiveView
           isDesktop={Boolean(isDesktop)}
           isMacDesktop={Boolean(isMacDesktop)}
+          isWindowsDesktop={Boolean(isWindowsDesktop)}
         />
       </div>
     </div>

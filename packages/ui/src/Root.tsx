@@ -1051,6 +1051,7 @@ function RootInner({
             <FilesEmptyShell
               isDesktop={isDesktop}
               isMacDesktop={isMacDesktop}
+              isWindowsDesktop={isWindowsDesktop}
               onShowTasks={handleBackFromSettings}
               onShowSettings={openSettingsTab}
               onLogout={settingsLayerProps.onLogout}
