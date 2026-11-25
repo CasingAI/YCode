@@ -69,6 +69,15 @@ child 完整检查点持久化（历史缺失时由 resolver 在边界内重建�
 
 Fork 目标是历史稳定边界，其正确性只取决于该边界是否仍可解析。父会话后续的结构性更新（包括运行中的工具、控制态与子代理状态变化）会推进 conversation revision，但不会使已完成的 Fork 目标失效，因此 `forkAssistant` 的准入不以 `baseRevision` 等于当前 revision 为前提。命令仍携带 `baseRevision` 供审计；CommandInbox 继续校验 `baseLogEpoch`（投影代际）与行目标可解析性，执行时由 stable resolver 再校验 Fork 边界。除 Fork 外，其他 CAS 命令的 revision 相等语义不变。
 
+压缩期间也可从稳定历史边界 Fork，包括最近一条符合条件的回复。投影仍以成功完成的轮次、轮尾已完成助手回复及消息映射派生行能力；CommandInbox 和 Core 继续校验实际目标。压缩追加的摘要与时间线记录位于目标之后，不会进入只复制到目标边界的副本。边界内更早已完成的压缩记录仍按原规则继承并重映射。Fork 不等待、不取消父会话的压缩，不继承当前运行状态及排队输入；边界缺失、歧义或引用无法重映射时仍拒绝提交。
+
+```text
+父 Runtime：压缩开始 → 追加压缩记录 → 压缩终态
+Fork：行能力 → CommandInbox 校验 → 存储解析稳定边界 → Core 原子提交 → ACK 后导航
+```
+
+桌面连续流和手机快照/回放都使用同一父 Runtime 投影和准入规则。
+
 用户发起 Fork 后，命令 ACK 若为非 accepted/duplicate，或命令提交 Promise 被拒绝，SessionPane 必须通过现有 Toast 显示本地化失败原因；同时保留 warn 日志。失败详情优先取 ACK `message`（具体执行原因），缺失时回退 `reasonCode`/`status`，避免只显示 `fault.command.executionFailed` 这类泛化命名空间。只有收到带有 `forkAssistant` 结果的成功 ACK 才导航到 child session。失败不得静默处理。
 
 ## 验收

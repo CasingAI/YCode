@@ -16,12 +16,17 @@ const TURN_ID = "turn-compact-marker-lifecycle";
 const OPERATION_ID = "compact-op-lifecycle";
 
 let sequenceNumber = 0;
-function event(type: SessionEventType, payload: unknown, offsetMs: number): SessionEvent {
+function event(
+  type: SessionEventType,
+  payload: unknown,
+  offsetMs: number,
+  turnId = TURN_ID,
+): SessionEvent {
   sequenceNumber += 1;
   return {
     id: `event-${sequenceNumber}`,
     sessionId: SESSION_ID,
-    turnId: TURN_ID,
+    turnId,
     type,
     timestamp: new Date(T0 + offsetMs),
     traceId: "trace-compact-marker-lifecycle",
@@ -148,10 +153,10 @@ for (const terminalCase of TERMINAL_CASES) {
         : null,
       "compactOperationLock",
     );
-    assert.equal(
-      running.availability.fork.allowed === false ? running.availability.fork.reasonCode : null,
-      "compactOperationLock",
-    );
+    assert.deepEqual(running.availability.fork, {
+      allowed: false,
+      reasonCode: "forkTargetNotStable",
+    });
     assert.equal(running.inputRouting.mode, "enqueue");
 
     projection.applyEvent(compactEvent(SessionEventType.CompactFailed, terminalCase.status, 1_000));
@@ -184,6 +189,100 @@ for (const terminalCase of TERMINAL_CASES) {
     assert.notEqual(terminal.inputRouting.mode, "enqueue");
   });
 }
+
+test("压缩开始与完成不改变最近和更早稳定回复的 Fork 能力", () => {
+  const projection = new ProductProjection(SESSION_ID, "epoch-stable-fork");
+  function startReply(index: number): void {
+    const turnId = `reply-turn-${index}`;
+    projection.applyEvent(
+      event(
+        SessionEventType.TurnStarted,
+        {
+          turnNumber: index,
+          input: `question-${index}`,
+          messageId: `user-${index}`,
+          executionKind: "agent",
+        },
+        index * 100,
+        turnId,
+      ),
+    );
+    projection.applyEvent(
+      event(
+        SessionEventType.ModelStreaming,
+        {
+          kind: "text_start",
+          delta: `answer-${index}`,
+          assistantMessageId: `assistant-${index}`,
+          partId: `assistant-part-${index}`,
+        },
+        index * 100 + 1,
+        turnId,
+      ),
+    );
+  }
+  for (const index of [1, 2]) {
+    startReply(index);
+    projection.applyEvent(
+      event(
+        SessionEventType.TurnComplete,
+        {
+          response: `answer-${index}`,
+          tokenCount: 1,
+          toolCallCount: 0,
+          historyRoundCount: 1,
+          duration: 1,
+          resultType: "success",
+        },
+        index * 100 + 2,
+        `reply-turn-${index}`,
+      ),
+    );
+  }
+  const stableRows = projection
+    .getSnapshot()
+    .rows.window.filter((row) => row.kind === "assistantText");
+  assert.equal(stableRows.length, 2);
+
+  const assertStableTargets = () => {
+    const snapshot = projection.getSnapshot();
+    assert.equal(snapshot.availability.fork.allowed, true);
+    for (const [index, { rowId }] of stableRows.entries()) {
+      assert.equal(snapshot.rows.window.find((row) => row.rowId === rowId)?.actions?.canFork, true);
+      const candidate = projection.resolveStableForkCandidate(rowId);
+      assert.ok(candidate.ok);
+      assert.equal(candidate.candidate.boundaryMessageId, `assistant-${index + 1}`);
+    }
+  };
+  assertStableTargets();
+  projection.applyEvent(
+    compactEvent(SessionEventType.CompactStarted, CompactTimelineStatus.Started, 300),
+  );
+  assertStableTargets();
+  assert.equal(projection.getSnapshot().availability.compact.allowed, false);
+  projection.applyEvent(
+    compactEvent(SessionEventType.CompactCompleted, CompactTimelineStatus.Completed, 400),
+  );
+  assertStableTargets();
+
+  startReply(3);
+  projection.applyEvent(
+    compactEvent(SessionEventType.CompactStarted, CompactTimelineStatus.Started, 500),
+  );
+  const unfinished = projection
+    .getSnapshot()
+    .rows.window.find(
+      (row) =>
+        row.kind === "assistantText" && !stableRows.some((stable) => stable.rowId === row.rowId),
+    );
+  assert.ok(unfinished);
+  assert.notEqual(unfinished.actions?.canFork, true);
+  assert.deepEqual(projection.resolveStableForkCandidate(unfinished.rowId), {
+    ok: false,
+    reasonCode: "guard.forkTargetNotStable",
+  });
+  assertStableTargets();
+});
 
 test("冷恢复回放 CompactStarted → CompactFailed 与 live 投影一致且不遗留 running", () => {
   const merged = mergeColdConversationEvents({

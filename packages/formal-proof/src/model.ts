@@ -562,12 +562,11 @@ function evaluateCompacting(context: ProductContext, candidate: Candidate): Deci
     );
   }
   if (candidate.id === "forkLatest" || candidate.id === "forkOld") {
-    return reject(
-      context,
-      "compactingCannotFork",
-      "正在 compact，不能 fork",
-      "避免 fork 到半压缩上下文。",
-    );
+    return allow(context, "compactingAllowsStableFork", "压缩期间可以从稳定历史边界 Fork", {
+      ...context,
+      forked: true,
+      selectedTurn: candidate.target,
+    });
   }
   return undefinedDecision(context, candidate, "compactingUnhandled");
 }

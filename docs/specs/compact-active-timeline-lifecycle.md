@@ -78,5 +78,7 @@ CompactStarted(operationId=op, messageId=m, partId=p, attempt=1)
 5. 成功路径：`initializeMcp` 只调用一次，最终写 `CompactCompleted`，原有完成语义不变。
 6. 投影回归：同一 `operationId` 的 `CompactStarted` → `CompactFailed(failed|interrupted)` 复用同一
    marker row，最终只保留一行且状态分别为 `failed`/`cancelled`；终态后 `activeWorks` 不再含
-   `compact`，`canStop` 与 `compactOperationLock` 同源复位。冷恢复（`mergeColdConversationEvents`
+   `compact`，`canStop` 与仍受压缩限制的操作（如重复压缩）的 `compactOperationLock` 同源复位。冷恢复（`mergeColdConversationEvents`
    回放）与 live 投影结论一致，不遗留 running。
+7. 压缩开始、成功、失败或取消不改变稳定历史回复的 Fork 行能力。压缩期间从最近或更早的稳定回复 Fork，父压缩继续运行；
+   子会话不含所选边界之后的新压缩摘要和标记。未完成或无法验证的目标仍不可 Fork。

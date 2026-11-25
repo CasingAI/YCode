@@ -133,11 +133,7 @@ export function computeAvailability(context: AvailabilityContext): SessionAction
       : // running/goal verifier 时命令进入 typed FIFO，completed 时立即执行或进入 held queue。
         ALLOWED;
   return {
-    fork: compacting
-      ? denied("compactOperationLock")
-      : phase === "draft"
-        ? denied("forkTargetNotStable")
-        : ALLOWED,
+    fork: phase === "draft" ? denied("forkTargetNotStable") : ALLOWED,
     compact,
     switchModelConfig: ALLOWED,
     setFollowupMode: ALLOWED,

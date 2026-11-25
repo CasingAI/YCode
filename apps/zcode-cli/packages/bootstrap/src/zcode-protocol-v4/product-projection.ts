@@ -1265,13 +1265,10 @@ export class ProductProjection {
   }
 
   /**
-   * running fork 的同步投影闸门：这里只解析 row/product-turn 与 message 边界；完整
+   * Fork 的同步投影闸门：这里只解析 row/product-turn 与 message 边界；完整
    * orderedMessageIds 由 host 再用 session store 权威顺序补齐并持久化 anchor。
    */
   resolveStableForkCandidate(rowId: number): StableForkCandidateResolution {
-    if (this.snapshot.control.activeWorks.some((work) => work.kind === "compact")) {
-      return { ok: false, reasonCode: "guard.compactOperationLock" };
-    }
     const row = this.findRow(rowId);
     if (row?.kind !== "assistantText") {
       return { ok: false, reasonCode: "guard.forkAssistantOnly" };
@@ -1860,8 +1857,8 @@ export class ProductProjection {
         else delete nextActions.canRetry;
         const headerId = this.turnHeaderRowIdByTurnId.get(row.turnId);
         const header = headerId === undefined ? undefined : rowById.get(headerId);
+        // 压缩只在持久历史尾部追加记录，不会改变已完成回复的 Fork 边界。
         const canFork =
-          !compactActive &&
           row.state === "complete" &&
           header?.kind === "turnHeader" &&
           header.state === "completedSuccess" &&
