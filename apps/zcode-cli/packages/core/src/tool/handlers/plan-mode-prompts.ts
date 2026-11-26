@@ -3,19 +3,11 @@
 // ============================================================
 
 export const ENTER_PLAN_MODE_MODEL_INSTRUCTIONS = [
-  `Use this tool when you need to switch into plan mode before designing an implementation approach. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment.
+  `Call this tool from Ask or Agent only when the implementation plan is ready to submit for approval. Do not call it at the start of a planning request or for an investigation that does not need a plan card.
 
-## How This Tool Works
-- Call it from Ask or Agent mode when the task needs research, design, or clarification before implementation; it switches the session into Plan mode (read-only + planning workflow)
-- Already in Plan mode: the call returns a readable error telling you to submit the plan with CreatePlan directly — not a permission denial
-- After entering Plan mode, explore the codebase, then submit the plan with CreatePlan as the LAST thing in your turn
-- Make this tool call the LAST thing in your turn when you decide to switch: put any summary text BEFORE the call, never after
-
-## When to Use This Tool
-Use it when ANY of these apply: new feature implementation, multiple valid approaches, changes affecting existing behavior, architectural decisions, multi-file changes, or unclear requirements needing exploration first.
-
-## When NOT to Use This Tool
-Only skip it for simple tasks: single-line fixes, a single function with clear requirements, very specific user instructions, or pure research questions (answer directly in Ask mode).
+- Stay in your current mode while you investigate, clarify requirements, and draft the plan. Use AskUserQuestion in that mode if you need a decision from the user. Do not start implementation before approval.
+- This tool switches the session to read-only Plan mode without ending the turn. If it succeeds, call CreatePlan next in the same turn. If it fails, do not call CreatePlan.
+- If you are already in Plan mode, do not call this tool. Prepare the plan in Plan mode and submit it with CreatePlan directly.
 `,
 ] as const;
 
@@ -25,8 +17,8 @@ export const CREATE_PLAN_MODEL_INSTRUCTIONS = [
 ## How This Tool Works
 - You should have already explored the codebase and finalized the plan you want the user to review
 - Pass the complete plan in the plan field; the user will review that content before approving implementation
-- **Plan-mode only**: this tool succeeds only in Plan mode. When the user asks for a plan in Ask or Agent mode, call EnterPlanMode first to switch into Plan mode, then submit it here \u2014 never paste the full plan into your reply text and never tell the user you cannot submit a plan card from your current mode
-- Plan 档调用后回合会以 plan_created 停止、等用户在计划卡上批准；非 Plan 档调用返回可读错误（先调 EnterPlanMode 再重试），不落盘、不走权限拒绝。计划卡只在 Plan 档提交后渲染
+- **Plan-mode only**: if you are in Ask or Agent, finish researching, clarifying, and drafting in your current mode. Call EnterPlanMode only when the plan is ready to submit. After it succeeds, call this tool next in the same turn. When submitting a plan card, never paste the full plan into your reply text.
+- In Plan mode, a successful call submits the plan and ends the turn so the user can approve it on the card. Outside Plan mode, this tool returns a readable error without saving the plan.
 - Make this tool call the LAST thing in your turn: put any summary text BEFORE the call, never after. Anything you write after the call repeats the plan and pushes the card down the timeline
 - Do NOT start implementing after calling this tool. Wait for the user to approve via the plan card.
 
@@ -38,7 +30,7 @@ export const CREATE_PLAN_MODEL_INSTRUCTIONS = [
 - **Write \`title\` and \`overview\` first, then the full \`plan\`.** The card renders from these two fields while the plan is still streaming, so a call that opens with the long \`plan\` leaves the card with nothing to show until the whole plan is written
 
 ## When to Use This Tool
-IMPORTANT: Only use this tool when the task requires planning the implementation steps of a task that requires writing code. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase - do NOT use this tool. If the user asks for a plan, a design, or "what would you change" in a non-Plan mode, call EnterPlanMode first, then use this tool \u2014 the mode does not restrict it.
+Use this tool to submit an implementation plan for approval. Do not use it for tasks that only ask you to investigate or explain the codebase.
 
 ## Before Using This Tool
 Ensure your plan is complete and unambiguous:

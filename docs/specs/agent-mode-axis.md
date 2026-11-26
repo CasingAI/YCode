@@ -155,7 +155,7 @@ flowchart TD
 4. 只读模式下 Write/Edit 被 `deny`，`ruleId` 为 `mode.readonly.nonReadOnly`，拒绝文案标签为 `Ask mode`；每个 model step 注入 `<mode>Ask</mode>`。
 5. 完全访问下写操作直接放行，`ruleId` 为 `mode.yolo`，每个 model step 注入 `<mode>Agent</mode>`。
    5a. Team 档写操作同样直接放行（`ruleId` 同 `mode.yolo`，无独立分支），每个 model step 注入 `<mode>Team</mode>`；Collaboration modes 的 Team 行为一句授权式文案 + `team` 技能指针。Team 档细则与验收见 [`team-mode.md`](./team-mode.md)。
-   5b. 回合中途无模型切档工具；composer 四选与 CLI `/mode` 显示名为 `Plan` / `Ask` / `Agent` / `Team`，界面不再出现「只读模式 / 完全访问」作为档位显示名。
+   5b. 不提供逐档 `SwitchMode` 工具；`EnterPlanMode` 是唯一的模型切档工具，可在当前回合切进 Plan。composer 四选与 CLI `/mode` 显示名为 `Plan` / `Ask` / `Agent` / `Team`，界面不再出现「只读模式 / 完全访问」作为档位显示名。
 6. Ask / Agent 档模型调用 `EnterPlanMode` → 成功切进 Plan，档位变为 Plan；Plan 档内再调 `EnterPlanMode` → 可读错误（已在 Plan），无权限拒绝态。Plan 档模型调用 `CreatePlan` → 当回合以 `plan_created` 停止，档位不变；Ask / Agent 档直接调 `CreatePlan` → 不落盘，返回可读错误指引先调 `EnterPlanMode` 再重试，无 failed 徽标、无 `Permission denied`。产品 UI 路径上计划批准弹窗已移除（见 `plan-card-execute.md`），批准与执行统一由计划卡的「执行计划」按钮完成：随同一次 `sendText` 切到该计划记录的 `planExecuteMode`（Team 来源 `team`，其余 `yolo`），不还原任何历史档位；目标规则见 [`plan-card-execute.md`](./plan-card-execute.md)。
    6a. `EnterPlanMode` 成功时在聊天时间线与公开分享页显示「已进入计划模式」单行摘要：不显示工具名或「已执行」，不提供展开按钮/详情，视觉与「上下文已压缩」同一条 marker 分隔线路径。运行中、失败/拒绝仍作为普通工具行显示工具名与状态（执行失败 / 已拒绝），绝不能被误显示成「已进入计划模式」；`success + permissionDenial` 同样按显式拒绝处理，不收敛成摘要。紧接着的 `CreatePlan` 仍单独渲染计划卡。公开分享页保留这些调用行，按其他工具行相同规则计入 `max_rows` / `max_payload_bytes`，无需额外豁免；历史会话无需迁移即同规显示。隔离浏览器回归 `packages/ui/test/conversationProcessInteractionBrowser.test.ts` 真实挂载时间线，断言成功行只有不可展开的「已进入计划模式」，失败/拒绝行仍是可展开的普通工具行并保留各自状态文案，且 `CreatePlan` 仍是唯一计划卡。
 7. Goal `active` 时进入计划模式或只读模式 → 抛错，且不落盘、不改内存。
@@ -175,7 +175,7 @@ flowchart TD
 13. `pnpm typecheck` / `pnpm lint` / `pnpm architecture:check --changed` 通过。
 14. Team 档进入 Plan（模型调 `EnterPlanMode` 或从 Team 手动选 Plan）→ `CreatePlan` → 点「执行计划」：会话档位从 Plan 变为 **Team**，不经过完全访问；`snapshot.config.planExecuteMode === "team"`。
 15. Agent / Ask 档进入 Plan（模型工具或新建/无来源的 Plan）执行计划：档位变为 Agent（`yolo`），不恢复 Ask；`snapshot.config.planExecuteMode === "yolo"`。
-15a. 从当前 Team 手动选择 Plan 后提交（不经 `EnterPlanMode`）再执行计划：档位回到 Team，不得因为从 Team 手动选择 Plan 而落到 Agent。
+    15a. 从当前 Team 手动选择 Plan 后提交（不经 `EnterPlanMode`）再执行计划：档位回到 Team，不得因为从 Team 手动选择 Plan 而落到 Agent。
 16. 冷恢复与远端快照：Plan 内重启 / 重连后 `config.mode === "plan"` 且 `config.planExecuteMode` 与重启前一致；旧 plan 会话缺字段时按 `yolo`。
 17. 手动离开 Plan（切到 Agent / Ask / Team）后 `planExecuteMode` 被清除；随后从 Agent 进入新 Plan 时目标为 `yolo`，不会残留上一次的 Team。已在 Plan 内重复调用 `EnterPlanMode` 不改写既有目标。
 18. 工具切进 Plan 后，会话经命令或提交载荷切到非 Plan（含计划卡「执行计划」随 `sendText` 退出）→ 快照与后续 delta 不再携带方向冲突的「进入 Plan」回执；重复同档命令不产生新 delta；真正的工具进入/退出回执仍带 `toolCallId` 与正确方向。

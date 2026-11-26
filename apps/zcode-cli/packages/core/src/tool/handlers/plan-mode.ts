@@ -45,7 +45,7 @@ export const ENTER_PLAN_MODE_ALREADY_IN_PLAN_ERROR_CODE = 4002;
 export const ENTER_PLAN_MODE_UNATTENDED_LOCKED_ERROR_CODE = 4003;
 
 const CREATE_PLAN_PLAN_MODE_ONLY_MESSAGE =
-  "CreatePlan is Plan-mode only, call EnterPlanMode first then retry submitting the plan.";
+  "CreatePlan is Plan-mode only. Call EnterPlanMode only when the plan is ready to submit, then retry CreatePlan in the same turn.";
 const ENTER_PLAN_MODE_ALREADY_IN_PLAN_MESSAGE =
   "Already in plan mode. Submit the plan with CreatePlan directly.";
 
@@ -98,8 +98,8 @@ const enterPlanModeHandler: ToolHandler = async (input, context) => {
   });
 
   return {
-    message:
-      "Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.",
+    // 调研在原档完成；切档回执只引导提交，避免模型在受限档重新调研。
+    message: "Entered Plan mode. Call CreatePlan next in this turn to submit the finished plan.",
     mode: transition.mode,
     previousMode: transition.previousMode,
   } satisfies EnterPlanModeOutput;

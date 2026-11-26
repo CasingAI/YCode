@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import {
   CreatePlanInputJsonSchema,
@@ -38,6 +38,7 @@ import {
   createPlanToolEntry,
   enterPlanModeToolEntry,
 } from "../src/tool/handlers/plan-mode.js";
+import { askUserQuestionToolEntry } from "../src/tool/handlers/ask-user-question.js";
 import { listPlansToolEntry } from "../src/tool/handlers/list-plans.js";
 import type { ToolExecutionContext } from "../src/tool/types.js";
 import { executeToolCall } from "../src/tool/executor/call-runner.js";
@@ -94,10 +95,9 @@ class MemoryFileSystem {
             path: request.path,
           });
         }
-        const prefix = `${request.path}/`;
         const entries = [...this.files.keys()]
-          .filter((path) => path.startsWith(prefix))
-          .map((path) => ({ kind: "file" as const, name: path.slice(prefix.length), path }));
+          .filter((path) => dirname(path) === request.path)
+          .map((path) => ({ kind: "file" as const, name: basename(path), path }));
         return {
           entries,
           numEntries: entries.length,
@@ -109,13 +109,16 @@ class MemoryFileSystem {
   }
 
   planPath(planId: string): string {
-    return `${resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE })}/${planId}.md`;
+    return join(
+      resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE }),
+      `${planId}.md`,
+    );
   }
 
   private registerParents(path: string): void {
-    const segments = path.split("/");
-    for (let index = 2; index < segments.length; index += 1) {
-      this.directories.add(segments.slice(0, index).join("/"));
+    // 运行时使用平台路径；测试替身不能假设分隔符总是 `/`。
+    for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent)) {
+      this.directories.add(parent);
     }
   }
 }
@@ -251,8 +254,10 @@ test("writeSessionPlanFile：frontmatter 物化标题/概述/创建时间/调用
   const second = await seedPlan(port, "toolu_bbb", "# Plan B\n内容 B", LATER);
 
   const dir = resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE });
-  assert.match(first, new RegExp(`^${escapeRegExp(dir)}/自定义标题-[0-9a-f]{8}\\.md$`));
-  assert.match(second, new RegExp(`^${escapeRegExp(dir)}/plan_b-[0-9a-f]{8}\\.md$`));
+  assert.equal(dirname(first), dir);
+  assert.equal(dirname(second), dir);
+  assert.match(basename(first), /^自定义标题-[0-9a-f]{8}\.md$/);
+  assert.match(basename(second), /^plan_b-[0-9a-f]{8}\.md$/);
   assert.equal(memory.files.size, 2);
 
   // 显式 title/overview 进 frontmatter，created/toolCallId 由运行时写入，正文逐字节保留
@@ -301,7 +306,7 @@ test("listSessionPlanFiles：按 created 升序、无 created 的历史文件最
   await seedPlan(port, "toolu_bbb", "# B", LATER);
   await seedPlan(port, "toolu_aaa", "# A", EARLIER);
   memory.files.set(
-    `${resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE })}/notes.txt`,
+    join(resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE }), "notes.txt"),
     "not a plan",
   );
 
@@ -453,13 +458,29 @@ test("CreatePlanOutputSchema：只含元数据，不接受 plan 正文字段", (
   );
 });
 
-test("CreatePlan 工具说明必须写明 Plan 专属，且禁止把计划贴成正文", () => {
-  // CreatePlan 已收归 Plan 专属（docs/specs/plan-card-execute.md）：非 Plan 档先调
-  // EnterPlanMode 再提交。工具说明是模型唯一的档位口径来源。
+test("EnterPlanMode 工具说明要求先在原档准备计划，切档后直接提交", () => {
+  const description = enterPlanModeToolEntry.metadata.description;
+  assert.match(description, /only when the implementation plan is ready to submit/);
+  assert.match(
+    description,
+    /Stay in your current mode while you investigate, clarify requirements, and draft/,
+  );
+  assert.match(description, /Do not start implementation/);
+  assert.match(description, /call CreatePlan next in the same turn/);
+  assert.doesNotMatch(description, /before designing|LAST thing in your turn/);
+});
+
+test("CreatePlan 工具说明要求计划准备好后才切档，且禁止贴出计划全文", () => {
   const description = createPlanToolEntry.metadata.description;
   assert.match(description, /Plan-mode only/);
-  assert.match(description, /EnterPlanMode/);
+  assert.match(description, /Call EnterPlanMode only when the plan is ready to submit/);
   assert.match(description, /never paste the full plan into your reply/);
+});
+
+test("AskUserQuestion 工具说明允许在原档澄清计划需求", () => {
+  const description = askUserQuestionToolEntry.metadata.description;
+  assert.match(description, /use this tool in your current mode to clarify requirements/);
+  assert.match(description, /Use CreatePlan to present the finished plan for approval/);
 });
 
 test("handler：title/overview 随输入进入 frontmatter", async () => {
@@ -871,10 +892,7 @@ test("ListPlans：历史无 frontmatter 文件回退正文提取，排最旧、c
   // 先经 seedPlan 建目录，再手工放一份历史格式（无 frontmatter、无 created）的文件：
   // 它按规则排在最旧，不抢 latest
   await seedPlan(port, "toolu_older", "# 更早的计划", EARLIER);
-  memory.files.set(
-    `${resolveSessionPlansDir({ sessionId: SESSION_ID, workspaceRoot: WORKSPACE })}/legacy-plan.md`,
-    "# 旧计划\n没有 frontmatter",
-  );
+  memory.files.set(memory.planPath("legacy-plan"), "# 旧计划\n没有 frontmatter");
 
   const output = (await listPlansToolEntry.handler({}, toolContext(port))) as {
     plans: Array<{ createdAt: string | null; overview: string | null; title: string | null }>;
@@ -1172,7 +1190,10 @@ test("集成：Agent 档直接调 CreatePlan 返回可读错误、不落盘", as
   assert.equal(result.permissionDenial, undefined);
   assert.equal(result.error?.type, "tool_execution_failed");
   assert.match(String(result.error?.message ?? ""), /EnterPlanMode/);
-  assert.match(String(result.modelContent ?? ""), /EnterPlanMode/);
+  assert.match(
+    String(result.modelContent ?? ""),
+    /Call EnterPlanMode only when the plan is ready to submit/,
+  );
 
   const files = await listSessionPlanFiles({
     fileSystemPort: memory.port(),
@@ -1221,6 +1242,8 @@ test("集成：Agent 档调 EnterPlanMode 切进 Plan，随后 CreatePlan 成功
   });
   assert.equal(entered.success, true);
   assert.equal(planModeExecutorMode, "plan");
+  assert.equal(entered.turnControl, undefined);
+  assert.match(String(entered.modelContent ?? ""), /Call CreatePlan next in this turn/);
 
   const result = await executeToolCall(deps, new BackgroundTaskTracker(deps), {
     id: "toolu_plan_5",

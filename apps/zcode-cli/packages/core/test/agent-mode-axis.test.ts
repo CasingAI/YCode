@@ -331,26 +331,25 @@ test("四档行为指令只在系统 Prompt 的 Collaboration modes 段，且内
   assert.equal(section.injectionTarget, "system");
 });
 
-test("Ask 档文案必须指引先调 EnterPlanMode 再提交计划，不教模型贴全文", () => {
-  // CreatePlan 已收归 Plan 专属（plan-card-execute.md）：Ask 档文案必须指引模型
-  // 先调 EnterPlanMode 切进 Plan 再提交，而不是直接调 CreatePlan，更不能贴全文。
-  // 取 Ask 档那一条 bullet（开头的总述行也含同名标签，按 bullet 前缀挑）。
-  const askLine = buildCollaborationModesSection().content
-    .split("\n")
-    .find((line) => line.startsWith("- `<mode>Ask</mode>`"));
-  assert.ok(askLine, "系统段必须保留 Ask 档说明");
-  assert.match(askLine, /EnterPlanMode/);
-  assert.match(askLine, /CreatePlan/);
-  assert.match(askLine, /rather than pasting the plan as prose/);
+test("Ask / Agent 的计划指令要求在当前档准备好计划，切档后同轮提交", () => {
+  const lines = buildCollaborationModesSection().content.split("\n");
+  for (const mode of ["Ask", "Agent"]) {
+    const line = lines.find((text) => text.startsWith(`- \`<mode>${mode}</mode>\``));
+    assert.ok(line, `系统段必须保留 ${mode} 档说明`);
+    assert.match(line, /stay in (?:Ask|Agent) to investigate, clarify, and draft/);
+    assert.match(line, /Do not start implementation/);
+    assert.match(line, /Only when the plan is ready to submit, call EnterPlanMode/);
+    assert.match(line, /then call CreatePlan in the same turn/);
+    assert.match(line, /do not paste the full plan into your reply/);
+  }
 });
 
-test("Agent 档文案必须提及先出方案时调 EnterPlanMode", () => {
-  const agentLine = buildCollaborationModesSection().content
-    .split("\n")
-    .find((line) => line.startsWith("- `<mode>Agent</mode>`"));
-  assert.ok(agentLine, "系统段必须保留 Agent 档说明");
-  assert.match(agentLine, /EnterPlanMode/);
-  assert.match(agentLine, /CreatePlan/);
+test("Plan 档区分切档后直接提交与从头调研", () => {
+  const lines = buildCollaborationModesSection().content.split("\n");
+  const line = lines.find((text) => text.startsWith("- `<mode>Plan</mode>`"));
+  assert.ok(line);
+  assert.match(line, /submit a finished plan, call CreatePlan next in this turn/);
+  assert.match(line, /Otherwise, research first/);
 });
 
 // Team 行是授权式引导（用户基调「善用子代理，但对质量把关」），不写禁令清单。
