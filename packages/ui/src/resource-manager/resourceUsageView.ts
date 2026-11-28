@@ -58,48 +58,6 @@ export function groupResourceUsage(
   });
 }
 
-/** 已归档会话聚合视图：一个会话一行，资源合计来自其独占进程行 */
-export interface ResourceUsageArchivedSessionView {
-  sessionId: string;
-  /** 缺省回退展示 sessionId */
-  sessionTitle?: string;
-  processCount: number;
-  cpuPercent: number;
-  memoryBytes: number;
-}
-
-/**
- * 把带 sessionArchived 标注的进程行按会话聚合（archive-running-session-gate.md）。
- * 归档不停止后台工作，这些会话的独占进程正是资源管理器要清理的残留；
- * 旧 Host 不回该字段，聚合结果为空、整块 UI 不出现。
- */
-export function groupArchivedSessionUsage(
-  processes: readonly ResourceUsageProcess[],
-): ResourceUsageArchivedSessionView[] {
-  const bySession = new Map<string, ResourceUsageArchivedSessionView>();
-  for (const process of processes) {
-    if (!process.sessionArchived || !process.sessionId) continue;
-    const existing = bySession.get(process.sessionId);
-    if (existing) {
-      existing.processCount += 1;
-      existing.cpuPercent = roundPercent(existing.cpuPercent + process.cpuPercent);
-      existing.memoryBytes += process.memoryBytes;
-    } else {
-      bySession.set(process.sessionId, {
-        sessionId: process.sessionId,
-        ...(process.sessionTitle ? { sessionTitle: process.sessionTitle } : {}),
-        processCount: 1,
-        cpuPercent: roundPercent(process.cpuPercent),
-        memoryBytes: process.memoryBytes,
-      });
-    }
-  }
-  // 残留大户排前面：内存优先，其次 CPU。
-  return [...bySession.values()].sort(
-    (left, right) => right.memoryBytes - left.memoryBytes || right.cpuPercent - left.cpuPercent,
-  );
-}
-
 export function roundPercent(value: number): number {
   return Number.isFinite(value) ? Math.round(value * 10) / 10 : 0;
 }

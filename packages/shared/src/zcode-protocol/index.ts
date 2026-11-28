@@ -90,6 +90,9 @@ export const zcodeRuntimeCapabilitiesSchema = z.object({
   independentPlanState: z.boolean().optional(),
   // 旧 Agent 不返回该字段；客户端只在 true 时给 skills/referenceCatalog 带 includeTitle。
   skillReferenceCatalogTitle: z.boolean().optional(),
+  // 旧 Agent 不返回该字段；只有 true 时才认为 `stopManagedExecution` 可用。
+  // 缺省视为不支持，不按版本号推断（平台差异：仅本机 Windows 发布该能力）。
+  managedExecutionStop: z.boolean().optional(),
 });
 export const zcodeProtocolErrorCodes = {
   sessionUnavailable: -32004,
@@ -604,15 +607,34 @@ export const zcodeProcessToolProcessSchema = z
     sessionTitle: nonEmptyString.optional(),
   })
   .strict();
+/**
+ * 受管执行目标：CLI 执行器确认「可单独终止」的一次后台 Bash 执行。
+ * `instance` 是根进程的系统创建标识（不透明字符串，与 Host 采样同源），
+ * 用于在 PID 复用时证明「还是当初那个进程」；PID 本身不构成终止授权。
+ */
+export const zcodeProcessManagedExecutionSchema = z
+  .object({
+    sessionId: nonEmptyString,
+    /** 后台工作 id（≡ CLI taskId） */
+    workId: nonEmptyString,
+    /** 执行根进程 pid；只用于匹配采样行 */
+    pid: z.number().int().positive(),
+    /** 不透明实例标识 */
+    instance: nonEmptyString,
+  })
+  .strict();
 export const zcodeProcessChildProcessesResultSchema = z
   .object({
     processes: z.array(zcodeProcessChildProcessSchema).max(10_000),
     /** 工具派生进程根；旧 CLI 不带该字段，Host 按缺省空数组处理。 */
     toolProcesses: z.array(zcodeProcessToolProcessSchema).max(10_000).optional(),
+    /** 受管执行目标；旧 CLI 不带该字段，Host 按缺省空数组处理（= 无可终止目标）。 */
+    managedExecutions: z.array(zcodeProcessManagedExecutionSchema).max(10_000).optional(),
   })
   .strict();
 export type ZCodeProcessChildProcess = z.infer<typeof zcodeProcessChildProcessSchema>;
 export type ZCodeProcessToolProcess = z.infer<typeof zcodeProcessToolProcessSchema>;
+export type ZCodeProcessManagedExecution = z.infer<typeof zcodeProcessManagedExecutionSchema>;
 export type ZCodeProcessChildProcessesResult = z.infer<
   typeof zcodeProcessChildProcessesResultSchema
 >;

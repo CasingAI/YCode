@@ -32,6 +32,18 @@ interface HostResourceUsageResponder {
 }
 
 /**
+ * 采样降级时剥掉终止目标：终止能力是采样事实的投影，
+ * 本轮不完整就不能让 UI 沿用「上一轮看起来可终止」的判断。
+ */
+function stripManagedExecution(
+  row: HostResourceUsageSnapshotResultResponse["processes"][number],
+): HostResourceUsageSnapshotResultResponse["processes"][number] {
+  if (!row.managedExecution) return row;
+  const { managedExecution: _dropped, ...rest } = row;
+  return rest;
+}
+
+/**
  * 资源管理器 Host 侧响应器。
  * 只在 main 发来请求时采样一次：读整机进程表 → 向每个本地 Agent 要 MCP 子进程映射 → 按 Host 子树归属 → 回帖。
  * 成功和失败都必须显式回帖；最多执行一轮，不保存采样队列；关窗取消后不发布迟到结果。
@@ -105,7 +117,11 @@ export function createHostResourceUsageResponder(
         : processes;
     // 采样失败、或进程表里根本没有 Host 自身时，不能把空表当成成功的完整结果。
     const complete = !failed && samples !== undefined && samples.has(hostPid);
-    postResult(message.requestId, annotated, complete ? "complete" : "failed");
+    postResult(
+      message.requestId,
+      complete ? annotated : annotated.map(stripManagedExecution),
+      complete ? "complete" : "failed",
+    );
   }
 
   return {

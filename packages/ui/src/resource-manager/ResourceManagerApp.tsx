@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type DiskIoSnapshot,
+  type ManagedExecutionStopOutcome,
+  type ManagedExecutionStopRequest,
+  type ManagedExecutionStopResult,
   type ResourceUsageCategory,
+  type ResourceUsageProcess,
   type ResourceUsageSnapshot,
-  type SessionBackgroundWorksCleanupRequest,
-  type SessionBackgroundWorksCleanupResult,
 } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/index.js";
 import { ResourceManagerHeader, type ResourceManagerTab } from "./ResourceManagerHeader.js";
@@ -15,10 +17,14 @@ import {
 } from "./ResourceManagerOverviewFooter.js";
 import { createResourceManagerSample, type ResourceManagerSample } from "./resourceOverviewView.js";
 import { DiskIoTab } from "./DiskIoTab.js";
+import { groupResourceUsage } from "./resourceUsageView.js";
+import type { ProcessStopHandlers } from "./resourceUsageParts.js";
 import {
-  groupArchivedSessionUsage,
-  groupResourceUsage,
-} from "./resourceUsageView.js";
+  ResourceManagerSessionsTab,
+  type SessionStopHandlers,
+  type StopNotice,
+} from "./ResourceManagerSessionsTab.js";
+import { groupSessionUsage, managedTargetKey } from "./resourceManagerSessionView.js";
 
 export interface ResourceManagerAppProps {
   /** 缺省表示桥接不可用（例如非桌面环境） */
@@ -27,10 +33,13 @@ export interface ResourceManagerAppProps {
   getDiskIoSnapshot?: () => Promise<DiskIoSnapshot>;
   setSamplingActive?: (active: boolean) => void;
   setRefreshInterval?: (intervalMs: number) => void;
-  /** 归档会话残留的后台工作结算（archive-running-session-gate.md）；缺省不显示清理入口。 */
-  cleanupSessionBackgroundWorks?: (
-    request: SessionBackgroundWorksCleanupRequest,
-  ) => Promise<SessionBackgroundWorksCleanupResult>;
+  /**
+   * 终止已核验的受管执行（docs/specs/resource-manager-process-session-attribution.md）。
+   * 缺省时所有终止入口都不出现：不支持就不伪装成可用。
+   */
+  stopManagedExecutions?: (
+    request: ManagedExecutionStopRequest,
+  ) => Promise<ManagedExecutionStopResult>;
   /** 显式初始周期（测试或嵌入场景）；桌面窗口默认读取自己的持久化选择。 */
   refreshIntervalMs?: number;
   /** 初始 tab，默认 CPU */
@@ -41,6 +50,7 @@ export type { ResourceManagerTab } from "./ResourceManagerHeader.js";
 const DEFAULT_REFRESH_INTERVAL_MS = 2_000;
 const OVERVIEW_SAMPLE_LIMIT = 60;
 const REFRESH_INTERVAL_STORAGE_KEY = "zcode-resource-manager-refresh-interval-ms";
+const STOP_NOTICE_TTL_MS = 6_000;
 
 function resolveInitialRefreshIntervalMs(explicitIntervalMs?: number): number {
   if (explicitIntervalMs !== undefined) return explicitIntervalMs;
@@ -55,6 +65,24 @@ function resolveInitialRefreshIntervalMs(explicitIntervalMs?: number): number {
   }
   return DEFAULT_REFRESH_INTERVAL_MS;
 }
+
+/** 逐项结果汇总成一条人话：四态分开计数，不把部分失败报成全部成功。 */
+function summarizeOutcomes(outcomes: readonly ManagedExecutionStopOutcome[]): {
+  accepted: number;
+  stale: number;
+  failed: number;
+  unsupported: number;
+} {
+  const counts = { accepted: 0, stale: 0, failed: 0, unsupported: 0 };
+  for (const outcome of outcomes) {
+    if (outcome.outcome === "accepted") counts.accepted += 1;
+    else if (outcome.outcome === "stale") counts.stale += 1;
+    else if (outcome.outcome === "failed") counts.failed += 1;
+    else counts.unsupported += 1;
+  }
+  return counts;
+}
+
 /**
  * 资源管理器窗口 UI。
  * 组件放在 packages/ui 内是为了纳入 Tailwind 扫描；desktop 的独立 renderer 入口只负责挂载。
@@ -64,7 +92,7 @@ export function ResourceManagerApp({
   getDiskIoSnapshot,
   setSamplingActive,
   setRefreshInterval,
-  cleanupSessionBackgroundWorks,
+  stopManagedExecutions,
   refreshIntervalMs: initialRefreshIntervalMs,
   initialTab = "cpu",
 }: ResourceManagerAppProps) {
@@ -147,99 +175,173 @@ export function ResourceManagerApp({
   }, [getSnapshot, refreshIntervalMs]);
 
   const groups = useMemo(() => groupResourceUsage(snapshot?.processes ?? []), [snapshot]);
-  const archivedSessions = useMemo(
-    () => groupArchivedSessionUsage(snapshot?.processes ?? []),
-    [snapshot],
-  );
   const toggleGroup = useCallback((category: ResourceUsageCategory) => {
     setExpanded((current) => ({ ...current, [category]: !current[category] }));
   }, []);
 
-  // 清理是异步结算（逐项 cancelBackgroundWork RPC），pending 期间禁用对应按钮；
-  // 结果反馈 6 秒后自动消失，成功后下一轮采样自然反映残留消失。
-  const [cleanupPendingSessionIds, setCleanupPendingSessionIds] = useState<Set<string>>(
-    () => new Set(),
+  // 终止入口只在宿主提供桥接时出现；不支持的平台并不降级成假的可用按钮。
+  const canStop = Boolean(stopManagedExecutions);
+  // 在途状态以目标标识为键：同目标跨页签、跨单项与批量只允许一个请求。
+  const [pendingTargetKeys, setPendingTargetKeys] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
   );
-  const [cleanupNotice, setCleanupNotice] = useState<{
-    tone: "ok" | "warn" | "error";
-    text: string;
-  } | null>(null);
-  const cleanupNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingRef = useRef(pendingTargetKeys);
+  pendingRef.current = pendingTargetKeys;
+  const [stopNotice, setStopNotice] = useState<StopNotice | null>(null);
+  const stopNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     return () => {
-      if (cleanupNoticeTimerRef.current) clearTimeout(cleanupNoticeTimerRef.current);
+      if (stopNoticeTimerRef.current) clearTimeout(stopNoticeTimerRef.current);
     };
   }, []);
-  const showCleanupNotice = useCallback(
-    (notice: { tone: "ok" | "warn" | "error"; text: string }) => {
-      if (cleanupNoticeTimerRef.current) clearTimeout(cleanupNoticeTimerRef.current);
-      setCleanupNotice(notice);
-      cleanupNoticeTimerRef.current = setTimeout(() => {
-        setCleanupNotice(null);
-        cleanupNoticeTimerRef.current = null;
-      }, 6_000);
-    },
-    [],
-  );
-  const handleCleanupSession = useCallback(
-    (sessionId: string) => {
-      if (!cleanupSessionBackgroundWorks) return;
-      setCleanupPendingSessionIds((current) => new Set(current).add(sessionId));
-      cleanupSessionBackgroundWorks({ sessionId })
-        .then((result: SessionBackgroundWorksCleanupResult) => {
-          if (result.status === "done") {
-            const cancelled = result.results?.filter((item) => item.outcome === "cancelled")
-              .length ?? 0;
-            showCleanupNotice(
-              cancelled > 0
-                ? {
-                    tone: "ok",
-                    text: intl.formatMessage(
-                      { id: "resourceManager.cleanupDone" },
-                      { count: cancelled },
-                    ),
-                  }
-                : { tone: "ok", text: intl.formatMessage({ id: "resourceManager.cleanupNothing" }) },
-            );
-          } else if (result.status === "unsupported") {
-            showCleanupNotice({
-              tone: "warn",
-              text: intl.formatMessage({ id: "resourceManager.cleanupUnsupported" }),
-            });
-          } else if (result.status === "unavailable") {
-            showCleanupNotice({
-              tone: "warn",
-              text: intl.formatMessage({ id: "resourceManager.cleanupUnavailable" }),
-            });
-          } else {
-            showCleanupNotice({
-              tone: "error",
+  const showStopNotice = useCallback((notice: StopNotice) => {
+    if (stopNoticeTimerRef.current) clearTimeout(stopNoticeTimerRef.current);
+    setStopNotice(notice);
+    stopNoticeTimerRef.current = setTimeout(() => {
+      setStopNotice(null);
+      stopNoticeTimerRef.current = null;
+    }, STOP_NOTICE_TTL_MS);
+  }, []);
+
+  // 快照刷新后清理已不在快照里的在途键：目标消失即不再等待它的结果。
+  const liveTargetKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const process of snapshot?.processes ?? []) {
+      if (process.sessionId && process.managedExecution) {
+        keys.add(managedTargetKey(process.sessionId, process.managedExecution.workId));
+      }
+    }
+    return keys;
+  }, [snapshot]);
+  useEffect(() => {
+    setPendingTargetKeys((current) => {
+      const next = new Set([...current].filter((key) => liveTargetKeys.has(key)));
+      return next.size === current.size ? current : next;
+    });
+  }, [liveTargetKeys]);
+
+  const handleStopTargets = useCallback(
+    (sessionId: string, targets: { workId: string; target: string }[]) => {
+      if (!stopManagedExecutions || targets.length === 0) return;
+      // 已在途的目标不再重复提交；批量也只提交点击时刻尚未在途的那部分。
+      const fresh = targets.filter(
+        (target) => !pendingRef.current.has(managedTargetKey(sessionId, target.workId)),
+      );
+      if (fresh.length === 0) return;
+      const keys = fresh.map((target) => managedTargetKey(sessionId, target.workId));
+      setPendingTargetKeys((current) => new Set([...current, ...keys]));
+      stopManagedExecutions({ sessionId, targets: fresh })
+        .then((result: ManagedExecutionStopResult) => {
+          if (result.status !== "done") {
+            showStopNotice({
+              tone: result.status === "failed" ? "error" : "warn",
               text: intl.formatMessage(
-                { id: "resourceManager.cleanupFailed" },
+                {
+                  id:
+                    result.status === "unsupported"
+                      ? "resourceManager.stopUnsupported"
+                      : result.status === "unavailable"
+                        ? "resourceManager.stopUnavailable"
+                        : "resourceManager.stopFailed",
+                },
                 { error: result.error ?? result.status },
               ),
             });
+            return;
           }
+          const counts = summarizeOutcomes(result.results ?? []);
+          // 一项都没成功、也没有「已经退出」的条目时，按整体失败报原因，而不是
+          // 说成「已终止 0 项」的部分成功。
+          if (
+            counts.failed + counts.unsupported > 0 &&
+            counts.accepted === 0 &&
+            counts.stale === 0
+          ) {
+            const reason = result.results?.find(
+              (outcome) => outcome.outcome === "failed" || outcome.outcome === "unsupported",
+            )?.reasonCode;
+            showStopNotice({
+              tone: "error",
+              text: intl.formatMessage(
+                { id: "resourceManager.stopFailed" },
+                { error: reason ?? result.status },
+              ),
+            });
+            return;
+          }
+          // 部分失败必须显式说明，不能报成全部成功。
+          if (counts.failed > 0 || counts.unsupported > 0) {
+            showStopNotice({
+              tone: "warn",
+              text: intl.formatMessage(
+                { id: "resourceManager.stopPartial" },
+                {
+                  accepted: counts.accepted,
+                  stale: counts.stale,
+                  failed: counts.failed + counts.unsupported,
+                },
+              ),
+            });
+            return;
+          }
+          if (counts.accepted > 0) {
+            showStopNotice({
+              tone: "ok",
+              text: intl.formatMessage(
+                { id: "resourceManager.stopAccepted" },
+                { count: counts.accepted },
+              ),
+            });
+            return;
+          }
+          // 全部 stale：目标已退出或身份不再匹配，不是失败。
+          showStopNotice({
+            tone: "warn",
+            text: intl.formatMessage({ id: "resourceManager.stopStale" }),
+          });
         })
-        .catch((error: unknown) => {
-          showCleanupNotice({
+        .catch((err: unknown) => {
+          showStopNotice({
             tone: "error",
             text: intl.formatMessage(
-              { id: "resourceManager.cleanupFailed" },
-              { error: error instanceof Error ? error.message : String(error) },
+              { id: "resourceManager.stopFailed" },
+              { error: err instanceof Error ? err.message : String(err) },
             ),
           });
         })
         .finally(() => {
-          setCleanupPendingSessionIds((current) => {
+          setPendingTargetKeys((current) => {
             const next = new Set(current);
-            next.delete(sessionId);
+            for (const key of keys) next.delete(key);
             return next;
           });
         });
     },
-    [cleanupSessionBackgroundWorks, intl, showCleanupNotice],
+    [intl, showStopNotice, stopManagedExecutions],
   );
+
+  const processStopHandlers: ProcessStopHandlers | undefined = useMemo(() => {
+    if (!canStop) return undefined;
+    return {
+      pendingTargetKeys,
+      onStopProcess: (process: ResourceUsageProcess) => {
+        const target = process.managedExecution;
+        if (!process.sessionId || !target) return;
+        handleStopTargets(process.sessionId, [{ workId: target.workId, target: target.target }]);
+      },
+    };
+  }, [canStop, handleStopTargets, pendingTargetKeys]);
+
+  const sessionStopHandlers: SessionStopHandlers = useMemo(
+    () => ({
+      pendingTargetKeys,
+      onStopTargets: handleStopTargets,
+      stopNotice,
+    }),
+    [handleStopTargets, pendingTargetKeys, stopNotice],
+  );
+
+  const sessions = useMemo(() => groupSessionUsage(snapshot?.processes ?? []), [snapshot]);
 
   return (
     <main
@@ -259,6 +361,13 @@ export function ResourceManagerApp({
         getDiskIoSnapshot ? (
           <DiskIoTab getDiskIoSnapshot={getDiskIoSnapshot} refreshIntervalMs={refreshIntervalMs} />
         ) : null
+      ) : selectedTab === "sessions" ? (
+        <ResourceManagerSessionsTab
+          sessions={sessions}
+          snapshotReady={snapshot !== null}
+          error={error}
+          stop={sessionStopHandlers}
+        />
       ) : (
         <ResourceManagerUsageTab
           metric={selectedTab}
@@ -267,10 +376,7 @@ export function ResourceManagerApp({
           groups={groups}
           expanded={expanded}
           onToggleGroup={toggleGroup}
-          archivedSessions={archivedSessions}
-          cleanupPendingSessionIds={cleanupPendingSessionIds}
-          onCleanupSession={handleCleanupSession}
-          cleanupNotice={cleanupNotice}
+          stop={processStopHandlers}
           overviewFooter={
             selectedTab === "cpu" ? (
               <ResourceManagerCpuFooter

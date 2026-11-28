@@ -6,7 +6,7 @@ import {
   zcodeWorkspaceHookTrustGrantParamsSchema,
 } from "@zcode/shared";
 import type { BrowserControlPort } from "@zcode/contracts";
-import { listSessionProcesses } from "@zcode/adapters";
+import { listManagedExecutions, listSessionProcesses } from "@zcode/adapters";
 import { InMemoryWorkspaceHookPolicyProvider } from "@zcode/core";
 import {
   V4_METHODS,
@@ -702,9 +702,14 @@ export class ZCodeProtocolAgentServer {
           this.context.deps.mcpTelemetry?.listProcesses() ?? [],
           listSessionProcesses(),
           (sessionId) => resolveSessionTitle(this.context.deps.sessionStore, sessionId),
+          listManagedExecutions(),
         );
       case zcodeProtocolMethods.runtimeCapabilities:
-        return { independentPlanState: true, skillReferenceCatalogTitle: true };
+        return {
+          independentPlanState: true,
+          skillReferenceCatalogTitle: true,
+          managedExecutionStop: true,
+        };
       case zcodeProtocolMethods.pluginsMarketplaceAdd:
         return await this.withPluginOperationSignal(request, (signal) =>
           addPluginMarketplace(this.context, request.params, signal),

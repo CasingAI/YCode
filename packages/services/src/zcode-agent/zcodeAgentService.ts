@@ -48,6 +48,7 @@ import {
   zcodePluginsOverviewResultSchema,
   zcodeProcessChildProcessesResultSchema,
   type ZCodeProcessChildProcess,
+  type ZCodeProcessManagedExecution,
   type ZCodeProcessToolProcess,
   zcodeWorkflowsDeleteResultSchema,
   zcodeWorkflowsGetResultSchema,
@@ -240,6 +241,8 @@ import type {
   ZCodeAgentSessionArtifactCleanupParams,
   ZCodeAgentSessionBackgroundWorksParams,
   ZCodeAgentSessionBackgroundWorksCancelParams,
+  ZCodeAgentManagedExecutionStopParams,
+  ZCodeAgentManagedExecutionStopOutcome,
 } from "./zcodeAgent.js";
 import {
   backgroundBashOutputResultSchema,
@@ -469,6 +472,26 @@ function isProtocolMethodNotFoundError(error: unknown): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === -32601
   );
+}
+
+/**
+ * 从 stopManagedExecution 的 ACK 结果里取逐项结论。
+ *
+ * ACK.result 由 CLI 铸造；旧 CLI 或缺字段时返回 undefined，调用方按 accepted 兜底
+ * （命令已 accepted 但没有可读结论，不能把它误报成失败）。只接受已知词表，
+ * 避免把未知字符串当成成功。
+ */
+function readManagedExecutionStopOutcome(ack: {
+  result?: { type: string; results?: unknown };
+}): "accepted" | "stale" | "unsupported" | undefined {
+  const result = ack.result;
+  if (!result || result.type !== "stopManagedExecution") return undefined;
+  const first = Array.isArray(result.results) ? result.results[0] : undefined;
+  if (!first || typeof first !== "object" || first === null) return undefined;
+  const outcome = (first as { outcome?: unknown }).outcome;
+  return outcome === "accepted" || outcome === "stale" || outcome === "unsupported"
+    ? outcome
+    : undefined;
 }
 
 function buildWorkspaceRef(params: ZCodeAgentWorkspaceTarget): ZCodeWorkspaceRef {
@@ -4126,6 +4149,7 @@ export function createZCodeAgentService(
         managed.map(async (runtime) => {
           let children: ZCodeProcessChildProcess[] = [];
           let toolProcesses: ZCodeProcessToolProcess[] = [];
+          let managedExecutions: ZCodeProcessManagedExecution[] = [];
           try {
             const result = await runtime.client.request(
               zcodeProtocolMethods.processChildProcesses,
@@ -4135,6 +4159,8 @@ export function createZCodeAgentService(
             );
             children = result.processes;
             toolProcesses = result.toolProcesses ?? [];
+            // 旧 CLI 不带该字段：本轮该 Agent 没有可终止目标，快照行保持只读。
+            managedExecutions = result.managedExecutions ?? [];
           } catch {
             // 旧 CLI 不认识该方法或 runtime 正忙：本轮该 Agent 的后代全部归 cli，不影响其它 runtime。
           }
@@ -4145,6 +4171,7 @@ export function createZCodeAgentService(
             ...(runtime.lane ? { lane: runtime.lane } : {}),
             children,
             toolProcesses,
+            ...(managedExecutions.length > 0 ? { managedExecutions } : {}),
           };
         }),
       );
@@ -5624,9 +5651,7 @@ export function createZCodeAgentService(
           // CLI 业务拒绝（不存在/已终结）带 backgroundWorkCancelRejected 前缀 reasonCode。
           if (ack.status === "accepted" || ack.status === "duplicate" || ack.status === "noop") {
             outcomes.push({ workId, outcome: "cancelled" });
-          } else if (
-            ack.reasonCode?.startsWith(BACKGROUND_WORK_CANCEL_REJECTED_FAULT_PREFIX)
-          ) {
+          } else if (ack.reasonCode?.startsWith(BACKGROUND_WORK_CANCEL_REJECTED_FAULT_PREFIX)) {
             outcomes.push({
               workId,
               outcome: "rejected",
@@ -5643,9 +5668,50 @@ export function createZCodeAgentService(
           outcomes.push({
             workId,
             outcome: "failed",
-            ...(error instanceof Error && error.message
-              ? { reasonCode: error.message }
-              : {}),
+            ...(error instanceof Error && error.message ? { reasonCode: error.message } : {}),
+          });
+        }
+      }
+      return outcomes;
+    },
+
+    async stopManagedExecutionsV4(params: ZCodeAgentManagedExecutionStopParams) {
+      if (!readTrustedZCodeAgentV4Connection(params))
+        throw new Error("fault.stopManagedExecutions.connectionUntrusted");
+      const outcomes: ZCodeAgentManagedExecutionStopOutcome[] = [];
+      // 逐项串行：CLI 侧 CommandInbox 按会话串行 admission，逐项 await 与其一致。
+      // 单项抛错（连接断/超时）只把该项记 failed，不中断整批。
+      for (const target of params.targets) {
+        try {
+          const ack = await this.sendConversationCommandV4({
+            workspacePath: params.workspacePath,
+            ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+            ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
+            envelope: createHostCommandEnvelope({
+              type: "stopManagedExecution",
+              payload: { targets: [{ workId: target.workId, target: target.target }] },
+              sessionId: params.sessionId,
+            }),
+          });
+          if (ack.status === "accepted" || ack.status === "duplicate") {
+            outcomes.push({
+              workId: target.workId,
+              outcome: readManagedExecutionStopOutcome(ack) ?? "accepted",
+            });
+          } else if (ack.status === "noop") {
+            outcomes.push({ workId: target.workId, outcome: "stale" });
+          } else {
+            outcomes.push({
+              workId: target.workId,
+              outcome: "failed",
+              ...(ack.reasonCode ? { reasonCode: ack.reasonCode } : {}),
+            });
+          }
+        } catch (error) {
+          outcomes.push({
+            workId: target.workId,
+            outcome: "failed",
+            ...(error instanceof Error && error.message ? { reasonCode: error.message } : {}),
           });
         }
       }

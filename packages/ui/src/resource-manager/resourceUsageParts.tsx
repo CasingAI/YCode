@@ -6,12 +6,8 @@ import { ChevronRight } from "lucide-react";
 import type { ResourceUsageProcess } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/index.js";
-import {
-  formatBytes,
-  formatPercent,
-  type ResourceUsageArchivedSessionView,
-  type ResourceUsageGroupView,
-} from "./resourceUsageView.js";
+import { formatBytes, formatPercent, type ResourceUsageGroupView } from "./resourceUsageView.js";
+import { managedTargetKey } from "./resourceManagerSessionView.js";
 
 export const UNSAMPLED_PLACEHOLDER = "—";
 
@@ -87,91 +83,15 @@ interface UsageGroupProps {
   columns: { process: string; pid: string; cpu: string; memory: string };
 }
 
-/**
- * 已归档会话残留清理卡片（archive-running-session-gate.md）：
- * 一行一个归档会话，展示进程数与资源合计，「停止后台工作」经
- * Host → CLI cancelBackgroundWork 结算，不是杀进程；无会话可清时整块不渲染。
- */
-export function ArchivedSessionCleanupList({
-  sessions,
-  metric,
-  pendingSessionIds,
-  onCleanupSession,
-}: {
-  sessions: ResourceUsageArchivedSessionView[];
-  metric: UsageMetric;
-  pendingSessionIds: ReadonlySet<string>;
-  onCleanupSession: (sessionId: string) => void;
-}) {
-  const { intl } = useZCodeIntl();
-  if (sessions.length === 0) return null;
-  return (
-    <div
-      className="shrink-0 overflow-hidden rounded-xl border border-card-border bg-card"
-      data-testid="resource-manager-archived-sessions"
-    >
-      <div className="flex h-7 items-center gap-2 border-b border-border px-3 text-ui-xs font-medium text-foreground-subtle">
-        <span>{intl.formatMessage({ id: "resourceManager.archivedSessions" })}</span>
-        <span className="rounded-sm bg-tag px-1.5 text-foreground-subtle">
-          {sessions.length}
-        </span>
-      </div>
-      {sessions.map((session) => {
-        const pending = pendingSessionIds.has(session.sessionId);
-        return (
-          <div
-            key={session.sessionId}
-            className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 border-b border-border px-3 py-2 last:border-b-0 md:grid-cols-[minmax(0,1fr)_auto_auto_auto]"
-            data-testid="resource-manager-archived-session-row"
-          >
-            <div className="min-w-0">
-              <div className="flex min-w-0 items-baseline gap-1.5">
-                <span
-                  className="min-w-0 truncate font-medium text-foreground"
-                  title={session.sessionTitle ?? session.sessionId}
-                >
-                  {session.sessionTitle?.trim() || session.sessionId}
-                </span>
-                <span
-                  className="shrink-0 rounded-sm bg-tag px-1.5 text-ui-xs text-foreground-subtle"
-                  data-testid="resource-manager-archived-badge"
-                >
-                  {intl.formatMessage({ id: "resourceManager.archivedBadge" })}
-                </span>
-              </div>
-              <div className="text-ui-xs text-foreground-subtlest">
-                {intl.formatMessage(
-                  { id: "resourceManager.archivedSessionSummary" },
-                  {
-                    count: session.processCount,
-                    usage:
-                      metric === "cpu"
-                        ? formatPercent(session.cpuPercent)
-                        : formatBytes(session.memoryBytes),
-                  },
-                )}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
-              disabled={pending}
-              onClick={() => onCleanupSession(session.sessionId)}
-              data-testid="resource-manager-cleanup-session"
-            >
-              {pending
-                ? intl.formatMessage({ id: "resourceManager.cleanupPending" })
-                : intl.formatMessage({ id: "resourceManager.cleanupAction" })}
-            </button>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 const ROW_GRID_CLASS =
   "grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-2 gap-y-1 md:grid-cols-[minmax(0,1fr)_72px_96px] md:items-center";
+
+export interface ProcessStopHandlers {
+  /** 在途目标键集合（`managedTargetKey`），用于禁用重复提交 */
+  pendingTargetKeys: ReadonlySet<string>;
+  /** 终止该行的受管执行；仅在行带 `managedExecution` 时调用 */
+  onStopProcess: (process: ResourceUsageProcess) => void;
+}
 
 export function UsageGroup({
   group,
@@ -182,7 +102,8 @@ export function UsageGroup({
   emptyText,
   samplingText,
   columns,
-}: UsageGroupProps) {
+  stop,
+}: UsageGroupProps & { stop?: ProcessStopHandlers }) {
   // 分组卡片保持内容自然高度：父进程列表负责滚动，卡片被 flex 收缩会裁切内部进程行。
   return (
     <div
@@ -236,6 +157,7 @@ export function UsageGroup({
                 metric={metric}
                 samplingText={samplingText}
                 pidLabel={columns.pid}
+                stop={stop}
               />
             ))}
           </div>
@@ -250,21 +172,31 @@ function ProcessRow({
   metric,
   samplingText,
   pidLabel,
+  stop,
 }: {
   process: ResourceUsageProcess;
   metric: UsageMetric;
   samplingText: string;
   pidLabel: string;
+  stop?: ProcessStopHandlers;
 }) {
   const { intl } = useZCodeIntl();
   const sessionTitle = process.sessionTitle?.trim();
   const sessionTooltip = sessionTitle
     ? intl.formatMessage({ id: "resourceManager.processSession" }, { title: sessionTitle })
     : undefined;
+  // 只有快照标记为已核验受管执行根的行才出现终止入口；其余行保持只读。
+  const managed = process.managedExecution;
+  const stoppable = Boolean(managed && stop && process.sessionId);
+  const pending =
+    stoppable && managed && process.sessionId
+      ? stop!.pendingTargetKeys.has(managedTargetKey(process.sessionId, managed.workId))
+      : false;
   return (
     <div
       className={cn(
         ROW_GRID_CLASS,
+        stoppable && "md:grid-cols-[minmax(0,1fr)_72px_96px_auto]",
         "min-h-11 border-b border-border px-3 py-2 text-ui-sm last:border-b-0 md:min-h-8 md:py-1",
       )}
       data-testid="resource-manager-process-row"
@@ -325,6 +257,21 @@ function ProcessRow({
             ? formatPercent(process.cpuPercent)
             : formatBytes(process.memoryBytes)}
       </div>
+      {stoppable ? (
+        <div className="col-start-2 row-start-3 justify-self-start md:col-start-4 md:row-start-1 md:justify-self-end">
+          <button
+            type="button"
+            className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
+            disabled={pending}
+            onClick={() => stop!.onStopProcess(process)}
+            data-testid="resource-manager-stop-managed-execution"
+          >
+            {intl.formatMessage({
+              id: pending ? "resourceManager.stopPending" : "resourceManager.stopAction",
+            })}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

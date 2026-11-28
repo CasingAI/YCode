@@ -23,6 +23,7 @@ node · 修复弹窗
 - **无标题时降级**：会话有 id 但拿不到标题（会话未持久化、标题为空）时，只标 id 意义不大，直接不显示会话标注；归属信息仍保留在数据里。
 - **插件分组沿用原样**：内置插件 / 社区插件分组第二行仍是插件名，不改成会话；会话标注只追加在进程名后，两行信息互不覆盖。
 - **不新增交互**：标注是纯展示，不提供点击跳转、不改变分组与排序（排序仍按 CPU → 内存 → PID）。
+- **会话标注不等于终止授权**：标注只说明「这一行由哪个会话发起」，不说明该行可以被单独终止。终止能力只由执行器核验的受管执行另发字段表达，见「终止目标标注」。
 
 ## 数据链路
 
@@ -51,14 +52,27 @@ UI 进程行
 
 **唯一写入路径**：只有 CLI 侧能写"哪个进程属于哪个会话"。桌面与 UI 只读不改。
 
+## 终止目标标注
+
+会话标注回答「谁发起的」，不回答「能不能停」。可终止性由执行器单独核验并以不透明目标标识表达，两者不互相推导。
+
+- **只在已核验根行出现**：CLI 执行器对一条后台 Bash 执行同时满足「任务 running、仍可取消、执行器仍持有该次执行自己的 Windows Job、根进程系统创建标识与采样同源一致」时才上报目标。Host 只把本轮 complete 采样里命中该根行的记录写成目标标识；子进程行、前台执行、共享进程、MCP 与插件进程、Main / Host / CLI 自身都不带。
+- **不继承、不推断**：目标标识不沿进程树继承，不从 PID、进程名或父子关系推断，也不从会话标注推断。PID 会被复用，因此目标必须携带实例身份，Host 与 CLI 在停止前都要核对，不一致即视为目标已失效。
+- **采样状态决定可操作性**：本轮采样为 `pending` / `stale` / `failed`，或多处归属冲突时，相关行一律只读，不沿用上一轮的目标标识。目标标识是采样事实的投影，不是常驻能力。
+- **平台与宿主边界**：首版只在本机 Windows 发布。POSIX 的清理路径含按进程组与进程表发信号的兜底，缺少「只属于本次执行」的等价边界，因此不上报目标；旧 CLI 不上报，旧 Host 与 Web、手机远控不展示终止入口。
+- **不引入第二份状态**：目标标识随快照整体替换，Host 与 UI 都不缓存「曾经可终止」的行；行消失即目标消失。
+
 ## 接口
 
 - 协议（`packages/shared/src/zcode-protocol/index.ts`）
   - `zcodeProcessChildProcessSchema` 新增可选 `sessionId` / `sessionTitle`。
   - 新增 `zcodeProcessToolProcessSchema`（`pid` + `sessionId` + 可选 `sessionTitle`）。
   - `zcodeProcessChildProcessesResultSchema` 新增可选 `toolProcesses`；旧 CLI 不带该字段时按空数组处理。
+  - 新增可选 `managedExecutions`：每项携带 `sessionId`、`workId`、根 `pid` 与不透明 `instance`（根进程系统创建标识）；旧 CLI 不带时按空数组处理，不改变原字段形状。
+  - `zcodeRuntimeCapabilitiesSchema` 新增可选 `managedExecutionStop`：声明「本 CLI 支持终止受管执行」。缺省视为不支持，不按版本号推断。
 - 协议（`packages/shared/src/protocol.ts`）
   - `ResourceUsageProcess` 新增可选 `sessionId` / `sessionTitle`。
+  - 新增可选 `managedExecution`（`workId` + 不透明 `target`）：只出现在已核验的根行。
 - CLI（`apps/zcode-cli/packages/adapters/src/exec/session-process-registry.ts`，新增）
   - `registerSessionProcess(pid, sessionId)` / `unregisterSessionProcess(pid)` / `listSessionProcesses()`。
   - 登记簿容量上限 512，超出时淘汰最早一条：归属信息只是展示线索，残留条目不影响正确性。
@@ -83,10 +97,12 @@ UI 进程行
 
 ## 不做的事
 
-- 不按会话过滤或分组进程列表（分组仍只有基础服务 / 内置插件 / 社区插件三类）。
+- 不按会话过滤或分组进程列表（CPU、内存页分组仍只有基础服务 / 内置插件 / 社区插件三类）；会话页的分组是独立页签的视图，不改变原有分组。
 - 不追踪任意孙进程的发起者，只登记工具派生的根 pid，其余靠进程树继承。
 - 不在桌面侧维护第二份"进程 → 会话"缓存。
 - 不给会话标注加点击跳转。
+- 不把终止能力扩展到执行树的子进程、前台工具、共享进程、MCP 与插件进程。
+- 不在 POSIX 上伪造与 Windows 执行 Job 等价的终止边界。
 
 ## 验证
 
@@ -94,3 +110,4 @@ UI 进程行
 - `apps/zcode-cli/packages/adapters/test/sessionProcessRegistry.test.ts`：登记 / 注销 / 非法入参 / 同 pid 覆盖。
 - `apps/zcode-cli/packages/bootstrap/test/processChildProcessesSessionAttribution.test.ts`：独占与共享 MCP 的会话上报、工具进程上报、空列表省略字段。
 - `packages/ui/test/resourceManagerProcessSession.test.ts`：进程行渲染出会话标题与悬停提示；无会话时不渲染会话标记。
+- `packages/services/test/resourceUsageManagedExecution.test.ts`：只有实例标识一致且本轮采样 complete 的根行带 `managedExecution`；子进程、pending/stale/failed 采样与归属冲突行不带。

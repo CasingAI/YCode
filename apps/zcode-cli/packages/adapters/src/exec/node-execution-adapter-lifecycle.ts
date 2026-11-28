@@ -1,6 +1,7 @@
 import { BACKGROUND_BASH_OUTPUT_MAX_BYTES, type BackgroundBashOutputResult } from "@zcode/shared";
 import { readBashOutput } from "./bash-file-output.js";
 import { NodeExecutionAdapterRun } from "./node-execution-adapter-run.js";
+import { createManagedExecutionPublisher } from "./managed-execution-publisher.js";
 import {
   BASH_RUNTIME_OUTPUT_LIMIT_BYTES,
   DEFAULT_TIMEOUT_MS,
@@ -10,6 +11,7 @@ import type {
   BashBackgroundLifecycleMode,
   BashBackgroundLifecycleResult,
   InternalExecutionRunOptions,
+  ManagedExecutionRegistration,
 } from "./execution-adapter-types.js";
 import type {
   BackgroundExecutionSnapshot,
@@ -144,6 +146,26 @@ export class NodeExecutionAdapterLifecycle extends NodeExecutionAdapterRun {
 
     type LifecycleState = "preparing" | "foreground" | "backgrounded" | "settling" | "terminal";
     let state: LifecycleState = "preparing";
+
+    // 受管执行只在「正式后台化的 Bash」上有意义：前台命令没有独立于 turn 的生命周期，
+    // 通用后台 start() 又不属于 Bash 工具面。停止闭包复用既有取消语义（标记终态 + abort），
+    // 真正的进程终止仍由 run 层的作业结算完成，不在这里直接杀进程。
+    const managedExecution: ManagedExecutionRegistration | undefined =
+      useBashFile && record.sessionId
+        ? createManagedExecutionPublisher({
+            workId: taskId,
+            sessionId: record.sessionId,
+            stop: () => {
+              if (record.status !== "running") return;
+              record.status = "cancelled";
+              controller.abort();
+            },
+            isAlive: () =>
+              state === "backgrounded" &&
+              record.status === "running" &&
+              !controller.signal.aborted,
+          })
+        : undefined;
     const bashLifecycle: InternalExecutionRunOptions["bashLifecycle"] = useBashFile
       ? {
           isBackgrounded: () => state === "backgrounded",
@@ -201,6 +223,8 @@ export class NodeExecutionAdapterLifecycle extends NodeExecutionAdapterRun {
       if (persistedLimitReached) {
         controller.abort("output_limit");
       }
+      // 后台化已提交 = 发布条件之一；根身份由 run 层补齐后才真正进入可终止集。
+      managedExecution?.publish();
       resolveOutcome({
         kind: "backgrounded",
         task: {
@@ -255,10 +279,13 @@ export class NodeExecutionAdapterLifecycle extends NodeExecutionAdapterRun {
       sharePersistedOutputLimitAcrossStreams: true,
       shouldStopOnPersistedLimit: () => state === "backgrounded",
       shouldRetainExecutionAfterRootExit: () => state === "backgrounded",
+      ...(managedExecution ? { managedExecution } : {}),
     };
 
     const settleExecution = async (unprocessedResult: ExecutionResult) => {
       clearForegroundDeadline();
+      // 结算即不再可终止：先注销，后续采样就不会再暴露这一行。
+      managedExecution?.dispose();
       if (state === "backgrounded") {
         this.finalizeBackgroundTaskRecord(
           record,

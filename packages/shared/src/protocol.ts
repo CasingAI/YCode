@@ -330,6 +330,18 @@ export interface ResourceUsageProcess {
    * 旧 Host 缺字段按 false 处理。
    */
   sessionArchived?: boolean;
+  /**
+   * 受管执行目标（docs/specs/resource-manager-process-session-attribution.md）。
+   * 只出现在执行器已核验、仍可单独终止的那一条后台 Bash 根进程行；
+   * 不从 PID / 进程名 / 父子关系推断，也不继承给子进程。`target` 不透明，
+   * 只能原样回传给其原始 Host，调用方不得解析或拼装。
+   */
+  managedExecution?: {
+    /** 后台工作 id（≡ CLI taskId） */
+    workId: string;
+    /** 不透明目标标识（根进程实例身份）；原样回传 */
+    target: string;
+  };
 }
 
 /** Host 侧采样得到的外部进程行（Agent / MCP / 终端等），由 main 合并进快照 */
@@ -365,7 +377,10 @@ export interface ResourceUsageSnapshot {
   samplingStatus?: ResourceUsageSamplingStatus;
 }
 
-/** 逐项后台工作结算结果：cancelled = CLI ACK accepted；rejected = CLI 业务拒绝 */
+/**
+ * 逐项后台工作结算结果：cancelled = CLI ACK accepted；rejected = CLI 业务拒绝。
+ * 这是通用 `cancelBackgroundWork` 命令链路的词表，与资源管理器的受管执行终止无关。
+ */
 export interface SessionBackgroundWorkCleanupOutcome {
   workId: string;
   outcome: "cancelled" | "rejected" | "failed";
@@ -374,19 +389,41 @@ export interface SessionBackgroundWorkCleanupOutcome {
 }
 
 /**
- * 会话后台工作结算（取消）请求：经 Host → CLI cancelBackgroundWork 命令链路结算，
- * 不裸杀进程。workIds 省略 = 该会话全部运行中后台工作。
+ * 受管执行终止请求（资源管理器会话页，docs/specs/resource-manager-process-session-attribution.md）。
+ *
+ * 目标来自同一轮快照里已核验的 `ResourceUsageProcess.managedExecution`，原样回传：
+ * `target` 是不透明的根进程实例身份，不是 PID，也不允许调用方拼装。请求体有界、非空，
+ * 每一项都必须携带完整三元组。
  */
-export interface SessionBackgroundWorksCleanupRequest {
-  sessionId: string;
-  workIds?: string[];
+export interface ManagedExecutionStopTarget {
+  workId: string;
+  /** 不透明目标标识；由 Host 侧回传其原始来源 */
+  target: string;
 }
 
-/** 结算总体状态：done = 逐项 outcome 齐全；unsupported/unavailable/failed 为降级语义 */
-export interface SessionBackgroundWorksCleanupResult {
+export interface ManagedExecutionStopRequest {
+  sessionId: string;
+  targets: ManagedExecutionStopTarget[];
+}
+
+/**
+ * 逐项终止结论（与 CLI 的结算词表一一对应）：
+ * - accepted：执行器已接受并停止该次执行（进程退出由下一轮采样体现）；
+ * - stale：目标已退出或身份不再匹配，无需也不能再终止；
+ * - failed：CLI 明确失败（原生终止失败等），携带 reasonCode；
+ * - unsupported：该目标在当前 CLI 上不受支持（旧版本 / 非后台 Bash）。
+ */
+export interface ManagedExecutionStopOutcome {
+  workId: string;
+  outcome: "accepted" | "stale" | "failed" | "unsupported";
+  reasonCode?: string;
+}
+
+/** 终止总体状态：done = 逐项 outcome 齐全；unsupported/unavailable/failed 为降级语义 */
+export interface ManagedExecutionStopResult {
   status: "done" | "unsupported" | "unavailable" | "failed";
   error?: string;
-  results?: SessionBackgroundWorkCleanupOutcome[];
+  results?: ManagedExecutionStopOutcome[];
 }
 
 export interface AppSettings {

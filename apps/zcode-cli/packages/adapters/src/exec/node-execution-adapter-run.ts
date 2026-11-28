@@ -10,6 +10,7 @@ import {
   isBashMergedOutputRequest,
 } from "./execution-utils.js";
 import { registerSessionProcess, unregisterSessionProcess } from "./session-process-registry.js";
+import { readWindowsProcessStartTimeAsync } from "./windows-process-start-time.js";
 import { createChildExitTracking } from "./child-exit-tracking.js";
 import type { WindowsJobObjectController } from "../mcp/windows-job-object.js";
 import type {
@@ -282,6 +283,29 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
       }));
       cwdDialect = prepared.cwdDialect;
       cwdFilePath = prepared.cwdFilePath;
+
+      // 受管执行：后台化提交（lifecycle）与根身份（这里）两条件齐了才发布终止能力。
+      // 只在本机 Windows 且确实持有本次执行自己的作业时发布：作业成员身份是内核给的范围，
+      // 由它终止才不会连带同会话的其他执行。读不到创建时间 = 不能证明身份，按不可发布处理。
+      const managedRegistration = internalOptions.managedExecution;
+      if (managedRegistration && windowsJobPromise) {
+        const rootPid = spawnedChild.pid;
+        void (async () => {
+          let instance: string | undefined;
+          if (rootPid !== undefined && this.platform === "win32") {
+            instance = await readWindowsProcessStartTimeAsync(rootPid);
+          }
+          const job = await windowsJobPromise;
+          // 停止、结算或作业缺席时不再发布：迟到的登记会把已结束的执行重新暴露成可终止。
+          managedRegistration.arm(
+            job && !stopRequested && !executionSettled && rootPid !== undefined && instance
+              ? { pid: rootPid, instance }
+              : undefined,
+          );
+        })();
+      } else {
+        managedRegistration?.arm(undefined);
+      }
 
       // 结局的所有权仍在本执行器：幂等标记、资源遥测结束与 Bash 生命周期回调都在这里，
       // child-exit-tracking 只负责把事件翻译成「谁先到达就谁落定」。

@@ -25,3 +25,17 @@ export {
   unregisterSessionProcess,
   type SessionProcessEntry,
 } from "./session-process-registry.js";
+export {
+  listManagedExecutions,
+  publishManagedExecution,
+  resetManagedExecutionRegistry,
+  stopManagedExecution,
+  unpublishManagedExecution,
+  type ManagedExecutionStopOutcome,
+  type ManagedExecutionTarget,
+} from "./managed-execution-registry.js";
+export {
+  formatWindowsProcessStartTime,
+  readWindowsProcessStartTimeAsync,
+  readWindowsProcessStartTimeSync,
+} from "./windows-process-start-time.js";

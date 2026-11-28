@@ -2278,6 +2278,9 @@ export class ConversationV4Gateway {
     if (!parsed.ok) return;
     const sessionId = parsed.envelope.sessionId;
     if (sessionId === null || this.hasLiveConversation(sessionId)) return;
+    // 受管执行终止只针对活着执行器登记簿里的目标：冷恢复出来的 runtime 不可能持有它们，
+    // 恢复既无用又会白白物化一个 runtime。归属由 CLI 登记簿按 sessionId 复核。
+    if (parsed.envelope.type === "stopManagedExecution") return;
     try {
       await this.coldResume.ensureResumed(sessionId);
     } catch (error) {

@@ -134,6 +134,81 @@ test("进程表采样失败显式回帖 failed，不返回看似完整的空表"
   assert.deepEqual(reply?.processes, []);
 });
 
+test("平台或旧宿主不支持终止时，带目标的根行只在完整采样上回传", async () => {
+  const messages: HostResourceUsageSnapshotResultResponse[] = [];
+  const responder = createHostResourceUsageResponder({
+    hostPid: HOST_PID,
+    sampler: createSampler(
+      new Map([
+        [HOST_PID, sample(HOST_PID, 1, "ycode-host")],
+        [200, sample(200, HOST_PID, "ycode-cli")],
+        [300, sample(300, 200, "bash")],
+      ]),
+    ),
+    getAgentService: () => ({
+      collectLocalRuntimeChildProcesses: async () => [
+        {
+          pid: 200,
+          provider: "glm",
+          workspacePath: "/repo/YCode",
+          children: [],
+          toolProcesses: [{ pid: 300, sessionId: "sess-1" }],
+          managedExecutions: [
+            { sessionId: "sess-1", workId: "w1", pid: 300, instance: "windows-utc-us:1" },
+          ],
+        },
+      ],
+    }),
+    postMessage: (message) => messages.push(message),
+    now: () => 1,
+  });
+
+  await responder.handleRequest(request("req-managed"));
+
+  const [reply] = parseResponse(messages);
+  const row = reply?.processes.find((process) => process.pid === 300);
+  assert.deepEqual(row?.managedExecution, { workId: "w1", target: "windows-utc-us:1" });
+});
+
+test("采样降级时剥掉目标：不让 UI 沿用上一轮的「可终止」", async () => {
+  const messages: HostResourceUsageSnapshotResultResponse[] = [];
+  const responder = createHostResourceUsageResponder({
+    hostPid: HOST_PID,
+    // 进程表里没有 Host 自身 → 本轮判 failed，但 Agent 仍报出目标。
+    sampler: createSampler(
+      new Map([
+        [200, sample(200, HOST_PID, "ycode-cli")],
+        [300, sample(300, 200, "bash")],
+      ]),
+    ),
+    getAgentService: () => ({
+      collectLocalRuntimeChildProcesses: async () => [
+        {
+          pid: 200,
+          provider: "glm",
+          workspacePath: "/repo/YCode",
+          children: [],
+          toolProcesses: [{ pid: 300, sessionId: "sess-1" }],
+          managedExecutions: [
+            { sessionId: "sess-1", workId: "w1", pid: 300, instance: "windows-utc-us:1" },
+          ],
+        },
+      ],
+    }),
+    postMessage: (message) => messages.push(message),
+    now: () => 1,
+  });
+
+  await responder.handleRequest(request("req-degraded"));
+
+  const [reply] = parseResponse(messages);
+  assert.equal(reply?.samplingStatus, "failed");
+  // 会话标注是展示信息，可以留着；终止目标是授权信息，必须随采样降级一起消失。
+  const row = reply?.processes.find((process) => process.pid === 300);
+  assert.equal(row?.sessionId, "sess-1");
+  assert.equal(row?.managedExecution, undefined);
+});
+
 test("Agent 元数据失败只影响会话标注，不得把 PPID 后代采样判为失败", async () => {
   const messages: HostResourceUsageSnapshotResultResponse[] = [];
   const responder = createHostResourceUsageResponder({

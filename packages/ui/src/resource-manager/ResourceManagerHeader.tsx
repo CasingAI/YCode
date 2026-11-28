@@ -10,12 +10,13 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs.js";
 import { useZCodeIntl } from "@/i18n/index.js";
 import { isResourceUsageSnapshotComplete } from "./resourceUsageView.js";
 
-export type ResourceManagerTab = "cpu" | "memory" | "disk-io";
+export type ResourceManagerTab = "cpu" | "memory" | "sessions" | "disk-io";
 
-const RESOURCE_MANAGER_TABS: ResourceManagerTab[] = ["cpu", "memory", "disk-io"];
+const RESOURCE_MANAGER_TABS: ResourceManagerTab[] = ["cpu", "memory", "sessions", "disk-io"];
 const TAB_LABEL_IDS: Record<ResourceManagerTab, string> = {
   cpu: "resourceManager.cpu",
   memory: "resourceManager.memory",
+  sessions: "resourceManager.sessions",
   "disk-io": "resourceManager.diskIo",
 };
 const REFRESH_INTERVAL_OPTIONS = [1_000, 2_000, 5_000, 10_000] as const;

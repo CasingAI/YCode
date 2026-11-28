@@ -306,6 +306,15 @@ export const commandPayloadSchemas = {
   pauseGoal: z.object({}),
   resumeGoal: z.object({}),
   cancelBackgroundWork: z.object({ workId: z.string() }),
+  // stopManagedExecution：资源管理器「会话」页签的终止入口。targets 来自同一轮采样中
+  // 已核验的受管执行（workId + 实例标识）；空列表不是「全部」的省略写法。
+  // 与 cancelBackgroundWork 同类：不携 baseRevision（结算类命令）。
+  stopManagedExecution: z.object({
+    targets: z
+      .array(z.object({ workId: z.string().min(1), target: z.string().min(1) }))
+      .min(1)
+      .max(256),
+  }),
   // sandboxEval：控制台用户输入一行立刻 eval（阶段8可交互面）。
   // 不是 Sandbox 工具：不受工具必填说明 / return 协议约束；仍进同一活实例。
   // 不写聊天 transcript，不给模型新实例类提示。失败态用协议 kind（见
@@ -614,6 +623,19 @@ export const commandResultSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("sandboxReset"),
     result: sandboxResetResultSchema,
+  }),
+  z.object({
+    // stopManagedExecution accepted ACK：逐项结论（accepted / stale / unsupported），
+    // 顺序与请求一致。accepted 只表示已向该执行发出终止，进程退出由后续采样体现。
+    type: z.literal("stopManagedExecution"),
+    results: z
+      .array(
+        z.object({
+          workId: z.string().min(1),
+          outcome: z.enum(["accepted", "stale", "unsupported"]),
+        }),
+      )
+      .max(256),
   }),
 ]);
 export type CommandResult = z.infer<typeof commandResultSchema>;

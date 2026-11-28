@@ -30,6 +30,7 @@ import type {
   ZCodeMcpResourceSample,
   ZCodeToolExecResource,
   ZCodeProcessChildProcess,
+  ZCodeProcessManagedExecution,
   ZCodeProcessToolProcess,
   ZCodeMcpListResult,
   ZCodePluginsListResult,
@@ -478,6 +479,22 @@ export interface ZCodeAgentSessionBackgroundWorksCancelParams extends ZCodeAgent
   workIds: string[];
 }
 
+/**
+ * 逐项终止会话内已核验的受管执行（资源管理器「会话」页签）：
+ * 经 stopManagedExecution 命令链路，只停 CLI 自己持有的那一次执行；
+ * `target` 是同一轮采样带回来的不透明实例标识，原样透传，不接受裸 PID。
+ */
+export interface ZCodeAgentManagedExecutionStopParams extends ZCodeAgentSessionTarget {
+  targets: Array<{ workId: string; target: string }>;
+}
+
+/** 逐项受管执行终止结论；accepted 只表示已发出终止，退出由下一轮采样体现。 */
+export interface ZCodeAgentManagedExecutionStopOutcome {
+  workId: string;
+  outcome: "accepted" | "stale" | "failed" | "unsupported";
+  reasonCode?: string;
+}
+
 /** 沙盒控制台只读快照：存在性 + 执行行 + console 窗口（阶段7只读面）。 */
 export type ZCodeAgentSandboxConsoleParams = ZCodeAgentSessionTarget;
 
@@ -619,6 +636,11 @@ export interface ZCodeAgentLocalRuntimeChildProcesses {
   children: ZCodeProcessChildProcess[];
   /** 工具（Bash 等）派生进程根 → 会话；用于资源管理器标注“来自哪个会话”。 */
   toolProcesses: ZCodeProcessToolProcess[];
+  /**
+   * 执行器核验过、可单独终止的后台执行目标。
+   * 只有 pid 与本轮采样一致且实例标识可复核的行才会标成可终止；缺省兼容旧 CLI。
+   */
+  managedExecutions?: ZCodeProcessManagedExecution[];
 }
 
 export interface ZCodeAgentStorageStartupSnapshot {
@@ -861,6 +883,13 @@ export interface IZCodeAgentService {
   cancelSessionBackgroundWorksV4(
     params: ZCodeAgentSessionBackgroundWorksCancelParams,
   ): Promise<SessionBackgroundWorkCleanupOutcome[]>;
+  /**
+   * 逐项终止会话内已核验的受管执行（资源管理器「会话」页签）。
+   * 每项独立回 outcome；accepted 只表示已发出终止，退出由下一轮采样体现。
+   */
+  stopManagedExecutionsV4(
+    params: ZCodeAgentManagedExecutionStopParams,
+  ): Promise<ZCodeAgentManagedExecutionStopOutcome[]>;
   /** 沙盒控制台只读快照（阶段7只读面；宿主无能力回 unsupported，实例没了回 alive:false）。 */
   sandboxConsoleV4(params: ZCodeAgentSandboxConsoleParams): Promise<SandboxConsoleResult>;
   /** 沙盒活实例存在性投影（状态面板「沙盒」分区门控用轻量查询）。 */

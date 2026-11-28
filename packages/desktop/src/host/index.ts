@@ -83,7 +83,7 @@ import {
 } from "@zcode/services/node";
 import { createHostResourceUsageResponder } from "./hostResourceUsage.js";
 import { createHostArchivedSessionCache } from "./hostArchivedSessions.js";
-import { createHostSessionBackgroundWorkResponder } from "./hostSessionBackgroundWork.js";
+import { createHostManagedExecutionStopResponder } from "./hostManagedExecutionStop.js";
 import {
   assertBoundSessionDispatchable,
   resolveOffPeakDispatchKind,
@@ -1700,7 +1700,7 @@ const hostResourceUsageResponder = createHostResourceUsageResponder({
   isSessionArchived: (sessionId) => hostArchivedSessionCache.isArchived(sessionId),
   postMessage: (message) => parentPort?.postMessage(message),
 });
-const hostSessionBackgroundWorkResponder = createHostSessionBackgroundWorkResponder({
+const hostManagedExecutionStopResponder = createHostManagedExecutionStopResponder({
   getAgentService: () => activeServices?.getOptional(IZCodeAgentService),
   getWorkspace: () => localHostWorkspace,
   postMessage: (message) => parentPort?.postMessage(message),
@@ -2743,8 +2743,8 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     return;
   }
 
-  if (msg.type === HostMessageTypes.SessionBackgroundWorksCleanupRequest) {
-    void hostSessionBackgroundWorkResponder.handleRequest(msg);
+  if (msg.type === HostMessageTypes.ManagedExecutionStopRequest) {
+    void hostManagedExecutionStopResponder.handleRequest(msg);
     return;
   }
 

@@ -49,6 +49,29 @@ export interface InternalExecutionRunOptions extends ExecutionRunOptions {
   sharePersistedOutputLimitAcrossStreams?: boolean;
   shouldStopOnPersistedLimit?: () => boolean;
   shouldRetainExecutionAfterRootExit?: () => boolean;
+  /**
+   * 受管执行（可单独从资源管理器终止）的执行器侧素材，只由 Bash 后台生命周期提供。
+   * run 层补齐根进程 pid、实例标识与作业持有事实后登记；条件不成立则不发布能力。
+   */
+  managedExecution?: ManagedExecutionRegistration;
+}
+
+/**
+ * 受管执行的发布闸：两侧条件都到位才真正登记为可终止目标。
+ * lifecycle 调 {@link publish}（后台化已提交），run 层调 {@link arm}（根身份结论）；
+ * 顺序不定，先到的等另一方，任一条件缺失就永不发布。
+ */
+export interface ManagedExecutionRegistration {
+  workId: string;
+  sessionId: string;
+  /** 停止闭包：走既有后台取消路径，只终止本次执行自己的作业并复用既有结算事件。 */
+  stop: () => void;
+  /** run 层：给出根进程身份；不可发布（无 Job、非 Windows、读不到创建时间）时传 undefined。 */
+  arm(target: { pid: number; instance: string } | undefined): void;
+  /** lifecycle：后台化已提交。 */
+  publish(): void;
+  /** 结算或停止时注销；幂等。 */
+  dispose(): void;
 }
 
 export type BashBackgroundLifecycleMode = "explicit" | "auto_on_timeout";

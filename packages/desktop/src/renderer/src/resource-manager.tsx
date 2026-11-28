@@ -1,9 +1,9 @@
 import { createRoot } from "react-dom/client";
 import type {
   DiskIoSnapshot,
+  ManagedExecutionStopRequest,
+  ManagedExecutionStopResult,
   ResourceUsageSnapshot,
-  SessionBackgroundWorksCleanupRequest,
-  SessionBackgroundWorksCleanupResult,
 } from "@zcode/shared";
 import "@zcode/ui/styles.css";
 import {
@@ -21,9 +21,9 @@ declare global {
       getDiskIoSnapshot: () => Promise<DiskIoSnapshot>;
       setSamplingActive: (active: boolean) => void;
       setRefreshInterval: (intervalMs: number) => void;
-      cleanupSessionBackgroundWorks: (
-        request: SessionBackgroundWorksCleanupRequest,
-      ) => Promise<SessionBackgroundWorksCleanupResult>;
+      stopManagedExecutions: (
+        request: ManagedExecutionStopRequest,
+      ) => Promise<ManagedExecutionStopResult>;
     };
   }
 }
@@ -75,9 +75,9 @@ if (root) {
         getDiskIoSnapshot={
           window.resourceManager ? () => window.resourceManager!.getDiskIoSnapshot() : undefined
         }
-        cleanupSessionBackgroundWorks={
+        stopManagedExecutions={
           window.resourceManager
-            ? (request) => window.resourceManager!.cleanupSessionBackgroundWorks(request)
+            ? (request) => window.resourceManager!.stopManagedExecutions(request)
             : undefined
         }
       />

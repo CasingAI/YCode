@@ -449,27 +449,35 @@ export type HostResourceUsageSnapshotRequestMessage = z.infer<
 >;
 
 /**
- * 会话后台工作结算请求（renderer → main invoke 载荷）：Host 在 CLI 进程内定位会话、
- * 枚举运行中后台工作，再逐项经 cancelBackgroundWork 命令链路请求结算——只结算不裸杀进程。
- * workIds 省略 = 该会话全部运行中后台工作；显式列表用于停止单项。
+ * 受管执行终止请求（renderer → main invoke 载荷）：
+ * 目标来自同一轮快照，原样回传 `target`（不透明实例标识）；不接受裸 PID。
+ * 列表有界且非空——空请求不是「全部」的省略写法，调用方必须显式列出目标。
  */
-export const sessionBackgroundWorksCleanupRequestSchema = z
+export const managedExecutionStopRequestSchema = z
   .object({
     sessionId: nonEmptyStringSchema,
-    workIds: z.array(nonEmptyStringSchema).min(1).optional(),
+    targets: z
+      .array(
+        z
+          .object({
+            workId: nonEmptyStringSchema,
+            target: nonEmptyStringSchema,
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(256),
   })
   .strict();
 
-/**
- * main → host 消息对：在 renderer 载荷之上加路由身份（type + requestId）。
- */
-export const hostSessionBackgroundWorksCleanupRequestMessageSchema =
-  sessionBackgroundWorksCleanupRequestSchema.extend({
-    type: z.literal("session-background-works-cleanup-request"),
+/** main → host 消息对：在 renderer 载荷之上加路由身份（type + requestId）。 */
+export const hostManagedExecutionStopRequestMessageSchema =
+  managedExecutionStopRequestSchema.extend({
+    type: z.literal("managed-execution-stop-request"),
     requestId: nonEmptyStringSchema,
   });
-export type HostSessionBackgroundWorksCleanupRequestMessage = z.infer<
-  typeof hostSessionBackgroundWorksCleanupRequestMessageSchema
+export type HostManagedExecutionStopRequestMessage = z.infer<
+  typeof hostManagedExecutionStopRequestMessageSchema
 >;
 
 import {
@@ -500,7 +508,7 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   hostResourceUsageSnapshotRequestMessageSchema,
-  hostSessionBackgroundWorksCleanupRequestMessageSchema,
+  hostManagedExecutionStopRequestMessageSchema,
   z
     .object({
       type: z.literal("resource-usage-snapshot-cancel"),
@@ -995,6 +1003,14 @@ export const hostResourceUsageProcessSchema = z
     sessionTitle: nonEmptyStringSchema.optional(),
     // 会话是否已归档；旧 Host 缺省按 false 处理，不影响整份快照校验。
     sessionArchived: z.boolean().optional(),
+    // 受管执行目标：只由已核验的执行根行携带；`target` 不透明，调用方只能原样回传。
+    managedExecution: z
+      .object({
+        workId: nonEmptyStringSchema,
+        target: nonEmptyStringSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -1012,28 +1028,27 @@ export type HostResourceUsageSnapshotResultResponse = z.infer<
   typeof hostResourceUsageSnapshotResultResponseSchema
 >;
 
-/** 逐项结算结果：cancelled = CLI ACK accepted；rejected = CLI 业务拒绝（reasonCode 在场）。 */
-export const hostSessionBackgroundWorkCleanupOutcomeSchema = z
+/** 逐项受管执行终止结果：accepted 已向该次执行发出终止；stale 目标已不成立 */
+export const hostManagedExecutionStopOutcomeSchema = z
   .object({
     workId: nonEmptyStringSchema,
-    outcome: z.enum(["cancelled", "rejected", "failed"]),
+    outcome: z.enum(["accepted", "stale", "failed", "unsupported"]),
     reasonCode: nonEmptyStringSchema.optional(),
   })
   .strict();
 
-export const hostSessionBackgroundWorksCleanupResultResponseSchema = z
+export const hostManagedExecutionStopResultResponseSchema = z
   .object({
-    type: z.literal("session-background-works-cleanup-result"),
+    type: z.literal("managed-execution-stop-result"),
     requestId: nonEmptyStringSchema,
-    // done：逐项 outcome 齐全；unsupported：旧 CLI 无枚举/取消方法；
-    // unavailable：CLI 运行时不可达；failed：会话定位失败等整体失败。
+    // unsupported：旧 CLI 无该命令或未协商能力；unavailable：CLI 运行时不可达。
     status: z.enum(["done", "unsupported", "unavailable", "failed"]),
     error: nonEmptyStringSchema.optional(),
-    results: z.array(hostSessionBackgroundWorkCleanupOutcomeSchema).optional(),
+    results: z.array(hostManagedExecutionStopOutcomeSchema).optional(),
   })
   .strict();
-export type HostSessionBackgroundWorksCleanupResultResponse = z.infer<
-  typeof hostSessionBackgroundWorksCleanupResultResponseSchema
+export type HostManagedExecutionStopResultResponse = z.infer<
+  typeof hostManagedExecutionStopResultResponseSchema
 >;
 
 export const hostResponseMessageSchema = z.discriminatedUnion("type", [
@@ -1045,7 +1060,7 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
     })
     .strict(),
   hostResourceUsageSnapshotResultResponseSchema,
-  hostSessionBackgroundWorksCleanupResultResponseSchema,
+  hostManagedExecutionStopResultResponseSchema,
   hostRemoteWorkspaceConnectionLogResponseSchema,
   hostRemoteWorkspaceConnectedResponseSchema,
   hostRemoteWorkspaceConnectFailedResponseSchema,

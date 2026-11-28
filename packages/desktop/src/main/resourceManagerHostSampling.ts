@@ -6,6 +6,10 @@ import {
   type HostResourceUsageSnapshotResultResponse,
   type ResourceUsageSamplingStatus,
 } from "@zcode/shared";
+import {
+  forgetHostManagedExecutions,
+  recordHostManagedExecutions,
+} from "./resourceManagerManagedExecution.js";
 
 /**
  * 资源管理器 main → Host 采样 fan-out。
@@ -172,6 +176,8 @@ export function resolveHostResourceUsageResult(
   // 关闭/重开后的旧结果不得写回新采样会话；requestId 也必须属于回帖 Host。
   if (!sampling || sampling.label !== label) return;
   const complete = (result.samplingStatus ?? "complete") === "complete";
+  // 可终止目标只在完整采样上登记；main 后续只按这份登记转发，不解析 target。
+  recordHostManagedExecutions(label, result.processes, complete ? "complete" : "failed");
   const delivered = sampling.waiters.size > 0;
   if (complete) {
     lastCompleteResults.set(label, result.processes);
@@ -200,6 +206,7 @@ export function forgetHostResourceUsage(label: string): void {
   }
   lastCompleteResults.delete(label);
   freshCompleteLabels.delete(label);
+  forgetHostManagedExecutions(label);
 }
 
 /**
