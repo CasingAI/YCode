@@ -24,16 +24,30 @@ exec sleep 300
 `;
 
 /**
+ * 启动即失败：往 stderr 打一行真实复现的限流报错后立刻退出 1。
+ *
+ * 文案来自 2026-11-30 真机实测（Cloudflare 对 Quick Tunnel 申请按来源地址限流），
+ * 用来验证"启动阶段退出时错误信息要带上进程输出与归因"。
+ */
+const FAIL_FAST_SCRIPT = `#!/bin/sh
+echo "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed" >&2
+exit 1
+`;
+
+/**
  * 创建一个假的 cloudflared，返回其绝对路径。
  *
- * `quick` 会打印出临时域名；`silent` 只保持进程存活，用来复现"隧道一直没就绪"。
+ * `quick` 会打印出临时域名；`silent` 只保持进程存活，用来复现"隧道一直没就绪"；
+ * `fail-fast` 打一行限流报错后立刻退出，用来复现"启动阶段进程自行退出"。
  */
 export async function createFakeTunnelBinary(
-  variant: "quick" | "silent" = "quick",
+  variant: "quick" | "silent" | "fail-fast" = "quick",
 ): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "zcode-fake-tunnel-"));
   const file = join(dir, "cloudflared");
-  await writeFile(file, variant === "silent" ? SILENT_SCRIPT : QUICK_SCRIPT, "utf8");
+  const script =
+    variant === "silent" ? SILENT_SCRIPT : variant === "fail-fast" ? FAIL_FAST_SCRIPT : QUICK_SCRIPT;
+  await writeFile(file, script, "utf8");
   await chmod(file, 0o755);
   return file;
 }

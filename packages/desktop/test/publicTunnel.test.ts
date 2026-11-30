@@ -5,6 +5,7 @@ import {
   buildLocaltunnelOptions,
   buildPublicAccessUrl,
   buildTunnelArgs,
+  describeQuickTunnelFailure,
   findPublicTunnelProvider,
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,
@@ -115,6 +116,20 @@ describe("isExpectedLocaltunnelUrl", () => {
 });
 
 describe("cloudflared 输出解析", () => {
+  it("识别不出已知失败时返回 undefined，不硬套解释", () => {
+    assert.equal(describeQuickTunnelFailure(["INF Requesting new quick Tunnel..."]), undefined);
+    assert.equal(describeQuickTunnelFailure([]), undefined);
+  });
+
+  it("限流 429 给出稍后再试的处置建议", () => {
+    const attribution = describeQuickTunnelFailure([
+      "INF Requesting new quick Tunnel on trycloudflare.com...",
+      "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+    ]);
+    assert.match(attribution ?? "", /限流/);
+    assert.match(attribution ?? "", /稍后再试/);
+  });
+
   it("Quick 从输出里解析临时域名", () => {
     assert.equal(
       parseQuickTunnelUrl(
@@ -202,6 +217,43 @@ describe("startCloudflaredTunnel", () => {
       });
       controller.abort();
       await assert.rejects(starting, /已取消/);
+    },
+  );
+
+  it(
+    "启动阶段自行退出时，错误信息带退出码、输出现场与限流归因",
+    { skip: !fakeTunnelSupported },
+    async () => {
+      const binaryPath = await createFakeTunnelBinary("fail-fast");
+      const warnings: unknown[] = [];
+      const logger = {
+        ...silentLogger,
+        warn: (message: string, details?: Record<string, unknown>) => {
+          warnings.push({ message, details });
+        },
+      };
+      const error = await assert.rejects(
+        startCloudflaredTunnel({
+          binaryPath,
+          target: "http://127.0.0.1:1",
+          logger,
+        }),
+        (error: unknown) => error,
+      ) as Error;
+      // 退出码保留：未知失败仍能拿到最基础的证据。
+      assert.match(error.message, /隧道进程已退出（code=1）/);
+      // 可识别的失败带处置建议。
+      assert.match(error.message, /限流/);
+      // 原始输出原样在场：cloudflared 文案变化时用户依然看得到真实原因。
+      assert.match(error.message, /provisioning failed with status 429/);
+      // 现场同时进日志，生产环境查得到。
+      assert.ok(
+        warnings.some(
+          ({ message, details }) =>
+            message === "public tunnel startup output" &&
+            JSON.stringify(details).includes("Tunnelstore request failed"),
+        ),
+      );
     },
   );
 });

@@ -146,6 +146,7 @@ export {
   buildLocaltunnelOptions,
   buildPublicAccessUrl,
   buildTunnelArgs,
+  describeQuickTunnelFailure,
   findPublicTunnelProvider,
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,

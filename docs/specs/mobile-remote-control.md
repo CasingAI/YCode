@@ -133,6 +133,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 - 创建过程经过 `starting`：UI 转圈，直到拿到公网 URL（或失败）。
 - 关闭公网链接立即生效：终止隧道，公网地址随即不可达。**关闭远控、窗口销毁、App 退出都会连带终止隧道**——不能让用户关掉 App 后公网入口还活着。
 - `cloudflared` 子进程意外退出（用户手动 kill、崩溃）时，公网状态回落为 `stopped`，由 Host 广播。localtunnel 没有子进程：它的客户端会自己重连（服务端掐空闲连接时触发），因此连接短暂中断不改变公网状态，只记录日志。
+- **启动失败必须带原因**：cloudflared 在启动阶段退出时，错误信息不能只有一个退出码——必须携带进程最后几行输出（同时记入日志），能识别的失败（如 Quick Tunnel 申请被 Cloudflare 限流 429）还要给出处置建议。裸退出码让用户无从判断"是限流、断网还是软件坏了"。
 
 ### 创建与关闭不能交叉
 
@@ -195,7 +196,7 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 
 ## 接口
 
-- 契约：`packages/services/src/mobile-remote-control/publicTunnel.ts` 定义 `PublicTunnelProviderId`、`PUBLIC_TUNNEL_PROVIDERS`、`PublicTunnelCreateParams`、`PublicTunnelStatus`，以及纯函数 `parseQuickTunnelUrl()`、`buildTunnelArgs()`、`normalizeLocaltunnelSubdomain()`、`generateLocaltunnelSubdomain()`、`buildLocaltunnelOptions()`、`isExpectedLocaltunnelUrl()`、`validatePublicTunnelParams()`。与 RPC、Electron 无关，可直接 `node:test` 覆盖。
+- 契约：`packages/services/src/mobile-remote-control/publicTunnel.ts` 定义 `PublicTunnelProviderId`、`PUBLIC_TUNNEL_PROVIDERS`、`PublicTunnelCreateParams`、`PublicTunnelStatus`，以及纯函数 `parseQuickTunnelUrl()`、`buildTunnelArgs()`、`normalizeLocaltunnelSubdomain()`、`generateLocaltunnelSubdomain()`、`buildLocaltunnelOptions()`、`isExpectedLocaltunnelUrl()`、`validatePublicTunnelParams()`、`describeQuickTunnelFailure()`。与 RPC、Electron 无关，可直接 `node:test` 覆盖。
 - 服务：`IMobileRemoteControlService` 提供 `createPublicUrl(params)` 与 `closePublicUrl()`；`MobileRemoteControlStatus` 增加 `public?: PublicTunnelStatus`。
 - 落盘：`MobileRemoteControlPersistedState` 增加 `publicSubdomain?`；`mobile-remote-control.json` 的 schema 升到 **version 2**，读时兼容 version 1（缺 `publicSubdomain` 等价于"还没定过子域名"），写时一律写 version 2。
 - 桌面端：
@@ -218,6 +219,7 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 ## 已知限制
 
 - **Quick Tunnel 无 SLA**，且实测：网络中断 10–15 分钟后 Cloudflare 会删除该 quick tunnel 的服务端注册记录，域名**永久**失效，而 `cloudflared` 进程还在原地无限重试（"假在线"）。因此 Quick 只能定位成"临时应急通道"，不能承诺稳定。
+- **Quick Tunnel 申请会被限流**（2026-11-30 实测）：向 trycloudflare.com 申请临时域名时，Cloudflare 按来源地址限流，返回 `quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed`，`cloudflared` 重试无果后自行退出（exit code 1）。同一出口地址短时间内反复创建/关闭公网链接、或共享出口上他人申请频繁时容易撞上；链路本身（QUIC/TCP/API 连通性预检）可以全部正常。属于偶发，稍后重试通常即可成功。
 - **localtunnel 无 SLA**：公益服务，没有可用性承诺。
 - **localtunnel 的子域名是抢占式的**：名字在保留期内被抢走时，本次创建会明确失败（不会悄悄换成随机域名）；抢走后旧链接会指向别人的隧道，需要换一个子域名。
 - **localtunnel 链路慢**：实测单请求 ttfb 约 3–4 秒、TLS 握手 2–5 秒，且服务端限 `max_conn_count = 2`——页面资源会排队加载，手机端首屏可能明显慢于局域网直连；偶发 502。
@@ -247,4 +249,5 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 28. 隧道还在 `starting` 时点「停止」远控：停止**立即返回**（不等隧道启动超时），公网状态清空，隧道进程随之消失（用 `ps` 确认无遗留 `cloudflared` 子进程）；之后不会出现"停止后公网链接又活了"。
 29. 隧道还在 `starting` 时关闭公网链接：同上——关闭返回后没有隧道存活，迟到到达的隧道启动结果被回收，不发布 `running`。
 30. 关闭正在进行时再次点「创建公网链接」：这次创建排在关闭之后执行，不与关闭交叉；远控已停时它报「请先开启远程控制」，不会起一条指向死端口的隧道。
+31. 隧道启动阶段进程自行退出（如 Cloudflare 限流 429）：弹窗错误包含退出码**和**进程最后输出，识别出的限流失败附带「稍后再试」处置建议；同样最后几行输出已记入 Host 日志。
 31. 多网卡机器（存在 WSL/Hyper-V/Docker 虚拟网卡）上开启远控：主链接与二维码使用承担默认路由的网卡地址（而不是字符串排序恰好靠前的 `172.*` 虚拟网卡）；「其他可用地址」不含主链接，且每条均为含 token 的完整链接、带独立复制按钮，复制后可直接打开，不需要用户手工拼令牌。

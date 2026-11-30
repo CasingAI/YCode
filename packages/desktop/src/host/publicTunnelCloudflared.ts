@@ -10,13 +10,18 @@
  */
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
-import { buildTunnelArgs, parseQuickTunnelUrl } from "@zcode/services";
+import { buildTunnelArgs, describeQuickTunnelFailure, parseQuickTunnelUrl } from "@zcode/services";
 import type { PublicTunnelHandle, PublicTunnelLogger } from "./publicTunnelTypes.js";
 
 /** 启动超时：超过这个时间还没就绪就判定失败并回收进程。 */
 const DEFAULT_START_TIMEOUT_MS = 30_000;
 /** 主动终止时的宽限：先 SIGTERM，宽限期内没退出再 SIGKILL。 */
 const STOP_GRACE_MS = 3_000;
+/** 启动阶段输出缓冲的上限：留最近 8 行、每行截到 300 字符，足够定位又不会撑爆错误提示。 */
+const STARTUP_OUTPUT_MAX_LINES = 8;
+const STARTUP_OUTPUT_MAX_LINE_LENGTH = 300;
+/** 拼进错误信息的输出行数：界面错误框与日志里带最后 3 行即可。 */
+const FAILURE_DETAIL_MAX_LINES = 3;
 
 /**
  * 隧道子进程类型。
@@ -73,6 +78,17 @@ export async function startCloudflaredTunnel(
   // 只有就绪之后的意外退出才算"隧道掉了"；启动阶段的退出会走下面的 reject 分支。
   let ready = false;
 
+  // 启动阶段的输出行缓冲：失败时只有退出码没有原因，等于让用户猜。
+  // cloudflared 把真正的失败原因（比如 Cloudflare 限流 429）打进 stdout/stderr，
+  // 这里原样留下最近几行，退出时拼进错误信息与日志。
+  const startupOutput: string[] = [];
+  const rememberStartupLine = (line: string): void => {
+    const trimmed = line.trim().slice(0, STARTUP_OUTPUT_MAX_LINE_LENGTH);
+    if (!trimmed) return;
+    startupOutput.push(trimmed);
+    if (startupOutput.length > STARTUP_OUTPUT_MAX_LINES) startupOutput.shift();
+  };
+
   const stop = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
@@ -97,7 +113,13 @@ export async function startCloudflaredTunnel(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(new Error(`隧道启动超时（${timeoutMs / 1000} 秒）`));
+      // 超时同样带上最后的输出：迟迟不就绪时，卡在哪一步就写在这些行里。
+      const recentLines = startupOutput.slice(-FAILURE_DETAIL_MAX_LINES);
+      if (recentLines.length > 0) {
+        options.logger.warn("public tunnel startup output", { lines: recentLines });
+      }
+      const detail = recentLines.length > 0 ? `：\n${recentLines.join("\n")}` : "";
+      reject(new Error(`隧道启动超时（${timeoutMs / 1000} 秒）${detail}`));
     }, timeoutMs);
 
     /** 取消处理器；注册后再赋值，cleanup 需要能把它摘掉。 */
@@ -130,17 +152,36 @@ export async function startCloudflaredTunnel(
     options.signal?.addEventListener("abort", abortHandler, { once: true });
 
     // cloudflared 把关键信息打到 stdout 还是 stderr 并不固定，两路都要读。
+    // 就绪前的每一行都进缓冲：拿到地址前的输出，失败时就是唯一的现场证据。
     readLines(child.stdout, (line) => {
+      if (!settled) rememberStartupLine(line);
       const parsed = parseQuickTunnelUrl(line);
       if (parsed) finish(parsed);
     });
     readLines(child.stderr, (line) => {
+      if (!settled) rememberStartupLine(line);
       const parsed = parseQuickTunnelUrl(line);
       if (parsed) finish(parsed);
     });
 
     child.once("exit", (code: number | null) => {
-      fail(new Error(`隧道进程已退出（code=${String(code)}）`));
+      // 修复依据 2026-11-30 真机复现：Cloudflare 对 Quick Tunnel 申请按来源地址限流，
+      // cloudflared 打出「provisioning failed with status 429」后自行退出（code=1），
+      // 用户此前只能看到裸退出码，无从判断是限流还是环境坏了。
+      // 这里把最后的输出与可识别的归因一起拼进错误信息，并把输出记入日志。
+      const recentLines = startupOutput.slice(-FAILURE_DETAIL_MAX_LINES);
+      if (recentLines.length > 0) {
+        options.logger.warn("public tunnel startup output", { lines: recentLines });
+      }
+      const attribution = describeQuickTunnelFailure(startupOutput);
+      const detail = [attribution, ...recentLines].filter(Boolean).join("\n");
+      fail(
+        new Error(
+          detail
+            ? `隧道进程已退出（code=${String(code)}）：\n${detail}`
+            : `隧道进程已退出（code=${String(code)}）`,
+        ),
+      );
     });
     child.once("error", (error: Error) => {
       fail(new Error(`隧道进程启动失败：${error.message}`));

@@ -183,6 +183,25 @@ export function parseQuickTunnelUrl(line: string): string | undefined {
 }
 
 /**
+ * 从 Quick Tunnel 启动阶段的输出里识别已知失败，给出用户能执行的处置建议。
+ *
+ * 输入是进程退出前最后的几行输出（stdout/stderr 混在一起，顺序不敏感）。
+ * cloudflared 的输出格式可能随版本变化，这里只对「实测出现过、含义明确」的模式
+ * 做归因；识别不出返回 undefined，调用方原样展示原始输出，不硬套解释。
+ *
+ * 实测样例（2026-11-30，cloudflared 2026.10.4）：
+ * `quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed`
+ * —— Cloudflare 按来源地址对免费临时隧道限流，稍后重试通常即可成功。
+ */
+export function describeQuickTunnelFailure(lines: string[]): string | undefined {
+  const joined = lines.join("\n");
+  if (/provisioning failed with status 4\d{2}/i.test(joined)) {
+    return "Cloudflare 拒绝了本次临时域名申请（请求过多），通常是临时限流，请稍后再试";
+  }
+  return undefined;
+}
+
+/**
  * 拼 cloudflared 的命令行参数。
  *
  * `--no-autoupdate` 与 `--metrics` 是 `tunnel` 级选项，必须排在 `run` 之前；
