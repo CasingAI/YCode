@@ -13,7 +13,7 @@ const jsonObjectSchema = z.record(z.string(), z.unknown());
 const timestampMsSchema = z.number().int().nonnegative();
 export const zcodeDeliveryKindSchema = z.enum(["desktop-continuous", "web-remote-replayable"]);
 export const zcodeMessageVisibilitySchema = z.enum(["user-visible", "model-only"]);
-export const zcodeSyntheticUserMessageSourceSchema = z.enum([
+export const zcodeKnownSyntheticUserMessageSourceSchema = z.enum([
   "background_task",
   "fork",
   "goal_state_change",
@@ -31,6 +31,14 @@ export const zcodeSyntheticUserMessageSourceSchema = z.enum([
   "workflow_launch",
   "shared_context",
 ]);
+/**
+ * 消息来源是分类标签而非结构约束。会话库跨渠道共享，历史消息可能由更新的 CLI 写入、
+ * 带来本词表尚未收录的来源值；若按封闭枚举校验，整个 session/read 响应会被拒绝，
+ * 该会话的列表行无法建立、在侧边栏消失。未知值原样放行，读方只对已知值做特殊处理。
+ */
+export const zcodeSyntheticUserMessageSourceSchema = zcodeKnownSyntheticUserMessageSourceSchema.or(
+  z.string().trim().min(1),
+);
 export const zcodeWorkspaceRefSchema = z
   .object({
     workspacePath: nonEmptyString,
@@ -72,7 +80,16 @@ export const zcodePermissionResponseSchema = z
   .strict();
 export type ZCodePermissionResponse = z.infer<typeof zcodePermissionResponseSchema>;
 // 权限轴已收敛为 plan / readonly / yolo / team；bare（旧秘书档）与 build / edit / auto 只作为升级前落盘数据的读取兼容值。
-export const zcodeSessionModeSchema = z.enum(["plan", "readonly", "yolo", "team", "bare", "build", "edit", "auto"]);
+export const zcodeSessionModeSchema = z.enum([
+  "plan",
+  "readonly",
+  "yolo",
+  "team",
+  "bare",
+  "build",
+  "edit",
+  "auto",
+]);
 export const zcodeSessionStatusSchema = z.enum([
   "idle",
   "running",
