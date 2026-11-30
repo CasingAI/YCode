@@ -5,6 +5,7 @@
  * `@zcode/services/node` 导出，不进 browser-safe 根入口。
  */
 import { randomBytes } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { createServer } from "node:net";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 
@@ -58,9 +59,93 @@ export function listLanAddresses(
   return [...new Set(addresses)].sort();
 }
 
-/** `http://<ip>:<port>`，不含 token。 */
-export function buildLanOriginUrls(port: number, addresses: readonly string[]): string[] {
-  return addresses.map((address) => `http://${address}:${port}`);
+/**
+ * 默认路由探测用的公网地址与端口。
+ *
+ * UDP connect 不发送任何数据包，只在本机路由表里查"到这个目标走哪块网卡"，端口与
+ * 协议都无所谓；选公网 IP 是为了让内核命中默认路由而不是本机子网路由。
+ */
+const EGRESS_PROBE_HOST = "8.8.8.8";
+const EGRESS_PROBE_PORT = 80;
+/** connect 只是本机路由查询，正常应立即返回；超时兜底避免拖慢远控启动。 */
+const EGRESS_PROBE_TIMEOUT_MS = 250;
+
+/**
+ * 探测默认路由实际使用的本机源地址（即"出网走的那块网卡"的 IPv4）。
+ *
+ * 为什么不按字符串排序取第一个：Windows 上 WSL/Hyper-V/Docker 的虚拟网卡
+ * （`172.*`）恰好排在真实网卡（`192.168.*`）之前，手机永远连不上虚拟网卡。
+ * 探测失败（离线、无默认路由、防火墙拦截）返回 undefined，由调用方退回原顺序。
+ */
+export function detectEgressAddress(
+  options: {
+    probeHost?: string;
+    probePort?: number;
+    timeoutMs?: number;
+  } = {},
+): Promise<string | undefined> {
+  const {
+    probeHost = EGRESS_PROBE_HOST,
+    probePort = EGRESS_PROBE_PORT,
+    timeoutMs = EGRESS_PROBE_TIMEOUT_MS,
+  } = options;
+  return new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    const socket = createSocket("udp4");
+    const finish = (address?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // connect 失败/超时时 socket 可能从未连接，close 会抛同步错误；探测失败
+      // 不允许影响远控启动，这里统一吞掉。
+      try {
+        socket.close();
+      } catch {
+        // 已关闭或从未打开：忽略。
+      }
+      resolve(address);
+    };
+    const timer = setTimeout(() => finish(), timeoutMs);
+    socket.once("error", () => finish());
+    socket.connect(probePort, probeHost, () => {
+      try {
+        const local = socket.address();
+        finish(typeof local === "object" && local ? local.address : undefined);
+      } catch {
+        finish();
+      }
+    });
+  });
+}
+
+/**
+ * 把探测到的默认路由地址排到候选首位，其余保持原相对顺序。
+ *
+ * preferred 不在候选里（源地址是 loopback、或候选已被 link-local 过滤）时保持原样，
+ * 上层继续用字符串排序兜底。
+ */
+export function rankAddresses(addresses: readonly string[], preferred?: string): string[] {
+  if (!preferred) return [...addresses];
+  const head = addresses.filter((address) => address === preferred);
+  const rest = addresses.filter((address) => address !== preferred);
+  return [...head, ...rest];
+}
+
+export interface ListLanAddressesPrioritizedOptions {
+  /** 注入网卡表（测试用）；缺省读本机。 */
+  interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
+  /** 注入探测函数（测试用）；缺省走 detectEgressAddress。 */
+  probe?: () => Promise<string | undefined>;
+}
+
+/** 枚举候选并把默认路由地址排到首位；≤1 个候选时跳过探测，不多付一次路由查询。 */
+export async function listLanAddressesPrioritized(
+  options: ListLanAddressesPrioritizedOptions = {},
+): Promise<string[]> {
+  const addresses = listLanAddresses(options.interfaces);
+  if (addresses.length <= 1) return addresses;
+  const preferred = await (options.probe ?? (() => detectEgressAddress()))();
+  return rankAddresses(addresses, preferred);
 }
 
 /** `http://<ip>:<port>/?token=<token>`；首次访问由服务端种 cookie。 */
@@ -69,6 +154,12 @@ export function buildAccessUrl(port: number, token: string, address: string): st
 }
 
 export interface LanAccessView {
+  /**
+   * 全部候选的**完整**访问链接（含 token），按连通概率排序。
+   *
+   * 之前这里是不含 token 的半截 origin，用户得自己往后面拼 `?token=…`；备选地址
+   * 必须可以直接打开，第一项与 `accessUrl` 同地址，其余在「其他可用地址」逐条展示。
+   */
   lanUrls: string[];
   /** 二维码与复制按钮使用的地址；没有局域网地址时回退 loopback。 */
   accessUrl: string;
@@ -77,6 +168,7 @@ export interface LanAccessView {
 /**
  * 组装弹窗要展示的地址。
  *
+ * `addresses` 应当已经是排过序的候选（默认路由优先，见 listLanAddressesPrioritized）。
  * 无局域网地址（断网、只有 loopback）时回退 127.0.0.1：此时手机连不上，但桌面本机
  * 仍可打开验证，比给一个不存在的地址更有用。
  */
@@ -85,7 +177,9 @@ export function buildLanAccessView(options: {
   token: string;
   addresses: readonly string[];
 }): LanAccessView {
-  const lanUrls = buildLanOriginUrls(options.port, options.addresses);
+  const lanUrls = options.addresses.map((address) =>
+    buildAccessUrl(options.port, options.token, address),
+  );
   const primary = options.addresses[0] ?? "127.0.0.1";
   return { lanUrls, accessUrl: buildAccessUrl(options.port, options.token, primary) };
 }

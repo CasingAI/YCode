@@ -29,7 +29,12 @@ export interface MobileRemoteControlStatus {
    * 或原端口被别的程序占用时才会换端口，两者都会重新下发给 UI。
    */
   accessUrl?: string;
-  /** 局域网可达来源地址（不含 token），用于弹窗展示"还有其它地址可用"。 */
+  /**
+   * 全部候选的完整访问链接（含 token），按连通概率排序；第一项与 `accessUrl` 同地址。
+   *
+   * 弹窗把第一项之后的每条都完整展示并配独立复制按钮——不能给半截 origin 让用户
+   * 自己拼 token。token 在 `accessUrl` 里已经暴露，这里补上不增加新的暴露面。
+   */
   lanUrls: string[];
   port?: number;
   /** 已建立的手机 WebSocket 连接数。 */

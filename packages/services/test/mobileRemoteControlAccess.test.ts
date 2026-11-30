@@ -4,10 +4,12 @@ import type { NetworkInterfaceInfo } from "node:os";
 import {
   buildAccessUrl,
   buildLanAccessView,
-  buildLanOriginUrls,
   createAccessToken,
+  detectEgressAddress,
   listLanAddresses,
+  listLanAddressesPrioritized,
   pickFreePort,
+  rankAddresses,
 } from "../src/mobile-remote-control/lanAccess.js";
 
 function ipv4(address: string, internal = false): NetworkInterfaceInfo {
@@ -87,16 +89,90 @@ describe("listLanAddresses", () => {
   });
 });
 
+describe("rankAddresses", () => {
+  it("把探测到的默认路由地址排到首位，其余保持原顺序", () => {
+    // 复刻真实场景：字符串排序把虚拟网卡（172.*）排在真实网卡（192.168.*）之前。
+    assert.deepEqual(
+      rankAddresses(["172.19.16.1", "172.21.208.1", "192.168.31.135"], "192.168.31.135"),
+      ["192.168.31.135", "172.19.16.1", "172.21.208.1"],
+    );
+  });
+
+  it("preferred 不在候选里时保持原顺序", () => {
+    // 断网时源地址是 loopback，或候选已被 link-local 过滤掉。
+    assert.deepEqual(rankAddresses(["10.0.0.9", "192.168.0.2"], "127.0.0.1"), [
+      "10.0.0.9",
+      "192.168.0.2",
+    ]);
+  });
+
+  it("没有 preferred 时返回原数组内容", () => {
+    assert.deepEqual(rankAddresses(["10.0.0.9", "192.168.0.2"]), ["10.0.0.9", "192.168.0.2"]);
+  });
+});
+
+describe("detectEgressAddress", () => {
+  it("UDP connect 只查路由不发包，返回本机源地址", async () => {
+    // 打 loopback：路由确定，源地址必然是 127.0.0.1，结果确定。
+    const address = await detectEgressAddress({ probeHost: "127.0.0.1", probePort: 9 });
+    assert.equal(address, "127.0.0.1");
+  });
+
+  it("探测目标非法时返回 undefined，不抛错", async () => {
+    const address = await detectEgressAddress({ probeHost: "not-an-ip", probePort: 9 });
+    assert.equal(address, undefined);
+  });
+});
+
+describe("listLanAddressesPrioritized", () => {
+  it("把探测到的默认路由地址排到首位（虚拟网卡不再顶掉真实网卡）", async () => {
+    const addresses = await listLanAddressesPrioritized({
+      interfaces: {
+        eth0: [ipv4("172.19.16.1")],
+        wlan0: [ipv4("192.168.31.135")],
+      },
+      probe: async () => "192.168.31.135",
+    });
+    assert.deepEqual(addresses, ["192.168.31.135", "172.19.16.1"]);
+  });
+
+  it("探测失败时退回原有排序", async () => {
+    const addresses = await listLanAddressesPrioritized({
+      interfaces: {
+        eth0: [ipv4("10.0.0.9")],
+        wlan0: [ipv4("192.168.0.2")],
+      },
+      probe: async () => undefined,
+    });
+    assert.deepEqual(addresses, ["10.0.0.9", "192.168.0.2"]);
+  });
+
+  it("只有一个候选时不发起探测", async () => {
+    let probed = false;
+    const addresses = await listLanAddressesPrioritized({
+      interfaces: { wlan0: [ipv4("192.168.31.135")] },
+      probe: async () => {
+        probed = true;
+        return "192.168.31.135";
+      },
+    });
+    assert.deepEqual(addresses, ["192.168.31.135"]);
+    assert.equal(probed, false);
+  });
+});
+
 describe("buildLanAccessView", () => {
-  it("accessUrl 带 token，lanUrls 不带 token", () => {
+  it("lanUrls 全部带 token，第一项与 accessUrl 同地址（备选可直接打开）", () => {
     const view = buildLanAccessView({
       port: 41234,
       token: "tok_EN-123",
       addresses: ["192.168.1.20", "10.0.0.9"],
     });
     assert.equal(view.accessUrl, "http://192.168.1.20:41234/?token=tok_EN-123");
-    assert.deepEqual(view.lanUrls, ["http://192.168.1.20:41234", "http://10.0.0.9:41234"]);
-    assert.equal(buildLanOriginUrls(41234, []).length, 0);
+    assert.deepEqual(view.lanUrls, [
+      "http://192.168.1.20:41234/?token=tok_EN-123",
+      "http://10.0.0.9:41234/?token=tok_EN-123",
+    ]);
   });
 
   it("没有局域网地址时回退 loopback，仍给出可用链接", () => {

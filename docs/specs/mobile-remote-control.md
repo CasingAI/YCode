@@ -33,6 +33,8 @@
 - 远控通道自身不对远端暴露（否则远端可以关掉自己所在的开关）。
 - 未构建 web 产物（`ZCODE_MOBILE_WEB_ROOT` 指向的目录不存在或缺少 `index.html`）时，`start()` 返回明确的构建提示错误，不崩溃、不监听端口。
 - 弹窗是「标题 / 可滚动内容 / 操作区」三行：标题与操作区固定，只有中间内容滚动，高度封顶 `100dvh - 2rem`。操作区里「重置 Token」与「开启/停止」同处一行两端对齐，重置的后果说明单独占一整行放在按钮下面——说明文字不与按钮挤在同一行 flex 里，避免被压成窄列、折成多行后与按钮错位。链接带 token，必须完整可见，不允许横向截断。
+- **地址选择按默认路由优先**：候选地址不再按字符串排序取第一个——那会把虚拟网卡（WSL/Hyper-V/Docker 的内部交换机，字符串 `172.*` 恰好排在 `192.168.*` 之前）顶成主链接，手机永远连不上。规则：通过本机路由表探测默认路由实际走哪个地址（UDP connect 探测的本机源地址，不发包），把该地址排到候选首位作为主链接；探测失败（离线、无默认路由）退回原有排序。VPN 场景下默认路由可能落在 VPN 虚拟网卡上，此时主链接未必是手机可达的地址，由用户从备选完整链接里自行选择——因此备选必须完整。
+- **备选地址必须是完整链接**：「其他可用地址」里每一条都是可直接打开的 `http://<IP>:<端口>/?token=<token>`，并带独立的复制按钮；不允许展示让用户手工拼令牌的半截 origin。token 在同一份状态里已经随主链接暴露，备选补上它不增加新的暴露面。
 
 ## 状态所有者与事件顺序
 
@@ -67,7 +69,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 
 - 服务：`packages/services/src/mobile-remote-control/mobileRemoteControl.ts` 定义 `MobileRemoteControlStatus`（含 `enabled`）、`MobileRemoteControlPersistedState` 与 `IMobileRemoteControlService`（`getStatus` / `start` / `stop` / `resetToken` / `onDidChangeStatus`），`createServiceDescriptor` 同名合并。
 - 频道：`packages/shared/src/channels.ts` 的 `ServiceChannels.MobileRemoteControl`。
-- 纯逻辑：`packages/services/src/mobile-remote-control/lanAccess.ts` 导出 `createAccessToken()`、`pickFreePort()`、`buildLanAccessView()`，与 RPC 无关，可直接 `node:test` 覆盖。
+- 纯逻辑：`packages/services/src/mobile-remote-control/lanAccess.ts` 导出 `createAccessToken()`、`pickFreePort()`、`listLanAddresses()`、`detectEgressAddress()`（默认路由探测，UDP connect 不发包）、`rankAddresses()`（把探测到的地址排到首位）、`listLanAddressesPrioritized()`（枚举 + 探测 + 排序的组合入口，可注入接口表与探测结果测试）、`buildAccessUrl()`、`buildLanAccessView()`，与 RPC、Electron 无关，可直接 `node:test` 覆盖。`lanUrls` 语义：**全部候选的完整链接（含 token），按连通概率排序**，第一项与 `accessUrl` 同地址。
 - 落盘：`packages/services/src/mobile-remote-control/mobileRemoteControlStateStore.ts`，默认文件 `{dataBaseDir}/.zcode/v2/mobile-remote-control.json`，内容 `{ version: 1, enabled, port?, token? }`；文件缺失或损坏等价于"从未开启"，写盘串行化 + 原子写。单独一个文件而不是塞进 `setting.json`：token 是可直接访问桌面 Host 的凭据，不该跟着会导出/迁移的通用配置走。
 - 浏览器凭据：共享 HTTP 鉴权在首次验证时设置一年期 `zcode_lite_token` HttpOnly Cookie；Cookie 不是 Host 状态，也不进入 `mobile-remote-control.json`，具体期限、撤销和负面边界见 `web-lite-token-auth.md`。
 - 复用点：`packages/services/src/collection.ts` 的 `exposeOnChannelServer` 新增 `excludeChannelNames` 选项；`packages/server/src/http.ts` 抽出 `createLanHttpServer`，`createHttpServer` 基于它实现，保证静态服务与鉴权只有一条实现路径。
@@ -245,3 +247,4 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 28. 隧道还在 `starting` 时点「停止」远控：停止**立即返回**（不等隧道启动超时），公网状态清空，隧道进程随之消失（用 `ps` 确认无遗留 `cloudflared` 子进程）；之后不会出现"停止后公网链接又活了"。
 29. 隧道还在 `starting` 时关闭公网链接：同上——关闭返回后没有隧道存活，迟到到达的隧道启动结果被回收，不发布 `running`。
 30. 关闭正在进行时再次点「创建公网链接」：这次创建排在关闭之后执行，不与关闭交叉；远控已停时它报「请先开启远程控制」，不会起一条指向死端口的隧道。
+31. 多网卡机器（存在 WSL/Hyper-V/Docker 虚拟网卡）上开启远控：主链接与二维码使用承担默认路由的网卡地址（而不是字符串排序恰好靠前的 `172.*` 虚拟网卡）；「其他可用地址」不含主链接，且每条均为含 token 的完整链接、带独立复制按钮，复制后可直接打开，不需要用户手工拼令牌。

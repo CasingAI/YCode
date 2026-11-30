@@ -45,7 +45,8 @@ export function MobileRemoteControlDialog({
   const { status } = view;
   const accessUrl = status.accessUrl;
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  /** 最近一次复制成功的链接；用链接本身当标记，主链接与每条备选各自显示对勾。 */
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
   useEffect(() => {
     if (!accessUrl) {
@@ -68,15 +69,14 @@ export function MobileRemoteControlDialog({
   }, [accessUrl]);
 
   useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
+    if (!copiedUrl) return;
+    const timer = setTimeout(() => setCopiedUrl(null), 2000);
     return () => clearTimeout(timer);
-  }, [copied]);
+  }, [copiedUrl]);
 
-  const handleCopy = () => {
-    if (!accessUrl) return;
-    void writeTextToClipboard(accessUrl).then(
-      () => setCopied(true),
+  const handleCopy = (url: string) => {
+    void writeTextToClipboard(url).then(
+      () => setCopiedUrl(url),
       (error: unknown) => {
         toast(
           intl.formatMessage(
@@ -140,9 +140,13 @@ export function MobileRemoteControlDialog({
                   size="icon"
                   data-testid={TID_MOBILE_REMOTE_COPY_URL}
                   aria-label={intl.formatMessage({ id: "mobileRemote.copy" })}
-                  onClick={handleCopy}
+                  onClick={() => handleCopy(accessUrl)}
                 >
-                  {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+                  {copiedUrl === accessUrl ? (
+                    <Check className="size-4" />
+                  ) : (
+                    <Copy className="size-4" />
+                  )}
                 </Button>
               </div>
               {qrDataUrl ? (
@@ -169,10 +173,27 @@ export function MobileRemoteControlDialog({
               {status.lanUrls.length > 1 ? (
                 <div className="text-ui-base text-foreground-subtle">
                   <p>{intl.formatMessage({ id: "mobileRemote.otherAddresses" })}</p>
-                  <ul className="mt-1 flex flex-col gap-0.5">
-                    {status.lanUrls.map((url) => (
-                      <li key={url} className="font-mono break-all">
-                        {url}
+                  {/* 备选地址必须是可直接打开的完整链接（含 token）：
+                      之前只给半截 origin，用户得自己拼令牌才能用。
+                      第一项是主链接（已在上面完整展示），这里从第二项起逐条展示并配独立复制按钮。 */}
+                  <ul className="mt-1 flex flex-col gap-1">
+                    {status.lanUrls.slice(1).map((url) => (
+                      <li key={url} className="flex items-center gap-1">
+                        <code className="min-w-0 flex-1 font-mono break-all">{url}</code>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0"
+                          aria-label={intl.formatMessage({ id: "mobileRemote.copy" })}
+                          onClick={() => handleCopy(url)}
+                        >
+                          {copiedUrl === url ? (
+                            <Check className="size-4" />
+                          ) : (
+                            <Copy className="size-4" />
+                          )}
+                        </Button>
                       </li>
                     ))}
                   </ul>

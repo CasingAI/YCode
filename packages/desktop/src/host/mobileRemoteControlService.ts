@@ -32,7 +32,7 @@ import {
   buildLanAccessView,
   createAccessToken,
   createFileMobileRemoteControlStateStore,
-  listLanAddresses,
+  listLanAddressesPrioritized,
   pickFreePort,
   type MobileRemoteControlStateStore,
 } from "@zcode/services/node";
@@ -359,7 +359,10 @@ export function createMobileRemoteControlRuntime(
     // 端口与 token 都沿用落盘值：手机端链接因此跨重启稳定。
     const token = persisted.token ?? createAccessToken();
     currentToken = token;
-    const addresses = listLanAddresses();
+    // 候选地址按默认路由优先排序：字符串排序会把虚拟网卡（172.*）顶在真实网卡
+    // （192.168.*）之前，二维码里的地址手机永远连不上。探测失败退回原顺序，
+    // 用户仍能从「其他可用地址」的完整链接里选。
+    const addresses = await listLanAddressesPrioritized();
     // 真实绑定端口只有 listening 之后才确定：请求的端口可能被占用后让位，pickFreePort 的结果也可能
     // 被别的进程抢占，所以用 onListening 回调把实际端口捞出来，不能想当然认为等于入参。
     // 此前这里漏了这一步（tryListen 只返回 server，调用方读 started.port 得到 undefined），
@@ -376,7 +379,8 @@ export function createMobileRemoteControlRuntime(
       const listener: ListeningAdmission = { revoked: false };
       const server = createLanHttpServer({
         port,
-        // 绑全部网卡：多网卡（有线 + 无线 + VPN）时由用户在弹窗里选能连通的那个地址。
+        // 绑全部网卡：主链接已经按默认路由优先排过序，但 VPN 等场景探测结果未必
+        // 是手机可达的那块网卡，多候选仍交给用户在弹窗里选。
         host: "0.0.0.0",
         token,
         staticRoot,
