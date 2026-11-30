@@ -16,6 +16,7 @@ import { cn } from "@/components/lib/utils.js";
 import { Textarea } from "@/components/ui/textarea.js";
 import { InteractionRequestOriginBadge } from "@/InteractionRequestOriginBadge.js";
 import { hasElicitationDraftContent } from "@/lib/elicitationDraftContent.js";
+import { resolveElicitationFocusTarget } from "@/lib/elicitationFocus.js";
 import {
   buildElicitationResponseContent,
   clearElicitationQuestionDraft,
@@ -339,19 +340,26 @@ function ElicitationDialogContent({
     ? (drafts[currentQuestion.key] ?? createEmptyElicitationAnswerDraft())
     : undefined;
 
+  // 原因：request 每次外层渲染都是新对象，currentQuestion 引用随之变化。若把它放进
+  // 依赖，回合运行中每次快照都会把焦点抢回询问框，消息区无法选中文字。
+  // 依赖只用稳定标量，焦点只在用户导航（索引变化）时移动。
   useEffect(() => {
-    if (getQuestionOptionCount(currentQuestion) === 0 || activeOptionIndex < 0) {
+    const focusTarget = resolveElicitationFocusTarget(
+      activeOptionIndex,
+      questions[questionIndex]?.options.length ?? 0,
+    );
+    if (!focusTarget) {
       return;
     }
     const frameId = requestAnimationFrame(() => {
-      if (activeOptionIndex < (currentQuestion?.options.length ?? 0)) {
+      if (focusTarget === "option") {
         optionRefs.current[activeOptionIndex]?.focus();
         return;
       }
       customInputRef.current?.focus();
     });
     return () => cancelAnimationFrame(frameId);
-  }, [activeOptionIndex, currentQuestion]);
+  }, [activeOptionIndex, questionIndex]);
 
   // 初始 activeOptionIndex=-1 时无按钮有焦点。卡片容器自动聚焦后
   // 可接收键盘事件，在容器层捕获 Tab/↓/↑/Enter 启动导航或推进。
