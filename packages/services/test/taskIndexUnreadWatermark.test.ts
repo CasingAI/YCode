@@ -231,7 +231,8 @@ test("seed/upsert/快照同步都不能覆盖或回退已读水位", async () =>
     await repo.recordTaskRead({ ...params(), seenActivityAt: 2_500 });
 
     const seeded = await repo.seedTaskMetaIfMissing(buildMeta({ title: "seed 标题" }));
-    assert.equal(seeded.lastSeenActivityAt, 2_500);
+    assert.equal(seeded.meta.lastSeenActivityAt, 2_500);
+    assert.equal(seeded.created, false);
 
     const upserted = await repo.syncTaskMeta({
       meta: buildMeta({ title: "快照标题", updatedAt: 2_100, lastSeenActivityAt: 100 }),

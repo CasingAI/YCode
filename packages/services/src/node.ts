@@ -446,7 +446,10 @@ import { buildAgentTelemetrySpawnEnv } from "./zcode-agent/agentTelemetryEnv.js"
 import { resolveZCodeAgentPresentationSurface } from "./zcode-agent/zcodeAgentPresentationSurface.js";
 import { createZCodeTaskServiceAdapter } from "./zcode-agent/zcodeTaskServiceAdapter.js";
 import { createZCodeSessionService } from "./zcode-session/zcodeSessionService.js";
-import { createZCodeTaskIndexSyncer } from "./zcode-agent/zcodeTaskIndexSyncer.js";
+import {
+  createZCodeTaskIndexSyncer,
+  type ZCodeTaskIndexSyncer,
+} from "./zcode-agent/zcodeTaskIndexSyncer.js";
 import { TaskIndexRepo } from "./session/taskIndexRepo.js";
 import type { SessionMessageSendRequested } from "#src/session/sessionMailbox.js";
 import { createFileWatcherService } from "./fileWatcher/fileWatcherService.js";
@@ -2223,6 +2226,9 @@ export function createLocalServices(options: {
           resolveOffPeakClientConfig: () => codingPlanSubscriptionService.getOffPeakClientConfig(),
           resolveOffPeakTaskService: () => offPeakTaskServiceForAgent,
         };
+  // fork ACK 的 task index 补行走 late-bound：syncer 在 service 之后创建，回调闭包
+  // 持引用，首次 Fork ACK 前必然已完成赋值（装配同步顺序保证）。
+  let zcodeTaskIndexSyncerRef: ZCodeTaskIndexSyncer | null = null;
   const zcodeAgentService = createZCodeAgentService({
     chatGPTPlanOwner,
     chatGPTPlanFetch: (chatGPTPlanNetworkTransport ?? hostApiNetworkTransport).fetch,
@@ -2247,6 +2253,21 @@ export function createLocalServices(options: {
     spawnFallbackCwd: options?.zcodeAgentSpawnFallbackCwd,
     // browser-use：host→main 执行桥透传给 agent service 的 onRequest browserExecute 路由。
     browserControlExecutor: options?.browserControlExecutor,
+    // Fork ACK → task index 显式补行：sessions-index 观察通道静默失活时（生产已确认
+    // 会发生），Fork 落库成功但列表永远不出现子会话；ACK 是独立于该通道的确定性边界，
+    // 在这里把子会话行当场写进 tasks-index。见 docs/specs/task-index-runtime-reconcile.md。
+    // resyncSessionRow 内部自捕获失败（仅 warn），不会 reject。
+    onForkAssistantCommitted: (params) => {
+      void zcodeTaskIndexSyncerRef?.resyncSessionRow(
+        {
+          workspacePath: params.workspacePath,
+          ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+          sessionId: params.sessionId,
+        },
+        "fork.committed",
+        { moveGroupedTaskToTop: true },
+      );
+    },
     // 官方 Server MCP 身份头：host 是唯一身份权威，Agent 经反向请求索取。
     // 套餐身份读 Provider 设置投影（保留关闭态），不读执行 Registry。
     officialMcpAuthHeadersResolver: createOfficialMcpAuthHeadersResolver({
@@ -2437,6 +2458,7 @@ export function createLocalServices(options: {
     agentService: zcodeAgentService,
     taskIndexRepo,
   });
+  zcodeTaskIndexSyncerRef = zcodeTaskIndexSyncer;
   // The plugin can be toggled at runtime. Do not let a previously created resolver continue
   // health-checking/restarting Helper after disable, and create it lazily after enable.
   // 动态 resolver：isPluginEnabled 与 helper 创建用同一个 isCuaEnabledForContext 门控（dev mode 一致），

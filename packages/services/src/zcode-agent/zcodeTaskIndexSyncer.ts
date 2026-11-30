@@ -56,6 +56,12 @@ const MAX_PENDING_TOPIC_BYTES = 32 * 1024 * 1024;
 const INITIAL_BASELINE_SEED_BATCH_SIZE = 64;
 const PROVIDER_NOT_READY_RETRY_MS = 5_000;
 const TOPIC_SUBSCRIBE_WARN_INTERVAL_MS = 60_000;
+/**
+ * 周期对账间隔。订阅静默失活（publish 闸门 early-return、换代事件丢失）不会有任何
+ * 错误或 gap 帧可观察，既有重订只挂在 runtime 换代事件上；这里提供与事件无关的
+ * 自愈下界：最迟一个周期内，fresh snapshot 的 insert-if-missing 补齐缺行。
+ */
+const TASK_INDEX_RECONCILE_INTERVAL_MS = 5 * 60 * 1_000;
 
 type TopicSubscribeReason =
   | "initial"
@@ -67,6 +73,7 @@ type TopicSubscribeReason =
   | "force-recovery-gap"
   | "pre-ack-overflow"
   | "provider-not-ready-wait"
+  | "reconcile"
   | "retry";
 type TopicRetryKind = "provider-not-ready" | "transient";
 type TaskIndexTopicKind = "sessions-index" | "workspace-config";
@@ -138,6 +145,16 @@ export interface ZCodeTaskIndexSyncer {
    */
   syncTaskModel(target: ZCodeAgentSessionTarget, model: string): Promise<ZCodeTaskMeta | null>;
   /**
+   * 显式回源写行：readSession(existing-only) 取完整 snapshot 写 tasks-index 并广播，
+   * 不依赖 sessions-index 帧。forkAssistant ACK 成功后由装配层调用，保证子会话列表行
+   * 当场出现；只读现有 runtime，不拉起 CLI。
+   */
+  resyncSessionRow(
+    target: ZCodeAgentSessionTarget,
+    reason: string,
+    options?: { moveGroupedTaskToTop?: boolean },
+  ): Promise<void>;
+  /**
    * 主动触发一次 workspace_task_list_changed 广播。
    * 给 adapter 用：archive / rename / pin / delete 等 task 元数据变更后仍要广播。
    * 设计修正：reason 必填。曾经的缺省值（task_meta_changed）让所有不表态的发射点
@@ -175,6 +192,8 @@ export interface ZCodeTaskIndexSyncer {
 interface CreateZCodeTaskIndexSyncerOptions {
   agentService: IZCodeAgentService;
   taskIndexRepo: TaskIndexRepo;
+  /** 测试注入用；缺省 5 分钟。 */
+  reconcileIntervalMs?: number;
 }
 
 /** phase 终态集合（sessions-index 的 conflated 最新态里判定迁移用）。 */
@@ -737,8 +756,46 @@ export function createZCodeTaskIndexSyncer(
     state: WorkspaceIngestState,
     summaries: Iterable<SessionSummary>,
   ): Promise<void> {
+    await seedRowsIfMissing(state, summaries, undefined);
+  }
+
+  /**
+   * 周期对账补行：insert-if-missing 语义与首帧种子完全一致，但对本轮实际新插入的行
+   * 逐条广播 task_created。管线静默失活后（订阅死掉、publish 闸门 early-return），
+   * 基线里已有的会话不会再走 became-visible 的 resync 路径，列表行只能靠这里补；
+   * 不广播 UI 就永远不知道有新行。
+   */
+  async function reconcileRowsFromSnapshot(
+    state: WorkspaceIngestState,
+    summaries: Iterable<SessionSummary>,
+  ): Promise<void> {
+    const created = await seedRowsIfMissing(state, summaries, (meta) => {
+      emitWorkspaceTaskListChanged(
+        {
+          workspacePath: meta.workspacePath,
+          workspaceIdentity: meta.workspaceIdentity,
+          taskId: meta.taskId,
+        },
+        meta,
+        "task_created",
+      );
+    });
+    if (created > 0) {
+      logger.info(
+        undefined,
+        `周期对账补齐 task index 缺行 workspace=${resolveWorkspaceKey(state.target)} created=${created}`,
+      );
+    }
+  }
+
+  /** 逐批 insert-if-missing；onCreated 收到本轮新插入的 meta（已删除/已存在行不回调）。 */
+  async function seedRowsIfMissing(
+    state: WorkspaceIngestState,
+    summaries: Iterable<SessionSummary>,
+    onCreated: ((meta: ZCodeTaskMeta) => void) | undefined,
+  ): Promise<number> {
     const candidates = [...summaries].filter((summary) => summary.phase !== "draft");
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) return 0;
     // 纯 V4 UI 不经过 zcodeSessionService.initializeWorkspace；若把首帧
     // 当成“已有 sqlite 存量”的静默基线，远端新库就会永远是 0 行。这里只做原子
     // insert-if-missing，不广播、不回放历史终态，也不覆盖已有产品壳状态；后续打开/
@@ -747,12 +804,19 @@ export function createZCodeTaskIndexSyncer(
     // 固定小批次写入；失败只汇总一条生产日志，避免逐会话错误再次制造日志风暴。
     let failedCount = 0;
     let firstError: unknown;
+    let createdCount = 0;
     for (let offset = 0; offset < candidates.length; offset += INITIAL_BASELINE_SEED_BATCH_SIZE) {
       const batch = candidates.slice(offset, offset + INITIAL_BASELINE_SEED_BATCH_SIZE);
       const results = await Promise.allSettled(
-        batch.map((summary) =>
-          taskIndexRepo.seedTaskMetaIfMissing(buildBaselineMetaFromSummary(state.target, summary)),
-        ),
+        batch.map(async (summary) => {
+          const seeded = await taskIndexRepo.seedTaskMetaIfMissing(
+            buildBaselineMetaFromSummary(state.target, summary),
+          );
+          if (seeded.created) {
+            createdCount += 1;
+            onCreated?.(seeded.meta);
+          }
+        }),
       );
       for (const result of results) {
         if (result.status === "rejected") {
@@ -768,6 +832,7 @@ export function createZCodeTaskIndexSyncer(
         firstError,
       );
     }
+    return createdCount;
   }
 
   function deliveryKindOf(event: unknown): TopicDeliveryKind {
@@ -1078,6 +1143,16 @@ export function createZCodeTaskIndexSyncer(
       for (const summary of nextSummaries.values()) {
         processSummary(state, previousSummaries.get(summary.sessionId), summary, deliveryKind);
       }
+      // 周期对账/recovery 重订的 fresh snapshot 也走这里。diff 只覆盖「基线里没有的
+      // 会话」（became-visible resync）；基线里已有但 sqlite 行缺失的会话（管线曾静默
+      // 失活的遗留缺口）不会被 diff 补，必须在这里 insert-if-missing 兜底。
+      void reconcileRowsFromSnapshot(state, nextSummaries.values()).catch((error) => {
+        logger.warn(
+          undefined,
+          `周期对账补行失败 workspace=${resolveWorkspaceKey(state.target)}`,
+          error,
+        );
+      });
       completeIndexRecoveryFrame(state, deliveryKind);
       return;
     }
@@ -1638,6 +1713,18 @@ export function createZCodeTaskIndexSyncer(
         resubscribeWorkspaceAfterRuntimeRestart(event.workspaceKey),
       );
 
+  // 周期对账：只重订 live workspace 的 sessions-index。dormant 占位不参与——被动
+  // observer 不得启动 CLI；runtime-unavailable 失败会把 runtimeGeneration 置 null，
+  // 下一 tick 自然跳过。workspace-config 不参与（无行存在性问题）。
+  const reconcileTimer = setInterval(() => {
+    if (disposed) return;
+    for (const state of workspaceIngests.values()) {
+      if (state.runtimeGeneration === null) continue;
+      void subscribeIndexTopic(state, "reconcile", true);
+    }
+  }, options.reconcileIntervalMs ?? TASK_INDEX_RECONCILE_INTERVAL_MS);
+  reconcileTimer.unref?.();
+
   function ensureWorkspaceSubscription(target: ZCodeAgentWorkspaceTarget): void {
     if (disposed) {
       return;
@@ -1807,6 +1894,20 @@ export function createZCodeTaskIndexSyncer(
 
     syncTaskModel,
 
+    /**
+     * 显式回源写行：readSession(existing-only) 取完整 snapshot 收敛 tasks-index 行
+     * 并广播。给 forkAssistant ACK 后的装配层回调使用——Fork 落库成功不再依赖
+     * sessions-index 观察通道（该通道可能已静默失活）出现子会话列表行。只读现有
+     * runtime，不会拉起 CLI；失败仅 warn，不影响 ACK 语义。
+     */
+    resyncSessionRow(
+      target: ZCodeAgentSessionTarget,
+      reason: string,
+      options?: { moveGroupedTaskToTop?: boolean },
+    ): Promise<void> {
+      return resyncTaskIndexRowFromAgent(target, reason, options);
+    },
+
     emitWorkspaceTaskListChanged,
 
     getWorkspaceEmitter,
@@ -1851,6 +1952,7 @@ export function createZCodeTaskIndexSyncer(
       workspaceEmitters.clear();
       terminalEventEmitter.dispose();
       readyEventEmitter.dispose();
+      clearInterval(reconcileTimer);
       runtimeLifecycleDisposable?.dispose();
       runtimeRestartedDisposable?.dispose();
       availableRuntimeGenerationByWorkspaceKey.clear();

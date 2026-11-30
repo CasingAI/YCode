@@ -1529,21 +1529,29 @@ export class TaskIndexRepo {
    * 远端 workspace 的 V4 会话路径可能晚于会话创建才建立 sessions-index
    * 订阅。首次 snapshot 必须能补齐全新的 tasks-index.sqlite，但不能用摘要默认值
    * 覆盖已有的 pin/archive/unread/手动标题，也不能与随后到达的完整 snapshot 竞态回写。
+   *
+   * `created` 区分「本轮新插入」与「已存在」：周期对账只对新插入的行广播 task_created，
+   * 首帧静默种子与既有调用方忽略该标记即可。
    */
-  async seedTaskMetaIfMissing(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
+  async seedTaskMetaIfMissing(
+    meta: ZCodeTaskMeta,
+  ): Promise<{ meta: ZCodeTaskMeta; created: boolean }> {
     await this.ensureReady();
     return this.enqueueWrite(meta, () => {
       const existing = this.getTaskRow(meta);
       if (existing) {
-        return rowToMeta(existing);
+        return { meta: rowToMeta(existing), created: false };
       }
-      return this.writeRecord({
-        meta,
-        pinned: false,
-        archived: false,
-        deleted: false,
-        titleOverridden: meta.titleOverridden ?? false,
-      });
+      return {
+        meta: this.writeRecord({
+          meta,
+          pinned: false,
+          archived: false,
+          deleted: false,
+          titleOverridden: meta.titleOverridden ?? false,
+        }),
+        created: true,
+      };
     });
   }
 

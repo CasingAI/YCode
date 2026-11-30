@@ -960,6 +960,17 @@ interface CreateZCodeAgentServiceOptions extends Omit<
    */
   browserControlExecutor?: BrowserAmbientContextExecutor;
   /**
+   * forkAssistant ACK 成功（accepted/duplicate 且携带 fork result）后的装配层通知。
+   * 装配层用它触发 task index 显式补行（resyncSessionRow），让子会话列表行不依赖
+   * sessions-index 观察通道——该通道静默失活时 Fork 仍必须在列表当场出现。
+   * 缺省（纯 CLI / 旧装配）零行为变化。
+   */
+  onForkAssistantCommitted?: (params: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    sessionId: string;
+  }) => void;
+  /**
    * 官方 Server MCP 身份头解析器。Agent 进程不持有用户身份权威，
    * 经 interaction/requestOfficialMcpAuthHeaders 向 host 索取本次请求的身份头。
    *
@@ -5247,6 +5258,20 @@ export function createZCodeAgentService(
       // timeout/watchdog。放宽到审核领域 deadline 只会掩盖串行协议队列死锁。
       // duplicate 只证明 commandId 曾处理过，不证明其目标仍是当前 session 配置。
       // 旧 B 命令在用户已切 C 后重放时，不能借 duplicate 把派生缓存再改回 B。
+      if (
+        envelope.type === "forkAssistant" &&
+        (ack.status === "accepted" || ack.status === "duplicate") &&
+        ack.result?.type === "forkAssistant" &&
+        options?.onForkAssistantCommitted
+      ) {
+        // ACK 返回时 fork 落库事务已完成，子会话 runtime 必然存在；这里只通知装配层
+        // 做 task index 显式补行（读现有 runtime 回源），不参与 fork 事务本身。
+        options.onForkAssistantCommitted({
+          workspacePath: params.workspacePath,
+          ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+          sessionId: ack.result.sessionId,
+        });
+      }
       return ack;
     },
 
