@@ -461,11 +461,6 @@ interface ConversationComposerProps {
    */
   backgroundWorkOpenTarget?: "panel" | "workflow-run";
   runningSubagentCount?: number;
-  /** prepare/configOptions 失败时，custom provider 选择走 workspace recovery 链。 */
-  onRecoverCustomModelSelection?: (
-    value: string,
-    sourceModel: ModelSelectionSource | null,
-  ) => Promise<void> | void;
   /** context usage 面板的 /compact 入口（宿主走 v4 compact 命令）。 */
   onSendCompressionCommand?: (command: string) => void;
   /** v4 会话级错误（snapshot.control.lastError），展示在输入框上方。 */
@@ -475,6 +470,11 @@ interface ConversationComposerProps {
   onContinueError?: () => void;
   continueErrorDisabled?: boolean;
   continueErrorLabel?: string;
+  /**
+   * 错误横幅“重试”（spec composer-model-switch-continuity.md）：workspace 草稿目录
+   * 水合失败时的动作，重新触发同一单飞水合；横幅用默认「重试」文案。
+   */
+  onRetryError?: () => void;
   /** 无可用模型横幅的恢复动作；由 SessionPane 注入壳层导航，组件不直接操作 tab。 */
   onOpenModelSettings?: () => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
@@ -554,13 +554,13 @@ function ConversationComposerImpl({
   onOpenRunningBackgroundWorks,
   backgroundWorkOpenTarget = "panel",
   runningSubagentCount = 0,
-  onRecoverCustomModelSelection,
   onSendCompressionCommand,
   error,
   onDismissError,
   onContinueError,
   continueErrorDisabled,
   continueErrorLabel,
+  onRetryError,
   onOpenModelSettings,
   onOpenCodeViewer,
   listenAddToChatEvents = true,
@@ -2145,8 +2145,6 @@ function ConversationComposerImpl({
         {/* 只裁剪横向溢出；纵向裁剪会截断上下文浮层跨留白的透明命中区。 */}
         <span className="flex min-w-0 shrink items-center gap-1 overflow-x-clip overflow-y-visible empty:hidden">
           <V4ComposerModelControls
-            workspacePath={workspacePath}
-            workspaceIdentity={workspaceIdentity}
             modelSelectionView={modelSelectionView}
             modelSelectionState={modelSelectionState}
             modelSelectionReload={modelSelectionReload}
@@ -2164,7 +2162,6 @@ function ConversationComposerImpl({
             onSelectModelGroup={onSelectModelGroup}
             onSelectThought={onSelectThought}
             onSwitchMode={onSwitchMode}
-            onRecoverCustomModelSelection={onRecoverCustomModelSelection}
             onSendCompressionCommand={onSendCompressionCommand}
           />
         </span>
@@ -2223,7 +2220,6 @@ function ConversationComposerImpl({
       modelSelectionState,
       modelSelectionView,
       onSelectThought,
-      onRecoverCustomModelSelection,
       onSendCompressionCommand,
       onSwitchMode,
       pending,
@@ -2248,8 +2244,6 @@ function ConversationComposerImpl({
     () => (
       <>
         <V4ComposerModeSwitch
-          workspacePath={workspacePath}
-          workspaceIdentity={workspaceIdentity}
           provider={provider}
           draftConfig={draftConfig}
           disabled={disabled}
@@ -2330,9 +2324,15 @@ function ConversationComposerImpl({
         <div className="mb-6 w-full shrink-0">
           <ChatErrorBanner
             error={visibleError}
-            onRetry={onContinueError}
-            retryLabel={continueErrorLabel ?? intl.formatMessage({ id: "chat.error.continue" })}
-            retryDisabled={continueErrorDisabled}
+            // 横幅动作跟当前展示的最高优先级错误走：草稿目录水合失败是「重试」
+            // （retryLabel 留空走横幅默认文案），会话中断沿用既有「继续」。
+            onRetry={onRetryError ?? onContinueError}
+            retryLabel={
+              onRetryError
+                ? undefined
+                : (continueErrorLabel ?? intl.formatMessage({ id: "chat.error.continue" }))
+            }
+            retryDisabled={onRetryError ? false : continueErrorDisabled}
             onDismiss={onDismissError}
             onOpenModelSettings={onOpenModelSettings}
           />

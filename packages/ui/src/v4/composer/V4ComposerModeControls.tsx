@@ -47,8 +47,6 @@ function V4ComposerModeSwitchImpl({
   onSwitchMode,
 }: Pick<
   V4ComposerToolbarProps,
-  | "workspacePath"
-  | "workspaceIdentity"
   | "provider"
   | "draftConfig"
   | "disabled"

@@ -24,6 +24,7 @@ import {
 } from "@/hooks/useModelSelectionView.js";
 import { submissionModeSchema } from "@zcode/shared/zcode-protocol-v4";
 import { prepareWorkspaceWithZCodeSessionService } from "@/hooks/useWorkspacePrepare.js";
+import { buildWorkspacePrepareUiError, isProviderNotReadyError } from "@/lib/chatPrepareError.js";
 import { useZCodeSessionService } from "@/hooks/useZCodeSessionService.js";
 import { useSettings } from "@/hooks/useSettingService.js";
 import { parseModelPickerValue } from "@/lib/zcodeSessionProjection.js";
@@ -140,6 +141,8 @@ interface DraftConfigControl {
   handleDraftSelectModelGroup: (groupId: string, groupName: string) => void;
   handleDraftSelectThought: (thought: string) => void;
   handleDraftSwitchMode: (mode: string) => void;
+  /** 草稿横幅「重试」入口：重新触发同一单飞的 workspace 目录水合（docs/specs/composer-model-switch-continuity.md）。 */
+  retryWorkspaceCatalogHydration: () => void;
 }
 
 export function useDraftConfigControl(params: {
@@ -152,6 +155,8 @@ export function useDraftConfigControl(params: {
   sessionConfig?: Partial<SessionConfigState> | null;
   /** provider registry 已通过 renderer readiness 门禁后才允许拉起 Agent。 */
   agentStartupAllowed?: boolean;
+  /** 草稿目录水合命中 provider_not_ready 时上报 readiness 门禁（无可用模型横幅的唯一 owner）。 */
+  markProviderNotReady?: () => void;
   modelSelectionService: IModelSelectionService | null;
   /** 会话语言创建时快照：随预热 createSession 携带（见 buildPrewarmInitialDraftConfig）。 */
   language?: SessionConfigState["language"] | null;
@@ -163,6 +168,7 @@ export function useDraftConfigControl(params: {
     sessionId,
     sessionConfig,
     agentStartupAllowed = true,
+    markProviderNotReady,
     modelSelectionService,
     language,
   } = params;
@@ -391,90 +397,139 @@ export function useDraftConfigControl(params: {
 
   // ── workspace 目录水合（见文件头说明）──
   // 目录已 ready（reload/广播/上次水合写过）则跳过；否则读取最小 workspace presentation。
-  useEffect(() => {
-    const isDraft = sessionId === null;
-    const store = useZCodeSessionStore.getState();
-    const workspaceState = store.getWorkspaceState(workspacePath, workspaceIdentity);
-    if (!agentStartupAllowed) {
-      // V4 目录水合曾在无模型时直接进入 RPC，虽然 Host 不会启动 CLI，
-      // renderer 仍会把正常等待态记成 hydration error。readiness 未通过时保持 idle；
-      // registry 就绪后依赖变化会自动重新进入本 effect。
-      store.setConfigOptionsStatus(workspacePath, "idle", workspaceIdentity);
-      return;
-    }
-    const configOptions = workspaceState.configOptions ?? [];
-    const hasModePresentation = configOptions.some(
-      (option) => option.category === "mode" && option.type === "select",
-    );
-    const hasSlashCommandCatalog = workspaceState.slashCommands.length > 0;
-    const shouldHydrateCatalog = shouldHydrateWorkspaceCatalog({
-      configOptions,
-      sessionId,
-      slashCommands: workspaceState.slashCommands,
-    });
-    logger.debug("[v4-workspace-catalog] hydration check", {
-      catalogScope: isDraft ? "draft" : "known-session",
-      hasModePresentation,
-      hasSlashCommandCatalog,
-      flightInProgress: workspaceCatalogHydrationFlights.has(workspaceKey),
-      configOptionsStatus: workspaceState.configOptionsStatus,
-      workspaceKey,
-    });
-    const existingFlight = workspaceCatalogHydrationFlights.get(workspaceKey);
-    if (existingFlight) {
-      return;
-    }
-    if (!shouldHydrateCatalog) {
-      return;
-    }
-
-    store.setConfigOptionsStatus(workspacePath, "loading", workspaceIdentity);
-    const flight = prepareWorkspaceWithZCodeSessionService({
-      workspacePath,
-      workspaceIdentity,
-      provider: displayProvider,
-      zcodeSessionService,
-    })
-      .then((prepareResult) => {
-        const baseOptions = prepareResult.configOptions ?? [];
-        logger.debug("[v4-workspace-catalog] hydration done", {
-          catalogScope: isDraft ? "draft" : "known-session",
-          optionCount: baseOptions.length,
-          slashCommandCount: prepareResult.slashCommands?.length ?? 0,
-          modeCurrentValue: String(
-            baseOptions.find((option) => option.category === "mode" && option.type === "select")
-              ?.currentValue ?? "",
-          ),
-          workspaceKey,
-        });
-        const latest = useZCodeSessionStore.getState();
-        latest.setConfigOptions(workspacePath, baseOptions, workspaceIdentity);
-        latest.setConfigOptionsStatus(workspacePath, "ready", workspaceIdentity);
-        latest.setSlashCommands(
-          workspacePath,
-          prepareResult.slashCommands ?? [],
-          workspaceIdentity,
-        );
-      })
-      .catch((error) => {
-        useZCodeSessionStore
-          .getState()
-          .setConfigOptionsStatus(workspacePath, "error", workspaceIdentity);
-        logger.warn(`[v4-workspace-catalog] workspace 目录水合失败: ${String(error)}`);
-      })
-      .finally(() => {
-        workspaceCatalogHydrationFlights.delete(workspaceKey);
+  // 失败归属（docs/specs/composer-model-switch-continuity.md）：草稿态失败当下写入
+  // workspace store 的 draftError（保留真实 message），由 SessionPane 投影成输入区上方
+  // 错误横幅；provider_not_ready 交给 readiness 门禁，不写 draftError。已知会话维持
+  // 原状态（status=error + 工具条重试），不弹横幅。
+  const runWorkspaceCatalogHydration = useCallback(
+    (reason: "mount" | "retry") => {
+      const isDraft = sessionId === null;
+      const store = useZCodeSessionStore.getState();
+      const workspaceState = store.getWorkspaceState(workspacePath, workspaceIdentity);
+      if (!agentStartupAllowed) {
+        // V4 目录水合曾在无模型时直接进入 RPC，虽然 Host 不会启动 CLI，
+        // renderer 仍会把正常等待态记成 hydration error。readiness 未通过时保持 idle；
+        // registry 就绪后依赖变化会自动重新进入本 effect。
+        store.setConfigOptionsStatus(workspacePath, "idle", workspaceIdentity);
+        return;
+      }
+      const configOptions = workspaceState.configOptions ?? [];
+      const hasModePresentation = configOptions.some(
+        (option) => option.category === "mode" && option.type === "select",
+      );
+      const hasSlashCommandCatalog = workspaceState.slashCommands.length > 0;
+      const shouldHydrateCatalog = shouldHydrateWorkspaceCatalog({
+        configOptions,
+        sessionId,
+        slashCommands: workspaceState.slashCommands,
       });
-    workspaceCatalogHydrationFlights.set(workspaceKey, flight);
-  }, [
-    agentStartupAllowed,
-    displayProvider,
-    sessionId,
-    workspaceIdentity,
-    workspaceKey,
-    workspacePath,
-    zcodeSessionService,
-  ]);
+      logger.debug("[v4-workspace-catalog] hydration check", {
+        catalogScope: isDraft ? "draft" : "known-session",
+        hasModePresentation,
+        hasSlashCommandCatalog,
+        flightInProgress: workspaceCatalogHydrationFlights.has(workspaceKey),
+        configOptionsStatus: workspaceState.configOptionsStatus,
+        workspaceKey,
+      });
+      const existingFlight = workspaceCatalogHydrationFlights.get(workspaceKey);
+      if (existingFlight) {
+        return;
+      }
+      if (!shouldHydrateCatalog) {
+        return;
+      }
+
+      store.setConfigOptionsStatus(workspacePath, "loading", workspaceIdentity);
+      // 草稿态新一轮水合开始时先清上一轮失败残留，重试期间横幅不再显示旧错误。
+      if (isDraft) {
+        store.setDraftError(workspacePath, null, workspaceIdentity);
+      }
+      const flight = prepareWorkspaceWithZCodeSessionService({
+        workspacePath,
+        workspaceIdentity,
+        provider: displayProvider,
+        zcodeSessionService,
+      })
+        .then((prepareResult) => {
+          const baseOptions = prepareResult.configOptions ?? [];
+          logger.debug("[v4-workspace-catalog] hydration done", {
+            catalogScope: isDraft ? "draft" : "known-session",
+            optionCount: baseOptions.length,
+            slashCommandCount: prepareResult.slashCommands?.length ?? 0,
+            modeCurrentValue: String(
+              baseOptions.find((option) => option.category === "mode" && option.type === "select")
+                ?.currentValue ?? "",
+            ),
+            workspaceKey,
+          });
+          const latest = useZCodeSessionStore.getState();
+          latest.setConfigOptions(workspacePath, baseOptions, workspaceIdentity);
+          latest.setConfigOptionsStatus(workspacePath, "ready", workspaceIdentity);
+          latest.setSlashCommands(
+            workspacePath,
+            prepareResult.slashCommands ?? [],
+            workspaceIdentity,
+          );
+          if (isDraft) {
+            latest.setDraftError(workspacePath, null, workspaceIdentity);
+          }
+        })
+        .catch((error) => {
+          useZCodeSessionStore
+            .getState()
+            .setConfigOptionsStatus(workspacePath, "error", workspaceIdentity);
+          if (isProviderNotReadyError(error)) {
+            // provider_not_ready 是“当前没有可用模型”，横幅归属 readiness 门禁；
+            // 这里只分流上报，不写 draftError，避免同一原因双横幅。
+            logger.info(
+              "[v4-workspace-catalog] hydration 命中 provider_not_ready，交 readiness 门禁",
+              {
+                workspaceKey,
+              },
+            );
+            markProviderNotReady?.();
+            return;
+          }
+          if (isDraft) {
+            useZCodeSessionStore.getState().setDraftError(
+              workspacePath,
+              buildWorkspacePrepareUiError(error, {
+                workspacePath,
+                provider: displayProvider,
+                reason,
+                attempt: 1,
+                maxAttempts: 1,
+              }),
+              workspaceIdentity,
+            );
+          }
+          logger.warn(`[v4-workspace-catalog] workspace 目录水合失败: ${String(error)}`);
+        })
+        .finally(() => {
+          workspaceCatalogHydrationFlights.delete(workspaceKey);
+        });
+      workspaceCatalogHydrationFlights.set(workspaceKey, flight);
+    },
+    [
+      agentStartupAllowed,
+      displayProvider,
+      markProviderNotReady,
+      sessionId,
+      workspaceIdentity,
+      workspaceKey,
+      workspacePath,
+      zcodeSessionService,
+    ],
+  );
+  // 「重试」不走直接调用：直接调用会与 attempt 变化带起的 effect 重复执行。
+  // 单飞 map 保证同一 workspaceKey 同时只有一次 RPC，这里只负责递增触发器。
+  const [hydrationAttempt, setHydrationAttempt] = useState(0);
+  const retryWorkspaceCatalogHydration = useCallback(() => {
+    setHydrationAttempt((attempt) => attempt + 1);
+  }, []);
+  useEffect(() => {
+    runWorkspaceCatalogHydration(hydrationAttempt === 0 ? "mount" : "retry");
+  }, [hydrationAttempt, runWorkspaceCatalogHydration]);
 
   const handleDraftSelectModel = useCallback(
     (modelProvider: string, model: string) => {
@@ -604,6 +659,7 @@ export function useDraftConfigControl(params: {
     handleDraftSelectModelGroup,
     handleDraftSelectThought,
     handleDraftSwitchMode,
+    retryWorkspaceCatalogHydration,
   };
 }
 

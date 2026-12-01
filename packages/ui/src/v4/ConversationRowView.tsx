@@ -1975,10 +1975,6 @@ const UserInputRowView = memo(function UserInputRowView({
           trailingFlexible
           leadingActions={
             <V4ComposerModeSwitch
-              workspacePath={context.workspacePath}
-              {...(context.workspaceIdentity
-                ? { workspaceIdentity: context.workspaceIdentity }
-                : {})}
               provider={ZCODE_AGENT_PROVIDER}
               draftConfig={editDraftConfig}
               disabled={false}
@@ -1992,12 +1988,8 @@ const UserInputRowView = memo(function UserInputRowView({
           betweenCancelAndSubmitAction={
             <>
               <V4ComposerModelControls
-                workspacePath={context.workspacePath}
                 sessionId={context.sessionId ?? null}
                 phase={null}
-                {...(context.workspaceIdentity
-                  ? { workspaceIdentity: context.workspaceIdentity }
-                  : {})}
                 modelSelectionView={context.modelSelectionView ?? null}
                 modelSelectionState={editModelSelectionState}
                 provider={ZCODE_AGENT_PROVIDER}

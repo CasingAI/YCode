@@ -44,10 +44,7 @@ import {
 } from "@/chat-input-toolbar/modelSelection.js";
 import {
   resolveV4ModelTriggerDisplay,
-  formatModelChangeLabel,
 } from "@/v4/composer/modelTriggerDisplay.js";
-import { resolveProviderLabel } from "@/lib/registryProviderView.js";
-import { toast } from "@/components/ui/toast.js";
 import { setPendingSettingsSectionIntent } from "@/lib/settingsNavigation.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import type { ModelSelectionView } from "@zcode/services";
@@ -55,7 +52,6 @@ import type { ModelSelectionState } from "@/hooks/useModelSelectionView.js";
 import { useProviderSettingsView } from "@/hooks/useProviderSettingsView.js";
 import { useSettings } from "@/hooks/useSettingService.js";
 
-import { useToolbarConfigOptions } from "@/hooks/useZCodeConfig.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useShortcutCommandLabel } from "@/shortcuts/useShortcutBindings.js";
 import { logger } from "@/logger.js";
@@ -94,8 +90,6 @@ export interface ModelSelectionSource {
 //（见 docs/specs/zhipu-special-removal.md）。composer 额度只按选中 provider 的
 // templateId 挂载（智谱模板走 ZhipuContextQuota，其余走既有 OpenCode/DeepSeek 等分支）。
 export interface V4ComposerToolbarProps {
-  workspacePath: string;
-  workspaceIdentity?: string;
   modelSelectionView?: ModelSelectionView | null;
   modelSelectionState?: ModelSelectionState;
   modelSelectionReload?: () => void;
@@ -139,11 +133,6 @@ export interface V4ComposerToolbarProps {
   /** 选中思考深度；modelContext 固定本次用户操作的目标模型。 */
   onSelectThought: (thought: string, modelContext: { provider: string; model: string }) => void;
   onSwitchMode: (mode: string) => void;
-  /** prepare/configOptions 失败时，custom provider 选择走 workspace recovery 链。 */
-  onRecoverCustomModelSelection?: (
-    value: string,
-    sourceModel: ModelSelectionSource | null,
-  ) => Promise<void> | void;
   onSendCompressionCommand?: (command: string) => void;
   /**
    * 复用方（行内编辑卡）传 true：跳过隐藏的 TID_V4_MODEL_CONFIG e2e 锚点，
@@ -166,8 +155,6 @@ export interface V4ComposerToolbarProps {
 
 /** 模型 / 思考深度 / context usage 簇（渲染在发送键左侧，与旧 UI 同位）。 */
 function V4ComposerModelControlsImpl({
-  workspacePath,
-  workspaceIdentity,
   modelSelectionView = null,
   modelSelectionState = MODEL_SELECTION_LOADING_STATE,
   modelSelectionReload,
@@ -183,7 +170,6 @@ function V4ComposerModelControlsImpl({
   onSelectModelGroup,
   onSelectThought,
   onSendCompressionCommand,
-  onRecoverCustomModelSelection,
   hideConfigAnchor = false,
   forceCompactModelTrigger = false,
   thoughtVariant = "toolbar",
@@ -191,12 +177,6 @@ function V4ComposerModelControlsImpl({
 }: V4ComposerToolbarProps) {
   const { intl, locale } = useZCodeIntl();
   const displayProvider = provider ?? ZCODE_AGENT_PROVIDER;
-  // 配置面读取：workspace 缺省目录（taskId=null），不读旧会话态。
-  const { error: configOptionsError } = useToolbarConfigOptions(
-    workspacePath,
-    null,
-    workspaceIdentity,
-  );
   const providerSettingsRead = useProviderSettingsView();
   const providerSettingsView =
     providerSettingsRead.state.status === "ready" ? providerSettingsRead.state.view : null;
@@ -208,7 +188,6 @@ function V4ComposerModelControlsImpl({
   const thoughtTriggerRef = useRef<HTMLSpanElement | null>(null);
   // Ctrl+M 热键：递增 openRequestKey 请求 ModelConfigSelect 打开菜单（旧 handleOpenModelMenuShortcut 语义）。
   const [modelMenuOpenRequestKey, setModelMenuOpenRequestKey] = useState(0);
-  const [recoveryPending, setRecoveryPending] = useState(false);
   const handleOpenModelMenuShortcut = useCallback(() => {
     setModelMenuOpenRequestKey((current) => current + 1);
   }, []);
@@ -429,47 +408,6 @@ function V4ComposerModelControlsImpl({
         decodedModelName: decoded?.modelName ?? null,
         draftMode,
       });
-      const selectedRegistryProvider = decoded?.providerId
-        ? modelSelectionView?.providers.find(
-            (candidate) => candidate.providerId === decoded.providerId,
-          )
-        : undefined;
-      const customRecoveryEligible = isApiKeyAccess(selectedRegistryProvider?.config.access);
-      if (
-        configOptionsError &&
-        decoded?.providerId &&
-        customRecoveryEligible &&
-        onRecoverCustomModelSelection
-      ) {
-        setRecoveryPending(true);
-        // 恢复函数收口全部预期失败（失败提示由恢复函数自己弹）；
-        // 这里只兜真正意外的拒绝（恢复函数抛出的非预期错误），同样弹失败提示，
-        // 避免恢复链任一环节失败都只剩灰锁、用户干等。
-        void Promise.resolve(onRecoverCustomModelSelection(value, sourceModel))
-          .catch((error) => {
-            logger.warn("[v4-toolbar] custom provider recovery failed", {
-              error: error instanceof Error ? error.message : String(error),
-              providerId: decoded.providerId,
-            });
-            toast(
-              intl.formatMessage(
-                { id: "chat.modelChangeNotice.recoveryFailed" },
-                {
-                  toModel: formatModelChangeLabel(
-                    decoded.providerId,
-                    resolveProviderLabel(decoded.providerId, modelSelectionView),
-                    decoded.modelName ?? value,
-                    intl,
-                  ),
-                },
-              ),
-            );
-          })
-          .finally(() => {
-            setRecoveryPending(false);
-          });
-        return;
-      }
       if (decoded) {
         onSelectModel(decoded.providerId, decoded.modelName ?? "", sourceModel);
         return;
@@ -483,17 +421,12 @@ function V4ComposerModelControlsImpl({
       onSelectModel("", value, sourceModel);
     },
     [
-      configOptionsError,
-      displayProvider,
       draftMode,
       effectiveConfig?.model,
       effectiveConfig?.provider,
-      onRecoverCustomModelSelection,
       onSelectModel,
       onSelectModelGroup,
       modelSelectionView,
-      workspaceIdentity,
-      workspacePath,
     ],
   );
 
@@ -582,8 +515,8 @@ function V4ComposerModelControlsImpl({
   const providerSubmenuClassName = undefined;
   useToolbarShortcutBindings({
     hasAnyOption: Boolean(modelOption) || Boolean(thoughtOption),
-    toolbarDisabled: disabled || recoveryPending,
-    modelMenuDisabled: disabled || recoveryPending || !modelMenuVisible,
+    toolbarDisabled: disabled,
+    modelMenuDisabled: disabled || !modelMenuVisible,
     modelOption,
     thoughtOption: thoughtOption ?? undefined,
     // 编辑卡打开时主 composer 热键让位（Ctrl+M / Ctrl+T 由编辑卡控件接管）。
@@ -632,7 +565,7 @@ function V4ComposerModelControlsImpl({
         intl={intl}
         locale={locale}
         onSendCompressionCommand={onSendCompressionCommand}
-        compressionDisabled={disabled || recoveryPending}
+        compressionDisabled={disabled}
       />
       {modelSelectionState.status === "error" && modelSelectionReload ? (
         <Button
@@ -673,7 +606,7 @@ function V4ComposerModelControlsImpl({
           })}
           isItemLocked={isModelOptionLocked}
           onValueChange={handleModelValueChange}
-          disabled={disabled || recoveryPending || modelSelectionState.status !== "ready"}
+          disabled={disabled || modelSelectionState.status !== "ready"}
           tooltipTitle={modelTriggerDisplay.fullLabel}
           shortcutLabel={modelShortcutLabel}
           triggerRef={modelTriggerRef}
@@ -721,7 +654,7 @@ function V4ComposerModelControlsImpl({
           }
           option={thoughtOption}
           onValueChange={handleThoughtValueChange}
-          disabled={disabled || recoveryPending}
+          disabled={disabled}
           intl={intl}
           provider={displayProvider}
           shortcutLabel={thoughtShortcutLabel}
@@ -736,4 +669,3 @@ function V4ComposerModelControlsImpl({
 }
 
 export const V4ComposerModelControls = memo(V4ComposerModelControlsImpl);
-import { isApiKeyAccess } from "@zcode/provider";

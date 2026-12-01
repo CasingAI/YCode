@@ -70,22 +70,23 @@ flowchart TD
 - 只有一处实现判定保留与新鲜度；Composer 侧只调用 `resolveDraftEffectiveSelection`，不再各写三元。
 - 格式化规则不变：展示名仍只在触发器上派生（`composer-model-display-name.md`）。
 
-## 恢复分支的提示时序（configOptions error + custom provider）
+## 模型选择与 workspace 目录水合彻底解耦
 
-`configOptions` 为 error 且目标 provider 是 api-key 类型时，点选模型不走普通草稿写入，走恢复链（`V4ComposerToolbar.tsx:handleModelValueChange` → `SessionPane.tsx:handleRecoverCustomModelSelection`）：只读的重新 prepare，成功后才写草稿。这条分支曾把成功提示放在两次 `await` 之前、草稿更新放在之后，失败时提示与草稿不一致且无错误反馈，看起来就是“切不过去、还被灰锁”。
+V4 下模型候选、能力与首选值全部来自目标 Host 的 `ModelSelectionView`；workspace `configOptions`（`workspace/readPresentation`）只提供 mode 与 slash commands，与模型/供应商无关。因此**点选模型不得依赖 `configOptions` 的加载状态**：历史上存在过的「`configOptions` 为 error 且目标 provider 是 api-key 类型时走恢复链（只读重新 prepare，成功后才写草稿）」分支已删除——它把 workspace 目录水合失败伪装成“切模型失败”，吞掉真实原因（如 CLI 版本产物缺失），还让 api-key 模型与其他模型/模型组在同一输入框里行为不一致。
 
 产品规则：
 
-1. **成功提示只在恢复成功后弹**：`showModelChangeNotice` 落在 `handleDraftSelectModel` 与状态置 `ready` 之后；失败时弹 `chat.modelChangeNotice.recoveryFailed`（“切换到 {toModel} 失败，模型未改变，请重试”），绝不弹成功提示。
-2. **供应商决议与成功同批**：`setModelSelectionResolution` 只在成功后写入；失败时草稿、决议都不动，仍是旧模型，提示文案必须与该事实一致。下次点击走正常重试，每次有且仅有一次提示。
-3. **失败收口只在一处**：恢复函数收口全部预期失败、不再 rethrow；工具条只管 `recoveryPending` 复位（finally 不变），其 catch 只兜真正意外的拒绝（同样弹失败提示），避免两处各弹一次造成双提示。
-4. **恢复分支禁止重启 agent 进程**：点选模型是下一次提交的 renderer 意图，不是配置变更，更不是会话重建。恢复链只做只读的重新 prepare（读 workspace presentation），绝不调用 `restartWorkspaceProcess`/`disposeWorkspace`——那会杀掉该工作区 agent 进程、清掉 v4 订阅路由、广播 runtime 不可用，所有会话当场终止且无法靠重试恢复。
+1. **点选一律写草稿意图**：所有具体模型（含 custom provider）与模型组统一走 `onSelectModel` / `onSelectModelGroup` → `useDraftConfigControl` 草稿写入路径；工具条不读 `configOptionsError`、不持有 `recoveryPending` 灰锁、不存在 `onRecoverCustomModelSelection` 恢复链。提交时的最终裁决仍由 Host admission 负责。
+2. **点选绝不触发 prepare/进程操作**：点选模型是下一次提交的 renderer 意图，不是配置变更，更不是会话重建。任何点选路径都不得调用 `prepareWorkspaceWithZCodeSessionService`、`restartWorkspaceProcess`、`disposeWorkspace`。
+3. **workspace 目录水合失败归属 `draftError`**：草稿态（`sessionId === null`）的 `workspace/readPresentation` 失败由 `useDraftConfigControl` 在失败当下写入 workspace store 既有的 `draftError`（复用 `buildWorkspacePrepareUiError` 保留真实 message），由 `SessionPane` 投影到输入区上方 `ChatErrorBanner`，提供「重试」（重新触发同一单飞水合）与关闭；不能等到用户点模型才把失败冒出来。已有会话（`sessionId !== null`）的水合失败维持原状（工具条错误态/重试按钮），不重复弹横幅。
+4. **`provider_not_ready` 归属 readiness 门禁**：水合失败若是 `provider_not_ready`，走 `useDraftModelReadinessGate.markProviderNotReady()` 投影为「无可用模型」横幅，不写 `draftError`，避免同一原因双横幅。
+5. **`composerError` 优先级**：`draftModelReadinessError` → `sendSubmissionError` → workspace `draftError`（仅草稿态）→ `projectedComposerError`；关闭横幅按当前最高优先级错误清除对应事实。
 
 负面边界：
 
-- **不改恢复链的只读语义**：重新 prepare、草稿写入的顺序与语义不变，只改提示与决议写入的时机；绝不加回进程重启。
-- **不改普通切换路径**：无 `configOptionsError` 时的点选、提交时才生效的语义、`delete next.thought` 都不动。
-- **灰锁语义不变**：恢复中的 `recoveryPending` 仍按原语义灰锁，只保证失败后有反馈、可重试、不留假成功状态；重启期间 `connecting` 带起的 `disabled` 与本分支无关（本分支不再重启）。
+- **不改普通切换路径**：点选、提交时才生效的语义、`delete next.thought` 都不动。
+- **不新增目录缓存或持久化**：`draftError` 只活在 workspace store（`useWorkspaceSessionReload` 已在使用），水合成功即清除；不新增协议字段。
+- **不复活恢复链**：`chat.modelChangeNotice.recoveryFailed` 文案与恢复链代码一并删除，不允许再以任何形式拦截面板点选。
 
 ## 负面边界
 

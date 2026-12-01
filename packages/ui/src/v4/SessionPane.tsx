@@ -19,7 +19,6 @@ import {
 } from "react";
 import { Hand } from "lucide-react";
 import {
-  buildCustomSupplierKey,
   markCommandNotSent,
   TID_V4_SESSION_PANE,
   testId,
@@ -87,10 +86,7 @@ import { useWorkflowRunJournalSummaries } from "@/hooks/useWorkflowRunJournalSum
 import { usePlanIdentitySnapshot } from "@/hooks/usePlanIdentitySnapshot.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useWorkspaceHomePath } from "@/hooks/useWorkspaceHomePath.js";
-import { prepareWorkspaceWithZCodeSessionService } from "@/hooks/useWorkspacePrepare.js";
-import { decodeCustomModelValue, encodeCustomModelValue } from "@/lib/zcodeCustomModelValue.js";
 import { executePlanSubmission } from "@/lib/planExecutionMode.js";
-import { parseModelPickerValue } from "@/lib/zcodeSessionProjection.js";
 import { captureComposerRecentSubmission } from "@/lib/composerRecent.js";
 import {
   recordComposerDisplayedModel,
@@ -101,6 +97,7 @@ import {
   buildDraftCreateConfigPayload,
   useDraftConfigControl,
 } from "@/v4/composer/useDraftConfigControl.js";
+import { resolveComposerErrorBannerAction } from "@/v4/composer/composerErrorBannerState.js";
 import type { ModelSelectionSource } from "@/v4/composer/V4ComposerToolbar.js";
 import { formatModelChangeLabel } from "@/v4/composer/modelTriggerDisplay.js";
 import { resolveAppFollowupMode } from "@/v4/composer/followupModeSettings.js";
@@ -1274,6 +1271,11 @@ export function SessionPane({
   const workspaceConfigOptions = useZCodeSessionStore(
     (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).configOptions,
   );
+  // 草稿 workspace 目录水合失败的事实投影（docs/specs/composer-model-switch-continuity.md）：
+  // useDraftConfigControl 在失败当下写入，水合成功即清除；仅草稿态由 composerError 投影。
+  const workspaceDraftError = useZCodeSessionStore(
+    (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).draftError,
+  );
   useEffect(() => {
     if (
       !sessionId ||
@@ -1411,6 +1413,7 @@ export function SessionPane({
     setCommandBindingPaint,
     clearCommandBinding,
     composerDraftRef,
+    retryWorkspaceCatalogHydration,
   } = useDraftConfigControl({
     workspacePath,
     workspaceIdentity,
@@ -1420,6 +1423,8 @@ export function SessionPane({
     agentStartupAllowed: draftAgentStartupAllowed,
     modelSelectionService,
     language: locale,
+    // 草稿目录水合命中 provider_not_ready 时上报 readiness 门禁（无可用模型横幅的唯一 owner）。
+    markProviderNotReady: markDraftProviderNotReady,
   });
   const modelSelectionView =
     modelSelectionRead.state.status === "ready" ? modelSelectionRead.state.view : null;
@@ -4312,114 +4317,6 @@ export function SessionPane({
     [handleDraftSelectThought],
   );
 
-  const handleRecoverCustomModelSelection = useCallback(
-    async (value: string, sourceModel: ModelSelectionSource | null) => {
-      const decoded = decodeCustomModelValue(value);
-      if (!decoded?.providerId) {
-        return;
-      }
-      const displayProvider = provider ?? ZCODE_AGENT_PROVIDER;
-      let modelValue = value;
-      if (!decoded.modelName) {
-        const fallbackModel =
-          modelSelectionView?.providers.find(
-            (candidate) => candidate.providerId === decoded.providerId,
-          )?.models[0]?.modelId ?? (modelSelectionView ? null : undefined);
-        if (!fallbackModel) {
-          logger.warn("[v4-pane] custom provider 恢复跳过：provider 没有可用模型", {
-            customProviderId: decoded.providerId,
-            workspacePath,
-          });
-          return;
-        }
-        modelValue = encodeCustomModelValue(decoded.providerId, fallbackModel);
-      }
-      const modelSelection = parseModelPickerValue(modelValue);
-      const targetModel = {
-        provider: modelSelection.providerId,
-        model: modelSelection.modelId,
-      };
-      const targetLabel = formatModelChangeLabel(
-        modelSelection.providerId,
-        resolveProviderLabel(modelSelection.providerId, modelSelectionView),
-        modelSelection.modelId,
-        intl,
-      );
-      const store = useZCodeSessionStore.getState();
-      store.setConfigOptionsStatus(workspacePath, "loading", workspaceIdentity);
-      logger.info("[v4-pane] configOptions error custom provider recovery start", {
-        modelId: modelSelection.modelId,
-        providerId: modelSelection.providerId,
-        workspaceIdentity: workspaceIdentity ?? null,
-        workspacePath,
-      });
-
-      try {
-        // 点选模型只是下一次提交的 renderer 意图，恢复链只做只读的重新 prepare。
-        // 禁止在这里重启 agent 进程：restartWorkspaceProcess 会杀掉该工作区 agent、
-        // 清掉 v4 订阅路由并广播 runtime 不可用，所有会话当场终止且无法靠重试恢复。
-        const prepareResult = await prepareWorkspaceWithZCodeSessionService({
-          workspacePath,
-          workspaceIdentity,
-          provider: displayProvider,
-          zcodeSessionService,
-        });
-        // 恢复成功后才写草稿、供应商决议与成功提示：三者同批落地，
-        // 失败时三者都不动——提示文案与草稿实际值永远一致。
-        handleDraftSelectModel(modelSelection.providerId, modelSelection.modelId);
-        store.setModelSelectionResolution(
-          workspacePath,
-          {
-            selectedSupplierKey: buildCustomSupplierKey(decoded.providerId),
-            isGhostSupplier: false,
-            supplierMismatchReason: null,
-          },
-          workspaceIdentity,
-        );
-        store.setConfigOptions(workspacePath, prepareResult.configOptions ?? [], workspaceIdentity);
-        store.setConfigOptionsStatus(workspacePath, "ready", workspaceIdentity);
-        store.setSlashCommands(workspacePath, prepareResult.slashCommands ?? [], workspaceIdentity);
-        // 普通 onSelectModel 由 composer 显示目标模型；恢复分支的草稿此刻才更新，
-        // 成功提示必须落在这里——放在两次 await 之前会让失败也报成功。
-        showModelChangeNotice(sourceModel, targetModel);
-        logger.info("[v4-pane] configOptions error custom provider recovery done", {
-          configOptionsCount: prepareResult.configOptions?.length ?? 0,
-          modelId: modelSelection.modelId,
-          providerId: modelSelection.providerId,
-          workspacePath,
-        });
-      } catch (error) {
-        store.setConfigOptionsStatus(workspacePath, "error", workspaceIdentity);
-        logger.warn("[v4-pane] configOptions error custom provider recovery failed", {
-          error: error instanceof Error ? error.message : String(error),
-          modelId: modelSelection.modelId,
-          providerId: modelSelection.providerId,
-          workspacePath,
-        });
-        // 恢复函数收口全部预期失败：弹失败提示、不 rethrow。
-        // 失败时草稿、供应商决议都没动，仍是旧模型——提示文案必须与该事实一致，
-        // 且工具条的 catch 只兜真正意外的拒绝，避免两处各弹一次造成双提示。
-        toast(
-          intl.formatMessage(
-            { id: "chat.modelChangeNotice.recoveryFailed" },
-            { toModel: targetLabel },
-          ),
-        );
-      }
-    },
-    [
-      intl,
-      modelSelectionView,
-      provider,
-      handleDraftSelectModel,
-      sessionId,
-      showModelChangeNotice,
-      workspaceIdentity,
-      workspacePath,
-      zcodeSessionService,
-    ],
-  );
-
   // 模式与模型一样属于下一次 Submission；选择时只更新 Composer。
   const handleSwitchMode = useCallback(
     (mode: string) => {
@@ -4939,9 +4836,13 @@ export function SessionPane({
     usageStatsService: baseWorkspaceServices.usageStatsService,
     mcpUnavailableNotice,
   });
+  // 草稿态才把 workspace 目录水合失败投影进 composerError；已有会话的同类失败
+  // 仍归工具条错误态，不重复弹横幅（spec composer-model-switch-continuity.md）。
+  const draftCatalogError = isDraft ? workspaceDraftError : null;
   const composerError =
     draftModelReadinessError ??
     sendSubmissionError ??
+    draftCatalogError ??
     (quotaBanner.takesOverError ? null : projectedComposerError);
   useEffect(() => {
     setSendSubmissionError(null);
@@ -4955,6 +4856,12 @@ export function SessionPane({
       setSendSubmissionError(null);
       return;
     }
+    if (draftCatalogError) {
+      // 草稿目录水合失败是事实投影，关闭横幅即清除 draftError；
+      // 若失败仍然存在，下一次水合会重新写入。
+      useZCodeSessionStore.getState().setDraftError(workspacePath, null, workspaceIdentity);
+      return;
+    }
     if (!controlLastErrorKey) return;
     // v4 control.lastError 是投影事实，单纯关闭 banner 不会改投影。
     // 这里只记录当前错误指纹，避免下一次 render 把同一条错误立刻重新顶回来；新错误 at/message 变化仍会显示。
@@ -4964,8 +4871,11 @@ export function SessionPane({
   }, [
     controlLastErrorKey,
     dismissDraftModelReadinessError,
+    draftCatalogError,
     draftModelReadinessError,
     sendSubmissionError,
+    workspaceIdentity,
+    workspacePath,
   ]);
   // 错误横幅“继续”（spec session-error-banner-continue.md §4）：任何会话中断
   // （control.lastError，不按错误文案筛）且 quota 未接管时，找最后一条 failed
@@ -4996,6 +4906,14 @@ export function SessionPane({
     }
     return null;
   }, [controlLastError, quotaBanner.takesOverError, snapshot?.rows.window]);
+  // 横幅动作跟当前展示的最高优先级错误走（docs/specs/composer-model-switch-continuity.md）：
+  // 草稿目录水合失败给「重试」，可续跑的会话中断给「继续」，二者不叠加。
+  const composerErrorBannerAction = resolveComposerErrorBannerAction({
+    hasDraftModelReadinessError: draftModelReadinessError !== null,
+    hasSendSubmissionError: sendSubmissionError !== null,
+    hasWorkspaceDraftError: draftCatalogError !== null,
+    continuableFailedTurnId,
+  });
   const [resumeSuspendedPending, setResumeSuspendedPending] = useState(false);
   const handleContinueSuspendedTurn = useCallback(() => {
     const current = snapshotRef.current;
@@ -5427,11 +5345,19 @@ export function SessionPane({
       // backgroundWorks；Composer 若直接读目录会提前隐藏 Agent 入口。这里复用状态面板按
       // childSessionId 精确回退后的计数，让两个入口共享同一份运行态真值。
       runningSubagentCount={runningAgentCount}
-      onRecoverCustomModelSelection={handleRecoverCustomModelSelection}
       onSendCompressionCommand={handleSendCompressionCommand}
       error={composerError}
       onDismissError={handleDismissComposerError}
-      onContinueError={continuableFailedTurnId ? handleContinueSuspendedTurn : undefined}
+      onContinueError={
+        composerErrorBannerAction.kind === "continueSuspendedTurn"
+          ? handleContinueSuspendedTurn
+          : undefined
+      }
+      onRetryError={
+        composerErrorBannerAction.kind === "retryDraftCatalogHydration"
+          ? retryWorkspaceCatalogHydration
+          : undefined
+      }
       continueErrorDisabled={
         resumeSuspendedPending ||
         snapshot?.control.phase === "running" ||
