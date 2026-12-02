@@ -226,7 +226,7 @@ function PreviewPaneDeferredHeavyContent({ style }: { style?: CSSProperties }) {
       data-preview-pane-heavy-content-deferred="true"
       style={style}
     >
-      {/* resize/sliver 阶段不能展示大文件 CodeViewer，但只放空白会明显闪烁。
+      {/* 非活动 tab / 收起 / 窄条阶段不能展示大文件 CodeViewer，但只放空白会明显闪烁。
           这里用少量静态 code-line 纹理保留预览区的视觉重量，不让千行 Shadow DOM 参与可见布局。 */}
       <div
         className="sticky top-0 flex h-full min-h-0 flex-col gap-1.5 overflow-hidden p-3"
@@ -449,6 +449,7 @@ export function PreviewPane({
   onOpenBrowserUrl,
   onOpenCodeViewer,
   renderHeavyContent = true,
+  hideHeavyContent = false,
   markdownSelectionTarget,
   variant = "side-pane",
   onOpenInFilesView,
@@ -459,6 +460,8 @@ export function PreviewPane({
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
   renderHeavyContent?: boolean;
+  /** 内容保持挂载，仅用 display:none 摘出布局（窗口 resize 期间）。只在 renderHeavyContent 为真时生效。 */
+  hideHeavyContent?: boolean;
   markdownSelectionTarget?: MarkdownSelectionTarget;
   variant?: "side-pane" | "workbench";
   onOpenInFilesView?: () => void;
@@ -1697,7 +1700,7 @@ export function PreviewPane({
           </div>
         </div>
       ) : null}
-      <div className="min-h-0 flex-1">
+      <div className={renderHeavyContent && hideHeavyContent ? "hidden" : "min-h-0 flex-1"}>
         {renderHeavyContent ? (
           <PreviewPaneContent
             source={pptxSource ?? imageSource ?? pdfSource ?? mediaSource ?? source}

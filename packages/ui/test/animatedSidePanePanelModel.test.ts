@@ -4,6 +4,7 @@ import {
   resolveAnimatedSidePanePanelLayout,
   resolveOpenTabLauncherItemIds,
   shouldOfferPlanDirectory,
+  shouldRenderPreviewPaneHeavyContent,
   shouldOfferSubagentDirectory,
   shouldWrapAnimatedSidePanePanel,
 } from "../src/app-shell/animatedSidePanePanelModel.js";
@@ -123,4 +124,55 @@ test("分栏形态不包覆盖层，覆盖层形态才包", () => {
   // 不传形态时退回分栏语义，与 resolveAnimatedSidePanePanelLayout 的缺省一致。
   assert.equal(shouldWrapAnimatedSidePanePanel(), false);
   assert.equal(shouldWrapAnimatedSidePanePanel({}), false);
+});
+
+// 窗口 resize 不是卸载理由：内容组件持有页码、缩放、草稿，重建即丢。
+// resize 期间的开销由 PreviewPane 用 display:none 摘出布局，挂载判定只看可见性与宽度。
+test("预览内容挂载：面板可见、活动 tab 且宽度达标时挂载", () => {
+  assert.equal(
+    shouldRenderPreviewPaneHeavyContent({
+      isActiveTab: true,
+      isSidePaneVisible: true,
+      visibleInlineSizePx: 240,
+    }),
+    true,
+  );
+});
+
+test("预览内容挂载：面板收起或非活动 tab 时卸载", () => {
+  assert.equal(
+    shouldRenderPreviewPaneHeavyContent({
+      isActiveTab: true,
+      isSidePaneVisible: false,
+      visibleInlineSizePx: 240,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRenderPreviewPaneHeavyContent({
+      isActiveTab: false,
+      isSidePaneVisible: true,
+      visibleInlineSizePx: 240,
+    }),
+    false,
+  );
+});
+
+test("预览内容挂载：可见宽度低于 96px 时不挂载，尚未测得宽度时挂载", () => {
+  assert.equal(
+    shouldRenderPreviewPaneHeavyContent({
+      isActiveTab: true,
+      isSidePaneVisible: true,
+      visibleInlineSizePx: 95,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRenderPreviewPaneHeavyContent({
+      isActiveTab: true,
+      isSidePaneVisible: true,
+      visibleInlineSizePx: null,
+    }),
+    true,
+  );
 });

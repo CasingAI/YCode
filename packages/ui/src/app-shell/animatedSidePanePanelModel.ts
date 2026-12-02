@@ -130,15 +130,11 @@ export function resolveAnimatedSidePanePanelLayout({
 
 export function shouldRenderPreviewPaneHeavyContent({
   isActiveTab,
-  isMediaPreview = false,
-  isResizeSettling = false,
   isSidePaneVisible,
   minVisibleInlineSizePx = MIN_PREVIEW_PANE_HEAVY_CONTENT_VISIBLE_INLINE_SIZE_PX,
   visibleInlineSizePx,
 }: {
   isActiveTab: boolean;
-  isMediaPreview?: boolean;
-  isResizeSettling?: boolean;
   isSidePaneVisible: boolean;
   minVisibleInlineSizePx?: number;
   visibleInlineSizePx: number | null;
@@ -147,12 +143,9 @@ export function shouldRenderPreviewPaneHeavyContent({
     return false;
   }
 
-  if (isResizeSettling) {
-    // 原生 video/audio 进入 HTML fullscreen 时会触发 resize；如果此时卸载
-    // 媒体节点，浏览器会因 fullscreen 元素消失而立即退出全屏。
-    return isMediaPreview;
-  }
-
+  // 窗口 resize 不是卸载理由：内容组件自己持有页码、缩放、草稿等状态，重建就会丢。
+  // resize 期间的开销由 PreviewPane 的 hideHeavyContent 用 display:none 摘出布局来省，
+  // 不在这里参与挂载判定。
   if (visibleInlineSizePx === null) {
     return true;
   }

@@ -112,6 +112,17 @@
 - **窄 Electron 窗口下 Header 标题右侧的空白仍是拖拽区，但不再靠「限宽标题」实现。** 空白保留靠标题 `h1` 不 grow：短标题时富余宽度留在标题区容器上，容器的空白跟随父级 `[app-region:drag]` 可拖；`no-drag` 只盖住容器内的按钮与标题文本本身。超长标题 truncate 撑满时拖拽空隙收窄到按钮间距与内层行的 padding，这是「标题可见性优先」的明确取舍。
 - **「Header 渲染与侧栏开关解耦」不受 768px 断点约束。** 它在网页版任意宽度下都成立：宽视口下侧栏是内联列，正文本来就会横向让位，但 Header 的增删仍然会额外造成 48px 的纵向跳动。窄视口验收时不要误以为只在手机上复现。
 
+### 预览内容：窗口 resize 期间不卸载
+
+适用于 `code-viewer` tab 的 `PreviewPane`（文本、图片、PDF、Office 等）。
+
+- **窗口 resize 只影响可见性，不影响挂载。** `window` / `visualViewport` 的 resize 期间（含桌面拖窗口、拖分栏，以及网页版双指缩放），`PreviewPane` 的内容子树保持挂载，仅在正文的承载容器上加 `display: none`，让它不参与布局；尺寸停止变化 220ms 后移除。不得用条件渲染换成占位内容。
+- **挂载与否只由三个输入决定**：Side Pane 可见、tab 是活动 tab、面板在视口内的可见宽度达到下限。`isResizeSettling` 不再是 `shouldRenderPreviewPaneHeavyContent()` 的入参，媒体类型也不再参与该判定。
+- **状态所有者不变，但作用域必须覆盖 resize 全程**：页码、缩放、选中元素、未提交草稿等由各内容组件持有；resize 期间组件不重建，这些状态原地保留。滚动位置的保存与恢复只服务于真正的卸载（切 tab、收起面板），resize 期间不触发。
+- **内容组件必须容忍容器尺寸短暂为 0。** `display: none` 下 `clientWidth` / `clientHeight` 与 `ResizeObserver` 回调都是 0，与「元素尚未挂载」不是同一种输入；按容器尺寸换算缩放前要先判 0。
+- **事件顺序**：resize 事件 → `isWindowResizeSettling=true`（每次事件重置 220ms 定时器）→ 正文容器 `display: none` → 220ms 内无新事件 → 定时器到期 → `display: none` 移除，内容以新尺寸重新布局一次。
+- 覆盖层（drawer）形态下，面板收起时内容仍然卸载；本节只约束 resize。
+
 ## 状态所有者与事件顺序
 
 状态所有者是唯一的，宽度不写状态：
@@ -145,6 +156,8 @@
 - `packages/ui/src/v4/conversationLayout.ts` 的 `resolveConversationStatusPanelPopoverSide()`、`resolveConversationTodoGroupPresentation()`、`resolveStatusSectionScrollViewportClassName()` 与 `resolveTodoPreviewChevron()`：面板内浮层的弹出方向、折叠分组的展开方式、分区要不要自带滚动视口、折叠行的箭头方向，四者与上面的外壳形态同源于 `useIsNarrowViewport()`。面板此前把前者写死成常量 `useVerticalFloatingPanels = false`、后三者根本没有分支，配套的 `isMobileViewport` prop 只声明不解构、从未被任何调用方赋值，因此手机上点「已完成 N 项」时预览会先弹到屏幕左缘外面，而长 Todo 列表被切在分区自己的窄视口里、触发行上的箭头还固定指向一个手机上从不出现的浮层落点。
 - `packages/ui/src/WorkspaceHeader.tsx` 的 `simplifyForNarrowRemote`：本次接上真实判定。它此前带默认值 `false` 却没有任何调用方赋值，配套的 `max-md:` 收窄与 `hideMobileUnsupportedActions` 因此从未生效。
 - Web 文件工作台 48px 顶带的几何投影：读取 `[data-workspace-caption-actions]` 的实际矩形，只向顶带节点写派生 CSS；可与 `packages/ui/src/files-workbench/useFilesWorkbenchTabChrome.ts` 共用观察器实现，但不得改变 Desktop Tab 的避让结果，也不新增 Zustand 字段或持久化。
+
+- `packages/ui/src/app-shell/animatedSidePanePanelModel.ts` 的 `shouldRenderPreviewPaneHeavyContent()`：预览内容挂载与否的纯函数，入参不含 resize 状态。resize 期间的隐藏由 `AnimatedSidePanePanel` 的 `useWindowResizeSettling()` 经 `PreviewPane` 的 `hideHeavyContent` 下发，只在内容已挂载时生效。
 
 ## 已知限制
 
@@ -181,6 +194,8 @@
 16. 1280px 下重复上一条：折叠分组仍是 hover 浮层、向左弹出，触发行仍是左箭头（浮层弹出与箭头指向一致），各分区限高原样（滚一个分区不带着其余分区一起动），观感与改动前一致；在 767px 与 769px 之间反复缩放，展开方式、弹出方向、箭头方向与分区限高随之切换，页面不横向滚动、不闪烁重载。
 17. Web 文件工作台在 320px / 430px / 1280px：顶栏只有一条 48px 带，「文件 / 编辑」与全局侧栏切换、新建任务、更新入口同排且不重叠；没有独立 36px 菜单行或纯空占位；下一行直接是文件 Tab（空工作台同样）。窗口缩放、抽屉开合、更新入口显隐后菜单仍从操作组右沿之后开始，下拉完整落在视口内；Desktop 文件页仍无页内菜单，Tab 顶边与局部避让不变。
 18. `pnpm typecheck`、`pnpm lint`、`pnpm verify:pre-push`、`pnpm architecture:check --changed` 通过；新增的 `node --test` 用例通过。
+19. 预览内容在窗口 resize 期间不卸载：Side Pane 打开一张图片或 PPTX，PPTX 先翻到非首页并改缩放。拖动窗口边缘或分栏手柄期间内容不出现占位灰条（整块暂不绘制属预期），松手后原内容原样出现；PPTX 仍停在原来的页码与缩放，滚动位置不变。
+20. 网页版手机双指缩放 Side Pane 里的图片预览：缩放全程不出现占位灰条，松手后图片无重载闪烁。
 
 验收命令（沿用仓库既有约定，`.js` 说明符指向 `.ts` 源文件，需要 tsx 与 UI 包的路径别名）：
 

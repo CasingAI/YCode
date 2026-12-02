@@ -98,7 +98,7 @@ import {
   type OpenBackgroundBashSideTabRequest,
   type WorkspaceSidePaneState,
 } from "@/lib/workspaceSidePane.js";
-import { inferMediaPreview, type CodeViewerSource } from "@/lib/codeViewer.js";
+import type { CodeViewerSource } from "@/lib/codeViewer.js";
 import type { MessageFileLinkTarget } from "@/components/ai-elements/message.js";
 import { getVisibleSidePaneTabs } from "@/lib/workspaceSidePane.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -253,7 +253,8 @@ function useWindowResizeSettling(enabled: boolean) {
 
     const markSettling = () => {
       // 窗口 resize 期间，大文件 PreviewPane 的千行 Shadow DOM 会在每帧参与
-      // React commit + Layout。这里只把 resize 视为短暂的不稳定阶段，等尺寸停止抖动后再恢复重内容。
+      // 布局。这里只把 resize 视为短暂的不稳定阶段：期间内容保持挂载、由
+      // PreviewPane 摘出布局，等尺寸停止抖动后再放回布局。
       setIsResizeSettling((current) => (current ? current : true));
       if (resizeSettleTimerRef.current !== null) {
         window.clearTimeout(resizeSettleTimerRef.current);
@@ -1215,20 +1216,16 @@ export function AnimatedSidePanePanel({
                                     })
                                 : undefined
                             }
-                            // inactive/窄条/resize 中的 code preview 不应继续让
+                            // inactive/收起中的 code preview 不应继续让
                             // @pierre/diffs 的千行 Shadow DOM 参与布局；这里只裁剪 body，保留 tab/source/file state。
+                            // resize 期间不卸载：内容组件的页码、缩放、草稿会随重建丢失，
+                            // 改为由 PreviewPane 用 display:none 摘出布局。
                             renderHeavyContent={shouldRenderPreviewPaneHeavyContent({
                               isActiveTab: tab.id === visibleActiveTabId,
-                              // video/audio 原生全屏会触发 resize，resize settling
-                              // 期间必须保持当前媒体节点挂载，否则浏览器会立即退出全屏。
-                              isMediaPreview:
-                                tab.source.type === "media" ||
-                                (tab.source.type === "file" &&
-                                  inferMediaPreview(tab.source.path) !== null),
-                              isResizeSettling: isWindowResizeSettling,
                               isSidePaneVisible: isVisible,
                               visibleInlineSizePx: sidePaneVisibleInlineSizePx,
                             })}
+                            hideHeavyContent={isWindowResizeSettling}
                           />
                         ) : tab.type === "git" ? (
                           <GitPane
