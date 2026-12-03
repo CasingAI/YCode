@@ -186,7 +186,6 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.cliproxyQuota.window.fiveHour": "5 小时窗口",
   "settings.modelProvider.cliproxyQuota.window.weekly": "7 天窗口",
   "settings.modelProvider.cliproxyQuota.window.other": "其他窗口",
-  "chat.cliproxyQuota.title": "Codex 额度",
   "settings.modelProvider.cliproxyAccount": "当前账号：{accounts}",
   "chat.cliproxyQuota.manage": "管理",
   "settings.modelProvider.cliproxyQuota.observedAgo": "最后观测 {time}",
@@ -241,7 +240,6 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.opencodeZenBalance.title": "OpenCode Zen 账户余额",
   "settings.modelProvider.opencodeZenBalance.notConfigured":
     "请先在上方的供应商连接配置中填写 OpenCode Zen API Key，即可自动查询余额，无需 Cookie。",
-  "chat.opencodeUsage.title": "OpenCode Go 套餐用量",
   "chat.opencodeUsage.manage": "配置",
   "chat.minimaxQuota.manage": "管理",
   "chat.openrouterBalance.manage": "管理",
@@ -4560,6 +4558,7 @@ const zhCN: Record<string, string> = {
   "chat.timeline.background.requested": "后台",
   "chat.timeline.background.auto": "转后台",
   "chat.contextUsage": "上下文已用 {used} / 总量 {total}",
+  "chat.contextQuota.providerTitle": "{provider} 额度",
   "chat.contextUsage.title": "上下文容量",
   "chat.contextUsageDescription": "提示词、工具调用和回复都会共享上下文窗口。",
   "chat.contextUsage.cacheHitRate": "平均缓存命中率",

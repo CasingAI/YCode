@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { Loader2 } from "lucide-react";
 import type { MiniMaxQuotaErrorKind } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
@@ -12,9 +16,7 @@ import {
   formatMiniMaxRemainingPercent,
   toMiniMaxQuotaLines,
 } from "@/settings/model-provider-section/minimaxQuotaDisplay.js";
-
-export interface ChatMiniMaxQuotaConfig {
-  providerId: string;
+export interface ChatMiniMaxQuotaConfig extends ChatProviderQuotaIdentity {
   /** 头部「设置」入口：跳设置页 MiniMax Token Plan 卡片填写订阅 Key。
    *  只读面板（子代理 footer）不传，标题行不渲染管理入口。 */
   onManage?: () => void;
@@ -62,8 +64,8 @@ export function ChatMiniMaxQuotaPanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "settings.modelProvider.minimaxQuota.title" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

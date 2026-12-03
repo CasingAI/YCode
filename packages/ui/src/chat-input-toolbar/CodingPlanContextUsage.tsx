@@ -5,6 +5,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import {
   type CodingPlanUsageRemainingEntitlement,
   type CodingPlanUsageAvailableProvider,
+  type CodingPlanUsageRemainingState,
   resolveCodingPlanUsageRemainingState,
 } from "@/CodingPlanUsageRemainingPanel.js";
 import { cn } from "@/components/lib/utils.js";
@@ -24,6 +25,7 @@ import {
   resolveMcpQuotaLimit,
 } from "@/lib/codingPlanQuotaPresentation.js";
 import { resolveCodingPlanQuotaResetLimit } from "@/lib/codingPlanQuotaResetUi.js";
+import { formatContextQuotaTitle } from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { getContextQuotaMeterGridClass } from "@/chat-input-toolbar/contextQuotaMeterGrid.js";
 import { resolveChatCodingPlanResetOpportunityBadge } from "@/chat-input-toolbar/codingPlanResetOpportunityBadge.js";
 import { ChatCodingPlanMcpUsageMeter } from "@/chat-input-toolbar/ChatCodingPlanMcpUsageMeter.js";
@@ -45,14 +47,28 @@ export type ChatCodingPlanUsageRemainingConfig = {
  *  五小时与周额度可能各自 arm,因此按类型分别记录,互不覆盖。 */
 export type CodingPlanQuotaResetAutoConfettiArms = Record<CodingPlanResetType, number | null>;
 
-export function hasChatCodingPlanUsageRemaining(
-  config: ChatCodingPlanUsageRemainingConfig,
-): boolean {
+export function resolveCodingPlanQuotaProviderName(
+  config: ChatCodingPlanUsageRemainingConfig | undefined,
+  state: CodingPlanUsageRemainingState | null,
+): string | undefined {
+  if (!config) return undefined;
+  // 首次按需刷新还没有可展示的快照，触发器仍需沿用将要查询的供应商名称。
+  const entitlement =
+    state?.displayedEntitlement ??
+    (config.onAccess
+      ? (config.entitlements.find(
+          (item) => (item.sourceId ?? item.providerId) === config.selectedProviderId,
+        ) ?? config.entitlements[0])
+      : undefined);
+  if (!entitlement) return undefined;
+  const provider = config.availableProviders.find(
+    (item) => item.providerId === entitlement.providerId,
+  );
   return (
-    Boolean(resolveCodingPlanUsageRemainingState(config)) ||
-    // 按需刷新下首次打开可能还没有快照；仍需保留 Context trigger，
-    // 否则用户没有 hover 入口可以发起第一次请求。
-    Boolean(config.onAccess && config.entitlements.length > 0)
+    entitlement.label?.trim() ||
+    provider?.label.trim() ||
+    entitlement.snapshot?.provider?.name.trim() ||
+    entitlement.providerId
   );
 }
 
@@ -204,7 +220,8 @@ export function ChatCodingPlanUsageRemainingPanel({
     accountAccess: state?.displayedEntitlement?.accountAccess,
     onEntitlementRefresh: config.onEntitlementRefresh,
   });
-  if (!state) {
+  const providerName = resolveCodingPlanQuotaProviderName(config, state);
+  if (!state || !providerName) {
     return null;
   }
 
@@ -326,8 +343,8 @@ export function ChatCodingPlanUsageRemainingPanel({
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="flex min-w-0 items-center mb-2 gap-3">
         <div className="flex min-w-0 flex-1 items-center gap-1">
-          <span className="min-w-0 truncate text-ui-base font-medium text-foreground">
-            {intl.formatMessage({ id: "sidebar.usage.plan.title" })}
+          <span className="min-w-0 break-words text-ui-base font-medium text-foreground">
+            {formatContextQuotaTitle(intl, providerName)}
           </span>
           {(fiveHourTokenLimit && resetUi.entry) || (weeklyTokenLimit && resetUi.week.entry) ? (
             <CodingPlanQuotaResetOpportunity

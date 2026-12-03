@@ -1,12 +1,5 @@
 /* eslint-disable max-lines -- context 面板聚合 Context windows、Coding Plan 和 Start Plan 三段紧耦合展示；后续拆分需要单独梳理弹层状态边界。 */
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   TID_CHAT_CONTEXT_USAGE_TRIGGER,
   type CodingPlanResetType,
@@ -25,6 +18,7 @@ import { ContextUsageDetails } from "@/chat-input-toolbar/ContextUsageDisplay.js
 import { useOptionalTabStore } from "@/store/TabStoreProvider.js";
 import { isSettingsTab } from "@/store/tabStore.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
+import { formatContextQuotaTitle } from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { resolveCodingPlanUsageRemainingState } from "@/CodingPlanUsageRemainingPanel.js";
 import { CodingPlanQuotaResetStatusContent } from "@/components/coding-plan-quota-reset/CodingPlanQuotaResetStatus.js";
 import { useCodingPlanQuotaResetUi } from "@/hooks/useCodingPlanQuotaResetUi.js";
@@ -41,7 +35,7 @@ import {
 } from "@/lib/codingPlanQuotaResetUi.js";
 import {
   ChatCodingPlanUsageRemainingPanel,
-  hasChatCodingPlanUsageRemaining,
+  resolveCodingPlanQuotaProviderName,
   type ChatCodingPlanUsageRemainingConfig,
   type CodingPlanQuotaResetAutoConfettiArms,
 } from "@/chat-input-toolbar/CodingPlanContextUsage.js";
@@ -89,6 +83,7 @@ import {
 import {
   ChatStartPlanBalancePanel,
   hasChatStartPlanBalance,
+  resolveStartPlanQuotaProviderName,
   type ChatStartPlanBalanceConfig,
 } from "@/chat-input-toolbar/StartPlanContextBalance.js";
 import { runContextPanelActionWithClose } from "@/chat-input-toolbar/contextPanelAction.js";
@@ -261,9 +256,6 @@ export function ChatContextUsage({
       refreshing: contextAccessRefreshing || startPlanBalance.refreshing === true,
     };
   }, [startPlanBalance, contextAccessRefreshing]);
-  const hasCodingPlanUsageRemaining = codingPlanUsageRemainingWithClose
-    ? hasChatCodingPlanUsageRemaining(codingPlanUsageRemainingWithClose)
-    : false;
   const hasStartPlanBalance = hasChatStartPlanBalance(startPlanBalanceWithClose);
   const hasOpenCodeUsage = hasChatOpenCodeUsage(openCodeUsage);
   const hasCliProxyQuota = hasChatCliProxyQuota(cliProxyQuota);
@@ -282,6 +274,11 @@ export function ChatContextUsage({
         : null,
     [codingPlanUsageRemainingWithClose],
   );
+  const codingPlanProviderName = resolveCodingPlanQuotaProviderName(
+    codingPlanUsageRemainingWithClose,
+    resetCodingPlanState,
+  );
+  const hasCodingPlanUsageRemaining = Boolean(codingPlanProviderName);
   const resetSourceKey = resetCodingPlanState?.displayedProviderId ?? null;
   // MCP 与不足三张的主额度同排；主额度占满三列时才在下一行贯穿，浮层始终保持统一宽度。
   const contextPanelWidthClass = "!w-80";
@@ -716,19 +713,23 @@ export function ChatContextUsage({
       },
     );
   }, [intl, numberFormatter, renderableTaskUsage]);
-  if (
-    (!renderableTaskUsage || !contextUsageLabel) &&
-    !hasCodingPlanUsageRemaining &&
-    !hasStartPlanBalance &&
-    !hasOpenCodeUsage &&
-    !hasCliProxyQuota &&
-    !hasDeepSeekBalance &&
-    !hasMinimaxQuota &&
-    !hasCommandCodeQuota &&
-    !hasOpenRouterBalance &&
-    !hasOpenCodeZenBalance &&
-    !hasZhipuQuota
-  ) {
+  const quotaProviderName =
+    codingPlanProviderName ??
+    (hasOpenCodeUsage ? openCodeUsage?.providerName : undefined) ??
+    (hasCliProxyQuota ? cliProxyQuota?.providerName : undefined) ??
+    (hasDeepSeekBalance ? deepSeekBalance?.providerName : undefined) ??
+    (hasMinimaxQuota ? minimaxQuota?.providerName : undefined) ??
+    (hasCommandCodeQuota ? commandCodeQuota?.providerName : undefined) ??
+    (hasOpenRouterBalance ? openRouterBalance?.providerName : undefined) ??
+    (hasOpenCodeZenBalance ? openCodeZenBalance?.providerName : undefined) ??
+    (hasZhipuQuota ? zhipuQuota?.providerName : undefined) ??
+    (hasStartPlanBalance && startPlanBalanceWithClose
+      ? resolveStartPlanQuotaProviderName(startPlanBalanceWithClose)
+      : undefined);
+  const triggerLabel =
+    contextUsageLabel ??
+    (quotaProviderName ? formatContextQuotaTitle(intl, quotaProviderName) : null);
+  if (!triggerLabel) {
     return null;
   }
 
@@ -743,29 +744,6 @@ export function ChatContextUsage({
         used: renderableTaskUsage.used,
       })
     : null;
-  const triggerLabel =
-    contextUsageLabel ??
-    (hasCodingPlanUsageRemaining
-      ? intl.formatMessage({ id: "sidebar.usage.plan.title" })
-      : hasOpenCodeUsage
-        ? intl.formatMessage({ id: "chat.opencodeUsage.title" })
-        : hasCliProxyQuota
-          ? intl.formatMessage({ id: "chat.cliproxyQuota.title" })
-          : hasDeepSeekBalance
-          ? intl.formatMessage({ id: "settings.modelProvider.deepseekBalance.title" })
-          : hasMinimaxQuota
-            ? intl.formatMessage({ id: "settings.modelProvider.minimaxQuota.title" })
-            : hasCommandCodeQuota
-              ? intl.formatMessage({ id: "settings.modelProvider.commandCodeQuota.title" })
-              : hasOpenRouterBalance
-              ? intl.formatMessage({ id: "settings.modelProvider.openrouterBalance.title" })
-              : hasOpenCodeZenBalance
-                ? intl.formatMessage({ id: "settings.modelProvider.opencodeZenBalance.title" })
-                : hasZhipuQuota
-                  ? intl.formatMessage({ id: "settings.usage.quotaTitle" })
-                  : intl.formatMessage({
-                      id: "settings.modelProvider.startPlan.balance.title",
-                    }));
   const contextUsedTokens = renderableTaskUsage?.used ?? 0;
   const contextMaxTokens = renderableTaskUsage?.size ?? 1;
 
@@ -891,9 +869,9 @@ export function ChatContextUsage({
               locale={locale}
               separated={Boolean(
                 (renderableTaskUsage && compactTokenUsageLabel) ||
-                  hasCodingPlanUsageRemaining ||
-                  hasOpenCodeUsage ||
-                  hasCliProxyQuota,
+                hasCodingPlanUsageRemaining ||
+                hasOpenCodeUsage ||
+                hasCliProxyQuota,
               )}
             />
           ) : null}

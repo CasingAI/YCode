@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { Loader2 } from "lucide-react";
 import type { CliProxyQuotaErrorKind, CliProxyQuotaWindow } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
@@ -15,8 +19,7 @@ import { formatQuotaResetTime } from "@/lib/codingPlanQuotaPresentation.js";
  * —— 只在浮层展开（组件挂载）时拉取，不在 composer 挂载时拉额度。
  * 上游代理是实例级共享：多账号条目的窗口会合并展示（服务层已按渠道合并）。
  */
-export interface ChatCliProxyQuotaConfig {
-  providerId: string;
+export interface ChatCliProxyQuotaConfig extends ChatProviderQuotaIdentity {
   /** 头部「配置」入口：跳设置页 CLI Proxy provider 卡片（重新登录/切换账号等）。
    *  只读面板（子代理 footer）不传，标题行不渲染管理入口。 */
   onManage?: () => void;
@@ -64,8 +67,8 @@ export function ChatCliProxyQuotaPanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "chat.cliproxyQuota.title" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

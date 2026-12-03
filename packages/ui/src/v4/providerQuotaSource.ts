@@ -1,9 +1,8 @@
 /**
  * provider 额度来源解析（主 composer 与子代理 footer 共用）。
  *
- * 额度段只由 provider 实例的 templateId 决定；目录事实来自 workspace 级
- * ModelSelectionView。这里只做纯匹配，不拉取、不缓存额度；面板挂载时才由各 provider
- * 的既有 hook 读取。两处共用同一函数，避免模板判定顺序在两条 UI 路径上漂移。
+ * templateId 决定额度面板类型，标题使用 workspace 模型目录的实例名称；同一模板
+ * 可以创建多个不同名称的 provider。这里只做匹配，额度由各面板挂载时通过既有 hook 读取。
  */
 import {
   isCliProxyProviderTemplateId,
@@ -38,6 +37,7 @@ export type ProviderQuotaSourceKind =
 export interface ProviderQuotaSource {
   readonly kind: ProviderQuotaSourceKind;
   readonly providerId: string;
+  readonly providerName: string;
   readonly templateId: string;
 }
 
@@ -73,6 +73,7 @@ export function resolveProviderQuotaSource({
   const source = (kind: ProviderQuotaSourceKind): ProviderQuotaSource => ({
     kind,
     providerId: normalizedProviderId,
+    providerName: provider?.providerName?.trim() || normalizedProviderId,
     templateId,
   });
 
@@ -105,6 +106,7 @@ export function buildProviderQuotaConfigs({
   }
   const base = {
     providerId: source.providerId,
+    providerName: source.providerName,
     ...(onManage ? { onManage } : {}),
   };
 

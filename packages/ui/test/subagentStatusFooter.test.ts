@@ -254,7 +254,8 @@ function makeModelSelectionView(
 }
 
 const intlStub = {
-  formatMessage: ({ id }: { id: string }) => `#${id}`,
+  formatMessage: ({ id }: { id: string }, values?: Record<string, string>) =>
+    id === "chat.contextQuota.providerTitle" ? `${values?.provider} 额度` : `#${id}`,
 } as never;
 
 function renderUsageBody({
@@ -296,7 +297,7 @@ test("有效用量时弹层正文同时渲染上下文详情与 provider 额度�
   });
   assert.ok(markup.includes("缓存命中率"), "应保留共享上下文详情");
   assert.ok(markup.includes(`data-testid="${SUBAGENT_PROVIDER_QUOTA_TEST_ID}"`));
-  assert.ok(markup.includes("#chat.cliproxyQuota.title"));
+  assert.ok(markup.includes(">child-cliproxy 额度<"));
   assert.ok(!markup.includes("#chat.cliproxyQuota.manage"), "只读正文不渲染管理入口");
   assert.ok(!/<button[\s>]/.test(markup));
 });
@@ -311,7 +312,7 @@ test("无用量时弹层正文同时保留空态说明与 provider 额度段", (
   });
   assert.ok(markup.includes(`data-testid="subagent-status-footer-usage-empty-state"`));
   assert.ok(markup.includes(`data-testid="${SUBAGENT_PROVIDER_QUOTA_TEST_ID}"`));
-  assert.ok(markup.includes("#chat.cliproxyQuota.title"));
+  assert.ok(markup.includes(">child-cliproxy 额度<"));
 });
 
 test("无额度源时详情与空态保持原有行为，不渲染额度段", () => {
@@ -339,8 +340,8 @@ test("额度按子会话 provider 匹配，不借用父会话 provider", () => {
   assert.equal(getDataAttr(footerMarkup, "subagent-footer-provider"), "child-cliproxy");
 
   const bodyMarkup = renderUsageBody({ providerId: "child-cliproxy", modelSelectionView: view });
-  assert.ok(bodyMarkup.includes("#chat.cliproxyQuota.title"));
-  assert.ok(!bodyMarkup.includes("#settings.modelProvider.deepseekBalance.title"));
+  assert.ok(bodyMarkup.includes(">child-cliproxy 额度<"));
+  assert.ok(!bodyMarkup.includes(">parent-deepseek 额度<"));
 });
 
 // 接线断言：HoverCard 关闭态不会渲染正文，通过源码确认 footer 把子会话 provider

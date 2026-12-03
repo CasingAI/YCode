@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
 import type { OpenCodeUsageErrorKind, OpenCodeUsageWindow } from "@zcode/shared";
@@ -9,9 +13,7 @@ import { getContextQuotaMeterGridClass } from "@/chat-input-toolbar/contextQuota
 import { useOpenCodeUsage } from "@/hooks/useOpenCodeUsage.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatQuotaResetTime } from "@/lib/codingPlanQuotaPresentation.js";
-
-export interface ChatOpenCodeUsageConfig {
-  providerId: string;
+export interface ChatOpenCodeUsageConfig extends ChatProviderQuotaIdentity {
   /** Provider Registry revision；Key 保存后让已打开的 Composer 浮层刷新额度。 */
   configRevision?: number;
   /** 头部「配置」入口：跳设置页 OpenCode Go provider 卡片管理其现有 API Key。
@@ -74,8 +76,8 @@ export function ChatOpenCodeUsagePanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "chat.opencodeUsage.title" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

@@ -128,8 +128,9 @@ provider 额度（唯一权威：既有 provider 额度服务；footer 不缓存
   有用量时，来源明细与平均缓存命中率必须出现（数据缺失时显示的是数据缺口，
   不是"子代理没有明细"）；显示项、顺序、格式与输入框浮层逐项一致。
 - 弹层在上下文详情/空态之后展示子会话 provider 的额度段，与主输入框的额度段使用同一批
-  面板组件；额度段标题、窗口名、剩余百分比、重置时间、加载/错误/刷新文案全部复用既有
-  国际化 key，不新增额度文案。额度段自身带 `border-t` 与上下文详情分隔。
+  面板组件。标题按[额度卡片标题规范](context-quota-card-titles.md)显示「供应商名称 额度」；
+  窗口名、剩余百分比、重置时间和加载/错误/刷新文案沿用原有规则。额度段自身带 `border-t`
+  与上下文详情分隔。
   官方 Coding Plan 和 Start Plan 不在 V4 composer 的额度来源内，footer 同样不接入。
 - 模式名映射 `plan→Plan、readonly→Ask、yolo→Agent、team→Team`
   （旧值 `bare` 先经 `normalizeLegacyExecutionMode` 归一为 `team`；

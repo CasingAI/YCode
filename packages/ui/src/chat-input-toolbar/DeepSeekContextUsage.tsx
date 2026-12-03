@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { Loader2 } from "lucide-react";
 import type { DeepSeekBalanceErrorKind } from "@zcode/shared";
 import { CodingPlanUsageHeaderAction } from "@/chat-input-toolbar/CodingPlanUsageHeaderAction.js";
@@ -8,9 +12,7 @@ import {
   formatDeepSeekCurrencyAmount,
   toDeepSeekBalanceLines,
 } from "@/settings/model-provider-section/deepseekBalanceDisplay.js";
-
-export interface ChatDeepSeekBalanceConfig {
-  providerId: string;
+export interface ChatDeepSeekBalanceConfig extends ChatProviderQuotaIdentity {
   /** 头部「设置」入口：跳设置页 DeepSeek provider 卡片填写 API Key。
    *  只读面板（子代理 footer）不传，标题行不渲染管理入口。 */
   onManage?: () => void;
@@ -50,10 +52,8 @@ export function ChatDeepSeekBalancePanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({
-            id: "settings.modelProvider.deepseekBalance.title",
-          })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

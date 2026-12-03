@@ -13,11 +13,11 @@ import {
 
 test("hasChatCliProxyQuota：有 providerId 才算有", () => {
   assert.equal(hasChatCliProxyQuota(undefined), false);
-  assert.equal(hasChatCliProxyQuota({ providerId: "", onManage: () => undefined }), false);
-  assert.equal(hasChatCliProxyQuota({ providerId: "cliproxy-codex", onManage: () => undefined }), true);
+  assert.equal(hasChatCliProxyQuota({ providerId: "", providerName: "Codex" }), false);
+  assert.equal(hasChatCliProxyQuota({ providerId: "cliproxy-codex", providerName: "Codex" }), true);
 });
 
-test("面板渲染：窗口 label id 覆盖三档（weekly/5h/other）", () => {
+test("Codex 面板没有快照时仍显示供应商额度标题", () => {
   // 通过 renderToStaticMarkup 渲染挂载即拉额度的面板：无服务（useOptionalServices 为空）
   // 时 windows 为空且不抛错，错误态渲染降级文案。
   const markup = renderToStaticMarkup(
@@ -25,13 +25,14 @@ test("面板渲染：窗口 label id 覆盖三档（weekly/5h/other）", () => {
       ZCodeIntlProvider,
       { initialLocale: "zh-CN" },
       createElement(ChatCliProxyQuotaPanel, {
-        config: { providerId: "cliproxy-codex", onManage: () => undefined },
+        config: { providerId: "cliproxy-codex", providerName: "Codex" },
         intl: {
-          formatMessage: ({ id }: { id: string }) => `#${id}`,
+          formatMessage: ({ id }: { id: string }, values?: Record<string, string>) =>
+            id === "chat.contextQuota.providerTitle" ? `${values?.provider} 额度` : `#${id}`,
         } as never,
         locale: "zh-CN",
       }),
     ),
   );
-  assert.match(markup, /#chat\.cliproxyQuota\.title/);
+  assert.match(markup, />Codex 额度</);
 });

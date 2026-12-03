@@ -26,6 +26,7 @@ interface FixtureOptions {
   size: 28 | 32;
   top: number;
   side: "top" | "bottom";
+  quota?: boolean;
 }
 
 interface Rect {
@@ -109,6 +110,9 @@ function createFixtureSource(wrapperClassName: string): string {
   const contextImport = JSON.stringify(contextModulePath.replace(/\\/g, "/"));
   return `
 import { createRoot } from "react-dom/client";
+import { ChatContextUsage } from "@/chat-input-toolbar/contextUsage.js";
+import { ZCodeIntlProvider, useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { buildProviderQuotaConfigs, resolveProviderQuotaSource } from "@/v4/providerQuotaSource.js";
 import {
   CONTEXT_PANEL_TRIGGER_GAP_PX,
   Context,
@@ -117,6 +121,26 @@ import {
 } from ${contextImport};
 
 const options = window.__YCODE_HOVER_FIXTURE__ ?? { size: 28, top: 300, side: "top" };
+
+function QuotaFixture() {
+  const { intl, locale } = useZCodeIntl();
+  const providerId = "team-codex";
+  const source = resolveProviderQuotaSource({
+    providerId,
+    modelSelectionView: { providers: [{ providerId, providerName: "团队 Codex", templateId: "cliproxy-codex" }] },
+  });
+  return (
+    <div style={{ position: "fixed", left: 220, top: 350 }}>
+      <ChatContextUsage
+        {...buildProviderQuotaConfigs({ source })}
+        intl={intl}
+        locale={locale}
+        selectedProvider="glm"
+        taskUsage={null}
+      />
+    </div>
+  );
+}
 
 function Fixture() {
   return (
@@ -167,7 +191,9 @@ function Fixture() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<Fixture />);
+createRoot(document.getElementById("root")).render(
+  options.quota ? <ZCodeIntlProvider initialLocale="zh-CN"><QuotaFixture /></ZCodeIntlProvider> : <Fixture />
+);
 `;
 }
 
@@ -195,7 +221,9 @@ async function createFixturePage(
     (window as Window & { __YCODE_HOVER_FIXTURE__?: unknown }).__YCODE_HOVER_FIXTURE__ = value;
   }, options);
   await page.addScriptTag({ path: bundlePath });
-  await page.waitForSelector(TRIGGER_SELECTOR);
+  await page.waitForSelector(
+    options.quota ? '[data-testid="chat-context-usage-trigger"]' : TRIGGER_SELECTOR,
+  );
   return { page, classNames: await collectRenderedClassNames(page) };
 }
 
@@ -312,7 +340,7 @@ async function assertGapHoverSurvives(page: Page, direction: "up" | "down"): Pro
 }
 
 test(
-  "真实 Chromium 验证上下文浮层 2px 留白、border box 命中桥与裁剪父层",
+  "真实 Chromium 验证上下文浮层命中桥、裁剪父层与供应商额度标题",
   { timeout: 60_000 },
   async (t) => {
     const startedAt = Date.now();
@@ -361,6 +389,7 @@ test(
           // fixture 位于系统临时目录，裸包名需要显式回退到仓库的 node_modules。
           nodePaths: [join(uiRoot, "node_modules"), join(uiRoot, "..", "..", "node_modules")],
           define: { "process.env.NODE_ENV": '"production"' },
+          loader: { ".png": "dataurl", ".svg": "dataurl", ".mp3": "dataurl", ".wav": "dataurl" },
           plugins: [
             {
               name: "resolve-ui-source",
@@ -694,6 +723,27 @@ test(
             await assertGapHoverSurvives(page, "down");
             stage(`flip size=${options.size} ok`);
           }
+
+          await t.test("悬停主会话用量入口显示配置中的供应商名称和额度", async () => {
+            const { page } = await createFixturePage(context, bundlePath, {
+              size: 28,
+              top: 350,
+              side: "top",
+              quota: true,
+            });
+            try {
+              await page.addStyleTag({ content: compiledCss });
+              const trigger = page.getByTestId("chat-context-usage-trigger");
+              assert.equal(await trigger.getAttribute("aria-label"), "团队 Codex 额度");
+              await trigger.hover();
+              await page
+                .locator(OPEN_PANEL_SELECTOR)
+                .getByText("团队 Codex 额度", { exact: true })
+                .waitFor();
+            } finally {
+              await page.close();
+            }
+          });
 
           t.diagnostic(
             `Chromium ${context.browser()?.version() ?? "unknown"}; ${diagnostics.join("; ")}`,

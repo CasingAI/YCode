@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { Loader2 } from "lucide-react";
 import type { OpenRouterBalanceErrorKind } from "@zcode/shared";
 import { CodingPlanUsageHeaderAction } from "@/chat-input-toolbar/CodingPlanUsageHeaderAction.js";
@@ -5,9 +9,7 @@ import { CodingPlanUsageNotice } from "@/chat-input-toolbar/CodingPlanUsageNotic
 import { useOpenRouterBalance } from "@/hooks/useOpenRouterBalance.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatOpenRouterCurrencyAmount } from "@/settings/model-provider-section/openrouterBalanceDisplay.js";
-
-export interface ChatOpenRouterBalanceConfig {
-  providerId: string;
+export interface ChatOpenRouterBalanceConfig extends ChatProviderQuotaIdentity {
   /** 头部「设置」入口：跳设置页 OpenRouter 卡片填写 API Key。
    *  只读面板（子代理 footer）不传，标题行不渲染管理入口。 */
   onManage?: () => void;
@@ -44,8 +46,8 @@ export function ChatOpenRouterBalancePanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "settings.modelProvider.openrouterBalance.title" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

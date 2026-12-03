@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ModelSelectionView } from "@zcode/services";
+import enUS from "../src/i18n/locales/en-US.js";
+import zhCN from "../src/i18n/locales/zh-CN.js";
 import { ServiceProvider } from "../src/hooks/useServices.js";
 import {
   buildProviderQuotaConfigs,
@@ -17,15 +19,13 @@ import {
   SubagentProviderQuotaSection,
 } from "../src/v4/SubagentProviderQuotaSection.js";
 
-// 只构造额度匹配需要的 providerId/templateId；其余目录字段与额度无关。
 function makeView(
-  providers: ReadonlyArray<{ providerId: string; templateId: string }>,
+  providers: ReadonlyArray<{ providerId: string; templateId: string; providerName?: string }>,
 ): ModelSelectionView {
   return {
     revision: 7,
     providers: providers.map((provider) => ({
       ...provider,
-      providerName: provider.providerId,
       config: {},
       models: [],
     })),
@@ -49,11 +49,12 @@ test("provider 额度来源按 templateId 匹配，并覆盖主 composer 既有�
       providerId: "provider-1",
       modelSelectionView: makeView([
         { providerId: "provider-other", templateId: "cliproxy-codex" },
-        { providerId: "provider-1", templateId },
+        { providerId: "provider-1", templateId, providerName: "  自定义供应商  " },
       ]),
     });
     assert.equal(source?.kind, kind, `templateId=${templateId} 应解析为 ${kind}`);
     assert.equal(source?.providerId, "provider-1");
+    assert.equal(source?.providerName, "自定义供应商");
     assert.equal(source?.templateId, templateId);
   }
 });
@@ -90,6 +91,7 @@ test("额度 config 由同一个来源构造，只带对应面板字段", () => 
   assert.equal(Object.keys(withManage).length, 1);
   assert.deepEqual(withManage.cliProxyQuota, {
     providerId: "provider-1",
+    providerName: "provider-1",
     onManage: withManage.cliProxyQuota?.onManage,
   });
   assert.equal(typeof withManage.cliProxyQuota?.onManage, "function");
@@ -119,17 +121,6 @@ const CONFIG_KEY_BY_KIND: Record<ProviderQuotaSourceKind, keyof ProviderQuotaCon
   zhipu: "zhipuQuota",
 };
 
-const TITLE_ID_BY_KIND: Record<ProviderQuotaSourceKind, string> = {
-  "opencode-go": "chat.opencodeUsage.title",
-  cliproxy: "chat.cliproxyQuota.title",
-  deepseek: "settings.modelProvider.deepseekBalance.title",
-  minimax: "settings.modelProvider.minimaxQuota.title",
-  openrouter: "settings.modelProvider.openrouterBalance.title",
-  commandcode: "settings.modelProvider.commandCodeQuota.title",
-  "opencode-zen": "settings.modelProvider.opencodeZenBalance.title",
-  zhipu: "settings.usage.quotaTitle",
-};
-
 const MANAGE_ID_BY_KIND: Record<ProviderQuotaSourceKind, string> = {
   "opencode-go": "chat.opencodeUsage.manage",
   cliproxy: "chat.cliproxyQuota.manage",
@@ -141,10 +132,6 @@ const MANAGE_ID_BY_KIND: Record<ProviderQuotaSourceKind, string> = {
   zhipu: "chat.minimaxQuota.manage",
 };
 
-const intlStub = {
-  formatMessage: ({ id }: { id: string }) => `#${id}`,
-} as never;
-
 // 面板内既有 hook 通过 ServiceProvider 读取服务；SSR 不跑 effect，只需承载
 // 各 service 的对象引用即可让面板首帧渲染。
 const quotaServices = {
@@ -155,7 +142,12 @@ const quotaServices = {
   commandCodeQuotaService: {},
 } as never;
 
-function renderSection(providerId: string, view: ModelSelectionView | null) {
+function renderSection(
+  providerId: string,
+  view: ModelSelectionView | null,
+  locale: "zh-CN" | "en-US" = "zh-CN",
+) {
+  const messages = locale === "zh-CN" ? zhCN : enUS;
   return renderToStaticMarkup(
     createElement(
       ServiceProvider,
@@ -163,8 +155,13 @@ function renderSection(providerId: string, view: ModelSelectionView | null) {
       createElement(SubagentProviderQuotaSection, {
         providerId,
         modelSelectionView: view,
-        intl: intlStub,
-        locale: "zh-CN",
+        intl: {
+          formatMessage: ({ id }, values) =>
+            id === "chat.contextQuota.providerTitle"
+              ? (messages[id] ?? `#${id}`).replace("{provider}", String(values?.provider))
+              : `#${id}`,
+        },
+        locale,
         separated: true,
       }),
     ),
@@ -208,6 +205,7 @@ test("主 composer 的额度 config 与来源一一对应，且保留 onManage",
     assert.deepEqual(Object.keys(configs), [CONFIG_KEY_BY_KIND[kind]]);
     const config = configs[CONFIG_KEY_BY_KIND[kind]];
     assert.equal(config?.providerId, "provider-1");
+    assert.equal(config?.providerName, "provider-1");
     assert.equal(typeof config?.onManage, "function");
   }
 });
@@ -216,13 +214,13 @@ test("子代理额度段复用既有面板；8 种来源都渲染对应标题且
   for (const [templateId, kind] of TEMPLATE_CASES) {
     const markup = renderSection(
       "provider-1",
-      makeView([{ providerId: "provider-1", templateId }]),
+      makeView([{ providerId: "provider-1", templateId, providerName: "工作区供应商" }]),
     );
     assert.ok(
       markup.includes(`data-testid="${SUBAGENT_PROVIDER_QUOTA_TEST_ID}"`),
       `${kind} 应渲染额度段容器`,
     );
-    assert.ok(markup.includes(`#${TITLE_ID_BY_KIND[kind]}`), `${kind} 应渲染自身面板标题`);
+    assert.ok(markup.includes(">工作区供应商 额度<"), `${kind} 应渲染当前供应商名称和额度`);
     // 只读面板不传 onManage：不能出现“配置/管理”入口。
     assert.ok(!markup.includes(`#${MANAGE_ID_BY_KIND[kind]}`), `${kind} 不应渲染管理入口`);
     if (kind === "zhipu") {
@@ -232,6 +230,15 @@ test("子代理额度段复用既有面板；8 种来源都渲染对应标题且
       assert.ok(!/<button[\s>]/.test(markup), `${kind} 只读面板不应渲染按钮`);
     }
   }
+});
+
+test("同模板的两个实例使用各自名称；空白名称回退到 ID", () => {
+  const view = makeView([
+    { providerId: "first", templateId: "cliproxy-codex", providerName: "Personal Codex" },
+    { providerId: "second", templateId: "cliproxy-codex", providerName: "   " },
+  ]);
+  assert.match(renderSection("first", view, "en-US"), />Personal Codex quota</);
+  assert.match(renderSection("second", view, "en-US"), />second quota</);
 });
 
 test("找不到来源时不渲染任何额度内容", () => {

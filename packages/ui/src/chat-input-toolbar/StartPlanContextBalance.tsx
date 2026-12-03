@@ -2,11 +2,13 @@ import { Loader2Icon } from "lucide-react";
 import type { UsageEntitlementSnapshot, UsageQuotaLimit } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import type { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { formatContextQuotaTitle } from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { getContextQuotaMeterGridClass } from "@/chat-input-toolbar/contextQuotaMeterGrid.js";
 import { formatStartPlanBucketResetTime } from "@/lib/codingPlanQuotaPresentation.js";
 import { formatQuotaModelDisplayName } from "@/settings/model-provider-section/quotaModelDisplayName.js";
 
 export interface ChatStartPlanBalanceConfig {
+  providerName: string;
   loading: boolean;
   /** hover 打开 context 面板时发起的静默 access 刷新（与 Coding Plan 段 onAccess 语义一致）。 */
   onAccess?: () => Promise<void> | void;
@@ -61,8 +63,17 @@ function getVisibleStartPlanLimits(snapshot: UsageEntitlementSnapshot | null): U
   });
 }
 
+export function resolveStartPlanQuotaProviderName(config: ChatStartPlanBalanceConfig): string {
+  return (
+    config.snapshot?.provider?.name.trim() ||
+    config.providerName.trim() ||
+    config.snapshot?.provider?.id.trim() ||
+    ""
+  );
+}
+
 export function hasChatStartPlanBalance(config: ChatStartPlanBalanceConfig | undefined): boolean {
-  if (!config) {
+  if (!config || !resolveStartPlanQuotaProviderName(config)) {
     return false;
   }
   return (
@@ -70,7 +81,7 @@ export function hasChatStartPlanBalance(config: ChatStartPlanBalanceConfig | und
     getVisibleStartPlanLimits(config.snapshot).length > 0 ||
     // Start Plan 与 Coding Plan 连接方式互斥，hover 刷新入口不能只挂在 Coding Plan
     // 配置上；首次无缓存快照时本段（含触发器）不渲染，用户没有 hover 入口发起第一次余额请求。
-    // onAccess 存在即视为可按需刷新，保留触发器（对齐 hasChatCodingPlanUsageRemaining 的兜底）。
+    // onAccess 存在即视为可按需刷新，保留触发器。
     Boolean(config.onAccess)
   );
 }
@@ -119,7 +130,9 @@ export function ChatStartPlanBalancePanel({
 }) {
   const limits = getVisibleStartPlanLimits(config.snapshot);
 
-  if (!config.loading && limits.length === 0) {
+  const providerName = resolveStartPlanQuotaProviderName(config);
+
+  if (!providerName || (!config.loading && limits.length === 0)) {
     return null;
   }
 
@@ -127,8 +140,8 @@ export function ChatStartPlanBalancePanel({
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="min-w-0 truncate text-ui-base font-medium text-foreground">
-            {intl.formatMessage({ id: "settings.modelProvider.startPlan.balance.title" })}
+          <span className="min-w-0 break-words text-ui-base font-medium text-foreground">
+            {formatContextQuotaTitle(intl, providerName)}
           </span>
           {config.loading || config.refreshing === true ? (
             // 静默 access 刷新有缓存快照时不会把 entitlement.loading 置 true，

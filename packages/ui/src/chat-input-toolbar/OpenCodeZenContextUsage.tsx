@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
 import type { OpenCodeUsageErrorKind } from "@zcode/shared";
@@ -7,9 +11,7 @@ import { useOpenCodeZenBalance } from "@/hooks/useOpenCodeZenBalance.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatCurrencyAmount } from "@/settings/model-provider-section/openCodeCurrencyDisplay.js";
 import { toOpenCodeZenBalanceLines } from "@/settings/model-provider-section/openCodeZenBalanceDisplay.js";
-
-export interface ChatOpenCodeZenBalanceConfig {
-  providerId: string;
+export interface ChatOpenCodeZenBalanceConfig extends ChatProviderQuotaIdentity {
   /** Provider Registry revision；Key 保存后让已打开的 Composer 浮层刷新余额。 */
   configRevision?: number;
   /** 头部「配置」入口：跳设置页 Zen Provider 卡片管理其 API Key。
@@ -59,8 +61,8 @@ export function ChatOpenCodeZenBalancePanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "settings.modelProvider.opencodeZenBalance.title" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={errorKind}

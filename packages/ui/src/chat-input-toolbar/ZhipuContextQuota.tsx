@@ -1,3 +1,7 @@
+import {
+  formatContextQuotaTitle,
+  type ChatProviderQuotaIdentity,
+} from "@/chat-input-toolbar/contextQuotaTitle.js";
 import { Loader2 } from "lucide-react";
 import type { UsageQuotaLimit } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
@@ -14,9 +18,7 @@ import {
   TOKEN_LIMIT_TYPES,
 } from "@/lib/codingPlanQuotaPresentation.js";
 import { isZhipuTemplateId } from "@/settings/model-provider-section/ZhipuTemplateQuotaSection.js";
-
-export interface ChatZhipuQuotaConfig {
-  providerId: string;
+export interface ChatZhipuQuotaConfig extends ChatProviderQuotaIdentity {
   /** 头部「设置」入口：跳设置页智谱模板卡片填写 Coding Plan Key。
    *  只读面板（子代理 footer）不传，标题行不渲染管理入口。 */
   onManage?: () => void;
@@ -100,8 +102,8 @@ export function ChatZhipuQuotaPanel({
   return (
     <div className={separated ? "border-t border-border pt-2" : undefined}>
       <div className="mb-2 flex min-w-0 items-center gap-3">
-        <span className="min-w-0 flex-1 truncate text-ui-base font-medium text-foreground">
-          {intl.formatMessage({ id: "settings.usage.quotaTitle" })}
+        <span className="min-w-0 flex-1 break-words text-ui-base font-medium text-foreground">
+          {formatContextQuotaTitle(intl, config.providerName)}
         </span>
         <CodingPlanUsageHeaderAction
           error={hasError ? "unavailable" : null}

@@ -208,7 +208,6 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.cliproxyQuota.window.fiveHour": "5-hour window",
   "settings.modelProvider.cliproxyQuota.window.weekly": "7-day window",
   "settings.modelProvider.cliproxyQuota.window.other": "Other window",
-  "chat.cliproxyQuota.title": "Codex quota",
   "settings.modelProvider.cliproxyAccount": "Current account: {accounts}",
   "chat.cliproxyQuota.manage": "Manage",
   "settings.modelProvider.cliproxyQuota.observedAgo": "Last observed {time}",
@@ -269,7 +268,6 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.opencodeZenBalance.title": "OpenCode Zen balance",
   "settings.modelProvider.opencodeZenBalance.notConfigured":
     "Add an API key to this OpenCode Zen provider in its connection settings. The balance is queried automatically; no Cookie is needed.",
-  "chat.opencodeUsage.title": "OpenCode Go plan usage",
   "chat.opencodeUsage.manage": "Manage",
   "chat.minimaxQuota.manage": "Manage",
   "chat.openrouterBalance.manage": "Manage",
@@ -4870,6 +4868,7 @@ const enUS: Record<string, string> = {
   "chat.timeline.background.requested": "Background",
   "chat.timeline.background.auto": "Moved to background",
   "chat.contextUsage": "Context usage {used} of {total}",
+  "chat.contextQuota.providerTitle": "{provider} quota",
   "chat.contextUsage.title": "Context windows",
   "chat.contextUsageDescription":
     "Prompt text, tool calls, and responses all share this context window.",
