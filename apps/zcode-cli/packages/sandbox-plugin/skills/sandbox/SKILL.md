@@ -18,9 +18,9 @@ If this skill is listed, treat it as required reading before non-trivial Sandbox
 
 ## What exists today
 
-JavaScript itself, `console`, timers, LocalStorage (5MB, survives restart), `return` to hand a value back, Node-shaped `fs` / `path` on the live instance (`require` / `import` / `import()` / globals for the same id set), read-only SQLite queries (`require("node:sqlite")` → `{ query, tables }`, all async, Ask/Plan/Agent can query), and global `fetch`.
+JavaScript itself, `console`, timers, LocalStorage (5MB, survives restart), `return` to hand a value back, Node-shaped `fs` / `path` on the live instance (`require` / `import` / `import()` / globals for the same id set), read-only SQLite queries (`require("node:sqlite")` → `{ query, tables }`, all async, Ask/Plan/Agent can query), a frozen read-only `process` (`platform`, `arch`, `cwd()`), and global `fetch`.
 
-`fs.promises` implements whole-file read/write, append, readdir, stat/lstat, access, mkdir, unlink/rmdir/rm, rename, realpath, and single-file copy. The matching root `fs.*` methods also accept Node-style callbacks. The same 15 operations are available synchronously as `readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`, `mkdirSync`, `unlinkSync`, `rmdirSync`, `rmSync`, `renameSync`, `copyFileSync`, `realpathSync`, plus `existsSync`. All three forms share one permission check, path resolution, mode gate, and FileSystemPort. Ask/Plan refuse writes in every form. `fetch` talks to servers in every JSVM-capable mode and never asks. There is no `Buffer` (unencoded `readFile` and `fetch` bodies use `Uint8Array` / `ArrayBuffer`), no general Node module loader, and no child-process or shell API.
+`fs.promises` implements whole-file read/write, append, readdir, stat/lstat, access, mkdir, unlink/rmdir/rm, rename, realpath, and single-file copy. The matching root `fs.*` methods also accept Node-style callbacks. The same 15 operations are available synchronously as `readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`, `mkdirSync`, `unlinkSync`, `rmdirSync`, `rmSync`, `renameSync`, `copyFileSync`, `realpathSync`, plus `existsSync`. All three forms share one permission check, path resolution, mode gate, and FileSystemPort. `path` also exposes `sep`, `delimiter`, and `isAbsolute` alongside `join` / `dirname` / `basename` / `extname`. Ask/Plan refuse writes in every form. `fetch` talks to servers in every JSVM-capable mode and never asks. There is no `Buffer` (unencoded `readFile` and `fetch` bodies use `Uint8Array` / `ArrayBuffer`), no general Node module loader, and no child-process or shell API.
 
 One public page that should become readable text and an answered prompt still goes through WebFetch. Pagination, JSON, and keeping the response in the live world go through sandbox `fetch`.
 
@@ -43,5 +43,6 @@ Read only what you need:
 - `references/runtime.md` — live instance, `return` / console window, LocalStorage, reset
 - `references/background.md` — background IDs, TaskOutput, stop (never kills JS)
 - `references/fs.md` — supported Promise, callback, and sync FS methods, mode gate, refused unimplemented names
+- `references/process.md` — frozen read-only `process` (`platform`, `arch`, `cwd()`), `path` platform members, what is deliberately absent
 - `references/sqlite.md` — read-only `require("node:sqlite")` queries, limits, value shapes
 - `references/fetch.md` — global `fetch`, headers/request/response/abort, egress hard blocks, vs WebFetch

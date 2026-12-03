@@ -65,7 +65,7 @@ port.on("message", (message: unknown) => {
   switch (message.type) {
     case "eval":
       void runtime
-        .eval(message.requestId, message.code, message.mode)
+        .eval(message.requestId, message.code, message.mode, message.cwd)
         .then(post)
         .catch((error: unknown) => {
           // runtime 已兜住 guest 侧错误；这里只剩宿主逻辑异常，如实回报。

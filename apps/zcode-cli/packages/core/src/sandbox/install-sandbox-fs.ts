@@ -1,7 +1,7 @@
 // 往 Worker 内的活实例安装 Node 形 fs / path / 受限 require。
 // 真做经宿主桥走主线程端口；空壳在 guest 侧拒绝。
 
-import { basename, dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, join, sep } from "node:path";
 import type { QuickJS } from "quickjs-wasi";
 import { installSandboxFsShapes } from "./fs-node-shapes.js";
 import { attachImplementedPromises } from "./fs-promises-implemented.js";
@@ -30,10 +30,19 @@ function attachPath(vm: QuickJS): void {
   using extnameFn = vm.newFunction("path.extname", (...args) =>
     vm.newString(extname(args[0] === undefined ? "" : args[0].toString())),
   );
+  using isAbsoluteFn = vm.newFunction("path.isAbsolute", (...args) =>
+    isAbsolute(args[0] === undefined ? "" : args[0].toString()) ? vm.true : vm.false,
+  );
   vm.setProp(pathObj, "join", joinFn);
   vm.setProp(pathObj, "dirname", dirnameFn);
   vm.setProp(pathObj, "basename", basenameFn);
   vm.setProp(pathObj, "extname", extnameFn);
+  vm.setProp(pathObj, "isAbsolute", isAbsoluteFn);
+  // sep / delimiter 是平台常量，取宿主 node:path 的值（与 fs 执行所在机器一致）。
+  using sepStr = vm.newString(sep);
+  using delimiterStr = vm.newString(delimiter);
+  vm.setProp(pathObj, "sep", sepStr);
+  vm.setProp(pathObj, "delimiter", delimiterStr);
   vm.setProp(vm.global, "path", pathObj);
 }
 

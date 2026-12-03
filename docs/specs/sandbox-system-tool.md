@@ -264,6 +264,7 @@ sequenceDiagram
 - Node 形工作区 FS（宿主接到活实例，不来自引擎）：全局 `fs` / `path` 与受限 `require`。`fs.promises` 真做读/写/列/元数据/建删改名/单文件拷；Ask / Plan 拒写；Agent 可写。
 - 全局 `fetch`（宿主接到活实例，像新版 Node / 浏览器）：Headers / Request / Response / AbortController。Ask / Plan / Agent 都能发；不记 Cookie；无默认超时。
 - 只读 SQLite 查询面（宿主接到活实例，不来自引擎）：`require("node:sqlite")` 返回 `{ query, tables }`，方法全部异步；Ask / Plan / Agent 都能查。见「宿主 SQLite」一节。
+- 只读 `process` 全局与 `path` 平台成员（宿主常量，不来自引擎）：`process.platform` / `arch` / `cwd()`，`path.sep` / `delimiter` / `isAbsolute`。见「只读 process 与 path 平台信息」一节。
 - 没有完整 Node 模块加载、没有 `Buffer`（无编码的 `readFile` / `readFileSync` 与 `fetch` 正文交回 `Uint8Array` / `ArrayBuffer`）。
 - Worker 化后以上能力的位置不变：guest 仍只看见 `fs` / `fetch` / `sqlite` 投影；每次宿主调用由 Worker 代理到主线程，再由现有端口执行，不把 Node 对象或句柄带进 guest。
 
@@ -341,6 +342,18 @@ sequenceDiagram
 - 支持范围内的错误码与异步实现一致：缺文件 `ENOENT`、参数错 `EINVAL`、只读档写 `SANDBOX_FS_READONLY`、桥失败 `SANDBOX_FS_SYNC_BRIDGE`、陈旧 generation `SANDBOX_FS_STALE_GENERATION`。旧的 `SANDBOX_FS_SYNC` / `JSVM_FS_SYNC_DISABLED` 不再由已支持方法抛出；历史调用记录与错误码说明可保留，不作为新契约。
 - 只读档优先级：支持的写类 Sync 方法在 Ask / Plan 下先返回 `SANDBOX_FS_READONLY`，不触碰磁盘；不支持的方法无论档位都返回 `SANDBOX_FS_UNSUPPORTED`。读类与 `path` / `constants` 各档放行。
 - 档位与路径在**每次调用**由主线程现读；Worker 不缓存创建实例时的 mode / cwd。
+
+### 只读 process 与 path 平台信息（宿主常量面）
+
+> 执行权威在常驻 Worker 启动时刻与主线程实例表；guest 里只有冻结投影，没有任何行为方法。控制台用户 eval 与模型 `Sandbox` 同一套门。
+
+- **表面**：全局 `process`（冻结对象）仅三个成员：`platform`、`arch`（Node 同款字符串：`win32` / `darwin` / `linux`，`x64` / `arm64`）；`cwd()` 函数读主线程下发的会话工作目录。`path` 在既有四成员外补 `sep`、`delimiter`（常量）与 `isAbsolute`（函数），取值与 `node:path` 一致。
+- **值的含义**：`platform` / `arch` 描述运行 CLI 的那台机器（远程 workspace 即远端机器），Worker 启动时读一次自己所在进程的值写死为常量。guest 文件读写本来就在这台机器上执行，信息一致。
+- **cwd 唯一事实源**：主线程 `fsLookup().workingDirectory`，与 FS 调用同源。每次 eval 发消息前现读并随 `eval` 消息下发（`cwd?: string`）；Worker 在执行源码前刷新 guest 槽位。不缓存创建实例时的值。模型调用、后台执行、控制台用户 eval 三条入口都走 `runEval` 同一处，不另开路径。
+- **局限（可接受）**：定时器 / 残留 Promise 在两次 eval 之间触发时，读到的是上一次 eval 下发的 cwd；同一 eval 内多次调用返回同值。
+- **无 FS 宿主**：eval 消息不带 `cwd`，`process.cwd()` 抛 `SANDBOX_CWD_UNAVAILABLE`（带 `code` 的可接住 Error）；实例仍可用，纯计算不受影响。
+- **冻结**：`Object.isFrozen(process)` 为真；赋值与新增成员无效，`process.env`、`pid`、`argv`、`execPath`、`title`、`version`、`versions`、`exit`、`kill`、`on`、`nextTick`、`memoryUsage` 均为 `undefined`。
+- **排除理由**：`env` 含凭据；`pid` / `argv` / `execPath` 泄露宿主进程细节且对计算无用；`version` / `versions` 会冒充 Node（沙盒是 QuickJS，`process.versions?.node` 为 `undefined` 才是正确检测结果）；`exit` / `kill` / `on` 是行为，会破坏「不打断 JS」与 Worker 生命周期规则。`require("node:process")` 与 `require("os")` 不登记，照常 `SANDBOX_NO_MODULE`。
 
 ### 宿主 fetch（浏览器 / 新版 Node 形表面）
 
@@ -503,6 +516,13 @@ sequenceDiagram
 44. **发行资产全入口**：plain CLI、SEA、桌面 dev / 安装包、旧远端预构建资源、server CLI 发行包、远端生产 / 开发部署、独立 CLI 包都携带 `sandbox-worker.cjs` 与 `quickjs.wasm`；缺少任一资产时构建 / 暂存失败；桌面与远端复用判定会把缺失资产视为需要重建 / 重新部署；每个入口实际跑通一次 sandbox eval。
 45. **静态检查**：`pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed` 通过；新增 worker / 同步 FS 测试用例真实执行，不把已有失败写成通过。
 
+### 只读 process 与 path 平台信息
+
+46. **常量与冻结**：guest 内 `process.platform` / `arch` 等于宿主 Node 值；`Object.isFrozen(process)` 为真；`process.env`、`pid`、`version`、`versions`、`exit`、`kill` 均为 `undefined`；`require("node:process")` 抛 `SANDBOX_NO_MODULE`。
+47. **cwd 现读不缓存**：FS 宿主 `workingDirectory` 为 A 时 `process.cwd()` 返回 A；把 lookup 改成 B 后下一次 eval 返回 B；控制台用户 eval（表达式模式）同样拿到最新值。定时器在两次 eval 之间读到上一次的值，属既定局限。
+48. **无 FS 宿主**：`process.cwd()` 抛 `code` 为 `SANDBOX_CWD_UNAVAILABLE` 的可接住 Error；同一实例后续纯计算仍成功。
+49. **path 成员与协议**：`path.sep` / `delimiter` / `isAbsolute` 与 `node:path` 结果一致；eval 消息 `cwd` 非字符串时被 `isSandboxWorkerInboundMessage` 整条拒收。
+
 ## 明确不做
 
 - 不弹审批；不按路径询问。
@@ -511,6 +531,7 @@ sequenceDiagram
 - 不做 Stream、Watch、FileHandle、目录句柄等需要跨调用持有资源的 FS API；根回调仅薄适配现有 FileSystemPort 已支持的异步操作。
 - 不做 SQLite 写操作（INSERT / UPDATE / DELETE / DDL / ATTACH）；不做长活连接句柄；不做结果截断（超限即失败）。
 - 不做 Blob / 表单 / 流式 body、Cookie 罐、Node `http`/`https`/`net`。
+- 不暴露 `process.env`、`pid`、`argv`、`execPath`、Node 版本、`exit` / `kill` / `on` 等行为方法，也不做 `node:os`（含 `homedir`）；`process` 只是冻结的只读常量面。
 - 不把 WebFetch 收掉或改成走沙盒 `fetch`。
 - 不做句柄、流、监视、递归 `cp`、glob、链接创建、异步 `realpath`、`realpathSync.native`、chmod/chown。
 - 不把 Worker 当第二个执行权威：不向 Worker 暴露 `FileSystemPort` / `HttpClientPort` / `SqliteReadPort` 对象，不允许 Worker 直接 `node:fs`，不允许主线程 `Atomics.wait`。

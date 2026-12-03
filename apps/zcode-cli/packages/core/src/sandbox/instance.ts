@@ -89,6 +89,7 @@ export class SandboxInstance {
   private readonly identity: SandboxWorkerIdentity;
   private readonly worker: SandboxWorkerPort;
   private readonly dispatcher: SandboxHostDispatcher;
+  private readonly fsLookup: SandboxFsHostLookup;
   private readonly onLocalStorageChange?: () => void;
   private readonly pending = new Map<number, PendingEval>();
   private nextRequestId = 1;
@@ -114,6 +115,7 @@ export class SandboxInstance {
     this.generation = identity.generation;
     this.localStorage = new SandboxLocalStorage(localStorageSnapshot);
     this.onLocalStorageChange = options.onLocalStorageChange;
+    this.fsLookup = fsLookup;
     this.dispatcher = new SandboxHostDispatcher({
       fs: fsLookup,
       fetch: fetchLookup,
@@ -231,10 +233,24 @@ export class SandboxInstance {
     }
     const requestId = this.nextRequestId++;
     const fromSeq = this.consoleRing.watermark();
+    // cwd 与 FS 调用同源（fsLookup），每次 eval 前现读；读取失败视同无 FS 宿主。
+    let cwd: string | undefined;
+    try {
+      cwd = this.fsLookup()?.workingDirectory;
+    } catch {
+      cwd = undefined;
+    }
     return new Promise<SandboxInstanceEvalOutcome>((resolve) => {
       this.pending.set(requestId, { fromSeq, resolve });
       try {
-        this.post({ ...this.identity, type: "eval", requestId, code, mode });
+        this.post({
+          ...this.identity,
+          type: "eval",
+          requestId,
+          code,
+          mode,
+          ...(cwd === undefined ? {} : { cwd }),
+        });
       } catch (error) {
         this.pending.delete(requestId);
         this.workerDead = true;

@@ -42,6 +42,7 @@ test("JSVM 工具说明统一 code 入口并保持权限边界", () => {
   assert.match(description, /required inline JavaScript `code`/);
   assert.match(description, /supported sync forms/);
   assert.match(description, /No general Node module loader or child-process API/);
+  assert.match(description, /A frozen read-only `process` exposes `platform`, `arch`, and `cwd\(\)`/);
   assert.doesNotMatch(description, /filePath|mutually exclusive/i);
   assert.match(description, /Global fetch talks to servers/);
   assert.match(description, /never asks/);

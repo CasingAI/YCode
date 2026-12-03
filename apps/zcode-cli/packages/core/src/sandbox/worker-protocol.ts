@@ -106,6 +106,8 @@ export interface SandboxEvalRequestMessage extends SandboxWorkerIdentity {
   requestId: number;
   code: string;
   mode: "model" | "user";
+  /** 会话工作目录（主线程每次 eval 现读 FS 宿主）；缺席即无 FS 宿主，guest cwd() 抛 SANDBOX_CWD_UNAVAILABLE。 */
+  cwd?: string;
 }
 
 export interface SandboxHostResultMessage extends SandboxWorkerIdentity {
@@ -245,7 +247,8 @@ export function isSandboxWorkerInboundMessage(
     return (
       typeof message.requestId === "number" &&
       typeof message.code === "string" &&
-      (message.mode === "model" || message.mode === "user")
+      (message.mode === "model" || message.mode === "user") &&
+      (message.cwd === undefined || typeof message.cwd === "string")
     );
   }
   if (message.type === "host-result") return typeof message.requestId === "number";

@@ -11,6 +11,7 @@ import { QuickJS as QuickJSFactory } from "quickjs-wasi";
 import { SANDBOX_HEAP_LIMIT_BYTES } from "../constants.js";
 import { installSandboxFetch } from "../install-sandbox-fetch.js";
 import { installSandboxFs } from "../install-sandbox-fs.js";
+import { installSandboxProcess, setSandboxProcessCwd } from "../install-sandbox-process.js";
 import { installSandboxSqlite } from "../install-sandbox-sqlite.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "../local-storage.js";
 import { rewriteSandboxImports } from "../rewrite-sandbox-imports.js";
@@ -81,7 +82,22 @@ export class SandboxWorkerRuntime {
     return this.disposed;
   }
 
-  async eval(requestId: number, code: string, mode: "model" | "user"): Promise<SandboxWorkerEvalResultMessage> {
+  async eval(
+    requestId: number,
+    code: string,
+    mode: "model" | "user",
+    cwd?: string,
+  ): Promise<SandboxWorkerEvalResultMessage> {
+    const vm = this.vm;
+    // cwd 每次现读由主线程下发，执行源码前刷新；用户 eval 的表达式/语句两次
+    // 尝试共用同一次刷新。undefined 即清空槽位（无 FS 宿主）。
+    if (!this.disposed && vm) {
+      try {
+        setSandboxProcessCwd(vm, cwd);
+      } catch {
+        // 刷新失败不阻断本次执行；cwd() 会按槽位现状返回或抛错。
+      }
+    }
     const source = rewriteSandboxImports(code);
     if (mode === "model") {
       return this.toResultMessage(requestId, await this.runWrapped(`;(async () => { ${source} })()`));
@@ -350,6 +366,7 @@ export class SandboxWorkerRuntime {
     installSandboxFs(vm, this.host);
     installSandboxFetch(vm, this.host);
     installSandboxSqlite(vm, this.host);
+    installSandboxProcess(vm);
   }
 
   private fireTimer(entry: PendingTimer, repeat = false): void {
