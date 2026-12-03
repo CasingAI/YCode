@@ -133,7 +133,7 @@ export const databaseStartupStateSchema = z
         z
           .object({
             databaseId: z.string().min(1).max(128),
-            databaseKind: z.enum(["tasks-index", "session"]),
+            databaseKind: z.enum(["tasks-index", "automations", "session"]),
             lastAppliedMigrationId: databaseMigrationIdSchema.nullable().optional(),
           })
           .strict(),

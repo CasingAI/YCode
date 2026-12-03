@@ -1,6 +1,5 @@
-import { databaseMigrationIdSchema, type DatabaseMigrationFacts } from "@zcode/shared";
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { createDatabaseMigrations } from "#src/session/tasksDatabase/migrationRunner.js";
 import {
   AUTOMATION_SCHEMA,
   OFF_PEAK_SCHEMA,
@@ -49,9 +48,8 @@ const terminalStatuses = "'completed','failed','cancelled'";
 const activePredicate = `session_id IS NOT NULL AND status NOT IN (${terminalStatuses})`;
 const boundIndex = `CREATE UNIQUE INDEX IF NOT EXISTS idx_off_peak_bound_active ON off_peak_tasks(workspace_key,session_id) WHERE ${activePredicate}`;
 
-// 与 Agent 同样是库级串行事务，但不跨域依赖其具体 adapter。TS 转换使用冻结语义版本，
-// 禁用 function.toString 哈希：Electron/SEA 打包会改变函数文本而非迁移语义。
-const definitions = [
+// 已发布迁移仍按原语义解释旧索引库。TS 转换以冻结语义版本校验，不能哈希打包后的函数文本。
+const tasksDatabaseMigrations = createDatabaseMigrations("tasks_schema_migration", [
   {
     id: "0001_adopt_task_schema",
     checksumInput: [
@@ -63,115 +61,49 @@ const definitions = [
       boundIndex,
       "scheduled-count-backfill-v1",
     ],
+    apply: adoptSchema,
   },
   {
     id: "0002_provider_selection",
     checksumInput: ["legacy-automation-selection-v1", "no-provider-for-legacy-off-peak-v1"],
+    apply: importLegacyAutomationSelections,
   },
   {
     id: "0003_official_glm_selection",
     checksumInput: [OFFICIAL_GLM_SELECTION_MIGRATION_SQL],
+    apply: (db) => db.exec(OFFICIAL_GLM_SELECTION_MIGRATION_SQL),
   },
   {
     id: "0004_group_emoji",
     checksumInput: [GROUP_EMOJI_MIGRATION_SQL],
+    apply: applyGroupEmojiMigration,
   },
   {
     id: "0005_delay_automation",
     checksumInput: [DELAY_AUTOMATION_MIGRATION_SQL],
+    apply: (db) => db.exec(DELAY_AUTOMATION_MIGRATION_SQL),
   },
   {
     id: "0006_task_read_watermark",
     checksumInput: [TASK_READ_WATERMARK_MIGRATION_SQL],
+    apply: applyTaskReadWatermarkMigration,
   },
-] as const;
+]);
 
-export function runTasksDatabaseMigrations(
-  db: DatabaseSync,
-  options: {
-    transactionOpen?: boolean;
-    migration?: DatabaseMigrationFacts;
-    onProgress?: (phase: "migrating" | "committing", migration: DatabaseMigrationFacts) => void;
-  } = {},
-): void {
-  if (!options.transactionOpen) db.exec("BEGIN IMMEDIATE");
-  const migrationFacts: DatabaseMigrationFacts = options.migration ?? {
-    kind: "none",
-    executedCount: 0,
-    committedCount: 0,
-  };
-  let currentMigrationId: string | undefined;
-  try {
-    if (!options.migration) migrationFacts.kind = inspectTasksMigrationKind(db);
-    db.exec(`CREATE TABLE IF NOT EXISTS tasks_schema_migration (
-      id TEXT PRIMARY KEY, checksum TEXT NOT NULL, time_applied INTEGER NOT NULL
-    )`);
-    // 锁内、版本 SQL 之前采集；空账本是 none，异常编号不作为遥测原文发送。
-    const baseline = db
-      .prepare("SELECT id FROM tasks_schema_migration ORDER BY id DESC LIMIT 1")
-      .get();
-    migrationFacts.lastAppliedMigrationId = baseline
-      ? databaseMigrationIdSchema.safeParse(baseline.id).data
-      : null;
-    for (const migration of definitions) {
-      currentMigrationId = migration.id;
-      const checksum = createHash("sha256")
-        .update(JSON.stringify(migration.checksumInput))
-        .digest("hex");
-      const applied = db
-        .prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?")
-        .get(migration.id);
-      if (applied) {
-        if (applied.checksum !== checksum)
-          throw Object.assign(
-            new Error(`Task database migration checksum mismatch: ${migration.id}`),
-            { kind: "checksum_mismatch" },
-          );
-        continue;
-      }
-      if (migrationFacts.kind === "none") migrationFacts.kind = "upgrade";
-      options.onProgress?.("migrating", { ...migrationFacts });
-      if (migration.id === "0001_adopt_task_schema") adoptSchema(db);
-      else if (migration.id === "0002_provider_selection") importLegacyAutomationSelections(db);
-      else if (migration.id === "0003_official_glm_selection")
-        db.exec(OFFICIAL_GLM_SELECTION_MIGRATION_SQL);
-      else if (migration.id === "0004_group_emoji") applyGroupEmojiMigration(db);
-      else if (migration.id === "0005_delay_automation") db.exec(DELAY_AUTOMATION_MIGRATION_SQL);
-      else applyTaskReadWatermarkMigration(db);
-      migrationFacts.executedCount++;
-      db.prepare("INSERT INTO tasks_schema_migration VALUES(?,?,?)").run(
-        migration.id,
-        checksum,
-        Date.now(),
-      );
-    }
-    options.onProgress?.("committing", { ...migrationFacts });
-    db.exec("COMMIT");
-    migrationFacts.committedCount = migrationFacts.executedCount;
-  } catch (error) {
-    // 回滚也可能因 IO 失败，不能覆盖真正导致迁移失败的异常。
-    try {
-      if (db.isTransaction) db.exec("ROLLBACK");
-    } catch {
-      /* 调用方关闭连接恢复。 */
-    }
-    if (error && typeof error === "object" && currentMigrationId)
-      Object.assign(error, { migrationId: currentMigrationId });
-    throw error;
-  }
-}
+export const {
+  run: runTasksDatabaseMigrations,
+  inspect: inspectTasksMigrationKind,
+  areApplied: areTasksDatabaseMigrationsApplied,
+} = tasksDatabaseMigrations;
 
-/**
- * 0004 给 task_groups 加 emoji 列。幂等：列已存在则跳过。
- * 0001 的 TASK_INDEX_SCHEMA 原文冻结不动，新库同样走本分支补列。
- */
+/** 0004 给 task_groups 加 emoji 列，已存在时跳过。 */
 function applyGroupEmojiMigration(db: DatabaseSync): void {
   const existing = db.prepare(`PRAGMA table_info(task_groups)`).all();
   if (existing.some((entry) => entry.name === "emoji")) return;
   db.exec(GROUP_EMOJI_MIGRATION_SQL);
 }
 
-/** 0006 给 tasks 加已读水位与自动未读活动版本两列。幂等：列已存在则跳过。 */
+/** 0006 给 tasks 加已读水位与自动未读活动版本两列。 */
 function applyTaskReadWatermarkMigration(db: DatabaseSync): void {
   const existing = db.prepare(`PRAGMA table_info(tasks)`).all();
   const names = new Set(existing.map((entry) => entry.name));
@@ -201,58 +133,4 @@ function adoptSchema(db: DatabaseSync): void {
     GROUP BY workspace_key, session_id HAVING count(*)>1 LIMIT 1`)
     .get();
   if (!duplicate) db.exec(boundIndex);
-}
-
-/** 交接只复用已完成初始化；每个新连接仍按冻结账本确认，替换/清空文件不能假 ready。 */
-export function areTasksDatabaseMigrationsApplied(db: DatabaseSync): boolean {
-  if (
-    !db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_schema_migration'")
-      .get()
-  )
-    return false;
-  for (const migration of definitions) {
-    const row = db
-      .prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?")
-      .get(migration.id);
-    if (!row) return false;
-    const expected = createHash("sha256")
-      .update(JSON.stringify(migration.checksumInput))
-      .digest("hex");
-    if (row.checksum !== expected)
-      throw Object.assign(new Error(`Task database migration checksum mismatch: ${migration.id}`), {
-        kind: "checksum_mismatch",
-      });
-  }
-  return true;
-}
-
-/** 只读账本的展示预检，不授权执行；迁移 runner 拿锁后仍复查每一项。 */
-export function inspectTasksMigrationKind(db: DatabaseSync): DatabaseMigrationFacts["kind"] {
-  const hasLedger = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_schema_migration'")
-    .get();
-  let pending = false;
-  for (const migration of definitions) {
-    const row = hasLedger
-      ? db.prepare("SELECT checksum FROM tasks_schema_migration WHERE id=?").get(migration.id)
-      : undefined;
-    if (!row) pending = true;
-    else if (
-      row.checksum !==
-      createHash("sha256").update(JSON.stringify(migration.checksumInput)).digest("hex")
-    )
-      throw Object.assign(new Error(`Task database migration checksum mismatch: ${migration.id}`), {
-        kind: "checksum_mismatch",
-        migrationId: migration.id,
-      });
-  }
-  if (!pending) return "none";
-  return db
-    .prepare(
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT IN ('tasks_schema_migration', 'sqlite_sequence') LIMIT 1",
-    )
-    .get()
-    ? "upgrade"
-    : "initialize";
 }

@@ -3,7 +3,7 @@ import type { ZCodeAutomationWritableMode } from "./automation-types.js";
 import type { ModelSelection } from "./model-selection.js";
 
 // ---- 闲时任务(Off-Peak Task)领域类型 ----
-// off_peak_tasks 存 tasks-index.sqlite。
+// off_peak_tasks 存 Y Code 专用的 automations.sqlite。
 // 与 automation 共用 scheduler 进程与派发管道，但数据表、消息类型、状态机全部独立，
 // 禁止往 ZCodeAutomation 上加字段。sqlite 列名 snake_case，此处为跨域 camelCase 领域类型。
 
@@ -114,7 +114,7 @@ export interface ZCodeOffPeakTask {
    * 首跑 resume 该会话而不新建。续跑/中断恢复 resume 同一 session 用。
    */
   sessionId?: string;
-  /** 绑定会话的当前标题（list 时从 tasks-index 联查，只读派生，不落库）。 */
+  /** 绑定会话的当前标题（列表从会话索引派生，不写入调度库）。 */
   sessionTitle?: string;
   /** 表单 Instructions。 */
   prompt: string;

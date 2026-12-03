@@ -1153,7 +1153,6 @@ export function createZCodeAgentService(
           },
         })
       : undefined;
-  // AutomationRepo 也持有 tasks-index.sqlite 连接，disposeAll 需一并收口（见下方 disposeAll 注释）
   const automationRepo = new AutomationRepo();
   const automationService = new AutomationService(automationRepo);
   const automationTaskIndexRepo = new TaskIndexRepo();
@@ -6044,8 +6043,7 @@ export function createZCodeAgentService(
       processManager.disposeAll();
       pluginProcessManager.disposeAll();
       mcpStatusProcessManager.disposeAll();
-      // automation 专用的 AutomationRepo / TaskIndexRepo 各持 tasks-index.sqlite
-      // 连接句柄，dispose 后必须收口，否则 Windows 上句柄悬着（临时目录清理撞 EBUSY）
+      // 两个仓库持有各自的 SQLite 连接，不关闭会阻止 Windows 上清理临时目录。
       automationRepo.close();
       automationTaskIndexRepo.close();
       disposeLocalState();

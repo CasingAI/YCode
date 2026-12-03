@@ -106,7 +106,20 @@ test("用户显式修改数据根保留两个数据目录，固定 home 设置�
       await writeFile(join(oldRoot, product, "v2", "setting.json"), "excluded");
     }
     await writeFile(join(oldRoot, ".ycode", "v2", "provider_config.json"), "new-provider");
+    const automationFiles = [
+      "automations.sqlite",
+      "automations.sqlite-wal",
+      "automations.sqlite-shm",
+      "automations.sqlite-journal",
+    ];
+    for (const file of automationFiles) {
+      await writeFile(join(oldRoot, ".ycode", "v2", file), "original");
+    }
     await copyDataDirectory(oldRoot, newRoot);
+    for (const file of automationFiles) {
+      assert.equal(await readFile(join(oldRoot, ".ycode", "v2", file), "utf8"), "original");
+      await assert.rejects(readFile(join(newRoot, ".ycode", "v2", file)), { code: "ENOENT" });
+    }
     for (const product of [".zcode", ".ycode"]) {
       assert.equal(await readFile(join(newRoot, product, "v2", "state.json"), "utf8"), product);
       // 任务索引库固定在共享根（真实 home），唯一 owner 只有一个；搬迁不再复制，

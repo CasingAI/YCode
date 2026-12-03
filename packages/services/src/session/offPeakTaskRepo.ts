@@ -1,17 +1,6 @@
-import {
-  isTasksStorageMigrated,
-  isTasksStoragePrepared,
-} from "#src/session/tasksDatabase/prepared.js";
-/* eslint-disable max-lines -- 与 automationRepo 同理：off-peak 仓库集中维护 off_peak_tasks 的
-   sqlite schema、状态机守卫写入与调度认领，稳定后再按读写职责拆分。 */
-/* off-peak 任务仓库：off_peak_tasks 的 sqlite schema、状态机守卫写入与调度认领。
-   与 automation 共用 tasks-index.sqlite 与 Repo 模式，但表/状态机/常量全部独立，
-   禁止往 automations 表或 ZCodeAutomation 类型上加字段。 */
-import { initializeYCodeDatabaseMode } from "@zcode/shared/node";
-import { mkdir } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname } from "node:path";
+/* eslint-disable max-lines -- 闲时仓库集中维护状态机守卫写入与调度认领，稳定后再按职责拆分。 */
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import {
   OFF_PEAK_TERMINAL_STATUSES,
   isAutomationWritableMode,
@@ -22,12 +11,8 @@ import {
   type ZCodeOffPeakTaskStatus,
   type ZCodeTaskMode,
 } from "@zcode/shared";
-import { getTasksIndexDatabasePath } from "#src/paths.js";
-import { runTasksDatabaseMigrations } from "#src/session/tasksDatabase/migrations.js";
-
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-type DatabaseSyncInstance = InstanceType<typeof DatabaseSync>;
+import { getAutomationDatabasePath } from "#src/paths.js";
+import { openAutomationDatabase } from "#src/session/tasksDatabase/automationDatabase.js";
 
 /** 认领超时回收：claim_running=1 超过该时长仍未结算，视为持有者已崩溃，允许重新认领。
     独立于 automation 的 CLAIM_STALE_MS（语义相同、常量独立一份，勿互相引用）。 */
@@ -42,8 +27,6 @@ interface OffPeakTaskRow {
   title: string;
   conversation_id: string | null;
   session_id: string | null;
-  /** list() 联查 tasks-index 得到的绑定会话标题；单行读取不带该列。 */
-  session_title?: string | null;
   prompt: string;
   permission_mode: string;
   model: string | null;
@@ -80,7 +63,6 @@ function rowToTask(row: OffPeakTaskRow): ZCodeOffPeakTask {
     title: row.title,
     conversationId: row.conversation_id ?? undefined,
     sessionId: row.session_id ?? undefined,
-    ...(row.session_title ? { sessionTitle: row.session_title } : {}),
     prompt: row.prompt,
     permissionMode: row.permission_mode as ZCodeTaskMode,
     ...(modelSelection ? { modelSelection } : {}),
@@ -138,7 +120,7 @@ function serializeOffPeakModelSelection(
 }
 
 /**
- * 闲时任务存储仓库（tasks-index.sqlite，WAL、多进程安全）。
+ * 闲时任务存储仓库，与定时和延时任务共用 Y Code 专用库。
  *
  * 仓库只做存储与原子状态迁移，守卫两条不变量：
  * 终态不可逆出；单任务认领 single-flight（任务间并发不设本地上限）。
@@ -155,90 +137,41 @@ export function isOffPeakBoundSessionConflict(error: unknown): boolean {
 }
 
 export class OffPeakTaskRepo {
-  private db: DatabaseSyncInstance | null = null;
-  private dbPath: string | null = null;
+  private db: DatabaseSync | null = null;
   private initializePromise: Promise<void> | null = null;
-  // 同 AutomationRepo，db 路径不能依赖进程级全局 _dataBaseDir：
-  // vitest threads 并发跑测试文件时全局值被互相覆盖，存在写进真实库的窗口。
-  // 改为构造期固定 dbPath，测试通过依赖注入传入临时库路径，生产路径不传则回退默认。
-  private readonly resolvedDbPath: string | null;
+  private readonly dbPath: string;
 
-  constructor(
-    dbPath?: string,
-    private readonly startupBusyTimeoutMs = 5000,
-  ) {
-    this.resolvedDbPath = dbPath?.trim() || null;
-  }
-
-  private resolveDbPath(): string {
-    return this.resolvedDbPath ?? getTasksIndexDatabasePath();
+  constructor(dbPath?: string) {
+    this.dbPath = dbPath?.trim() || getAutomationDatabasePath();
   }
 
   async ensureReady(): Promise<void> {
-    await initializeYCodeDatabaseMode();
-    const path = this.resolveDbPath();
-    if (this.dbPath && this.dbPath !== path) {
-      this.close();
-    }
-    if (!this.initializePromise) {
-      this.initializePromise = this.initialize(path).catch((error) => {
+    this.initializePromise ??= openAutomationDatabase(this.dbPath)
+      .then((db) => {
+        this.db = db;
+      })
+      .catch((error) => {
         this.close();
         throw error;
       });
-    }
     await this.initializePromise;
   }
 
-  close(options?: { throwOnError?: boolean }): void {
-    let closeError: unknown;
+  close(): void {
     try {
       this.db?.close();
-    } catch (error) {
-      closeError = error;
-      // ignore
+    } catch {
+      // ignore close errors
     }
     this.db = null;
-    this.dbPath = null;
     this.initializePromise = null;
-    if (options?.throwOnError && closeError) throw closeError;
   }
 
-  private async initialize(path: string): Promise<void> {
-    await mkdir(dirname(path), { recursive: true });
-    if (!this.db) {
-      this.db = new DatabaseSync(path);
-      this.dbPath = path;
-      this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
-      this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
-    }
-    // Worker 已完成该路径的原始准备，业务连接不再重复全表修复。
-    if (isTasksStoragePrepared(path, this.db)) return;
-    if (!isTasksStorageMigrated(path, this.db)) runTasksDatabaseMigrations(this.db);
-    // 早期预留了 awaiting_approval，但生产链路从未写入，UI 却把它包装成可用能力。
-    // 当前确认只走普通 session；迁移遗留行回 running，随后由启动回收按真实进程状态处理。
-    this.getDatabase()
-      .prepare(
-        `UPDATE off_peak_tasks
-        SET status = 'running', updated_at = @now
-        WHERE status = 'awaiting_approval'`,
-      )
-      .run({ now: Date.now() });
-  }
-
-  private getDatabase(): DatabaseSyncInstance {
+  private getDatabase(): DatabaseSync {
     if (!this.db) {
       throw new Error("OffPeakTaskRepo 未初始化：请先 await ensureReady()");
     }
     return this.db;
-  }
-
-  private hasTasksIndexTable(): boolean {
-    return Boolean(
-      this.getDatabase()
-        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'`)
-        .get(),
-    );
   }
 
   private getRow(offPeakTaskId: string): OffPeakTaskRow | null {
@@ -330,18 +263,11 @@ export class OffPeakTaskRepo {
           workspaceIdentity: scope.workspaceIdentity,
         })
       : null;
-    // 绑定会话标题联查 tasks-index 同库 tasks 表（卡片展示）；独立库（测试/迁移前）无该表则不联。
-    const withSessionTitle = this.hasTasksIndexTable();
     const rows = this.getDatabase()
       .prepare(
-        withSessionTitle
-          ? `SELECT t.*, s.title AS session_title FROM off_peak_tasks t
-            LEFT JOIN tasks s ON s.workspace_key = t.workspace_key AND s.task_id = t.session_id
-            WHERE (@workspace_key IS NULL OR t.workspace_key = @workspace_key)
-            ORDER BY t.created_at DESC`
-          : `SELECT * FROM off_peak_tasks
-            WHERE (@workspace_key IS NULL OR workspace_key = @workspace_key)
-            ORDER BY created_at DESC`,
+        `SELECT * FROM off_peak_tasks
+         WHERE (@workspace_key IS NULL OR workspace_key = @workspace_key)
+         ORDER BY created_at DESC`,
       )
       .all({ workspace_key: workspaceKey }) as unknown as OffPeakTaskRow[];
     return rows.map(rowToTask);

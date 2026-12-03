@@ -1,4 +1,5 @@
 import {
+  getAutomationDatabasePath,
   getTasksIndexDatabasePath,
   markTasksStoragePrepared,
   resolveZCodeAgentSpawnCwd,
@@ -52,15 +53,22 @@ export function createHostDatabaseStartup(options: {
           [YCODE_INDEPENDENT_DATABASE_ENV]: String(independentDatabase),
         };
         const tasksPath = getTasksIndexDatabasePath();
-        await observePath(tasksPath);
+        const automationPath = getAutomationDatabasePath();
+        const hostDatabases = [
+          { id: "tasks-index", path: tasksPath },
+          { id: "automations", path: automationPath },
+        ] as const;
+        for (const { path } of hostDatabases) await observePath(path);
         currentSampler.start();
-        await prepareHostStorage(
-          tasksPath,
-          (phase, migration) =>
-            report("preparing_host_storage", phase, { databaseId: "tasks-index", migration }),
-          abort.signal,
-        );
-        markTasksStoragePrepared(tasksPath);
+        for (const database of hostDatabases) {
+          await prepareHostStorage(
+            database,
+            (phase, migration) =>
+              report("preparing_host_storage", phase, { databaseId: database.id, migration }),
+            abort.signal,
+          );
+          if (database.id === "tasks-index") markTasksStoragePrepared(database.path);
+        }
         report("preparing_session_storage", "checking");
         const candidates = options.workingDirectories?.length
           ? options.workingDirectories

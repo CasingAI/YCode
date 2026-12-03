@@ -749,7 +749,7 @@ const providerProvisioningTriggerDisposers = new WeakMap<
   ServiceCollection,
   readonly (() => void)[]
 >();
-// TaskIndexRepo / OffPeakTaskRepo 等各自持有 tasks-index.sqlite 的连接句柄；
+// TaskIndexRepo / OffPeakTaskRepo 各自持有会话索引或自动化库的连接句柄；
 // dispose 链必须统一关闭：Windows 上句柄悬着会让宿主回收后临时目录 rm 撞 EBUSY
 // （stdioDesktopPresentationSurface 单测稳定复现），Linux 的 unlink-while-open 语义掩盖了泄漏。
 // 与其它侧表一样按 ServiceCollection 登记并在 dispose 时统一 close。
@@ -2732,11 +2732,11 @@ export function createLocalServices(options: {
           resolveUpstream: () => resolveOffPeakMockUpstream(offPeakCredentialResolverDeps),
         });
         const offPeakTaskRepo = new OffPeakTaskRepo();
-        // OffPeakTaskRepo 也持有 tasks-index.sqlite 连接；收集到链前数组，services 建好后统一登记
-        // （工厂在注册链求值期执行，此时 services 常量尚未初始化，不能直接引用）
         sqliteReposToClose.push(offPeakTaskRepo);
         const offPeakTaskService = new OffPeakTaskService({
           repo: offPeakTaskRepo,
+          getSessionTitle: (workspaceKey, sessionId) =>
+            taskIndexRepo.getTaskTitle(workspaceKey, sessionId),
           client: createOffPeakServerClient({
             resolveOrigin: originResolver.resolveOrigin,
             resolveCredentials,

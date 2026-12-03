@@ -4,8 +4,9 @@
 
 四类用户配置在 YCode 专属 `.ycode` 根独立初始化：新文件缺失即用程序默认值
 初始化，绝不读取旧 `.zcode` 文件、不回退、不双写、不复制旧数据。
-旧 `dataBaseDir` 值不继承。数据库默认仍与 ZCode 共享，仅当新增实验开关开启时
-使用 `.ycode` 下全新数据库。同时修复模型编辑保存的 Registry revision 透传断裂。
+旧 `dataBaseDir` 值不继承。任务索引库与 CLI 会话库默认仍与 ZCode 共享，开启实验开关时才
+使用 `.ycode` 下的独立库。定时、延时、闲时任务始终使用 [Y Code 专用调度库](automation-storage-isolation.md)。
+同时修复模型编辑保存的 Registry revision 透传断裂。
 
 ## 配置根契约
 
@@ -68,9 +69,9 @@
 ## 独立数据库实验开关
 
 - 新增应用设置布尔 `useIndependentDatabase`（默认 false，缺失按 false）。
-- false：与 ZCode 共享数据库，路径与现状完全一致。
-- true：使用 `.ycode` 下全新数据库，不复制旧数据；WAL/SHM/journal/锁随库同目录。
-- 覆盖范围：task index 数据库与 CLI session 数据库。
+- false：任务索引库与 CLI 会话库继续与 ZCode 共享。
+- true：使用 `.ycode` 下独立的会话数据库，不复制旧数据；WAL/SHM/journal/锁随库同目录。
+- 实验开关不影响 Y Code 专用调度库。
 - 保存后需重启生效；进程内固定启动时读取到的有效模式，不热切换。
 - 共享 Node 路径模块持有启动快照；Host 用 `YCODE_INDEPENDENT_DATABASE` 将有效模式传给后续 Agent 和存储准备进程，优先于磁盘上的待重启偏好。
 - 独立 task index 位于 `<dataBaseDir>/.ycode/v2/tasks-index.sqlite`；默认 CLI session 库位于 `<home>/.ycode/cli/db/db.sqlite`。显式自定义 sessionDbPath 保持用户指定路径。
@@ -80,9 +81,9 @@
 
 ## 数据目录变更
 
-- 用户显式调用 `updateDataBaseDir` 时，保留原有 `.zcode/v2` 数据复制契约，并复制 `.ycode/v2` 内随数据根存放的 Provider 配置与独立任务库（含 SQLite 伴随文件）。这不是初始化导入，不跨数据库模式复制。
-- 设置文件固定在 home；子代理状态跟随 storage 根；两者不随 dataBaseDir 复制。CLI session 库也不随 dataBaseDir 复制。
-- 复制只处理实际存在的源目录，保留源文件，排除 setting.json、其原子写入中间文件与符号链接。
+- 用户显式调用 `updateDataBaseDir` 时，复制 `.zcode/v2` 与 `.ycode/v2` 内随数据根存放的配置与内容（例如 Provider 个人配置）。任务索引库、自动化库及其 WAL、SHM、journal 不复制；原文件保留。重启后自动化使用目标数据根自己的库。
+- 设置文件固定在 home；子代理状态跟随 storage 根；两者不随 dataBaseDir 复制。CLI 会话库也不随 dataBaseDir 复制。
+- 复制只处理实际存在的源目录，保留源文件，排除 `setting.json`、其原子写入中间文件与符号链接。
 
 ## 模型编辑 revision 修复
 

@@ -1,7 +1,10 @@
 import { stopDiskIoWorkerTelemetry } from "./diskIoWorkerBootstrap.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { z } from "zod";
-import { prepareTasksIndexStorage } from "@zcode/services/storage-startup";
+import {
+  prepareAutomationStorage,
+  prepareTasksIndexStorage,
+} from "@zcode/services/storage-startup";
 import {
   classifyDatabaseStartupError,
   databaseStartupErrorDetails,
@@ -9,11 +12,12 @@ import {
 } from "@zcode/shared";
 
 const data = z
-  .object({ path: z.string().min(1) })
+  .object({ id: z.enum(["tasks-index", "automations"]), path: z.string().min(1) })
   .strict()
   .parse(workerData);
 try {
-  await prepareTasksIndexStorage(data.path, (phase, migration) =>
+  const prepare = data.id === "automations" ? prepareAutomationStorage : prepareTasksIndexStorage;
+  await prepare(data.path, (phase, migration) =>
     parentPort?.postMessage({ type: "progress", phase, migration }),
   );
   stopDiskIoWorkerTelemetry();

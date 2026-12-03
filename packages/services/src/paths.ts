@@ -7,6 +7,7 @@ import { DATA_BASE_DIR_FORBIDDEN_WINDOWS_INSTALL_DIR_ERROR_CODE } from "@zcode/s
 import { getYCodeIndependentDatabaseMode } from "@zcode/shared/node";
 
 let _dataBaseDir: string | null = null;
+const AUTOMATION_DATABASE_FILENAME = "automations.sqlite";
 export const ZCODE_WINDOWS_APP_INSTALL_DIR_ENV = "ZCODE_WINDOWS_APP_INSTALL_DIR";
 const envDataBaseDir = process.env.ZCODE_DATA_BASE_DIR?.trim() || null;
 // 真实主目录一律用 os.homedir()：Windows 的 HOME 常是 MSYS 风格（/c/Users/<name>），
@@ -50,15 +51,14 @@ export function getZCodeDataRootDir(): string {
 /**
  * 共享数据根：真实用户主目录下的 .zcode，**不跟随渠道隔离根**。
  *
- * 渠道隔离根（ZCODE_DATA_BASE_DIR）只隔离非数据库数据；任务索引库必须与官方 ZCode、
- * CLI 会话库落在同一个 home，否则每个渠道各持一份任务历史，侧边栏看不到对方的会话
- * （docs/specs/desktop-database-channel-sharing.md）。
+ * 默认模式下，任务索引库与官方 ZCode 的会话库使用同一个 home，侧边栏才能共享历史。
+ * 自动化调度不用共享根（docs/specs/desktop-database-channel-sharing.md）。
  */
 function getSharedDataRootDir(): string {
   return join(homedir(), ".zcode");
 }
 
-/** 共享数据根下的 v2 目录：任务索引库、automation、off-peak 库的位置。 */
+/** 共享会话索引所在的 v2 目录。 */
 function getSharedAppConfigDir(): string {
   return join(getSharedDataRootDir(), "v2");
 }
@@ -76,6 +76,11 @@ export function getYCodeAppConfigDir(): string {
 /** {dataBaseDir}/.ycode/v2/provider_config.json：Provider 个人配置唯一写入目标。 */
 export function getPersonalProviderConfigPath(): string {
   return join(getYCodeAppConfigDir(), "provider_config.json");
+}
+
+/** 调度库跟随 Y Code 数据根，不随会话数据库模式切换。 */
+export function getAutomationDatabasePath(): string {
+  return join(getYCodeAppConfigDir(), AUTOMATION_DATABASE_FILENAME);
 }
 
 /** {dataBaseDir}/.ycode/v2/tasks-index.sqlite：独立模式下的全新库位置。 */
@@ -305,9 +310,13 @@ export async function copyDataDirectory(oldBaseDir: string, newBaseDir: string):
           // 这些文件都属于 bootstrap 写入中间态，不能迁移到新数据根。
           return false;
         }
-        if (sourceName === "tasks-index.sqlite" || sourceName.startsWith("tasks-index.sqlite-")) {
-          // 任务索引库固定在共享数据根（真实 home），唯一 owner 只有一个；
-          // 搬迁时复制一份到新数据根会留下永远不被读取的副本。
+        if (
+          sourceName === "tasks-index.sqlite" ||
+          sourceName.startsWith("tasks-index.sqlite-") ||
+          sourceName === AUTOMATION_DATABASE_FILENAME ||
+          sourceName.startsWith(`${AUTOMATION_DATABASE_FILENAME}-`)
+        ) {
+          // 通用复制不能快照活动 SQLite；复制可执行队列也会让两处重复派发。
           return false;
         }
         // Windows 非提权环境下 fs.cp 无法复制符号链接（EPERM）。

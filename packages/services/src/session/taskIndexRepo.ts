@@ -573,10 +573,8 @@ export class TaskIndexRepo {
   }
 
   /**
-   * 存量回填（幂等，每次 bootstrap 自愈）：打点上线前产生的 off-peak 会话行没有
-   * offPeakTaskId。off_peak_tasks 与 tasks 同库（tasks-index.sqlite），按 session 绑定
-   * join 只补投影列——rowToMeta 以列兜底即可生效，下次 syncTaskMeta 会自动回填 meta_json。
-   * 全新安装时 off_peak_tasks 可能尚未由 OffPeakTaskRepo 建表，需 guard。
+   * 只从索引库的遗留 off_peak_tasks 补历史会话标记，不接管旧票据或调度状态。
+   * 新任务由 Host 写入会话标记，不依赖回填。
    */
   private backfillOffPeakTaskMarkers(): void {
     const database = this.getDatabase();
@@ -2930,6 +2928,15 @@ export class TaskIndexRepo {
       workspacePath: row.workspace_path,
       ...(workspaceIdentity ? { workspaceIdentity } : {}),
     };
+  }
+
+  /** 闲时卡片仍显示已软删除会话的标题，不依赖会话能否打开。 */
+  async getTaskTitle(workspaceKey: string, taskId: string): Promise<string | undefined> {
+    await this.ensureReady();
+    const row = this.getDatabase()
+      .prepare("SELECT title FROM tasks WHERE workspace_key = ? AND task_id = ?")
+      .get(workspaceKey, taskId) as { title: string } | undefined;
+    return row?.title;
   }
 
   async getTaskMeta(params: {

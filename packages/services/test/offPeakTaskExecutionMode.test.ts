@@ -27,6 +27,7 @@ function createService(dbPath: string) {
   } as unknown as OffPeakServerClient;
   const service = new OffPeakTaskService({
     repo,
+    getSessionTitle: async () => undefined,
     client,
     resolveCodingPlanSupport: async () => ({}) as never,
     resolveTelemetryProviderName: async () => "",

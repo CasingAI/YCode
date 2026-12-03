@@ -35,6 +35,7 @@ const SYNC_FAILURE_BASE_MS = 10_000;
 
 interface OffPeakTaskServiceDeps {
   repo: OffPeakTaskRepo;
+  getSessionTitle: (workspaceKey: string, sessionId: string) => Promise<string | undefined>;
   client: OffPeakServerClient;
   /** 与 ticket/runtime 共用 resolver 后的脱敏结果，供 renderer 创建门控。 */
   resolveCodingPlanSupport: () => Promise<OffPeakCodingPlanSupport>;
@@ -401,7 +402,23 @@ export class OffPeakTaskService implements IOffPeakTaskService {
   }
 
   async list(): Promise<ZCodeOffPeakTask[]> {
-    return this.projectModelSelectionIssues(await this.deps.repo.list());
+    const tasks = await this.projectModelSelectionIssues(await this.deps.repo.list());
+    let titleReadFailed = false;
+    const decorated = await Promise.all(
+      tasks.map(async (task) => {
+        if (!task.sessionId) return task;
+        try {
+          const sessionTitle = await this.deps.getSessionTitle(task.workspaceKey, task.sessionId);
+          return sessionTitle ? { ...task, sessionTitle } : task;
+        } catch {
+          // 会话索引暂时不可读时，不能让展示标题阻断专用库的任务列表。
+          titleReadFailed = true;
+          return task;
+        }
+      }),
+    );
+    if (titleReadFailed) this.deps.logger.warn(undefined, "读取闲时任务的会话标题失败");
+    return decorated;
   }
 
   async get(offPeakTaskId: string): Promise<ZCodeOffPeakTask | null> {

@@ -23,7 +23,7 @@
 
 | 状态                                 | 所有者                                                 | 说明                                       |
 | ------------------------------------ | ------------------------------------------------------ | ------------------------------------------ |
-| automation.lastError / failureReason | tasks-index.sqlite（automationRepo / offPeakTaskRepo） | 既有派发失败与终态回写，本次不改           |
+| automation.lastError / failureReason | automations.sqlite（AutomationRepo / OffPeakTaskRepo） | 既有派发失败与终态回写，本次不改           |
 | 卡片展示文本                         | automationFormat.automationFailureDetailText           | 纯函数：trim + 剥诊断后缀，空文本返回 null |
 | 卡片布局与渲染                       | AutomationsSection / OffPeakTaskList                   | 仅新增原因行与行高规则                     |
 

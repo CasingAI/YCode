@@ -62,13 +62,13 @@ const statusError = (
   });
 
 export function prepareHostStorage(
-  path: string,
+  database: { path: string; id: "tasks-index" | "automations" },
   report: (phase: Phase, migration?: DatabaseMigrationFacts) => void,
   signal: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./tasksStorageWorker.js", import.meta.url), {
-      workerData: { path },
+      workerData: database,
     });
     let done = false;
     let failure: unknown;
@@ -102,7 +102,7 @@ export function prepareHostStorage(
       clearTimeout(firstStateTimer);
       if (message.type === "progress") report(message.phase, message.migration);
       else if (message.type === "done") done = true;
-      else failure = statusError(message.errorCode, message, "tasks-index");
+      else failure = statusError(message.errorCode, message, database.id);
     });
     worker.once("error", (error) => {
       failure = error;

@@ -127,10 +127,11 @@ export class DatabaseStartupCoordinator {
         phase,
         databasePhase,
         migration,
-        // tasks-index 是固定内部 ID，会话库 ID 由 CLI 对真实路径哈希生成。
+        // Host 库使用固定内部 ID；CLI 会话库 ID 由真实路径哈希生成。
         migrationBaselines: [...this.baselines].map(([databaseId, lastAppliedMigrationId]) => ({
           databaseId,
-          databaseKind: databaseId === "tasks-index" ? "tasks-index" : "session",
+          databaseKind:
+            databaseId === "tasks-index" || databaseId === "automations" ? databaseId : "session",
           lastAppliedMigrationId,
         })),
         currentMigration: details?.migration,
