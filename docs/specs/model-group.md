@@ -75,7 +75,7 @@ flowchart TD
 - 普通新会话选具体模型：保持静默首轮，不出现「正在使用」。
 - **新会话选模型组**：首轮出现「正在使用 {实际模型} · {档位词}」。`toThought` 必填，填钉死补上的默认档位；档位表为空写空串（渲染层按现有规则只显示模型名）。Subagent 开头那条同样填实际成员和该默认档位。
 - 中途切换（用户改选，或重钉）：落「模型已切换 {实际从} → {实际到} · {新实际档位}」。两次实际模型相同不落；只改档位、模型身份没变也不落。
-- 横幅由 CLI 投影（`product-projection.ts` 的 TurnStarted 裁决 + `onModelSelected`）在钉死写入走 `app.setModel` + `ModelSelected` 事件时自动成立，投影层不新增组分支；本 spec 只约束事件形态：首次钉死的 `ModelSelected` 必须带 `previousModelSelection: null`（source-less「正在使用」分支）。
+- 横幅由 CLI 投影在 `ModelRequest` 发起时裁决，不在钉死或选型时生成。首次钉死的 `ModelSelected` 必须带 `previousModelSelection: null`，使首次实际请求显示「正在使用」；投影层不新增组分支。
 
 ### 思考档位：钉死后恢复可调
 

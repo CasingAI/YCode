@@ -52,8 +52,9 @@ compact → [compact marker]（轮中）        [正在使用 X] + 气泡（内�
 
 运行中轮订阅：
   durableMessages（无 anchor 载体）→ 合成 [model_selected]（不再开幻影轮）
-  memoryEvents → supplements 保序追加（model_selected / turn_started / 工具 / compact 对）
-  投影：[正在使用 X] → header → 气泡 → 工具 → [compact @真实时间] → 工具 …
+  memoryEvents → supplements 保序追加（model_selected / turn_started / model_request / 工具 / compact 对）
+  投影：header → 气泡 → [正在使用 X，lane=lightBoundary] → 工具 → [compact @真实时间] → 工具 …
+  展示：[正在使用 X] → 气泡 → 工具 → [compact @真实时间] → 工具 …
 
 重启后冷恢复（无内存事件）：
   全量消息按 transcript 序合成；compact 载体在轮中被 collectTurnOutput 消费，

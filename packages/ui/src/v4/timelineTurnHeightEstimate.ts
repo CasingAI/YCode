@@ -133,6 +133,8 @@ function estimateFlowItemHeight(item: ConversationTurnFlowItem, historyOpen: boo
     case "assistantWork":
       return estimateWorkRowsHeight(item.rows);
     // 原位留下的紧凑 CreatePlan 调用记录就是一条 ToolLayout 平铺行。
+    case "inlineBoundary":
+      return 36;
     case "planCallRecord":
       return WORK_ROW_PX;
     // 轮末的完整计划卡：漏掉这一支会被下面的 default 当 cuaGroup 估，

@@ -964,6 +964,7 @@ function ConversationWorkSegmentFlow({
         const itemKey =
           item.kind === "userInput" ||
           item.kind === "assistantText" ||
+          item.kind === "inlineBoundary" ||
           item.kind === "planCallRecord" ||
           item.kind === "planCard"
             ? `${item.kind}:${item.row.rowId}`
@@ -1055,6 +1056,12 @@ function ConversationWorkSegmentFlow({
           content = (
             <div className={gapClassName} {...flowGapProps(gapClassName)}>
               <ConversationPlanCallRecordRow row={item.row} />
+            </div>
+          );
+        } else if (item.kind === "inlineBoundary") {
+          content = (
+            <div className={gapClassName} {...flowGapProps(gapClassName)}>
+              <ConversationTurnRow row={item.row} context={context} />
             </div>
           );
         } else if (item.kind === "planCard") {

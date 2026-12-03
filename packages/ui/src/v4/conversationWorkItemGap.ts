@@ -133,7 +133,11 @@ export function conversationFlowGapSides(
       return { kind: "user" };
     }
     const defaultGap = index === firstAssistantIndex;
-    if (item.kind === "assistantText" || item.kind === "cuaGroup") {
+    if (
+      item.kind === "assistantText" ||
+      item.kind === "cuaGroup" ||
+      item.kind === "inlineBoundary"
+    ) {
       return { kind: "assistant", shellAtStart: false, shellAtEnd: false, defaultGap };
     }
     if (item.kind === "planCard") {

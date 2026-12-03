@@ -47,6 +47,7 @@ function assistantMessage(options: {
   createdMs: number;
   providerId?: string;
   modelId?: string;
+  reasoningLevel?: string;
   parts?: MessageWithParts["parts"];
 }): MessageWithParts {
   return {
@@ -57,6 +58,7 @@ function assistantMessage(options: {
       time: { created: options.createdMs, completed: options.createdMs + 500 },
       ...(options.providerId ? { providerId: options.providerId } : {}),
       ...(options.modelId ? { modelId: options.modelId } : {}),
+      ...(options.reasoningLevel ? { reasoningLevel: options.reasoningLevel } : {}),
     },
     parts:
       options.parts ??
@@ -317,6 +319,90 @@ test("live ModelRequest 与冷恢复合成得到相同的模型集合", () => {
     segmentsOf(live).map((segment) => modelsOf(segment)),
     segmentsOf(cold).map((segment) => modelsOf(segment)),
   );
+});
+
+test("冷恢复保留轮内 A→B 和新轮 B→A，缺档位不从用户选型回填", () => {
+  const first = userMessage("user-1", T0 + 100);
+  const guide = userMessage("user-guide", T0 + 2_000, { guide: true });
+  const next = userMessage("user-next", T0 + 4_000);
+  for (const { info } of [first, guide, next]) {
+    assert.equal(info.role, "user");
+    info.modelSelection = {
+      providerId: "provider-a",
+      modelId: "model-a",
+      options: { reasoningLevel: "high" },
+    };
+  }
+  const messages = [
+    first,
+    assistantMessage({
+      id: "assistant-a",
+      createdMs: T0 + 1_000,
+      providerId: "provider-a",
+      modelId: "model-a",
+    }),
+    guide,
+    assistantMessage({
+      id: "assistant-b",
+      createdMs: T0 + 3_000,
+      providerId: "provider-b",
+      modelId: "model-b",
+    }),
+    next,
+    assistantMessage({
+      id: "assistant-next",
+      createdMs: T0 + 5_000,
+      providerId: "provider-a",
+      modelId: "model-a",
+      reasoningLevel: "low",
+    }),
+  ];
+  const events = mergeColdConversationEvents({
+    sessionId: SESSION_ID,
+    messages,
+    memoryEvents: [],
+  }).events;
+  const projection = new ProductProjection(SESSION_ID, "epoch-1");
+  projection.beginHydrationReplay();
+  for (const item of events) projection.applyHydrationEvent(item);
+  projection.completeHydrationReplay(T0 + 10_000);
+  const rows = projection.getSnapshot().rows.window;
+  const changes = rows.filter(
+    (row) => row.kind === "timelineMarker" && row.marker.type === "modelChange",
+  );
+  assert.deepEqual(
+    changes.map((row) => [row.lane, row.marker]),
+    [
+      [
+        "assistantWork",
+        {
+          type: "modelChange",
+          fromProvider: "provider-a",
+          fromModel: "model-a",
+          toProvider: "provider-b",
+          toModel: "model-b",
+          toThought: "",
+        },
+      ],
+      [
+        "lightBoundary",
+        {
+          type: "modelChange",
+          fromProvider: "provider-b",
+          fromModel: "model-b",
+          toProvider: "provider-a",
+          toModel: "model-a",
+          toThought: "low",
+        },
+      ],
+    ],
+  );
+  const guideRow = rows.find((row) => row.kind === "userInput" && row.guided);
+  const marker = changes[0]!;
+  assert.ok(guideRow);
+  assert.equal(marker.turnId, guideRow.turnId);
+  assert.ok(guideRow.rowId < marker.rowId);
+  assert.equal(rows[rows.indexOf(marker) + 1]?.kind, "assistantText");
 });
 
 test("cold merge 用 transcript 派生 ModelRequest 去重，不让内存事件重复记入", () => {

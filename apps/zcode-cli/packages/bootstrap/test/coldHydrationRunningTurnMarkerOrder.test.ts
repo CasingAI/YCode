@@ -83,6 +83,13 @@ function liveMemoryEvents(): SessionEvent[] {
       messageId: USER_MESSAGE_ID,
       queryId: "query_716080d4-8073-434c-b19b-0050016e4ea4",
     }),
+    memoryEvent(SessionEventType.ModelRequest, REAL_TURN, T_TURN_STARTED + 100, {
+      messages: [],
+      providerId: PROVIDER,
+      modelId: MODEL,
+      querySource: "subagent",
+      reasoningLevel: "high",
+    }),
     memoryEvent(SessionEventType.ToolCallStarted, REAL_TURN, T_TURN_STARTED + 2000, {
       toolCallId: "call_live_1",
       tool: "read_file",
@@ -131,12 +138,13 @@ function assertLiveShapedTimeline(rows: readonly ConversationRow[]): void {
   const userInputRow = rows.find((row) => row.kind === "userInput");
   assert.ok(userInputRow, "user input row must exist");
 
-  // 轮顶恰一条「正在使用」marker，压在用户消息上方——修复前是三条
-  // （幻影轮 marker + compact + 真实轮 marker）。
-  const markersBeforeUser = markers.filter((row) => row.rowId < userInputRow.rowId);
-  assert.equal(markersBeforeUser.length, 1);
-  assert.equal(markersBeforeUser[0]!.marker.type, "modelChange");
-  assert.equal(markersBeforeUser[0]!.marker.toModel, MODEL);
+  // 轮顶落位由 lane 表达；请求发起后才会追加分隔线，原始行号在用户输入之后。
+  const leadingMarkers = markers.filter((row) => row.lane === "lightBoundary");
+  assert.equal(leadingMarkers.length, 1);
+  assert.equal(leadingMarkers[0]!.marker.type, "modelChange");
+  assert.equal(leadingMarkers[0]!.marker.toModel, MODEL);
+  assert.equal(leadingMarkers[0]!.marker.toThought, "high");
+  assert.equal(leadingMarkers[0]!.turnId, userInputRow.turnId);
 
   // compact marker 停留在用户消息之后的轮内，不夹在 marker 堆里。
   const compactMarkers = markers.filter((row) => row.marker.type === "compact");
@@ -163,9 +171,10 @@ test("重启后冷恢复（无内存事件）：合成 compact 带真实时间�
   const userInputRow = rows.find((row) => row.kind === "userInput");
   assert.ok(userInputRow, "user input row must exist");
 
-  const markersBeforeUser = markers.filter((row) => row.rowId < userInputRow.rowId);
-  assert.equal(markersBeforeUser.length, 1);
-  assert.equal(markersBeforeUser[0]!.marker.type, "modelChange");
+  const leadingMarkers = markers.filter((row) => row.lane === "lightBoundary");
+  assert.equal(leadingMarkers.length, 1);
+  assert.equal(leadingMarkers[0]!.marker.type, "modelChange");
+  assert.equal(leadingMarkers[0]!.turnId, userInputRow.turnId);
 
   const compactMarkers = markers.filter((row) => row.marker.type === "compact");
   assert.equal(compactMarkers.length, 1);

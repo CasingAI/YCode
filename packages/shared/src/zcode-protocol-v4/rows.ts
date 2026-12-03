@@ -456,11 +456,11 @@ export type TimelineMarkerPayload = z.infer<typeof timelineMarkerPayloadSchema>;
 
 /**
  * marker 泳道：
- * 落位语义由 CLI 投影裁决，UI 只按 lane 装配、不得按 marker type 自行推断。
- * - assistantWork：assistant 工作活动（compact），进「已工作」折叠组；
+ * 落位语义由 CLI 投影裁决，UI 不按 marker type 推断。
+ * - assistantWork：留在正文原位；默认进「已工作」折叠组，inlineBoundary 例外；
  * - turnTailBoundary：轮尾边界（goalVerify/forkNotice），留轮结尾不折叠；
- * - lightBoundary：轮顶轻边界（modelChange），渲染在 user 输入之前。
- * optional = 老 snapshot 兼容（缺省时 UI 按 marker type 回落映射）。
+ * - lightBoundary：轮顶轻边界，渲染在 user 输入之前。
+ * 旧快照缺省时按 assistantWork 处理。
  */
 export const timelineMarkerLaneSchema = z.enum([
   "assistantWork",
@@ -475,6 +475,8 @@ export const timelineMarkerRowSchema = z.object({
   // 用户触发的 marker 必带。
   sourceCommandId: z.string().optional(),
   lane: timelineMarkerLaneSchema.optional(),
+  // 保留原位且不参与折叠；旧客户端忽略此字段，继续按 assistantWork 处理。
+  inlineBoundary: z.literal(true).optional(),
   marker: timelineMarkerPayloadSchema,
 });
 export type TimelineMarkerRow = z.infer<typeof timelineMarkerRowSchema>;

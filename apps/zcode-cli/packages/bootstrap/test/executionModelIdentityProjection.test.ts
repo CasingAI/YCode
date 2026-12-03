@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionEventType, type SessionEvent } from "@zcode/contracts";
-import type {
-  ExecutionModelIdentity,
-  TurnHeaderRow,
-  TurnWorkSegment,
+import {
+  applyConversationDeltas,
+  conversationDeltaSchema,
+  conversationSnapshotSchema,
+  type ConversationRow,
+  type ExecutionModelIdentity,
+  type TurnHeaderRow,
+  type TurnWorkSegment,
 } from "@zcode/shared/zcode-protocol-v4";
+import { ConversationTopicPublisher } from "../src/zcode-protocol-v4/conversation-topic-publisher.js";
 import { ProductProjection } from "../src/zcode-protocol-v4/product-projection.js";
 
 // docs/specs/conversation-turn-info.md：工作段的实际执行模型只来自 Runtime 模型步骤
@@ -54,6 +59,7 @@ function modelRequest(
   offsetMs: number,
   querySource?: string,
   turnId: string = TURN_ID,
+  reasoningLevel?: string,
 ): SessionEvent {
   return event(
     SessionEventType.ModelRequest,
@@ -62,10 +68,35 @@ function modelRequest(
       providerId,
       modelId,
       ...(querySource !== undefined ? { querySource } : {}),
+      ...(reasoningLevel === undefined ? {} : { reasoningLevel }),
     },
     offsetMs,
     turnId,
   );
+}
+
+function selectModel(providerId: string, modelId: string, offsetMs: number): SessionEvent {
+  return event(
+    SessionEventType.ModelSelected,
+    { modelSelection: { providerId, modelId } },
+    offsetMs,
+  );
+}
+
+function completeTurn(offsetMs: number, resultType: "success" | "cancelled" = "success") {
+  return event(
+    SessionEventType.TurnComplete,
+    { response: "", tokenCount: 0, toolCallCount: 0, duration: offsetMs, resultType },
+    offsetMs,
+  );
+}
+
+function modelChangeRows(projection: ProductProjection) {
+  return projection
+    .getSnapshot()
+    .rows.window.filter(
+      (row) => row.kind === "timelineMarker" && row.marker.type === "modelChange",
+    );
 }
 
 function guideSteerDrained(offsetMs: number, messageId: string): SessionEvent {
@@ -294,6 +325,230 @@ test("turn 收口后迟到的 request 不复活工作段模型", () => {
   assert.deepEqual(modelsOf(segmentsOf(projection)[0]), [
     { providerId: "provider-a", modelId: "model-a" },
   ]);
+});
+
+test("插话换模后停止，新一轮切回：桌面增量、手机重放和快照保留同样的两条分隔线", () => {
+  const publisher = new ConversationTopicPublisher(SESSION_ID, "epoch-model-switch");
+  for (const item of [
+    selectModel("provider-a", "model-a", 0),
+    startTurn(100),
+    modelRequest("provider-a", "model-a", 1_000, "main_turn"),
+  ]) {
+    publisher.ingest(item);
+  }
+  const desktop = publisher.subscribe({ connectionId: "desktop", deliveryProfile: "continuous" });
+  assert.ok(desktop.frame?.payload.kind === "snapshot");
+  const baseline = conversationSnapshotSchema.parse(desktop.frame.payload.snapshot);
+  const nextTurnId = "turn-after-stop";
+  for (const item of [
+    selectModel("provider-b", "model-b", 2_000),
+    guideSteerDrained(2_100, "message-guide-1"),
+    modelRequest("provider-b", "model-b", 2_200, "main_turn", TURN_ID, "high"),
+    event(
+      SessionEventType.ModelStreaming,
+      {
+        kind: "text_delta",
+        assistantMessageId: "assistant-b",
+        partId: "part-b",
+        delta: "B 的回复",
+      },
+      2_300,
+    ),
+    completeTurn(3_000, "cancelled"),
+    selectModel("provider-a", "model-a", 4_000),
+    startTurn(4_100, nextTurnId),
+    modelRequest("provider-a", "model-a", 4_200, "main_turn", nextTurnId, "low"),
+  ]) {
+    publisher.ingest(item);
+  }
+  const desktopFrame = publisher.reserveFlush(desktop.ack.subscriptionId)?.frame;
+  const mobile = publisher.subscribe({
+    connectionId: "mobile-reconnect",
+    deliveryProfile: "replayable",
+    base: { logEpoch: desktop.ack.logEpoch, seq: baseline.seq },
+  });
+  assert.equal(mobile.ack.mode, "resume");
+  const mobileSnapshot = publisher.subscribe({
+    connectionId: "mobile-snapshot",
+    deliveryProfile: "replayable",
+  });
+  assert.ok(mobileSnapshot.frame?.payload.kind === "snapshot");
+  const rows = conversationSnapshotSchema.parse(mobileSnapshot.frame.payload.snapshot).rows.window;
+  for (const frame of [desktopFrame, mobile.frame]) {
+    assert.ok(frame?.payload.kind === "deltas");
+    const deltas = frame.payload.deltas.map((delta) => conversationDeltaSchema.parse(delta));
+    assert.deepEqual(applyConversationDeltas(baseline, deltas).rows.window, rows);
+  }
+
+  const changes = rows.filter(
+    (row) => row.kind === "timelineMarker" && row.marker.type === "modelChange",
+  );
+  assert.deepEqual(
+    changes.map((row) => {
+      const { lane, inlineBoundary, turnId, marker } = row as typeof row & {
+        inlineBoundary?: true;
+      };
+      return { lane, inlineBoundary, turnId, marker };
+    }),
+    [
+      {
+        lane: "assistantWork",
+        inlineBoundary: true,
+        turnId: TURN_ID,
+        marker: {
+          type: "modelChange",
+          fromProvider: "provider-a",
+          fromModel: "model-a",
+          toProvider: "provider-b",
+          toModel: "model-b",
+          toThought: "high",
+        },
+      },
+      {
+        lane: "lightBoundary",
+        inlineBoundary: undefined,
+        turnId: nextTurnId,
+        marker: {
+          type: "modelChange",
+          fromProvider: "provider-b",
+          fromModel: "model-b",
+          toProvider: "provider-a",
+          toModel: "model-a",
+          toThought: "low",
+        },
+      },
+    ],
+  );
+  const firstMarker = changes[0]!;
+  const guide = rows.find((row) => row.kind === "userInput" && row.guided);
+  const reply = rows.find((row) => row.kind === "assistantText" && row.text === "B 的回复");
+  assert.ok(guide && reply);
+  assert.ok(guide.rowId < firstMarker.rowId && firstMarker.rowId < reply.rowId);
+});
+
+test("实际序列 A→B→A 不按工作段去重列表取尾项；重投、迟到、仅改档位和未使用的选型不落线", () => {
+  const projection = new ProductProjection(SESSION_ID, "epoch-1");
+  const firstA = modelRequest("provider-a", "model-a", 1_000);
+  const firstB = modelRequest("provider-b", "model-b", 2_000);
+  const lastA = modelRequest("provider-a", "model-a", 3_000);
+  applyAll(projection, [startTurn(), firstA, firstB, lastA, firstB]);
+  assert.deepEqual(modelsOf(segmentsOf(projection)[0]), [
+    { providerId: "provider-a", modelId: "model-a" },
+    { providerId: "provider-b", modelId: "model-b" },
+  ]);
+  assert.equal(modelChangeRows(projection).length, 2);
+
+  const nextTurnId = "turn-next";
+  applyAll(projection, [
+    guideSteerDrained(4_000, "guide-no-switch"),
+    modelRequest("provider-stale", "model-stale", 3_500),
+    modelRequest("provider-a", "model-a", 4_000, "main_turn", TURN_ID, "high"),
+    modelRequest("provider-aux", "model-aux", 4_500, "compact"),
+    selectModel("provider-unused", "model-unused", 5_000),
+    completeTurn(6_000),
+    startTurn(7_000, nextTurnId),
+    modelRequest("provider-other-turn", "model-other-turn", 7_100),
+    modelRequest("provider-a", "model-a", 7_200, "main_turn", nextTurnId, "low"),
+  ]);
+  assert.equal(modelChangeRows(projection).length, 2);
+});
+
+test("重试截掉换模轮后，下一次请求与保留分支比较，工作流子会话也记录换模", () => {
+  const projection = new ProductProjection(SESSION_ID, "epoch-1");
+  const cutTurn = "turn-cut";
+  const restoredTurn = "turn-restored";
+  applyAll(projection, [
+    startTurn(),
+    modelRequest("provider-a", "model-a", 1_000, "workflow_child"),
+    completeTurn(2_000),
+    event(
+      SessionEventType.TurnStarted,
+      {
+        turnNumber: 2,
+        input: "重试前",
+        messageId: "message-cut",
+        executionKind: "agent",
+      },
+      3_000,
+      cutTurn,
+    ),
+    modelRequest("provider-b", "model-b", 4_000, "workflow_child", cutTurn),
+    event(
+      SessionEventType.TurnComplete,
+      {
+        response: "",
+        tokenCount: 0,
+        toolCallCount: 0,
+        duration: 2_000,
+        resultType: "success",
+      },
+      5_000,
+      cutTurn,
+    ),
+  ]);
+  assert.equal(modelChangeRows(projection).length, 1);
+  applyAll(projection, [
+    event(
+      SessionEventType.RewindTriggered,
+      {
+        scope: "conversation",
+        targetMessageId: "message-cut",
+        createdMessageId: "message-restored",
+      },
+      6_000,
+      cutTurn,
+    ),
+    startTurn(7_000, restoredTurn),
+    modelRequest("provider-b", "model-b", 8_000, "workflow_child", restoredTurn),
+  ]);
+  assert.deepEqual(
+    modelChangeRows(projection).map((row) => row.marker),
+    [
+      {
+        type: "modelChange",
+        fromProvider: "provider-a",
+        fromModel: "model-a",
+        toProvider: "provider-b",
+        toModel: "model-b",
+        toThought: "",
+      },
+    ],
+  );
+  assert.equal(modelChangeRows(projection)[0]?.turnId, restoredTurn);
+});
+
+test("显式首次绑定等实际请求后才显示，失败的原子投影不能消耗资格", () => {
+  const projection = new ProductProjection(SESSION_ID, "epoch-1");
+  applyAll(projection, [
+    event(
+      SessionEventType.ModelSelected,
+      {
+        modelSelection: { providerId: "selected-provider", modelId: "selected-model" },
+        previousModelSelection: null,
+      },
+      0,
+    ),
+    startTurn(100),
+  ]);
+  assert.deepEqual(modelChangeRows(projection), []);
+  const request = modelRequest("actual-provider", "actual-model", 1_000, "subagent");
+  assert.equal(
+    projection.applyEventAtomically(request, () => false),
+    null,
+  );
+  assert.deepEqual(modelChangeRows(projection), []);
+  assert.ok(projection.applyEventAtomically(request, () => true));
+  assert.deepEqual(
+    modelChangeRows(projection).map((row) => row.marker),
+    [
+      {
+        type: "modelChange",
+        toProvider: "actual-provider",
+        toModel: "actual-model",
+        toThought: "",
+      },
+    ],
+  );
 });
 
 test("工具-only 步骤同样记录执行模型", () => {

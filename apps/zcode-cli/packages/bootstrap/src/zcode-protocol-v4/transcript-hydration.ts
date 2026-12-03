@@ -1621,6 +1621,9 @@ function collectTurnOutput(options: {
           messages: [],
           providerId: executionModel.providerId,
           modelId: executionModel.modelId,
+          ...(executionModel.options?.reasoningLevel
+            ? { reasoningLevel: executionModel.options.reasoningLevel }
+            : {}),
           querySource: "main_turn",
         },
         turnId,

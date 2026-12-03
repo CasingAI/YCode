@@ -110,6 +110,7 @@ import type {
   RunningSubagentSummary,
   SubagentProjectionState,
   TurnHeaderRow,
+  ExecutionModelIdentity,
   TurnWorkSegment,
   WorkSegmentUsage,
   UserInputRow,
@@ -581,10 +582,20 @@ interface FileToolInputPreviewState {
   pendingAppend: string;
 }
 
-type TurnModelBaseline =
+type ExecutionModelBaseline =
   | { kind: "silentInitial" }
   | { kind: "sourceLess" }
-  | { kind: "known"; provider: string; model: string; thought: string };
+  | {
+      kind: "known";
+      providerId: string;
+      modelId: string;
+      productTurnId: string;
+      segmentId: string;
+      anchorRowId: number;
+      previousSegment: ExecutionModelBaseline;
+      requestedAt: number;
+      sequenceNumber: number;
+    };
 
 function createPermissionDenial(
   reason: unknown,
@@ -715,10 +726,8 @@ export class ProductProjection {
     touchedByEvent: false,
     usedTokens: 0,
   };
-  // modelChange marker 在「下一个 turn 开始时」生成。
-  // silentInitial 保持普通 Main 首轮静默；sourceLess 表示显式 ∅→X；known 保存上一轮
-  // 实际使用的 provider/model。thought 只随基线记录，不触发模型身份变化。
-  private lastTurnModel: TurnModelBaseline = { kind: "silentInitial" };
+  // 比较需要最近一次请求；工作段的执行模型列表按首次出现去重，不能用它的尾项。
+  private lastExecutionModel: ExecutionModelBaseline = { kind: "silentInitial" };
   // 种子守卫：事件（权威日志）触碰过的 config 区块不再接受种子覆盖。
   private configModelTouchedByEvent = false;
   // 旧 ModelSelected 不含能力集合；独立守卫允许 runtime seed 补齐旧日志，
@@ -1575,7 +1584,7 @@ export class ProductProjection {
     clone.currentTurnId = this.currentTurnId;
     clone.currentTurnStartedModelOnly = this.currentTurnStartedModelOnly;
     clone.contextWindowState = { ...this.contextWindowState };
-    clone.lastTurnModel = { ...this.lastTurnModel };
+    clone.lastExecutionModel = this.lastExecutionModel;
     clone.configModelTouchedByEvent = this.configModelTouchedByEvent;
     clone.configThoughtLevelsTouchedByEvent = this.configThoughtLevelsTouchedByEvent;
     clone.configModeTouchedByEvent = this.configModeTouchedByEvent;
@@ -1623,7 +1632,7 @@ export class ProductProjection {
     this.currentTurnId = candidate.currentTurnId;
     this.currentTurnStartedModelOnly = candidate.currentTurnStartedModelOnly;
     this.contextWindowState = candidate.contextWindowState;
-    this.lastTurnModel = candidate.lastTurnModel;
+    this.lastExecutionModel = candidate.lastExecutionModel;
     this.configModelTouchedByEvent = candidate.configModelTouchedByEvent;
     this.configThoughtLevelsTouchedByEvent = candidate.configThoughtLevelsTouchedByEvent;
     this.configModeTouchedByEvent = candidate.configModeTouchedByEvent;
@@ -2423,6 +2432,13 @@ export class ProductProjection {
       targetRow.kind === "userInput" && targetRow.guided === true
         ? targetRowId
         : Math.min(turnHeaderRowId, targetRowId);
+    // 截断后要与保留分支比较，不能把已删除请求的模型带到下一轮。
+    while (
+      this.lastExecutionModel.kind === "known" &&
+      this.lastExecutionModel.anchorRowId >= fromRowId
+    ) {
+      this.lastExecutionModel = this.lastExecutionModel.previousSegment;
+    }
     // 清理被移除行的 messageId/tool 索引，避免悬挂映射。
     for (const [rowId] of this.messageIdByRowId) {
       if (rowId >= fromRowId) this.messageIdByRowId.delete(rowId);
@@ -2562,68 +2578,6 @@ export class ProductProjection {
       };
       this.snapshot = { ...this.snapshot, sharedContextImport };
       deltas.push({ op: "state.updated", patch: { sharedContextImport } });
-    }
-    // marker 时机：只有当
-    // 本轮实际使用的 provider/model 身份与上一轮不同时，才在 turnHeader 之前落
-    // modelChange marker。普通首轮 silentInitial 不产 marker；显式 sourceLess 边界
-    // 生成“正在使用”marker。思考深度变化只更新 config.thought，不是模型身份变化。
-    // Bug 背景：旧实现在 onModelSelected（切换动作时）即落 marker，草稿态预热会话
-    // 切一次模型就会在首条消息上方挂出 [modelChange]。
-    const config = this.snapshot.config;
-    const hasModel = config.provider !== "" && config.model !== "";
-    if (hasModel && this.lastTurnModel.kind === "sourceLess") {
-      deltas.push({
-        op: "row.appended",
-        row: {
-          ...this.rowBase(
-            event,
-            turnId,
-            `model-initial:${turnId}:${config.provider}/${config.model}`,
-          ),
-          kind: "timelineMarker",
-          lane: "lightBoundary",
-          marker: {
-            type: "modelChange",
-            toProvider: config.provider,
-            toModel: config.model,
-            toThought: config.thought,
-          },
-        },
-      });
-    } else if (
-      hasModel &&
-      this.lastTurnModel.kind === "known" &&
-      (this.lastTurnModel.provider !== config.provider || this.lastTurnModel.model !== config.model)
-    ) {
-      deltas.push({
-        op: "row.appended",
-        row: {
-          ...this.rowBase(
-            event,
-            turnId,
-            `model-change:${turnId}:${this.lastTurnModel.provider}/${this.lastTurnModel.model}->${config.provider}/${config.model}`,
-          ),
-          kind: "timelineMarker",
-          // lane 由投影裁决（UI 不得按 marker type 自行推断落位语义）。
-          lane: "lightBoundary",
-          marker: {
-            type: "modelChange",
-            fromProvider: this.lastTurnModel.provider,
-            fromModel: this.lastTurnModel.model,
-            toProvider: config.provider,
-            toModel: config.model,
-            toThought: config.thought,
-          },
-        },
-      });
-    }
-    if (hasModel) {
-      this.lastTurnModel = {
-        kind: "known",
-        provider: config.provider,
-        model: config.model,
-        thought: config.thought,
-      };
     }
     const headerBase = this.rowBase(event, turnId, turnId);
     // 行目标注册（editUserQuery 重发沿用冻结值的内部锚点）与协议行的 admissionMode
@@ -3226,51 +3180,39 @@ export class ProductProjection {
     );
   }
 
-  /**
-   * 工作段执行模型的唯一物化点。
-   *
-   * 事实只来自 Runtime 模型步骤开始时发布的 ModelRequest（providerId/modelId 是
-   * 实际执行身份，不是当前选型或 admission）。只接受当前会话自己的前台/子代理步骤：
-   * compact、标题生成、goal 验证等 sidecar 明确排除；旧事件缺 querySource 时沿用既有
-   * step-usage 口径（undefined 视为真实模型步骤），不伪造来源。
-   *
-   * 归属按事件时间戳解析到发起时所在工作段，因此 guide 之后迟到的旧 request 不会被
-   * 重新归到新段。同一 pair 重复投递幂等；distinct provider 的同一 modelId 保留两项。
-   */
   private onModelRequest(event: SessionEvent): ConversationDelta[] {
-    // 事件日志可能混入其他会话的迟到帧；执行模型事实只属于本投影的会话。
-    if (String(event.sessionId) !== this.snapshot.sessionId) return [];
-    if (!this.acceptsActiveModelEvent(event)) return [];
-    const payload = event.payload as ModelRequestPayload;
-    const querySource = typeof payload.querySource === "string" ? payload.querySource : undefined;
-    if (querySource !== undefined && querySource !== "main_turn" && querySource !== "subagent") {
+    if (
+      String(event.sessionId) !== this.snapshot.sessionId ||
+      !this.acceptsActiveModelEvent(event)
+    ) {
       return [];
     }
-    const parsed = executionModelIdentitySchema.safeParse({
-      providerId: payload.providerId,
-      modelId: payload.modelId,
-    });
+    const { providerId, modelId, querySource, reasoningLevel } =
+      event.payload as ModelRequestPayload;
+    if (
+      querySource !== undefined &&
+      querySource !== "main_turn" &&
+      querySource !== "subagent" &&
+      querySource !== "workflow_child"
+    ) {
+      return [];
+    }
+    const parsed = executionModelIdentitySchema.safeParse({ providerId, modelId });
     if (!parsed.success) return [];
     const identity = parsed.data;
     const row = this.turnHeaderForEvent(event);
-    // controlOnly 轮没有 Agent 工作段，也没有真实模型步骤。
     if (!row || row.executionKind === "controlOnly") return [];
     const segments: TurnWorkSegment[] = row.workSegments ?? [
       { segmentId: `${row.turnId}:initial`, startedAt: row.startedAt },
     ];
-    const segmentIndex = resolveWorkSegmentIndex(segments, this.ms(event));
+    const requestedAt = this.ms(event);
+    const segmentIndex = resolveWorkSegmentIndex(segments, requestedAt);
     const segment = segments[segmentIndex];
     if (!segment) return [];
+    const deltas: ConversationDelta[] = [];
     const existing = segment.executionModels ?? [];
-    if (
-      existing.some(
-        (model) => model.providerId === identity.providerId && model.modelId === identity.modelId,
-      )
-    ) {
-      return [];
-    }
-    return [
-      {
+    if (!existing.some((model) => this.sameExecutionModel(model, identity))) {
+      deltas.push({
         op: "row.upserted",
         row: {
           ...row,
@@ -3280,8 +3222,66 @@ export class ProductProjection {
               : current,
           ),
         },
+      });
+    }
+
+    // 旧逻辑在开轮时比较选型，漏掉请求间的实际换模；工作段去重列表也无法还原 A→B→A。
+    // 迟到请求只补回复信息，不重写已展示的顺序或下一次比较的基准。
+    const previous = this.lastExecutionModel;
+    if (
+      segmentIndex !== segments.length - 1 ||
+      requestedAt < row.startedAt ||
+      (previous.kind === "known" &&
+        (requestedAt < previous.requestedAt ||
+          (requestedAt === previous.requestedAt &&
+            event.sequenceNumber <= previous.sequenceNumber)))
+    ) {
+      return deltas;
+    }
+    const sameTurn = previous.kind === "known" && previous.productTurnId === row.turnId;
+    const sameSegment =
+      previous.kind === "known" && sameTurn && previous.segmentId === segment.segmentId;
+    this.lastExecutionModel = {
+      kind: "known",
+      ...identity,
+      productTurnId: row.turnId,
+      segmentId: segment.segmentId,
+      // 不分配额外时间线行。回退只以开轮或插话为界，每段只保留最后一次请求。
+      anchorRowId: sameSegment ? previous.anchorRowId : this.nextRowId - 1,
+      previousSegment: sameSegment ? previous.previousSegment : previous,
+      requestedAt,
+      sequenceNumber: event.sequenceNumber,
+    };
+    if (
+      previous.kind === "silentInitial" ||
+      (previous.kind === "known" && this.sameExecutionModel(previous, identity))
+    ) {
+      return deltas;
+    }
+    const inline = sameTurn || segmentIndex > 0;
+    const target = {
+      type: "modelChange" as const,
+      toProvider: identity.providerId,
+      toModel: identity.modelId,
+      toThought: typeof reasoningLevel === "string" ? reasoningLevel.trim() : "",
+    };
+    deltas.push({
+      op: "row.appended",
+      row: {
+        ...this.rowBase(event, row.turnId, `model-change:${event.id}`),
+        kind: "timelineMarker",
+        ...(inline ? { lane: "assistantWork", inlineBoundary: true } : { lane: "lightBoundary" }),
+        marker:
+          previous.kind === "known"
+            ? { ...target, fromProvider: previous.providerId, fromModel: previous.modelId }
+            : target,
       },
-    ];
+    });
+    return deltas;
+  }
+
+  private sameExecutionModel(a: ExecutionModelIdentity, b: ExecutionModelIdentity): boolean {
+    return a.providerId === b.providerId && a.modelId === b.modelId;
   }
 
   private onModelStreaming(fact: CanonicalAssistantSegmentFact): ConversationDelta[] {
@@ -5604,8 +5604,11 @@ export class ProductProjection {
     // Bug 原因：把 fresh child 身份另存为 pending side state 后，原子投影 clone/adopt
     // 漏复制该字段，实时 marker 会消失。显式 null 直接复用模型基线表达 ∅→X，
     // 公共投影不再识别 Subagent 身份；后续选型只更新 config，不覆盖上一轮实际模型。
-    if (payload.previousModelSelection === null) {
-      this.lastTurnModel = { kind: "sourceLess" };
+    if (
+      payload.previousModelSelection === null &&
+      this.lastExecutionModel.kind === "silentInitial"
+    ) {
+      this.lastExecutionModel = { kind: "sourceLess" };
     }
     const prev = this.snapshot.config;
     const provider = payload.modelSelection.providerId;

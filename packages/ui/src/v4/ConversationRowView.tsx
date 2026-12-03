@@ -183,7 +183,6 @@ import {
   splitUserInputEpilogue,
 } from "@/v4/ConversationUserInputEpilogue.js";
 import { ConversationHookDetailsAction } from "@/v4/ConversationHookDetailsAction.js";
-import { formatModelChangeLabel } from "@/v4/composer/modelTriggerDisplay.js";
 
 import { formatMessageTimeLabel } from "@/v4/messageTimeLabel.js";
 import { parseConversationShareContext } from "@/lib/conversationShareContext.js";
@@ -2744,16 +2743,22 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
           running: false,
         };
       case "modelChange": {
-        // marker 已携带完整 provider/model 元组，旧渲染却只读取 model，
-        // 且没有订阅 provider snapshot，导致同名模型无差异、目录水合后名称不刷新。
-        // 这里保留 provider ID fallback，并让现有 marker 随目录更新。
-        const fromProvider = resolveProviderLabel(marker.fromProvider, modelSelectionView);
-        const toProvider = resolveProviderLabel(marker.toProvider, modelSelectionView);
-        // 分隔线上说「用的是什么模型」时，把思考档位接在模型名后面：marker 的 payload 本来
-        // 就带着 toThought，缺的是渲染。档位只有落到 to 这一段上，from 段不带——
-        // 切换记录关心的是「现在跑在什么档位上」。
+        let fromLabel = marker.fromModel;
+        let toLabel = marker.toModel;
+        // 同名模型换供应商时，只显示模型名会让实际切换看起来没有发生。
+        if (
+          marker.fromProvider &&
+          marker.fromProvider !== marker.toProvider &&
+          fromLabel === toLabel
+        ) {
+          const fromProvider = resolveProviderLabel(marker.fromProvider, modelSelectionView);
+          const toProvider = resolveProviderLabel(marker.toProvider, modelSelectionView);
+          const sameProviderLabel = fromProvider === toProvider;
+          fromLabel = `${sameProviderLabel ? marker.fromProvider : fromProvider}/${fromLabel}`;
+          toLabel = `${sameProviderLabel ? marker.toProvider : toProvider}/${toLabel}`;
+        }
         const to = formatModelChangeThoughtLabel({
-          modelLabel: formatModelChangeLabel(marker.toProvider, toProvider, marker.toModel, intl),
+          modelLabel: toLabel,
           thought: marker.toThought,
           intl,
         });
@@ -2770,12 +2775,7 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
           label: intl.formatMessage(
             { id: "chat.modelChange.switched" },
             {
-              from: formatModelChangeLabel(
-                marker.fromProvider,
-                fromProvider,
-                marker.fromModel,
-                intl,
-              ),
+              from: fromLabel ?? marker.fromModel,
               to,
             },
           ),

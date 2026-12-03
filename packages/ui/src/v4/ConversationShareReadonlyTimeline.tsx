@@ -976,6 +976,9 @@ function ReadonlySegment({
     >
       {segment.flowItems.map((item: ConversationTurnFlowItem, index) => {
         let content: ReactNode;
+        if (item.kind === "inlineBoundary") {
+          return null;
+        }
         if (item.kind === "userInput") {
           content = <UserInputPresentation row={item.row} artifactUrls={artifactUrls} />;
         } else if (item.kind === "assistantText") {

@@ -103,3 +103,36 @@ test("公开分享保留 EnterPlanMode 的成功、失败与拒绝调用记录",
     "公开投影里三条调用记录及其状态都保留",
   );
 });
+
+test("公开分享不发布模型切换行的身份、档位和落位", () => {
+  const sanitized = sanitizeUnsupportedShareStructures([
+    headerRow(),
+    userInputRow(),
+    {
+      kind: "timelineMarker",
+      rowId: 3,
+      turnId: "turn-1",
+      productTurnId: "product-turn-1",
+      createdAt: T0 + 2,
+      createdAtSeq: 3,
+      lane: "assistantWork",
+      ...{ inlineBoundary: true as const },
+      marker: {
+        type: "modelChange",
+        fromProvider: "fixture-a",
+        fromModel: "model-a",
+        toProvider: "fixture-b",
+        toModel: "model-b",
+        toThought: "high",
+      },
+    },
+  ]);
+  const projection = buildConversationSharePublicProjection({
+    rows: sanitized,
+    selectedProductTurnIds: ["product-turn-1"],
+  });
+  assert.deepEqual(
+    projection.rows.map((row) => row.kind),
+    ["turnHeader", "userInput"],
+  );
+});

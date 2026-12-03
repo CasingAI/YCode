@@ -716,6 +716,8 @@ export interface ModelRequestPayload {
   messages: ModelMessage[];
   providerId: string;
   modelId: string;
+  /** 本次执行模型的档位；不从当前选型补齐旧事件。 */
+  reasoningLevel?: string;
   querySource?: string;
   temperature?: number;
   maxTokens?: number;

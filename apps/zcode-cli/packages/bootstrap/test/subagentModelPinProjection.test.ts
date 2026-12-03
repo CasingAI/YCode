@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ModelSelection, SessionEvent } from "@zcode/contracts";
+import { SessionEventType, type ModelSelection, type SessionEvent } from "@zcode/contracts";
 import type { TimelineMarkerRow } from "@zcode/shared/zcode-protocol-v4";
 import { ProductProjection } from "../src/zcode-protocol-v4/product-projection.js";
 import { synthesizeEventsFromMessages } from "../src/zcode-protocol-v4/transcript-hydration.js";
@@ -59,7 +59,13 @@ function expectedConfig(selection: ModelSelection) {
 function childTurnEvents(harness: PinningHarness, childSessionId: string): SessionEvent[] {
   return harness
     .events(childSessionId)
-    .filter((event) => event.type === MODEL_SELECTED_EVENT || event.type === TURN_STARTED_EVENT);
+    .filter(
+      (event) =>
+        event.type === MODEL_SELECTED_EVENT ||
+        event.type === TURN_STARTED_EVENT ||
+        event.type === SessionEventType.ModelRequest ||
+        event.type === SessionEventType.TurnComplete,
+    );
 }
 
 function reduceLive(events: readonly SessionEvent[]): ProductProjection {
@@ -70,7 +76,7 @@ function reduceLive(events: readonly SessionEvent[]): ProductProjection {
   return projection;
 }
 
-/** 只折进前 `turnCount` 轮（含该轮 TurnStarted），用于比较每一轮的实时显示。 */
+/** 投影到目标轮的实际请求，验证不依赖轮结束或冷恢复。 */
 function reduceLiveThroughTurn(
   events: readonly SessionEvent[],
   turnCount: number,
@@ -81,11 +87,10 @@ function reduceLiveThroughTurn(
   let seen = 0;
   for (const event of events) {
     projection.applyEvent(event);
-    if (event.type !== TURN_STARTED_EVENT) continue;
-    seen += 1;
-    if (seen === turnCount) return projection;
+    if (event.type === TURN_STARTED_EVENT) seen += 1;
+    if (seen === turnCount && event.type === SessionEventType.ModelRequest) return projection;
   }
-  assert.fail(`expected ${turnCount} turn_started events, saw ${seen}`);
+  assert.fail(`expected a model request in turn ${turnCount}, saw ${seen} turns`);
 }
 
 function modelSelectedSelections(

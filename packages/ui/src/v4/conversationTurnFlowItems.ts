@@ -3,6 +3,7 @@ import {
   resolveLastAssistantResponseId,
   type AssistantTextRow,
   type ConversationRow,
+  type TimelineMarkerRow,
   type ToolCallRow,
   type TurnHeaderRow,
   type UserInputRow,
@@ -16,6 +17,7 @@ export type ConversationTurnFlowItem =
   | { kind: "assistantHistory"; rows: AssistantWorkRow[] }
   | { kind: "assistantText"; row: AssistantTextRow; latest: boolean }
   | { kind: "assistantWork"; rows: AssistantWorkRow[] }
+  | { kind: "inlineBoundary"; row: TimelineMarkerRow }
   /**
    * 脱流后留在原位的紧凑 CreatePlan 调用记录。
    * 与 `planCard` 用类型区分「这里调用过」和「计划内容在轮末」，不引入任何全局标记。
@@ -37,6 +39,10 @@ export type ConversationTurnFlowItem =
  */
 export function isPlanCardToolCallRow(row: AssistantWorkRow | undefined): row is ToolCallRow {
   return row?.kind === "toolCall" && isSharedPlanCardToolCallRow(row);
+}
+
+export function isInlineBoundaryRow(row: ConversationRow): row is TimelineMarkerRow {
+  return row.kind === "timelineMarker" && row.inlineBoundary === true;
 }
 
 function isUserInputRow(row: ConversationRow): row is UserInputRow {
@@ -76,7 +82,7 @@ function resolveLastSegmentFlowRowId(
 ): number | undefined {
   let lastRowId: number | undefined;
   for (const row of orderedRows) {
-    if (!isAssistantWorkRow(row) || tailRowIds.has(row.rowId)) continue;
+    if (!isAssistantWorkRow(row) || isInlineBoundaryRow(row) || tailRowIds.has(row.rowId)) continue;
     lastRowId = row.rowId;
   }
   return lastRowId;
@@ -133,6 +139,11 @@ export function buildConversationFlowItems(options: {
     // flowItems，renderer 会把它渲染在定时任务卡片、文件 summary 和消息操作栏之前。
     // 这里只保留真实 flow；boundary 由 TurnGroup 在全部 turn-local 附属 UI 之后统一收尾。
     if (tailRowIds.has(row.rowId)) continue;
+    // 请求分隔线不属于模型产出的过程行，不能随「已工作」折叠。
+    if (isInlineBoundaryRow(row)) {
+      items.push({ kind: "inlineBoundary", row });
+      continue;
+    }
     if (
       isAssistantTextRow(row) &&
       (row.rowId === options.visibleAssistantTextRow?.rowId || !historyRowIds.has(row.rowId)) &&

@@ -10,7 +10,7 @@ import {
   ENABLE_CUA_TOOL_CALL_GROUPING,
   prepareCuaGroupFlowItems,
 } from "@/v4/conversationCuaGroups.js";
-import { buildConversationFlowItems } from "@/v4/conversationTurnFlowItems.js";
+import { buildConversationFlowItems, isInlineBoundaryRow } from "@/v4/conversationTurnFlowItems.js";
 import type { AssistantWorkRow, ConversationTurnFlowItem } from "@/v4/conversationTurnFlowItems.js";
 
 export interface ConversationTurnWorkStatus {
@@ -170,7 +170,9 @@ export function buildConversationTurnWorkSegments(options: {
   return visualDrafts.map((segment, segmentIndex) => {
     const segmentAssistantRows = segment.orderedRows.filter(isAssistantWorkRow);
     const segmentTailRows = segmentAssistantRows.filter((row) => tailRowIds.has(row.rowId));
-    const segmentFlowRows = segmentAssistantRows.filter((row) => !tailRowIds.has(row.rowId));
+    const segmentFlowRows = segmentAssistantRows.filter(
+      (row) => !tailRowIds.has(row.rowId) && !isInlineBoundaryRow(row),
+    );
     const lastSegmentFlowRow = segmentFlowRows.at(-1);
     const segmentCompleted = segmentIndex < visualDrafts.length - 1 || !options.isRunning;
     const productLatestAssistantTextRow = options.latestAssistantTextRow

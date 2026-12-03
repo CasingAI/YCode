@@ -113,6 +113,24 @@ const SCENARIOS = {
       output: { text: "test ok" },
     }),
   ],
+  models: () => [
+    headerRow("completedSuccess"),
+    USER_ROW,
+    { ...USER_ROW, rowId: 3, createdAt: 3, createdAtSeq: 3, guided: true, text: "插话：用另一个模型继续" },
+    {
+      kind: "timelineMarker", rowId: 4, turnId: TURN_ID, createdAt: 4, createdAtSeq: 4,
+      lane: "assistantWork", inlineBoundary: true,
+      marker: {
+        type: "modelChange", fromProvider: "provider-a", fromModel: "same-model",
+        toProvider: "provider-b", toModel: "same-model", toThought: "high",
+      },
+    },
+    toolRow(5, "JSVM", { inputText: '{"code":"return 1"}', input: { code: "return 1" } }),
+    {
+      kind: "assistantText", rowId: 6, turnId: TURN_ID, createdAt: 6, createdAtSeq: 6,
+      state: "complete", text: "新模型的回复",
+    },
+  ],
   files: () => {
     const path = "/workspace/src/weaponTables.ts";
     const edit = (rowId, additions, status = "success") => toolRow(rowId, "Edit", {
@@ -184,6 +202,7 @@ function Fixture() {
               <button data-testid="scenario-enter" onClick={() => setScenario("enter")}>enter</button>
               <button data-testid="scenario-fold" onClick={() => setScenario("fold")}>fold</button>
               <button data-testid="scenario-files" onClick={() => setScenario("files")}>files</button>
+              <button data-testid="scenario-models" onClick={() => setScenario("models")}>models</button>
               {unit ? <ConversationTurnGroup unit={unit} context={CONTEXT} /> : null}
             </main>
           </PlatformProvider>
@@ -560,6 +579,35 @@ test(
           (element) => element.scrollWidth - element.clientWidth,
         );
         assert.ok(filesOverflow <= 1, `375px 下文件活动行出现横向溢出: ${filesOverflow}`);
+
+        await page.getByTestId("scenario-models").click();
+        const guideHistory = historyTrigger.last();
+        await guideHistory.and(page.locator('[data-history-open="false"]')).waitFor();
+        const modelDivider = row(4);
+        await modelDivider.waitFor({ state: "visible", timeout: 5_000 });
+        assert.match(
+          await modelDivider.innerText(),
+          /模型已切换.*provider-a\/same-model.*→.*provider-b\/same-model.*高/,
+        );
+        const modelProcess = page.locator('[data-testid^="tool-summary-trigger-process:"]');
+        assert.equal(await modelProcess.count(), 0, "工具过程默认折叠");
+        await guideHistory.click();
+        await modelProcess.waitFor({ state: "visible", timeout: 5_000 });
+        assert.equal(await modelDivider.isVisible(), true);
+        await guideHistory.click();
+        await modelProcess.waitFor({ state: "hidden", timeout: 5_000 });
+        for (const width of [1000, 375]) {
+          await page.setViewportSize({ width, height: 900 });
+          const [guide, divider, response] = await Promise.all(
+            [3, 4, 6].map((rowId) => row(rowId).boundingBox()),
+          );
+          assert.ok(guide && divider && response);
+          assert.ok(guide.y < divider.y && divider.y < response.y, "分隔线在插话后、新回复前");
+          assert.equal(await modelDivider.count(), 1);
+          assert.ok(
+            await turn.evaluate((element) => element.scrollWidth - element.clientWidth <= 1),
+          );
+        }
 
         assert.deepEqual(errors, []);
       } finally {
