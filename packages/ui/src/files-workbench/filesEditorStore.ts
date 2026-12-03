@@ -166,6 +166,8 @@ export interface FilesEditorStoreState extends FilesEditorState, FilesLargeTextE
     preview?: boolean;
     /** 打开后把键盘焦点交给目标编辑器（⌘P 搜索中心确认）。 */
     focus?: boolean;
+    /** 带行号打开（⌘P `a.md:12`）：目标编辑器就绪后光标落到该行列。 */
+    position?: { line: number; column?: number };
   }) => void;
   /**
    * 打开文件后的编辑器聚焦意图。请求可能早于编辑器创建发出，

@@ -13,6 +13,7 @@ import { HighlightedMatchText } from "@/quickpick/HighlightedMatchText.js";
 import { QuickPickSearchDialog } from "@/quickpick/QuickPickSearchDialog.js";
 import { quickPickItemClassName, quickPickMetadataClassName } from "@/quickpick/quickPickStyles.js";
 import { buildSearchCenterOpenedFiles } from "@/search-center/searchCenterOpenedFiles.js";
+import type { SearchCenterQueryPosition } from "@/search-center/searchCenterLocation.js";
 import {
   resolveSearchCenterRows,
   resolveSearchCenterSelection,
@@ -52,7 +53,8 @@ export function SearchCenterDialog({
   remoteTarget?: unknown;
   /** 浮层已打开时再次按 ⌘P：递增后把焦点交回输入框并全选查询。 */
   focusRequestId: number;
-  onOpenFile: (entry: WorkspaceFileEntry) => void;
+  /** 确认打开；查询带行号后缀时同时带上定位行列。 */
+  onOpenFile: (entry: WorkspaceFileEntry, position?: SearchCenterQueryPosition) => void;
 }) {
   const { intl } = useZCodeIntl();
   const [rawQuery, setRawQuery] = useState("");
@@ -103,17 +105,21 @@ export function SearchCenterDialog({
   // 路径候选必须属于当前查询，否则它是上一次查询留下的结果。
   const pathCandidate =
     settled && search.pathResultsQuery === trimmedQuery ? search.pathCandidate : null;
+  // 行列与查询绑定：只在「结果已落定且属于当前输入」时随确认交给打开链路，
+  // 防止回车拿新输入的行号去打开上一个查询的旧文件。
+  const position =
+    settled && search.resultsQuery === trimmedQuery ? search.position : undefined;
   const pathNotice =
     trimmedQuery && search.pathResultsQuery === trimmedQuery
       ? search.pathStatus === "missing"
         ? intl.formatMessage(
             { id: "searchCenter.pathMissing" },
-            { path: search.pathAbsolutePath ?? trimmedQuery },
+            { path: search.pathAbsolutePath ?? search.pathQuery },
           )
         : search.pathStatus === "directory"
           ? intl.formatMessage(
               { id: "searchCenter.pathIsDirectory" },
-              { path: search.pathAbsolutePath ?? trimmedQuery },
+              { path: search.pathAbsolutePath ?? search.pathQuery },
             )
           : null
       : null;
@@ -158,9 +164,9 @@ export function SearchCenterDialog({
       }
       confirmedRef.current = true;
       onOpenChange(false);
-      onOpenFile(outcome.entry);
+      onOpenFile(outcome.entry, position);
     },
-    [onOpenChange, onOpenFile],
+    [onOpenChange, onOpenFile, position],
   );
 
   const handleCloseAutoFocus = useCallback((event: Event) => {

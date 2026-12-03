@@ -40,6 +40,26 @@ export interface FilesMonacoRevealPosition {
 }
 
 /**
+ * ⌘P 带行号打开：把聚焦请求里的定位行列派生成编辑器 reveal 目标。
+ * 请求与定位在同一次写入里落地，被编辑器消费后请求清除、目标随之消失，
+ * 因此这里只做派生，不持有第二份状态。没有定位的请求返回 undefined。
+ */
+export function filesEditorFocusRevealPosition(
+  request: FilesEditorFocusRequest | undefined,
+): FilesMonacoRevealPosition | undefined {
+  const position = request?.position;
+  if (!request || !position) {
+    return undefined;
+  }
+  return {
+    workspace: request.workspace,
+    path: request.path,
+    line: position.line,
+    column: position.column,
+  };
+}
+
+/**
  * 打开文件后把键盘焦点交给目标编辑器的请求。
  *
  * 一次性意图：请求可能早于编辑器创建发出（文件还没打开），
@@ -49,6 +69,11 @@ export interface FilesEditorFocusRequest {
   workspace: FilesWorkspaceRef;
   path: string;
   requestId: number;
+  /**
+   * 带行号打开（⌘P `a.md:12`）时的定位行列；列省略时写入方按第 1 列补齐。
+   * 与聚焦意图同一次写入：目标编辑器就绪时定位并聚焦，请求消费后即失效。
+   */
+  position?: { line: number; column: number };
 }
 
 export type FilesMonacoOpenPath = (

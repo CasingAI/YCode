@@ -6,6 +6,10 @@ import {
   buildSearchCenterPathCandidateRow,
   resolveSearchCenterPathQuery,
 } from "@/search-center/searchCenterPathQuery.js";
+import {
+  splitSearchCenterLocationSuffix,
+  type SearchCenterQueryPosition,
+} from "@/search-center/searchCenterLocation.js";
 import type { SearchCenterRow } from "@/search-center/searchCenterState.js";
 
 /** 输入防抖：Host 侧搜索很快，但连续键入仍然会打出成串 RPC。 */
@@ -40,6 +44,10 @@ export interface SearchCenterFileSearchState {
   entries: WorkspaceFileEntry[];
   /** 路径检查对应的查询词：与 resultsQuery 同样用于判断「检查结果能不能用」。 */
   pathResultsQuery: string;
+  /** 剥掉行号后缀后的搜索词（当前 resultsQuery 对应的输入）。提示文案用它展示路径部分。 */
+  pathQuery: string;
+  /** 当前查询解析出的定位行列；输入不带行号后缀时为 undefined。 */
+  position: SearchCenterQueryPosition | undefined;
   /** 粘贴路径的检查状态。 */
   pathStatus: SearchCenterPathStatus;
   /** 粘贴路径展开后的绝对路径（用于提示文案）。 */
@@ -163,6 +171,14 @@ export function useSearchCenterFileSearch(params: {
     return () => clearTimeout(timer);
   }, [trimmedQuery]);
 
+  // 行号后缀（`路径:行:列`）在防抖后统一剥离：搜索与路径检查用路径部分，
+  // 行列留给确认打开时交给编辑器定位。查询身份仍按原始输入记录。
+  const locationSuffix = useMemo(
+    () => splitSearchCenterLocationSuffix(debouncedQuery),
+    [debouncedQuery],
+  );
+  const searchPathQuery = locationSuffix.pathQuery;
+
   useEffect(() => {
     if (!params.enabled) {
       // 浮层关闭：查询与结果一并清掉。搜索中心每次打开都从空查询开始，
@@ -192,7 +208,8 @@ export function useSearchCenterFileSearch(params: {
       .searchWorkspaceFiles({
         rootPath: params.workspaceAbsPath,
         workspaceIdentity: params.workspaceIdentity,
-        query: debouncedQuery,
+        // 行号后缀已在防抖后剥离：拿 `a.md:12` 搜文件会把 `:12` 当文件名的一部分。
+        query: searchPathQuery,
         limit: SEARCH_RESULT_LIMIT,
         // 搜索中心只列文件：目录不参与文件快速打开。
         types: ["file"],
@@ -222,6 +239,7 @@ export function useSearchCenterFileSearch(params: {
     params.workspaceIdentity,
     retryToken,
     rpcReady,
+    searchPathQuery,
   ]);
 
   // 粘贴路径的存在性检查：路径可能指向工作区之外，工作区索引里没有它。
@@ -236,7 +254,8 @@ export function useSearchCenterFileSearch(params: {
       setPathState(EMPTY_PATH_STATE);
       return;
     }
-    const pathQuery = resolveSearchCenterPathQuery(debouncedQuery, homePath);
+    // 路径存在性检查同样只用路径部分：`~/a.md:12` 要检查的是 `~/a.md`。
+    const pathQuery = resolveSearchCenterPathQuery(searchPathQuery, homePath);
     if (!pathQuery.looksLikePath) {
       pathRequestIdRef.current += 1;
       setPathState({ query: debouncedQuery, status: "none", absolutePath: null });
@@ -301,6 +320,8 @@ export function useSearchCenterFileSearch(params: {
     resultsQuery: state.query,
     entries: state.entries,
     pathResultsQuery: pathState.query,
+    pathQuery: searchPathQuery,
+    position: locationSuffix.position,
     pathStatus: pathState.status,
     pathAbsolutePath: pathState.absolutePath,
     pathCandidate,

@@ -8,6 +8,7 @@ import { findChromium, loadPlaywright, startStaticServer } from "./harness.mjs";
 import { runCoreScenarios } from "./scenarios-core.mjs";
 import { runResponsiveScenarios } from "./scenarios-responsive.mjs";
 import { runFileManagerScenario } from "./scenario-file-manager.mjs";
+import { runRevealScenario } from "./scenario-reveal.mjs";
 
 /**
  * 文件编辑器 Markdown 源码/预览切换的隔离交互验证入口。
@@ -115,6 +116,7 @@ async function main() {
     await runCoreScenarios(context);
     await runResponsiveScenarios(context);
     await runFileManagerScenario(context);
+    await runRevealScenario(context);
 
     const ignoredConsoleErrors = result.consoleErrors.filter(
       (message) =>

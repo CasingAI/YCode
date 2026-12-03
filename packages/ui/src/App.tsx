@@ -101,6 +101,7 @@ import type { AssistantPreviewCardsAutoOpenRequest } from "@/lib/assistantPrevie
 import { startMemoryDiagnosticsLogger } from "@/lib/memoryDiagnostics.js";
 import { useFilesEditorStoreApi } from "@/files-workbench/FilesEditorStoreProvider.js";
 import { SearchCenterDialog } from "@/search-center/SearchCenterDialog.js";
+import type { SearchCenterQueryPosition } from "@/search-center/searchCenterLocation.js";
 import {
   INITIAL_SEARCH_OVERLAY_STATE,
   openSearchCenter,
@@ -1018,9 +1019,10 @@ export function App({
   /**
    * 搜索中心确认：走文件工作台的打开链路（与文件树点击、聊天里的文件链接同一条路），
    * 并带上聚焦意图——目标编辑器就绪后接管键盘焦点。
+   * 查询带行号后缀时（`a.md:12`）同时带上定位行列。
    */
   const handleOpenSearchCenterFile = useCallback(
-    (entry: WorkspaceFileEntry) => {
+    (entry: WorkspaceFileEntry, position?: SearchCenterQueryPosition) => {
       filesEditorStore.getState().requestOpenPath({
         workspace: {
           workspacePath: workspaceAbsPath,
@@ -1031,6 +1033,7 @@ export function App({
         },
         path: entry.path,
         focus: true,
+        ...(position ? { position } : {}),
       });
       handleShowFilesMain();
     },

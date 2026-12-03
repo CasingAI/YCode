@@ -19,6 +19,7 @@ import type {
   FilesMonacoOpenPath,
   FilesMonacoRevealPosition,
 } from "@/files-workbench/filesEditorTypes.js";
+import { filesEditorFocusRevealPosition } from "@/files-workbench/filesEditorTypes.js";
 import { FilesEditorGroupPane } from "@/files-workbench/FilesEditorGroupPane.js";
 import {
   FilesConflictDialog,
@@ -299,7 +300,8 @@ export function FilesWorkbenchSurface({
           onDetachTextDocument={onDetachTextDocument}
           onTextDocumentChange={onNoteTextDocumentChange}
           onOpenPath={onOpenMonacoPath}
-          revealPosition={revealPosition}
+          // ⌘P 带行号打开的定位意图（store）优先于编辑器内点击的局部定位。
+          revealPosition={filesEditorFocusRevealPosition(editorFocusRequest) ?? revealPosition}
           onRevealPositionApplied={onRevealPositionApplied}
           focusRequest={editorFocusRequest}
           onFocusApplied={onFocusApplied}

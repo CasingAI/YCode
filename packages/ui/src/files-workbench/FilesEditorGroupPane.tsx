@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { DragEvent } from "react";
 import type {
   FilesEditorGroup,
@@ -43,6 +43,7 @@ import { toast } from "@/components/ui/toast.js";
 import { logger } from "@/logger.js";
 import { filesEditorAssociationPatternForPath } from "@/files-workbench/filesEditorLanguageAssociations.js";
 import { resolveFilesEditorMarkdownViewMode } from "@/files-workbench/filesEditorMarkdownMode.js";
+import { normalizeFilesMonacoPath } from "@/files-workbench/filesMonacoTypescriptPath.js";
 import { cn } from "@/components/lib/utils.js";
 
 export function FilesEditorGroupPane({
@@ -158,6 +159,25 @@ export function FilesEditorGroupPane({
     settings?.fileLanguageAssociations,
   );
   const markdownPreviewActive = markdownViewMode === "preview";
+  // 带行号的定位到达时（⌘P `a.md:12`、编辑器内链接跳转），预览层会挡住源码编辑器，
+  // 定位要发生在看得见的地方：先切回源码，再让编辑器消费定位与聚焦。
+  // 用 layout effect 保证先于编辑器的 passive 消费执行，聚焦请求不会落在 inert 的编辑器上。
+  const revealPositionPath = revealPosition?.path;
+  const activeViewId = activeView?.id;
+  useLayoutEffect(() => {
+    if (!revealPositionPath || !markdownPreviewActive || !activeViewId) return;
+    if (!activeBuffer || !isFilesTextBuffer(activeBuffer) || !activeBuffer.path) return;
+    if (normalizeFilesMonacoPath(revealPositionPath) !== normalizeFilesMonacoPath(activeBuffer.path)) {
+      return;
+    }
+    onSetMarkdownViewMode?.(activeViewId, "source");
+  }, [
+    activeBuffer,
+    activeViewId,
+    markdownPreviewActive,
+    onSetMarkdownViewMode,
+    revealPositionPath,
+  ]);
   // 只有真正进入过文件视图才挂载编辑器；外壳与提示条不依赖重量级编辑器挂载。
   const editorBuffer = hasEnteredFiles ? activeBuffer : undefined;
   // 状态栏句柄由 Monaco 编辑器交出；这里只订阅快照并转发命令。

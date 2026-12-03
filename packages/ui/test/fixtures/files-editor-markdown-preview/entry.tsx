@@ -21,6 +21,7 @@ import { snapshotFilesTextBuffer } from "@/files-workbench/filesTextDocumentMode
 import type {
   FilesBuffer,
   FilesEditorState,
+  FilesMonacoRevealPosition,
   FilesWorkspaceRef,
 } from "@/files-workbench/filesEditorTypes.js";
 import type { FilesEditorLayoutNode } from "@/files-workbench/filesEditorLayout.js";
@@ -45,7 +46,8 @@ type Scenario =
   | "split-many"
   | "large"
   | "reveal"
-  | "reveal-web";
+  | "reveal-web"
+  | "reveal-preview";
 
 const WORKSPACE: FilesWorkspaceRef = {
   workspacePath: "/workspace/demo",
@@ -117,6 +119,10 @@ type FilesE2EProbe = {
   sourceModelValue: (bufferId: string) => string | undefined;
   setLocale: (locale: "zh-CN" | "en-US") => void;
   locale: () => string;
+  /** 模拟一次带定位的打开到达（⌘P `a.md:12` / 编辑器内链接跳转）。 */
+  revealAt: (path: string, line: number, column?: number) => void;
+  /** 模拟定位意图被编辑器消费后的清除（生产里由 surface 清理）。 */
+  clearReveal: () => void;
   saveCalls: SaveCall[];
   logs: string[];
   toasts: string[];
@@ -159,6 +165,9 @@ function Workbench({ scenario }: { scenario: Scenario }) {
   const handleEventsRef = useRef<EditorHandleEvent[]>([]);
   const handleIdsRef = useRef(new WeakMap<object, number>());
   const nextHandleIdRef = useRef(1);
+  // 定位意图由夹具持有（对应生产里 FilesWorkbenchSurface 的 reveal 派生），
+  // 到达即交给真实 GroupPane：预览切换逻辑在生产组件里，夹具不重写。
+  const [revealPosition, setRevealPosition] = useState<FilesMonacoRevealPosition>();
   const onEditorHandleChange = useCallback(
     (groupId: string, handle: FilesEditorStatusHandle | null, bufferId?: string) => {
       let handleId: number | null = null;
@@ -299,6 +308,12 @@ function Workbench({ scenario }: { scenario: Scenario }) {
         }
         return undefined;
       },
+      revealAt: (path: string, line: number, column?: number) => {
+        setRevealPosition({ workspace: WORKSPACE, path, line, column: column ?? 1 });
+      },
+      clearReveal: () => {
+        setRevealPosition(undefined);
+      },
       saveCalls,
     };
     Object.assign(window.__filesE2E!, probe);
@@ -363,6 +378,7 @@ function Workbench({ scenario }: { scenario: Scenario }) {
               onDetachTextDocument={api.getState().detachTextDocument}
               onTextDocumentChange={api.getState().noteTextDocumentChange}
               onOpenPath={() => false}
+              revealPosition={revealPosition}
               onRevealPositionApplied={() => {}}
               focusRequest={undefined}
               onFocusApplied={() => {}}

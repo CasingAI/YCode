@@ -10,7 +10,7 @@ export interface SearchCenterPathQuery {
 const NO_PATH_QUERY: SearchCenterPathQuery = { looksLikePath: false, absolutePath: null };
 
 /** 去掉首尾成对的引号（终端 / 脚本复制出来的路径常带引号）。 */
-function stripMatchingQuotes(value: string): string {
+export function stripMatchingQuotes(value: string): string {
   if (value.length < 2) {
     return value;
   }

@@ -25,6 +25,7 @@ export function createFilesEditorOpenRequestActions(
         ];
         // 聚焦意图与打开请求在同一次写入里落地：请求可能早于文件打开发出，
         // 目标编辑器就绪时按 requestId 消费，不需要延时猜测。
+        // 带行号打开时行列随请求一起写：列省略按第 1 列补齐。
         const editorFocusRequestId = params.focus
           ? state.editorFocusRequestId + 1
           : state.editorFocusRequestId;
@@ -36,7 +37,19 @@ export function createFilesEditorOpenRequestActions(
           editorFocusRequestId,
           // 最新的打开请求决定聚焦意图：没有聚焦要求的打开会清掉上一次遗留的请求。
           editorFocusRequest: params.focus
-            ? { workspace: params.workspace, path: params.path, requestId: editorFocusRequestId }
+            ? {
+                workspace: params.workspace,
+                path: params.path,
+                requestId: editorFocusRequestId,
+                ...(params.position
+                  ? {
+                      position: {
+                        line: params.position.line,
+                        column: params.position.column ?? 1,
+                      },
+                    }
+                  : {}),
+              }
             : undefined,
         };
       });

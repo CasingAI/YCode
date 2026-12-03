@@ -17,6 +17,8 @@
 - 编辑器句柄：源码态向工作台上报句柄，预览态上报 `null`，回到源码后恢复同一个句柄。
 - 分屏：同一 buffer 在两个 view 中分别保持 source / preview，互不覆盖；源码侧继续编辑，
   预览侧直接渲染最新 `buffer.text`，仍只有一个真实 buffer。
+- 带行号定位到达（`revealAt` 探针模拟 ⌘P `a.md:12` / 编辑器内跳转）：预览态自动切回
+  源码并解除 inert；定位指向其它文件时不切换本组视图。
 - 非 Markdown（`.ts` / `.txt`）与大文本 `.md` 不显示 Markdown Header 或切换控件；
   同组普通 Markdown 标签仍有 Header。
 - 响应式：暗色桌面（1280px）、窄屏 375/320px 与 375px 分屏下，Header 位于标签条与正文
@@ -73,6 +75,7 @@ Header 覆盖正文第一行或重新占用标签右簇都算失败。夹具不�
 - `probes.mjs`：控件扫描、点击、等待、源码编辑器 / 第一行命中与句柄状态探针。
 - `layout.mjs`：标签条与 Markdown Header 的位置 / 文字 / 溢出 / 命中 / 文档顺序断言。
 - `scenarios-core.mjs`：Markdown、分屏、混合标签与大文本场景。
+- `scenario-reveal.mjs`：带行号定位触发的预览切回源码场景。
 - `scenarios-responsive.mjs`：暗色桌面、窄屏、窄分屏与 en-US 场景。
 
 ## 运行

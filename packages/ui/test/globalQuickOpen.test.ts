@@ -19,6 +19,7 @@ import {
   normalizeWorkspaceFilePathQuery,
 } from "../src/workspace-file-tree/workspaceFilePathMatch.js";
 import { createFilesEditorStore } from "../src/files-workbench/filesEditorStore.js";
+import { splitSearchCenterLocationSuffix } from "../src/search-center/searchCenterLocation.js";
 import { buildSearchCenterOpenedFiles } from "../src/search-center/searchCenterOpenedFiles.js";
 import {
   INITIAL_SEARCH_OVERLAY_STATE,
@@ -187,6 +188,31 @@ test("归一化发生在过滤之前：带引号的查询仍能过滤出精确�
   const candidates = mapWorkspaceFileEntriesToSearchCandidates(WORKSPACE_FILES);
   const filtered = filterWorkspaceFileSearchCandidates(candidates, '"src/app.tsx"');
   assert.equal(filtered[0]?.relativePath, "src/app.tsx");
+});
+
+test("行号后缀在搜索之前剥离：原始输入零命中，剥离后精确命中置顶", () => {
+  const candidates = mapWorkspaceFileEntriesToSearchCandidates(WORKSPACE_FILES);
+
+  // `:296` 是行号不是文件名的一部分：不剥离时子序列匹配直接零命中
+  assert.equal(
+    filterWorkspaceFileSearchCandidates(candidates, "src/app.tsx:296").length,
+    0,
+    "带行号后缀的原始输入不应命中任何文件",
+  );
+
+  const { pathQuery, position } = splitSearchCenterLocationSuffix("src/app.tsx:296");
+  assert.equal(pathQuery, "src/app.tsx");
+  assert.deepEqual(position, { line: 296 });
+  const filtered = filterWorkspaceFileSearchCandidates(candidates, pathQuery);
+  assert.equal(filtered[0]?.relativePath, "src/app.tsx");
+  assert.equal(
+    getWorkspaceFileSearchCandidateScore(
+      candidates.find((candidate) => candidate.relativePath === "src/app.tsx")!,
+      pathQuery,
+    ),
+    -1,
+    "剥离后的路径必须按精确命中给最低分",
+  );
 });
 
 test("精确路径命中不被条数上限截断：排在末尾的精确命中仍排第一", () => {
@@ -373,7 +399,40 @@ test("打开请求带聚焦意图：与打开请求在同一次写入里落地",
   assert.equal(afterOpen.editorFocusRequestId, 1);
   assert.equal(afterOpen.editorFocusRequest?.path, "/w/src/app.tsx");
   assert.equal(afterOpen.editorFocusRequest?.requestId, 1);
+  assert.equal(afterOpen.editorFocusRequest?.position, undefined);
   assert.equal(afterOpen.pendingOpen?.path, "/w/src/app.tsx");
+});
+
+test("带行号的打开请求：定位行列随聚焦意图落地，列省略按第 1 列补齐", () => {
+  const store = createFilesEditorStore();
+
+  store.getState().requestOpenPath({
+    workspace: { workspacePath: "/w" },
+    path: "/w/notes/a.md",
+    focus: true,
+    position: { line: 296, column: 5 },
+  });
+  let request = store.getState().editorFocusRequest;
+  assert.deepEqual(request?.position, { line: 296, column: 5 });
+
+  store.getState().requestOpenPath({
+    workspace: { workspacePath: "/w" },
+    path: "/w/notes/b.md",
+    focus: true,
+    position: { line: 12 },
+  });
+  request = store.getState().editorFocusRequest;
+  assert.equal(request?.path, "/w/notes/b.md");
+  // 新请求覆盖旧请求，行号后缀不会被上一次的行列污染
+  assert.deepEqual(request?.position, { line: 12, column: 1 });
+
+  // 没带行号的下一次打开不再携带定位
+  store.getState().requestOpenPath({
+    workspace: { workspacePath: "/w" },
+    path: "/w/notes/c.md",
+    focus: true,
+  });
+  assert.equal(store.getState().editorFocusRequest?.position, undefined);
 });
 
 test("没有聚焦要求的打开会清掉遗留的聚焦请求", () => {
