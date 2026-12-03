@@ -11,5 +11,6 @@ export function createHistoryReadStore(db: DatabaseSync): HistoryStoreReads {
     getSession: async (sessionID: SessionId) => sessionRepository.getSession(db, sessionID),
     messages: async (input) => messageRepository.messages(db, input),
     sessionMessageCounts: async (input) => messageRepository.sessionMessageCounts(db, input),
+    historyTextMessages: async (input) => messageRepository.historyTextMessages(db, input),
   };
 }

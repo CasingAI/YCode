@@ -224,3 +224,91 @@ test("SqliteSessionStore：内存库不走旁路但仍能查询", async () => {
     store.close();
   }
 });
+
+test("SqliteSessionStore 旁路：Search 走文本片段下推，推理片段不参与命中与段号", async () => {
+  await withFileStore(async (store) => {
+    const sessionId = createSessionId("hist_pushdown");
+    await store.createSession(sessionInput(sessionId, "下推"));
+    // 段1：user 文本；段2：assistant（推理片段在前 + 文本在后，推理也含关键词）
+    const userMessageID = createMessageId();
+    await store.saveMessage({
+      id: userMessageID,
+      sessionID: sessionId,
+      role: "user",
+      time: { created: NOW },
+      agent: "test",
+      semantics: {
+        origin: "real_user",
+        kind: "user_prompt",
+        uiVisibility: "visible",
+        providerVisibility: "visible",
+        transcriptVisibility: "visible",
+      },
+    } as UserMessageInfo);
+    await store.savePart({
+      id: createPartId(),
+      sessionID: sessionId,
+      messageID: userMessageID,
+      type: "text",
+      text: "用户提问 root cause",
+    });
+    const assistantMessageID = createMessageId();
+    await store.saveMessage({
+      id: assistantMessageID,
+      sessionID: sessionId,
+      role: "assistant",
+      time: { created: NOW + 1 },
+      agent: "test",
+    });
+    await store.savePart({
+      id: createPartId(),
+      sessionID: sessionId,
+      messageID: assistantMessageID,
+      type: "reasoning",
+      text: "推理草稿里也提到 root cause，但下推路径不读推理片段",
+    });
+    await store.savePart({
+      id: createPartId(),
+      sessionID: sessionId,
+      messageID: assistantMessageID,
+      type: "text",
+      text: "结论 root cause 已修复",
+    });
+    // 纯推理会话：在候选集里，但片段不出库 → 不得命中
+    const reasoningSessionId = createSessionId("hist_reasoning_only");
+    await store.createSession(sessionInput(reasoningSessionId, "纯推理"));
+    const reasoningMessageID = createMessageId();
+    await store.saveMessage({
+      id: reasoningMessageID,
+      sessionID: reasoningSessionId,
+      role: "assistant",
+      time: { created: NOW },
+      agent: "test",
+    });
+    await store.savePart({
+      id: createPartId(),
+      sessionID: reasoningSessionId,
+      messageID: reasoningMessageID,
+      type: "reasoning",
+      text: "只有推理提到 root cause",
+    });
+
+    const search = await store.runIsolatedHistoryJob({
+      kind: "search",
+      input: { query: "root cause" },
+    });
+    assert.equal(search.kind, "search");
+    assert.equal(search.output.status, "success");
+    assert.deepEqual(
+      search.output.hits.map((hit) => [hit.sessionId, hit.segment]),
+      [
+        [sessionId, 1],
+        [sessionId, 2],
+      ],
+    );
+    assert.ok(
+      !search.output.hits.some((hit) => hit.sessionId === reasoningSessionId),
+      "推理片段不出库：纯推理会话不得命中",
+    );
+  });
+});

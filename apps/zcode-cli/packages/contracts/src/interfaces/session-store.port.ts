@@ -337,6 +337,8 @@ export interface ListSessionsInput {
   taskTypes?: SessionTaskType[];
   includeArchived?: boolean;
   limit?: number;
+  /** SQL 级 `time_updated >= ?` 下界（unix ms）。History 时间窗的第一层过滤；JS 侧保留等值断言。 */
+  updatedSince?: number;
 }
 
 export interface ClaimLegacySessionWorkspaceInput {
@@ -1380,6 +1382,15 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
    * 调用方降级为省略 messageCount，不得把缺席当成 0 写进展示事实。
    */
   sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>;
+  /**
+   * 跨会话搜索专用批量读（HistorySearch 的 SQL 下推读路径）。只返回带文本片段的
+   * user/assistant 消息，parts 只含 text 类型片段；消息与片段的排序规则与
+   * `messages()` 相同（段号坐标系不变），没有文本片段的消息不出现。未实现时
+   * HistorySearch 回落逐会话 `messages()`，输出必须逐字一致。
+   */
+  historyTextMessages?(
+    input: { sessionIDs: SessionId[] },
+  ): Promise<Record<string, MessageWithParts[]>>;
   /**
    * History 三件套的隔离扫描作业。SQLite 文件库实现为只读旁路（独立线程、
    * 一次性只读连接、同时只一路）；未实现时 handler 走 listSessions/messages

@@ -1026,6 +1026,12 @@ export class SqliteSessionStore
     return messageRepository.sessionMessageCounts(this.db, input);
   }
 
+  async historyTextMessages(
+    input: { sessionIDs: SessionId[] },
+  ): Promise<Record<string, MessageWithParts[]>> {
+    return messageRepository.historyTextMessages(this.db, input);
+  }
+
   async runIsolatedHistoryJob(
     job: IsolatedHistoryJob,
     options?: IsolatedHistoryJobOptions,

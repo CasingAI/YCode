@@ -38,6 +38,8 @@ import {
 
 const DEFAULT_LIST_LIMIT = 20;
 const DEFAULT_SEARCH_LIMIT = 20;
+/** 跨会话搜索的正文批量读分组；与 adapters 的 historyTextMessages 分批上限一致。 */
+const HISTORY_SEARCH_SESSION_BATCH = 500;
 
 /** SessionStorePort 上 History 三件套真正用到的读方法。 */
 export interface HistoryStoreReads {
@@ -45,6 +47,10 @@ export interface HistoryStoreReads {
   getSession(sessionID: SessionId): Promise<SessionInfo | null>;
   messages(input: { sessionID: SessionId }): Promise<MessageWithParts[]>;
   sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>;
+  /** HistorySearch 的 SQL 下推读路径；缺席时回落逐会话 messages()，输出逐字一致。 */
+  historyTextMessages?(
+    input: { sessionIDs: SessionId[] },
+  ): Promise<Record<string, MessageWithParts[]>>;
 }
 
 export function throwIfHistoryQueryAborted(signal?: AbortSignal): void {
@@ -104,6 +110,7 @@ export async function runHistoryListQuery(
   const sessions = await store.listSessions({
     includeArchived,
     limit: HISTORY_LIST_SESSION_SCAN_CAP,
+    updatedSince: cutoff,
   });
   throwIfHistoryQueryAborted(options.signal);
   const filtered = sessions.filter((session) =>
@@ -214,12 +221,7 @@ export async function runHistorySearchQuery(
   let scanned = 0;
   let spanMin = Number.POSITIVE_INFINITY;
   let spanMax = Number.NEGATIVE_INFINITY;
-  for (const session of candidates) {
-    throwIfHistoryQueryAborted(options.signal);
-    scanned += 1;
-    if (session.time.updated < spanMin) spanMin = session.time.updated;
-    if (session.time.updated > spanMax) spanMax = session.time.updated;
-    const messages = await store.messages({ sessionID: session.id as SessionId });
+  const collectSessionHits = (session: SessionInfo, messages: readonly MessageWithParts[]): void => {
     const turns = buildTurns(messages, "both");
     for (const [index, turn] of turns.entries()) {
       if (input.role && turn.role !== input.role) continue;
@@ -233,6 +235,37 @@ export async function runHistorySearchQuery(
         at: turn.at,
         snippet: makeSnippet(turn.text, keywords),
       });
+    }
+  };
+  const noteScanned = (session: SessionInfo): void => {
+    scanned += 1;
+    if (session.time.updated < spanMin) spanMin = session.time.updated;
+    if (session.time.updated > spanMax) spanMax = session.time.updated;
+  };
+
+  if (store.historyTextMessages) {
+    // SQL 下推路径：批量只读文本片段（工具/推理片段不出库），批间检查取消信号。
+    const readTextMessages = store.historyTextMessages.bind(store);
+    for (let start = 0; start < candidates.length; start += HISTORY_SEARCH_SESSION_BATCH) {
+      throwIfHistoryQueryAborted(options.signal);
+      const batch = candidates.slice(start, start + HISTORY_SEARCH_SESSION_BATCH);
+      const grouped = await readTextMessages({
+        sessionIDs: batch.map((session) => session.id as SessionId),
+      });
+      for (const session of batch) {
+        noteScanned(session);
+        const messages = grouped[session.id];
+        if (!messages) continue;
+        collectSessionHits(session, messages);
+      }
+    }
+  } else {
+    // 测试替身 / 未实现可选方法的宿主：逐会话读全文，行为与下推路径逐字一致。
+    for (const session of candidates) {
+      throwIfHistoryQueryAborted(options.signal);
+      noteScanned(session);
+      const messages = await store.messages({ sessionID: session.id as SessionId });
+      collectSessionHits(session, messages);
     }
   }
 
@@ -341,7 +374,11 @@ async function resolveSearchCandidates(
   }
   const days = parsed.days ?? HISTORY_DEFAULT_SEARCH_DAYS;
   const cutoff = Date.now() - days * 86_400_000;
-  const sessions = await store.listSessions({ includeArchived: scope.includeArchived });
+  // 时间窗 SQL 下推：候选集在 SQL 里先按 time_updated 筛，JS 侧保留等值断言。
+  const sessions = await store.listSessions({
+    includeArchived: scope.includeArchived,
+    updatedSince: cutoff,
+  });
   throwIfHistoryQueryAborted(scope.signal);
   return sessions.filter((session) => {
     if (session.time.updated < cutoff) return false;

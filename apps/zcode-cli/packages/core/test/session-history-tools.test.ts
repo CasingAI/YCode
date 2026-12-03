@@ -1076,3 +1076,135 @@ test("History 三件套：有 runIsolatedHistoryJob 时把整次作业交出去�
   assert.deepEqual(seen, ["list", "read", "search"]);
 });
 
+
+// -----------------------------------------------
+// HistorySearch SQL 下推（historyTextMessages + updatedSince）
+// -----------------------------------------------
+
+/** 带工具片段的消息：非文本片段不应影响命中与段号。 */
+function assistantTurnWithToolPart(text: string, at = 1_700_000_000_000): MessageWithParts {
+  const turn = assistantTurn(text, at);
+  turn.parts.unshift({
+    id: `part_tool_${++seq}`,
+    sessionID: turn.info.sessionID,
+    messageID: turn.info.id,
+    type: "tool",
+    state: { status: "completed", output: "root cause 工具输出", time: { start: at, end: at } },
+  } as MessageWithParts["parts"][number]);
+  return turn;
+}
+
+/** stubStore + 按 historyTextMessages 契约投影的假下推读（片段只剩 text、无文本的消息缺席）。 */
+function stubStoreWithTextPushdown(
+  sessions: SessionInfo[],
+  messagesBySession: Record<string, MessageWithParts[]>,
+): SessionStorePort {
+  const base = stubStore(sessions, messagesBySession);
+  return {
+    ...base,
+    historyTextMessages: async ({ sessionIDs }: { sessionIDs: SessionId[] }) =>
+      Object.fromEntries(
+        sessionIDs
+          .filter((id) => id in messagesBySession)
+          .map((id) => [
+            id,
+            messagesBySession[id]
+              .map((row) => ({
+                info: row.info,
+                parts: row.parts.filter((part) => part.type === "text"),
+              }))
+              .filter((row) => row.parts.length > 0),
+          ]),
+      ),
+  } as unknown as SessionStorePort;
+}
+
+test("HistorySearch：有/无 historyTextMessages 两种 store 输出逐字一致", async () => {
+  const now = Date.now();
+  const sessions = [
+    sessionInfo("sess_main", { time: { created: now, updated: now } }),
+    sessionInfo("sess_tools", { title: "工具会话", time: { created: now, updated: now } }),
+  ];
+  const messagesBySession: Record<string, MessageWithParts[]> = {
+    sess_main: [assistantTurn("讨论 root cause 与修复方案")],
+    // 工具片段在前、文本在后：下推路径剥掉工具片段后，段号必须与全文路径一致
+    sess_tools: [assistantTurnWithToolPart("工具会话的 root cause 分析")],
+  };
+  const plain = HistorySearchOutputSchema.parse(
+    await historySearchToolEntry.handler({ query: "root cause" }, fakeContext(stubStore(sessions, messagesBySession))),
+  );
+  const pushed = HistorySearchOutputSchema.parse(
+    await historySearchToolEntry.handler(
+      { query: "root cause" },
+      fakeContext(stubStoreWithTextPushdown(sessions, messagesBySession)),
+    ),
+  );
+  assert.deepEqual(pushed, plain);
+  assert.deepEqual(
+    pushed.hits.map((h) => [h.sessionId, h.segment]),
+    [["sess_main", 1], ["sess_tools", 1]],
+  );
+});
+
+test("HistorySearch：时间窗经 updatedSince 下推给 listSessions", async () => {
+  const now = Date.now();
+  const captured: Array<{ updatedSince?: number } | undefined> = [];
+  const sessions = [sessionInfo("sess_new", { time: { created: now, updated: now } })];
+  const base = stubStore(sessions, { sess_new: [assistantTurn("root cause")] });
+  const store = {
+    ...base,
+    listSessions: async (input?: { updatedSince?: number }) => {
+      captured.push(input);
+      return sessions;
+    },
+  } as unknown as SessionStorePort;
+
+  HistorySearchOutputSchema.parse(
+    await historySearchToolEntry.handler({ query: "root cause", days: 7 }, fakeContext(store)),
+  );
+  const before = captured[0]?.updatedSince;
+  assert.ok(before, "search 应传 updatedSince");
+  assert.ok(
+    Math.abs(before - (now - 7 * DAY_MS)) < 5_000,
+    `updatedSince 应约等于 now-7d：${before}`,
+  );
+
+  HistorySearchOutputSchema.parse(
+    await historySearchToolEntry.handler({ query: "root cause" }, fakeContext(store)),
+  );
+  assert.ok(
+    Math.abs(captured[1]?.updatedSince! - (now - 90 * DAY_MS)) < 5_000,
+    `缺省 days=90 也应下推：${captured[1]?.updatedSince}`,
+  );
+});
+
+test("HistorySearch：批间取消，第二批不再读取", async () => {
+  const now = Date.now();
+  const sessionCount = 501; // 501 个候选 → 至少两批（500 + 1）
+  const sessions = Array.from({ length: sessionCount }, (_, i) =>
+    sessionInfo(`sess_bulk_${i}`, { time: { created: now, updated: now } }),
+  );
+  const controller = new AbortController();
+  let readCalls = 0;
+  const base = stubStore(sessions, {});
+  const store = {
+    ...base,
+    historyTextMessages: async ({ sessionIDs }: { sessionIDs: SessionId[] }) => {
+      readCalls += 1;
+      if (readCalls === 1) controller.abort();
+      return Object.fromEntries(sessionIDs.map((id) => [id, []]));
+    },
+  } as unknown as SessionStorePort;
+  const context = {
+    sessionStore: store,
+    toolCallId: "call_cancel",
+    abortSignal: controller.signal,
+    sessionId: "sess_current",
+  } as unknown as ToolExecutionContext;
+
+  await assert.rejects(
+    historySearchToolEntry.handler({ query: "root cause" }, context),
+    (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+  );
+  assert.equal(readCalls, 1, "中止后第二批不得开读");
+});

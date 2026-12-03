@@ -24,11 +24,13 @@
 - 段号坐标系：一个会话的「段」= 按 `time_created` 排序、经过上述噪声过滤（`role=both` 口径）后的每条消息的文本聚合。`HistorySearch` 命中的「段 N」可以用 `HistoryRead(role="both", fromSegment=N)` 精确落地；两者必须复用同一套过滤与拼装实现，不允许出现第二份坐标逻辑。
 - 分页：`HistoryList` 的 `offset`（默认 0）作用在**过滤之后**的列表上（与 SQL `OFFSET` 无关：过滤在内存里、在 `listSessions` 之后，SQL 分页会分页到未过滤集合）；`limit` 上限 500；输出带 `total`（扫描窗口内匹配总数）、`offset`（回显）、`truncated`（被 limit 或扫描窗口截断时 true）；模型文本截断时给出“第 X-Y 个 · 共 N 个（还有更多，传 offset=…续查）”。
 - 分页：`HistorySearch` 同样支持 `offset`（默认 0）+ `limit` 命中分页：先扫完全部候选会话收集全部命中，再在内存里按 `offset/limit` 切页；输出带 `total`（全部命中数）、`offset`（回显）、`truncated`（`offset + 本页条数 < total` 时 true）；模型文本截断时给出“第 X-Y 个 · 共 N 个（还有更多，传 offset=…续查）”，与 `HistoryList` 同一版式。
-- `HistorySearch` 不设上限：`limit` 无最大值（想搜多少搜多少，缺省 20 条只是默认页大小）；跨会话候选不设会话扫描 cap（`listSessions` 不传 limit，全量按更新时间倒序取回再按 `days` 过滤）。候选默认排除已归档（`includeArchived` 缺省 false，走 `time_archived is null` 过滤），`includeArchived=true` 才纳入。
+- `HistorySearch` 不设上限：`limit` 无最大值（想搜多少搜多少，缺省 20 条只是默认页大小）；跨会话候选不设会话扫描 cap（`listSessions` 不传 limit，全量按更新时间倒序取回，时间窗经 `updatedSince` 由 SQL 过滤）。候选默认排除已归档（`includeArchived` 缺省 false，走 `time_archived is null` 过滤），`includeArchived=true` 才纳入。
 - `HistorySearch` 默认时间窗 90 天（`HISTORY_DEFAULT_SEARCH_DAYS = 90`，上限仍 365 天）；`sessionId` 限定搜索不受时间窗影响。
 - 分页：`maxChars` 默认 24000，`0` 表示不截断（大会话会冲垮上下文，仅限明确需要全文时使用）；`fromSegment` 与 `offset` 互斥，`fromSegment` 优先；响应携带 `nextOffset` 供续读。
 - 检索语义：多关键词空格分隔为 AND；返回命中片段（命中位置 ±90 字符、压平换行、关键词 `【】` 高亮）；时间窗（`days`，默认 90 天、上限 365 天）限制候选范围；`limit` 无上限（缺省 20，需要多少传多少），`offset`（默认 0）翻页；候选会话全量扫描（不设会话数 cap）。
-- 范围口径（`scopeNote`）：只宣称「实际扫描」的范围，不宣称过滤窗口。时间窗只决定候选集，且命中 `limit` 提前 break 后排在后面的候选不会被读取，因此跨会话搜索的 `scopeNote` 必须报告实际读取正文的会话数（被截断时为 `已扫/候选`）与这些会话 `time.updated` 的真实跨度（`更新于 MM-DD ~ MM-DD`，跨年带年份）；候选为空时无跨度可报，才回退报告时间窗（`最近 N 天 · 0 个会话`），供模型据此加大 `days`。归档口径必须同时回告：默认排除时 `scopeNote` 含「已排除已归档会话（如需包含请传 includeArchived=true）」，显式纳入（`includeArchived=true`）时含「含已归档会话」；`HistoryList` 的 `scopeNote` 同一规则。
+- SQL 下推（SQLite 宿主的性能口径，不改变检索语义）：时间窗经 `listSessions` 的 `updatedSince` 由 SQL 的 `time_updated >= ?` 完成第一层过滤；正文读取走 `historyTextMessages`，SQL 只返回 user/assistant 消息行和文本片段（`json_extract(data,'$.type')='text'`，由部分覆盖索引 `part_history_text_idx` 承载），工具输出、推理等片段不出库。隐藏会话判定仍只有 `isHiddenHistorySession` 一处（JS，不改写进 SQL）；无 `historyTextMessages` 的宿主（测试替身、未升级 store）回落逐会话 `messages()` 路径，搜索输出逐字一致。
+- 段号坐标系不受 SQL 下推影响：`historyTextMessages` 的消息与片段排序规则与 `messages()` 相同（消息按 `sequence is null, sequence, time_created, rowid`，片段按 `sequence is null, sequence, time_created, id`），`buildTurns` 仍是唯一的段号实现。
+- 范围口径（`scopeNote`）：只宣称「实际扫描」的范围，不宣称过滤窗口。时间窗只决定候选集；搜索先扫完全部候选会话再在内存里切页（`limit` 不减少扫描量），因此跨会话搜索的 `scopeNote` 报告全部候选会话数与这些会话 `time.updated` 的真实跨度（`更新于 MM-DD ~ MM-DD`，跨年带年份）；候选为空时无跨度可报，才回退报告时间窗（`最近 N 天 · 0 个会话`），供模型据此加大 `days`。归档口径必须同时回告：默认排除时 `scopeNote` 含「已排除已归档会话（如需包含请传 includeArchived=true）」，显式纳入（`includeArchived=true`）时含「含已归档会话」；`HistoryList` 的 `scopeNote` 同一规则。
 
 ## 与用户级 history MCP server 的语义对照
 
@@ -53,9 +55,11 @@ Tool handler (HistoryList/Read/Search)
   ├─ 有 SessionStorePort.runIsolatedHistoryJob（SQLite 文件库）
   │    └─ 进程内旁路队列（同时只一路）
   │         └─ 工作线程：打开 { readOnly: true } 连接 → 扫描/过滤/拼装 → 关闭连接 → 退出
+  │              ├─ listSessions({ updatedSince })：SQL 按时间窗筛候选会话
+  │              ├─ Search 正文走 historyTextMessages：SQL 只读 user/assistant 消息行 + 文本片段（部分覆盖索引 part_history_text_idx）
   │              └─ 只把 List/Read/Search 结构化 Output 搬回运行时线程
   └─ 无旁路方法（测试替身、:memory:、其它宿主）
-       └─ listSessions / getSession / messages / sessionMessageCounts?
+       └─ listSessions / getSession / messages / sessionMessageCounts? / historyTextMessages?
             └─ 同一套过滤/拼装/分页/片段纯函数
                  └─ 结构化 Output + formatModelContent（模型文本）
 ```
@@ -80,6 +84,8 @@ Tool handler (HistoryList/Read/Search)
 - schema：`@zcode/contracts` `tools/history.ts`（`HISTORY_LIST_TOOL_NAME` / `HISTORY_READ_TOOL_NAME` / `HISTORY_SEARCH_TOOL_NAME`）。
 - port：`SessionStorePort` 可选方法：
   - `sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>`；SQLite adapter 实现为单条 group-by 查询，无 schema migration。其他宿主/测试替身可不实现，`HistoryList` 降级为省略 `messageCount` 字段。
+  - `historyTextMessages?(input: { sessionIDs: SessionId[] }): Promise<Record<string, MessageWithParts[]>>`：跨会话搜索专用批量读。只返回带文本片段的 user/assistant 消息，片段只含 text 类型；消息与片段排序规则与 `messages()` 相同（段号坐标系不变），只保留至少有一个文本片段的消息。SQLite adapter 实现为每 500 会话一批、片段查询走 `part_history_text_idx` 覆盖索引；其他宿主可不实现，`HistorySearch` 回落逐会话 `messages()`。
+  - `listSessions` 输入新增可选 `updatedSince?: number`：SQL 级 `time_updated >= ?` 过滤；`HistoryList`/`HistorySearch` 传时间窗起点，JS 侧保留等值断言，不单独依赖 SQL 结果。
   - `runIsolatedHistoryJob?(job, { signal })`：一次提交 List / Read / Search 作业和取消信号，返回与三件套 Output 同形的结构化结果。SQLite 文件库实现为只读旁路；未实现则 handler 走内存循环（核心单测、假 store 不改行为）。`:memory:` 或没有文件路径的 store 不走旁路（第二条连接读不到同一份内存库），查询仍在该 store 自己的读方法上完成。
 - handler：`packages/core/src/tool/handlers/history-list.ts` / `history-read.ts` / `history-search.ts`，注册进 `handlers/index.ts` 的 `builtInTools`。有旁路方法就把整次作业交出去；没有则保持现有端口读 + 纯函数装配。
 - 权限：`session.history.read`，`patternSources/alwaysAllowPatternSources = ["toolName"]`、`denyPriority = "beforeAsk"`（只读免审批档位）。
@@ -87,7 +93,7 @@ Tool handler (HistoryList/Read/Search)
 
 ## 明确不做
 
-- 不建全文索引（保持与 MCP server 相同的顺序扫描性能特征）。
+- 不建 FTS5 等全文索引；检索保持顺序关键词匹配（AND）。性能来自 SQL 下推（`updatedSince`、片段类型过滤）与文本片段部分覆盖索引 `part_history_text_idx`，不改变匹配语义。
 - 不为旧 `mcp__history__*` 工具名注册 registry alias（旧 transcript 不重放）。
 - 卡上不做会话跳转、复制等动作（纯只读展示；跳转需要跨会话导航链路，另立 spec）。
 
@@ -185,4 +191,5 @@ kindLabel 一行（fail-closed，不报错）。
 5. 会话不存在 → `status=not_found`；会话无符合条件的正文 → 明确提示（如纯工具调用会话），且该提示带上该会话的工具调用总次数，不得因正文为空而隐去已有工作量。
 6. 端口缺席（未接线的宿主）→ 报 `ConfigurationError`，不静默返回假数据；`sessionMessageCounts` 缺席 → `HistoryList` 正常返回、仅省略 `messageCount`。
 7. 工具免审批直接执行；hook/权限规则按 `HistoryList`/`HistoryRead`/`HistorySearch` 工具名匹配。
-8. `HistorySearch` 的 `scopeNote` 反映实际扫描：跨会话展示扫描会话数与已扫会话的更新时间跨度；命中上限提前截断时展示 `已扫/候选` 且跨度只覆盖已扫部分；候选为空回退时间窗文案。归档口径同步回告：默认排除时含「已排除已归档会话（如需包含请传 includeArchived=true）」，显式纳入时含「含已归档会话」。
+8. `HistorySearch` 的 `scopeNote` 反映实际扫描：跨会话展示候选会话数与这些会话的更新时间跨度（搜索先扫完全部候选再切页，`limit` 不减少扫描量）；候选为空回退时间窗文案。归档口径同步回告：默认排除时含「已排除已归档会话（如需包含请传 includeArchived=true）」，显式纳入时含「含已归档会话」。
+9. 同一份数据，有 `historyTextMessages` 与没有该方法的两种 store 的搜索输出逐字一致（命中、顺序、段号、snippet）；SQLite 路径的正文查询计划走 `part_history_text_idx`（COVERING），工具/推理片段不出库。

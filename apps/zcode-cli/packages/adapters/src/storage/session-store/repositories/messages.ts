@@ -278,6 +278,58 @@ export function sessionMessageCounts(
   return counts;
 }
 
+// HistorySearch 的 SQL 下推读路径：跨会话批量取「user/assistant 消息行 + 文本片段」。
+// part 查询走 0026 的部分覆盖索引 part_history_text_idx（只收录 text 片段），工具输出、
+// 推理等片段不出库——大会话库上它们占片段数据量 97%，是搜索耗时大头。
+// 消息行不在 SQL 里按 role 过滤：json_extract 会把 data 全文再解析一遍，实测比整体
+// 读出后由 buildTurns 在 JS 里一次判定更慢（90 天 71 万行：6.3s → 8.1s）。
+// 消息与片段的排序规则与 messages() 相同（批次查询多加一列 session_id 分组），
+// 段号坐标系不变；没有文本片段的消息不出现。未知 session id 静默缺席。
+export async function historyTextMessages(
+  db: DatabaseSync,
+  input: { sessionIDs: SessionId[] },
+): Promise<Record<string, MessageWithParts[]>> {
+  const uniqueIDs = [...new Set(input.sessionIDs)];
+  const result: Record<string, MessageWithParts[]> = {};
+  // SQLite 默认变量数上限 999：500 会话一批留出余量，两条查询共用同一批占位符。
+  for (let i = 0; i < uniqueIDs.length; i += 500) {
+    const batch = uniqueIDs.slice(i, i + 500);
+    const placeholders = batch.map(() => "?").join(", ");
+    const messageRows = db
+      .prepare(
+        `select * from message
+        where session_id in (${placeholders})
+        order by session_id, sequence is null, sequence, time_created, rowid`,
+      )
+      .all(...batch) as unknown as MessageRow[];
+    // 不 select time_updated：它不在索引列里，取它会让每行回主表，破坏覆盖扫描。
+    // 解码只读 data/id/session_id/message_id，该列没有消费者。
+    const partRows = db
+      .prepare(
+        `select session_id, message_id, sequence, time_created, id, data from part
+        where json_extract(data, '$.type') = 'text' and session_id in (${placeholders})
+        order by session_id, message_id, sequence is null, sequence, time_created, id`,
+      )
+      .all(...batch) as unknown as PartRow[];
+    const partsByMessage = new Map<string, MessagePart[]>();
+    for (const row of partRows) {
+      const part = decodePartRow(row);
+      const list = partsByMessage.get(row.message_id) ?? [];
+      list.push(part);
+      partsByMessage.set(row.message_id, list);
+    }
+    for (const row of messageRows) {
+      const parts = partsByMessage.get(row.id);
+      if (!parts || parts.length === 0) continue;
+      (result[row.session_id] ??= []).push({
+        info: decodeMessageRow(row),
+        parts,
+      });
+    }
+  }
+  return result;
+}
+
 export async function messageWithParts(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },

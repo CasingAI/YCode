@@ -218,6 +218,13 @@ export async function listSessions(
     clauses.push("time_archived is null");
   }
 
+  // History 时间窗的 SQL 下推（updatedSince）：13k+ 会话的库里先在索引上把旧会话
+  // 排除掉，JS 侧只做等值断言，不再承担第一层过滤。
+  if (input.updatedSince !== undefined) {
+    clauses.push("time_updated >= ?");
+    values.push(input.updatedSince);
+  }
+
   const where = clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
   const limitValue = input.limit && input.limit > 0 ? input.limit : undefined;
   const limit = limitValue === undefined ? "" : " limit ?";

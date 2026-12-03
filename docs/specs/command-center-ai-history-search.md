@@ -219,7 +219,7 @@ mobile: replayable ─ snapshot + gap repair ┘
 
 - 浮层内多轮追问、把搜索转正成正式任务。
 - 用 TaskIndex 的关键词结果冒充 AI。
-- 新建全文索引。
+- 新建全文索引（FTS5）；History 检索性能走 SQL 下推 + 文本片段部分覆盖索引（见 `docs/specs/session-history-tools.md`），语义仍是顺序匹配。
 - 跨多个远端 Host 一次搜完。
 - 给 History 工具单独做工具卡。
 - 模型选择器（沿用发起时工作区当前模型，见「隐藏会话所有者」）。
