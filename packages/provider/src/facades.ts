@@ -141,6 +141,8 @@ export interface ProviderSettingsModelCandidateView {
   readonly kind: "candidate";
   readonly modelId: ModelId;
   readonly builtin: boolean;
+  /** 发现层提供的标签，与个人配置覆盖后的展示名分开。 */
+  readonly discoveredDisplayName?: string;
   readonly effectiveBuiltinConfig: ModelConfigObject;
   readonly personalExactConfig?: ModelConfigObject;
   readonly useRecommendedConfig?: boolean;
@@ -898,10 +900,15 @@ function createProviderSettingsView(input: {
             provider.providerId,
             model.modelId,
           );
+          const discoveredDisplayName = input.discoveredModelRules?.getExact(
+            provider.providerId,
+            model.modelId,
+          )?.displayName;
           return Object.freeze({
             kind: model.kind,
             modelId: model.modelId,
             builtin: model.source === "builtin",
+            ...(discoveredDisplayName ? { discoveredDisplayName } : {}),
             effectiveBuiltinConfig: model.effectiveBuiltinConfig.toJSON(),
             ...(personalModelConfig ? { personalExactConfig: personalModelConfig.toJSON() } : {}),
             ...(personalModelRule

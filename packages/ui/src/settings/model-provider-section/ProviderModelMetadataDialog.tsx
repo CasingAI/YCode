@@ -10,6 +10,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog.js";
 import { Input } from "@/components/ui/input.js";
+import type { ProviderSettingsFormModel } from "@/lib/providerSettingsFormTypes.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { ModelConfigObject } from "@zcode/provider";
 import type {
@@ -17,7 +18,10 @@ import type {
   ProviderModelDraftCommitResult,
 } from "@/settings/model-provider-section/ProviderModelMetadata.js";
 import { ProviderModelInputModalityOptions } from "@/settings/model-provider-section/ProviderModelModalityOptions.js";
-import { BooleanModelOption } from "@/settings/model-provider-section/ProviderModelMetadataFields.js";
+import {
+  BooleanModelOption,
+  ReadOnlyModelId,
+} from "@/settings/model-provider-section/ProviderModelMetadataFields.js";
 import {
   ModelSettingsGroup,
   ProviderModelProxyModeSettings,
@@ -59,7 +63,7 @@ export function ProviderModelMetadataDialog({
   onCommit,
   onReload,
   modelConfigResolutionPending = false,
-  modelIdReadOnly = false,
+  editingModel,
   saving = false,
   modelDefaultsLoaded,
   /** cliproxy-* 提供商的模型不提供网络选项：上游代理只在 Provider 级配置（实例级生效）。 */
@@ -80,7 +84,7 @@ export function ProviderModelMetadataDialog({
   onCommit: () => boolean | Promise<boolean>;
   onReload?: () => void;
   modelConfigResolutionPending?: boolean;
-  modelIdReadOnly?: boolean;
+  editingModel?: ProviderSettingsFormModel;
   saving?: boolean;
   modelDefaultsLoaded?: boolean;
   /** cliproxy-* 提供商的模型不提供网络选项：上游代理只在 Provider 级配置（实例级生效）。 */
@@ -93,15 +97,21 @@ export function ProviderModelMetadataDialog({
     const result = await onCommit();
     if (!result) setValidationAttempt((value) => value + 1);
   };
+  const modelIdInputId = useId();
   const contextWindowInputId = useId();
   const maxOutputInputId = useId();
   const smart = draft.useRecommendedConfigValue !== false;
   const activeOverrides = smart ? overrideFields : new Set<string>();
   const overridden = (field: string, legacy = false) =>
     smart && (activeOverrides ? activeOverrides.has(field) : legacy);
-  const editModelLabel = intl.formatMessage({
-    id: "settings.modelProvider.editModel",
-  });
+  const editModelLabel = intl.formatMessage({ id: "settings.modelProvider.editModel" });
+  // 同步模型的完整 ID 负责账号路由，修改它会失去原来的账号绑定。
+  const showSyncedIdInAdvanced = Boolean(editingModel?.discoveredDisplayName);
+  const modelName =
+    editingModel?.discoveredDisplayName ??
+    editingModel?.config.displayName ??
+    editingModel?.modelId;
+  const modelIdLabel = intl.formatMessage({ id: "settings.modelProvider.modelId" });
   // 新增模型时模型 ID 为空，如果沿用编辑态的上下文窗口自动聚焦，会让用户先落到默认数值字段。
   // 编辑态仍保留上下文窗口自动聚焦和选中，方便直接修改已有模型配置。
   const shouldFocusModelIdInput = mode === "add";
@@ -153,14 +163,13 @@ export function ProviderModelMetadataDialog({
         className="max-h-[min(48rem,calc(100vh-4rem))] max-w-2xl grid-rows-[auto_minmax(0,1fr)_auto_auto] overflow-clip"
         data-no-model-drag="true"
       >
-        <DialogHeader className="pr-8">
-          <DialogTitle className="truncate">
-            {intl.formatMessage({
-              id:
-                mode === "add"
-                  ? "settings.modelProvider.addModel"
-                  : "settings.modelProvider.editModel",
-            })}
+        <DialogHeader className="min-w-0 pr-8">
+          <DialogTitle className="truncate" title={mode === "edit" ? modelName : undefined}>
+            {mode === "add"
+              ? intl.formatMessage({ id: "settings.modelProvider.addModel" })
+              : modelName
+                ? intl.formatMessage({ id: "settings.modelProvider.editNamedModel" }, { modelName })
+                : editModelLabel}
           </DialogTitle>
           <DialogDescription className="sr-only">
             {intl.formatMessage({
@@ -179,23 +188,22 @@ export function ProviderModelMetadataDialog({
           className="min-h-0 min-w-0 -mr-3 space-y-4 overflow-y-auto pr-4"
           data-model-settings-scroll="true"
         >
-          <ModelSettingsGroup group="basic">
-            <div data-model-identity-row="true" className="flex flex-col gap-4">
-              <div className="min-w-0 flex-1">
-                <label className="mb-1 block text-ui-base text-foreground-subtle">
-                  {intl.formatMessage({ id: "settings.modelProvider.modelId" })}
+          {showSyncedIdInAdvanced ? null : (
+            <ModelSettingsGroup group="basic">
+              <div data-model-identity-row="true">
+                <label htmlFor={modelIdInputId} className="mb-1 block text-foreground-subtle">
+                  {modelIdLabel}
                 </label>
                 <Input
                   {...TECHNICAL_INPUT_ATTRIBUTES}
+                  id={modelIdInputId}
                   type="text"
                   autoFocus={shouldFocusModelIdInput}
                   size="lg"
                   className={cn("font-mono", modelEditorControlStyle(false))}
-                  readOnly={modelIdReadOnly}
+                  readOnly={editingModel?.builtin}
                   value={draft.idValue}
-                  placeholder={intl.formatMessage({
-                    id: "settings.modelProvider.modelId",
-                  })}
+                  placeholder={modelIdLabel}
                   onChange={(event) => {
                     onDraftChange({ idValue: event.target.value });
                   }}
@@ -205,8 +213,8 @@ export function ProviderModelMetadataDialog({
                   onKeyDown={handleTechnicalInputKeyDown}
                 />
               </div>
-            </div>
-          </ModelSettingsGroup>
+            </ModelSettingsGroup>
+          )}
           <ModelSettingsGroup group="tokens">
             <div className="space-y-3">
               <div>
@@ -311,6 +319,11 @@ export function ProviderModelMetadataDialog({
             errorField={draftErrorField}
             validationAttempt={validationAttempt}
           >
+            {showSyncedIdInAdvanced ? (
+              <ModelSettingsGroup group="advanced">
+                <ReadOnlyModelId value={draft.idValue} />
+              </ModelSettingsGroup>
+            ) : null}
             <ModelSettingsGroup group="modalities">
               <div className="space-y-3">
                 <div>
@@ -337,26 +350,23 @@ export function ProviderModelMetadataDialog({
                   <ModelConfigHelp field="capabilities" />
                 </div>
                 <div className="flex flex-wrap gap-2" data-model-capabilities-options="true">
-                  {(
-                    [
-                      "supportsJsonSchemaOutput",
-                      "supportsMidConversationSystem",
-                    ] as const
-                  ).map((property) => {
-                    const field = `${property}Value` as const;
-                    return (
-                      <BooleanModelOption
-                        key={property}
-                        label={intl.formatMessage({ id: `settings.modelProvider.${property}` })}
-                        selected={draft[field] ?? false}
-                        onToggle={() => onDraftChange({ [field]: !(draft[field] ?? false) })}
-                        overridden={overridden(
-                          field,
-                          personalConfig?.properties?.[property] !== undefined,
-                        )}
-                      />
-                    );
-                  })}
+                  {(["supportsJsonSchemaOutput", "supportsMidConversationSystem"] as const).map(
+                    (property) => {
+                      const field = `${property}Value` as const;
+                      return (
+                        <BooleanModelOption
+                          key={property}
+                          label={intl.formatMessage({ id: `settings.modelProvider.${property}` })}
+                          selected={draft[field] ?? false}
+                          onToggle={() => onDraftChange({ [field]: !(draft[field] ?? false) })}
+                          overridden={overridden(
+                            field,
+                            personalConfig?.properties?.[property] !== undefined,
+                          )}
+                        />
+                      );
+                    },
+                  )}
                 </div>
               </div>
             </ModelSettingsGroup>
@@ -379,11 +389,15 @@ export function ProviderModelMetadataDialog({
         </div>
         <ModelConfigDraftFeedback error={draftErrorMessage} matched={modelDefaultsLoaded} />
         <ProviderModelMetadataDialogActions
-          leadingAction={onReload ? (
-            <Button type="button" variant="outline" disabled={saving} onClick={onReload}>
-              {intl.formatMessage({ id: "settings.modelProvider.modelMetadata.reload" })}
-            </Button>
-          ) : <ModelConfigRestoreButton disabled={saving} onRestore={onRestore} />}
+          leadingAction={
+            onReload ? (
+              <Button type="button" variant="outline" disabled={saving} onClick={onReload}>
+                {intl.formatMessage({ id: "settings.modelProvider.modelMetadata.reload" })}
+              </Button>
+            ) : (
+              <ModelConfigRestoreButton disabled={saving} onRestore={onRestore} />
+            )
+          }
           saveLabel={intl.formatMessage({ id: "common.save" })}
           cancelLabel={intl.formatMessage({ id: "common.cancel" })}
           saving={saving}

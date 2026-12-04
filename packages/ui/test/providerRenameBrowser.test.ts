@@ -15,6 +15,18 @@ import { ServiceProvider } from "@/hooks/useServices.js";
 import { PlatformProvider } from "@/hooks/usePlatform.js";
 
 const pending = [];
+const inheritedConfig = {
+  properties: {
+    contextWindow: 128000,
+    inputFormat: { supportsText: true },
+    outputFormat: { supportsText: true },
+    supportsToolCall: true,
+  },
+  optionSpecs: {
+    reasoningLevel: { values: ["off"], map: JSON.stringify({ thinking: "enabled" }) },
+    maxOutputTokens: { max: 8192 },
+  },
+};
 function Harness() {
   const [provider, setProvider] = useState({
     providerId: "account-test",
@@ -29,8 +41,19 @@ function Harness() {
     models: [{
       kind: "candidate",
       modelId: "codex-test/vendor/model",
+      discoveredDisplayName: "vendor/model",
       builtin: false,
-      config: { displayName: "vendor/model" },
+      inheritedConfig,
+      config: { ...inheritedConfig, displayName: "vendor/model" },
+      personalConfig: {},
+      hasPersonalConfig: false,
+      executable: true,
+      selectable: true,
+    }, {
+      kind: "candidate",
+      modelId: "vendor/manual",
+      builtin: false,
+      config: {},
       personalConfig: {},
       hasPersonalConfig: false,
       executable: true,
@@ -38,6 +61,12 @@ function Harness() {
     }],
   });
   const [testedModel, setTestedModel] = useState("");
+  const [savedModel, setSavedModel] = useState("");
+  const [copiedId, setCopiedId] = useState("");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (value) => setCopiedId(value) },
+  });
   const [submitted, setSubmitted] = useState([]);
   return <>
     <button data-testid="outside">Outside</button>
@@ -48,7 +77,13 @@ function Harness() {
     }}>Publish</button>
     <output data-testid="submitted">{JSON.stringify(submitted)}</output>
     <output data-testid="tested-model">{testedModel}</output>
-    <InlineEditableProviderCard provider={provider} hideConnectionSection onTestModel={async (providerId, modelId) => {
+    <output data-testid="saved-model">{savedModel}</output>
+    <output data-testid="copied-id">{copiedId}</output>
+    <InlineEditableProviderCard provider={provider} settingsRevision={1} hideConnectionSection
+      onSavePersonalModelDraft={async ({ originalModelId, nextModelId, personalConfig }) => {
+        setSavedModel(JSON.stringify([originalModelId, nextModelId, personalConfig.properties?.contextWindow]));
+      }}
+      onTestModel={async (providerId, modelId) => {
       setTestedModel(providerId + ":" + modelId);
       return { success: true };
     }} onSave={(next) => {
@@ -63,7 +98,7 @@ createRoot(document.getElementById("root")).render(
 );
 `;
 
-test("CLI Proxy 既有菜单聚焦名称，支持确认、取消与延迟回显", { timeout: 45_000 }, async (t) => {
+test("CLI Proxy 模型编辑与供应商改名", { timeout: 45_000 }, async (t) => {
   const browser = await loadChromium();
   if (!browser) return t.skip("未找到独立 Chromium");
   const { build } = await import("esbuild");
@@ -126,11 +161,47 @@ test("CLI Proxy 既有菜单聚焦名称，支持确认、取消与延迟回显"
     };
 
     await page.getByText("vendor/model", { exact: true }).waitFor({ timeout: 5000 });
-    await page.getByTitle("测试模型", { exact: true }).click();
+    await page.getByTitle("测试模型", { exact: true }).first().click();
     await page
       .getByTestId("tested-model")
       .getByText("account-test:codex-test/vendor/model", { exact: true })
       .waitFor();
+
+    const editModelButtons = page.getByRole("button", { name: "编辑模型配置" });
+    const dialog = page.getByRole("dialog");
+    const modelId = dialog.getByRole("textbox", { name: "模型 ID", exact: true });
+    await editModelButtons.nth(0).click();
+    await dialog
+      .getByRole("heading", { name: "编辑 vendor/model", exact: true })
+      .waitFor({ timeout: 3000 });
+    assert.equal(await modelId.count(), 0);
+    await dialog.getByRole("button", { name: "高级配置" }).click();
+    await modelId.waitFor();
+    assert.equal(await modelId.inputValue(), "codex-test/vendor/model");
+    assert.equal(await modelId.isEditable(), false);
+    await dialog.getByRole("button", { name: "复制模型 ID" }).click();
+    await page
+      .getByTestId("copied-id")
+      .getByText("codex-test/vendor/model", { exact: true })
+      .waitFor({ timeout: 3000 });
+    await dialog.getByRole("textbox", { name: "上下文窗口", exact: true }).fill("131072");
+    await dialog.getByRole("button", { name: "保存", exact: true }).click();
+    await dialog.waitFor({ state: "hidden", timeout: 3000 }).catch(async (error) => {
+      assert.deepEqual(errors, []);
+      assert.deepEqual(await dialog.getByRole("alert").allTextContents(), []);
+      throw error;
+    });
+    assert.deepEqual(JSON.parse((await page.getByTestId("saved-model").textContent())!), [
+      "codex-test/vendor/model",
+      "codex-test/vendor/model",
+      131072,
+    ]);
+
+    await editModelButtons.nth(1).click();
+    await dialog.getByRole("heading", { name: "编辑 vendor/manual", exact: true }).waitFor();
+    assert.equal(await modelId.inputValue(), "vendor/manual");
+    assert.equal(await modelId.isEditable(), true);
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
 
     await startRename();
     await input.fill("  Codex Work  ");

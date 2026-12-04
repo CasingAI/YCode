@@ -32,6 +32,9 @@ function projectProviderSettingsProviders(
       kind: model.kind,
       modelId: model.modelId,
       builtin: model.builtin,
+      ...(model.discoveredDisplayName
+        ? { discoveredDisplayName: model.discoveredDisplayName }
+        : {}),
       inheritedConfig: structuredClone(model.effectiveBuiltinConfig),
       personalConfig: structuredClone(model.personalExactConfig ?? {}),
       useRecommendedConfig: model.useRecommendedConfig,

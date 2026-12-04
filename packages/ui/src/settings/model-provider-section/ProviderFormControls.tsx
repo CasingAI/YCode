@@ -377,7 +377,7 @@ export function ModelRowInput({
             onModelIdBlur={() => {
               void editor.flush().catch(() => undefined);
             }}
-            modelIdReadOnly={model.builtin}
+            editingModel={editingModel}
           />
           {onDelete ? (
             <Button

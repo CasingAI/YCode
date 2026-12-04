@@ -1,10 +1,59 @@
-import { CheckIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { CheckIcon, CopyIcon } from "lucide-react";
+import { useId, type ReactNode } from "react";
+import { Input } from "@/components/ui/input.js";
+import { toast } from "@/components/ui/toast.js";
+import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { copyTextToClipboard } from "@/lib/clipboardFeedback.js";
 import { Button } from "@/components/ui/button.js";
 import { cn } from "@/components/lib/utils.js";
 import { Textarea } from "@/components/ui/textarea.js";
 import { TECHNICAL_INPUT_ATTRIBUTES } from "@/lib/technicalInputAttributes.js";
 import { modelEditorControlStyle } from "@/settings/model-provider-section/modelEditorControlStyle.js";
+
+export function ReadOnlyModelId({ value }: { value: string }) {
+  const { intl } = useZCodeIntl();
+  const inputId = useId();
+  const copyLabel = intl.formatMessage({ id: "settings.modelProvider.copyModelId" });
+  const copyModelId = async () => {
+    const copied = await copyTextToClipboard(
+      value,
+      intl.formatMessage,
+      "[ProviderModelMetadata] 复制模型 ID 失败",
+    );
+    if (copied) toast(intl.formatMessage({ id: "settings.modelProvider.modelIdCopied" }));
+  };
+
+  return (
+    <div>
+      <label htmlFor={inputId} className="mb-1 block text-ui-base text-foreground-subtle">
+        {intl.formatMessage({ id: "settings.modelProvider.modelId" })}
+      </label>
+      <div className="flex items-center gap-2">
+        <Input
+          {...TECHNICAL_INPUT_ATTRIBUTES}
+          id={inputId}
+          type="text"
+          size="lg"
+          className="min-w-0 flex-1 font-mono"
+          value={value}
+          onFocus={(event) => event.currentTarget.select()}
+          readOnly
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          className="shrink-0 text-foreground-subtle"
+          aria-label={copyLabel}
+          title={copyLabel}
+          onClick={() => void copyModelId()}
+        >
+          <CopyIcon aria-hidden="true" />
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 export function BooleanModelOption({
   label,
