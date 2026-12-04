@@ -1799,14 +1799,10 @@ export function SettingsPage({
           <div
             // Settings 窄布局会像左侧导航一样在 max-lg 收成 icon rail。
             // 此时外层已经提供 max-lg:h-16 的顶部拖拽/避让区，内层 h-10 再保留会把内容额外压低。
-            // Electron 的 drag 区不能和右上角帮助/窗口按钮命中区域重叠；
-            // 这里把右侧按钮区域从拖拽条里让出来，避免真实鼠标点击被标题栏拖拽吞掉。
-            // Windows/Linux 设置页共同避开右上角菜单与内联窗控组。
-
             className={cn(
               "min-w-0 flex-1",
               isEmbedded ? "[app-region:no-drag]" : "[app-region:drag]",
-              // 独立页才需要给右上角帮助/窗控让位；嵌入外壳时这些控件在浮层里。
+              // 独立页的帮助和窗控使用绝对定位，拖拽区必须为它们让位。
               !isEmbedded &&
                 (usesInlineWindowControls ? "mr-[134px]" : "mr-12"),
             )}
@@ -1818,6 +1814,12 @@ export function SettingsPage({
               items={visibleSettingsBreadcrumbItems}
             />
           </div>
+          {/* 任务顶栏在设置页不可见；窗控占用设置顶行的实际宽度，避免挡住面包屑。 */}
+          {isEmbedded && usesInlineWindowControls ? (
+            <div className="flex shrink-0 items-center pr-2">
+              <DesktopWindowControls />
+            </div>
+          ) : null}
         </div>
         <main className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
           <div
