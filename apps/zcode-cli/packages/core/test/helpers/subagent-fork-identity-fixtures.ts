@@ -120,6 +120,7 @@ export function checkpointNode(options: {
   agentId?: string;
   history: unknown[];
   entries?: unknown[];
+  aliases?: string[];
 }) {
   return {
     checkpoint: {
@@ -133,7 +134,7 @@ export function checkpointNode(options: {
       entries: options.entries ?? [],
       profile: { name: "fixture" },
       agentType: "general-purpose",
-      aliases: [],
+      aliases: options.aliases ?? [],
     },
     history: options.history,
   };

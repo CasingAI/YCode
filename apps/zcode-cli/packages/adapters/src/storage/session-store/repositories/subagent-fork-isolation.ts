@@ -116,12 +116,15 @@ export function resolveCheckpointGraph(
   }
   const assertAcyclic = (childSessionId: string, ancestors: Set<string>): void => {
     if (ancestors.has(childSessionId)) throw new Error(`Subagent checkpoint graph contains a cycle: ${childSessionId}`);
-    const aliasChildren = db
-      .prepare("select child_session_id as id from subagent_fork_alias where child_session_id = ?")
+    // 环只可能出现在检查点的父子归属上（子会话再次作为父会话出现）。
+    // 别名行是每次 Fork 提交的正常产物，按 child_session_id 查别名会把
+    // 带别名的检查点误判成自环，导致分叉产物无法再次分叉。
+    const nested = db
+      .prepare("select child_session_id as id from subagent_fork_checkpoint where parent_session_id = ?")
       .all(childSessionId) as unknown as { id: string }[];
     const next = new Set(ancestors);
     next.add(childSessionId);
-    for (const child of aliasChildren) assertAcyclic(child.id, next);
+    for (const child of nested) assertAcyclic(child.id, next);
   };
   for (const row of rows) assertAcyclic(row.child_session_id, new Set());
   // 一个 child 可以在多个父历史锚点保存检查点；只取目标边界内最后一个，

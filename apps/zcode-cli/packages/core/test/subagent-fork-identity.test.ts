@@ -160,3 +160,46 @@ test("再次 Fork 重新分配身份，不复用源分支或上一分支", async
     "不得复用源检查点的 prompt 身份",
   );
 });
+
+test("分叉产物（检查点带祖先别名）再次分叉成功，祖先别名合并到新物理身份", async () => {
+  const history = childPromptHistory(SOURCE_CHILD);
+  const first = createHarness({
+    parentId: PARENT_ONE,
+    parentPrefix: "p1_",
+    checkpointGraph: () =>
+      checkpointGraph([
+        checkpointNode({ parentSessionId: PARENT_ONE, childSessionId: SOURCE_CHILD, history }),
+      ]),
+  });
+  await runFork(first, "p1_");
+  const firstCopy = first.commits[0].subagentForks?.[0];
+  assert.ok(firstCopy);
+
+  // 分叉产物分支的检查点载荷携带祖先别名（agent_fixture_source）；
+  // 再次分叉不得因无循环校验失败，且别名要继续合并到新物理身份。
+  const second = createHarness({
+    parentId: PARENT_TWO,
+    parentPrefix: "p2_",
+    checkpointGraph: () =>
+      checkpointGraph([
+        checkpointNode({
+          parentSessionId: PARENT_TWO,
+          childSessionId: firstCopy.child.id,
+          agentId: firstCopy.agentId,
+          history: firstCopy.history,
+          entries: firstCopy.entries,
+          aliases: [SOURCE_AGENT],
+        }),
+      ]),
+  });
+  await runFork(second, "p2_");
+  const secondCopy = second.commits[0].subagentForks?.[0];
+  assert.ok(secondCopy, "分叉产物会话必须可以再次分叉");
+  assert.notEqual(secondCopy.child.id, firstCopy.child.id);
+  assert.notEqual(secondCopy.agentId, firstCopy.agentId);
+  assert.deepEqual(
+    [...secondCopy.aliases].sort(),
+    [SOURCE_AGENT, firstCopy.agentId].sort(),
+    "两代历史 agentId 都要合并进新分支的别名集合",
+  );
+});
