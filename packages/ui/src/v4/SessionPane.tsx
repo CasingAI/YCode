@@ -5580,6 +5580,9 @@ export function SessionPane({
             // 不要在这里补 `?? []`：内联空数组每次渲染都是新引用，会击穿 memo
             // 并让面板的测量 effect 随父级每帧重跑。缺省值由面板内的稳定空数组承接。
             backgroundWorks={snapshot?.backgroundWorks}
+            // 前台运行中的 Bash 工具调用与后台任务同列终端分区
+            // （docs/specs/conversation-status-panel-terminals.md）。
+            conversationRows={snapshot?.rows.window}
             runningSubagents={subagents.running}
             workflowRuns={snapshot?.workflowRuns?.runs}
             endedSubagentCount={subagents.endedTotal}

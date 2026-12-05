@@ -4694,6 +4694,10 @@ const zhCN: Record<string, string> = {
   "chat.statusPanel.workflows": "工作流",
   "chat.statusPanel.runningStatusValue": "{count} 个后台运行",
   "chat.statusPanel.runningStatusValuePlural": "{count} 个后台运行",
+  // 终端分区 = 后台任务 + 前台运行中的 Bash 调用（docs/specs/conversation-status-panel-terminals.md），
+  // 措辞不能缩窄成「后台」；上面的 runningStatusValue 留给工作流分区。
+  "chat.statusPanel.runningTerminalsValue": "{count} 个运行中",
+  "chat.statusPanel.runningTerminalsValuePlural": "{count} 个运行中",
   "chat.statusPanel.runningAgentsValue": "{count} 运行",
   "chat.statusPanel.runningAgentsValuePlural": "{count} 运行",
   "chat.statusPanel.runningStop": "停止",

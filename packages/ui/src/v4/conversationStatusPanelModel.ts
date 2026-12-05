@@ -1,9 +1,11 @@
 import { normalizeZCodeToolName, type GitRepositorySummary } from "@zcode/shared";
 import type {
   BackgroundWorkSummary,
+  ConversationRow,
   GoalState,
   PlanState,
   RunningSubagentSummary,
+  ToolCallRow,
   V4ConversationPlanEntry,
   WorkflowRunState,
 } from "@zcode/shared/zcode-protocol-v4";
@@ -171,9 +173,21 @@ export interface ConversationStatusPanelModel {
   goal: GoalState | null;
   sessionPlans: ConversationStatusPanelSessionPlansModel | null;
   plan: ConversationStatusPanelPlanModel | null;
-  runningBashWorks: BackgroundWorkSummary[];
+  runningBashWorks: ConversationStatusPanelTerminalWork[];
   runningSubagentWorks: ConversationStatusPanelRunningSubagent[];
   runningWorkflowRuns: ConversationStatusPanelWorkflowRun[];
+}
+
+/**
+ * 终端分区的一行（docs/specs/conversation-status-panel-terminals.md）：
+ * 后台 bash work 原样，或前台运行中的 Bash 工具调用派生行。
+ *
+ * 前台派生行 `foreground: true`：workId 是 toolCallId 而非 taskId，没有后台任务
+ * 侧栏可开，也没有独立 cancel 入口——所以 `cancellable` 恒为 false，渲染层据此
+ * 不出停止按钮与打开入口。两源身份不同（taskId vs toolCallId），不做跨源去重。
+ */
+export interface ConversationStatusPanelTerminalWork extends BackgroundWorkSummary {
+  foreground?: boolean;
 }
 
 interface BuildConversationStatusPanelModelInput {
@@ -187,6 +201,8 @@ interface BuildConversationStatusPanelModelInput {
   backgroundWorks?: readonly BackgroundWorkSummary[];
   runningSubagents?: readonly RunningSubagentSummary[];
   workflowRuns?: readonly WorkflowRunState[];
+  /** 会话行窗口（snapshot.rows.window）：前台运行中的 Bash 行从这里就地派生。 */
+  conversationRows?: readonly ConversationRow[];
 }
 
 function buildGitModel({
@@ -301,6 +317,66 @@ export function buildSessionPlansModel(
   return { items: [...entries] };
 }
 
+/** 前台 Bash 行题名按这个顺序取工具输入的命令字段；都没有时回退 inputText。 */
+const FOREGROUND_BASH_COMMAND_KEYS = ["command", "cmd", "script"] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveForegroundBashWorkTitle(row: ToolCallRow): string {
+  // 行上的 input 是工具输入对象；旧快照可能只剩序列化后的 inputText。
+  const record = isPlainRecord(row.input) ? row.input : parseRecord(row.inputText);
+  for (const key of FOREGROUND_BASH_COMMAND_KEYS) {
+    const value = record?.[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  const inputText = row.inputText.trim();
+  return inputText.length > 0 ? inputText : row.toolName;
+}
+
+function parseRecord(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从会话行窗口派生前台运行中的 Bash 工具调用（docs/specs/conversation-status-panel-terminals.md）。
+ *
+ * 判定四条：toolCall 行、status=running、归一化后是 Bash、未转后台。转后台的行由
+ * `backgroundWorks` 表达——投影打 `backgrounded + workId` 标记与后台条目诞生是同一时刻，
+ * 这里的排除条件保证同一命令在分区里始终只有一行。题名截断交给渲染层（line-clamp）。
+ */
+function buildForegroundBashWorks(
+  rows: readonly ConversationRow[] | undefined,
+): ConversationStatusPanelTerminalWork[] {
+  const works: ConversationStatusPanelTerminalWork[] = [];
+  for (const row of rows ?? []) {
+    if (row.kind !== "toolCall" || row.status !== "running") continue;
+    if (row.backgrounded || row.workId) continue;
+    if (normalizeZCodeToolName(row.toolName) !== "Bash") continue;
+    works.push({
+      workId: row.toolCallId,
+      kind: "bash",
+      title: resolveForegroundBashWorkTitle(row),
+      status: "running",
+      // 缺 startedAt 的旧行没有可靠起点：哨兵值沉到排序末尾，
+      // 时长读数经 Math.max(0, …) 自然为 0，不编造一个假起点。
+      startedAt: row.startedAt ?? Number.MAX_SAFE_INTEGER,
+      cancellable: false,
+      anchorRowId: row.rowId,
+      foreground: true,
+    });
+  }
+  return works;
+}
+
 /**
  * Workflows 分区：活动 run 与 workflow 后台任务按 **workId ≡ runId** 联接。
  *
@@ -388,7 +464,7 @@ export function buildConversationStatusPanelModel(
   const goal = input.goal ?? null;
   const sessionPlans = buildSessionPlansModel(input.sessionPlans);
   const plan = buildPlanModel(input.plan);
-  const runningBashWorks: BackgroundWorkSummary[] = [];
+  const runningBashWorks: ConversationStatusPanelTerminalWork[] = [];
   const workflowWorkByWorkId = new Map<string, BackgroundWorkSummary>();
   const subagentControlByChildSessionId = new Map<string, BackgroundWorkSummary | null>();
   for (const work of input.backgroundWorks ?? []) {
@@ -449,6 +525,11 @@ export function buildConversationStatusPanelModel(
   }
 
   const runningWorkflowRuns = buildRunningWorkflowRuns(input.workflowRuns, workflowWorkByWorkId);
+  // 前台运行中的 Bash 工具调用与后台任务同列一个分区（spec 见
+  // docs/specs/conversation-status-panel-terminals.md）：分区名是「终端」，
+  // 语义就是所有正在运行的终端任务。后台部分来自 backgroundWorks 投影，
+  // 前台部分从行窗口就地派生——行是前台运行态的唯一事实，不另建状态。
+  runningBashWorks.push(...buildForegroundBashWorks(input.conversationRows));
 
   return {
     git,

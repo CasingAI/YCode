@@ -5001,6 +5001,11 @@ const enUS: Record<string, string> = {
   "chat.statusPanel.workflows": "Workflows",
   "chat.statusPanel.runningStatusValue": "{count} in background",
   "chat.statusPanel.runningStatusValuePlural": "{count} in background",
+  // Terminals section = background tasks + foreground running Bash calls
+  // (docs/specs/conversation-status-panel-terminals.md); runningStatusValue stays
+  // for the Workflows section, whose runs are all background tasks.
+  "chat.statusPanel.runningTerminalsValue": "{count} running",
+  "chat.statusPanel.runningTerminalsValuePlural": "{count} running",
   "chat.statusPanel.runningAgentsValue": "{count} running",
   "chat.statusPanel.runningAgentsValuePlural": "{count} running",
   "chat.statusPanel.runningStop": "Stop",

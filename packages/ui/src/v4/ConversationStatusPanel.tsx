@@ -51,6 +51,7 @@ import type {
 } from "@zcode/shared";
 import type {
   BackgroundWorkSummary,
+  ConversationRow,
   GoalState,
   PlanState,
   V4ConversationPlanEntry,
@@ -103,6 +104,7 @@ import {
   buildConversationStatusPanelModel,
   type ConversationStatusPanelRunningSubagent,
   type ConversationStatusPanelModel,
+  type ConversationStatusPanelTerminalWork,
   type ConversationStatusPanelWorkflowRun,
 } from "@/v4/conversationStatusPanelModel.js";
 import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
@@ -133,6 +135,8 @@ interface ConversationStatusPanelProps {
   sessionPlans?: readonly V4ConversationPlanEntry[];
   plan?: PlanState | null;
   backgroundWorks?: readonly BackgroundWorkSummary[];
+  /** 会话行窗口（snapshot.rows.window）：前台运行中的 Bash 工具调用从这里并入终端分区。 */
+  conversationRows?: readonly ConversationRow[];
   runningSubagents?: readonly ZCodeSessionRunningSubagent[];
   /** 本会话 `snapshot.workflowRuns.runs`；与 backgroundWorks 在模型层按 workId ≡ runId 联接。 */
   workflowRuns?: readonly WorkflowRunState[];
@@ -247,7 +251,7 @@ function getLongestRunningWorkElapsedMs(works: readonly BackgroundWorkSummary[],
   );
 }
 
-function formatRunningCount(
+function formatRunningWorkflowCount(
   formatMessage: ReturnType<typeof useZCodeIntl>["intl"]["formatMessage"],
   count: number,
 ) {
@@ -257,6 +261,23 @@ function formatRunningCount(
         count === 1
           ? "chat.summaryPanel.runningBackgroundTasksMiniValue"
           : "chat.summaryPanel.runningBackgroundTasksMiniValuePlural",
+    },
+    { count: String(count) },
+  );
+}
+
+function formatRunningTerminalsCount(
+  formatMessage: ReturnType<typeof useZCodeIntl>["intl"]["formatMessage"],
+  count: number,
+) {
+  // 终端分区 = 后台任务 + 前台运行中的 Bash 调用（docs/specs/conversation-status-panel-terminals.md），
+  // 措辞不能缩窄成「后台」；工作流分区仍用 runningStatusValue，那里的 run 全是后台任务。
+  return formatMessage(
+    {
+      id:
+        count === 1
+          ? "chat.statusPanel.runningTerminalsValue"
+          : "chat.statusPanel.runningTerminalsValuePlural",
     },
     { count: String(count) },
   );
@@ -1083,7 +1104,7 @@ function RunningStatusItem({
   now: number;
   onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
   onCancelBackgroundWork?: (workId: string) => void;
-  work: BackgroundWorkSummary;
+  work: ConversationStatusPanelTerminalWork;
 }) {
   const { intl } = useZCodeIntl();
 
@@ -1095,7 +1116,8 @@ function RunningStatusItem({
       data-work-status={work.status}
       className="group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]"
     >
-      {onOpenBackgroundBash ? (
+      {/* 前台派生行没有 taskId，后台输出侧栏读不到它；它的输出在时间线工具卡里流式展示。 */}
+      {onOpenBackgroundBash && !work.foreground ? (
         <button
           type="button"
           className="absolute inset-0 rounded-lg focus-visible:outline-ring"
@@ -1142,7 +1164,7 @@ function BackgroundWorkStatusSection({
   separated: boolean;
   section: "terminal" | "agent";
   title: string;
-  works: readonly BackgroundWorkSummary[];
+  works: readonly ConversationStatusPanelTerminalWork[];
 }) {
   const { intl } = useZCodeIntl();
   const [now, setNow] = useState(() => Date.now());
@@ -1181,10 +1203,12 @@ function BackgroundWorkStatusSection({
           <span>
             {intl.formatMessage(
               {
+                // 终端分区 = 后台任务 + 前台运行中的 Bash 调用，措辞不能缩窄成「后台」；
+                // 工作流分区的 run 全是后台任务，才继续用 runningStatusValue。
                 id:
                   works.length === 1
-                    ? "chat.statusPanel.runningStatusValue"
-                    : "chat.statusPanel.runningStatusValuePlural",
+                    ? "chat.statusPanel.runningTerminalsValue"
+                    : "chat.statusPanel.runningTerminalsValuePlural",
               },
               { count: String(works.length) },
             )}
@@ -1193,7 +1217,9 @@ function BackgroundWorkStatusSection({
           <>
             <span className="min-w-0 truncate">{collapsedElapsedLabel}</span>
             <span className="shrink-0">·</span>
-            <span className="shrink-0">{formatRunningCount(intl.formatMessage, works.length)}</span>
+            <span className="shrink-0">
+              {formatRunningTerminalsCount(intl.formatMessage, works.length)}
+            </span>
           </>
         )
       }
@@ -1308,7 +1334,9 @@ function WorkflowStatusSection({
                 <span className="shrink-0">·</span>
               </>
             ) : null}
-            <span className="shrink-0">{formatRunningCount(intl.formatMessage, runs.length)}</span>
+            <span className="shrink-0">
+              {formatRunningWorkflowCount(intl.formatMessage, runs.length)}
+            </span>
           </>
         )
       }
@@ -1787,11 +1815,12 @@ function StatusSummaryRow({
       icon={<RunningSummaryIcon className="size-4 text-[var(--color-foreground)]" />}
     >
       {/* 产品规则：实时活动只能在没有 Goal/Todo/Git 等主状态时兜底，
-          避免胶囊把主状态和输入框已展示的实时计数重复拼接。 */}
+          避免胶囊把主状态和输入框已展示的实时计数重复拼接。
+          合计里含前台 Bash 派生行，措辞同样不能缩窄成「后台」。 */}
       <span className="shrink-0">
         {hasRunningSubagent
           ? formatRunningSubagentCount(intl.formatMessage, runningCount)
-          : formatRunningCount(intl.formatMessage, runningCount)}
+          : formatRunningTerminalsCount(intl.formatMessage, runningCount)}
       </span>
     </StatusSummaryMetric>
   ) : canRenderSandbox ? (
@@ -1852,6 +1881,7 @@ function ConversationStatusPanelImpl({
   sessionPlans,
   plan,
   backgroundWorks = EMPTY_BACKGROUND_WORKS,
+  conversationRows,
   runningSubagents = EMPTY_RUNNING_SUBAGENTS,
   workflowRuns = EMPTY_WORKFLOW_RUNS,
   endedWorkflowRunCount = 0,
@@ -1900,12 +1930,14 @@ function ConversationStatusPanelImpl({
         sessionPlans,
         plan,
         backgroundWorks,
+        conversationRows,
         runningSubagents,
         workflowRuns,
       }),
     [
       isOfficeMode,
       backgroundWorks,
+      conversationRows,
       gitDirtyFileCount,
       gitSummary,
       gitWorktreeChangeSummary,

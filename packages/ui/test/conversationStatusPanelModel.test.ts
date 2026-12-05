@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { V4ConversationPlanEntry } from "@zcode/shared/zcode-protocol-v4";
+import type {
+  BackgroundWorkSummary,
+  ToolCallRow,
+  V4ConversationPlanEntry,
+} from "@zcode/shared/zcode-protocol-v4";
 import { resolvePlanDirectoryItemOverview } from "../src/app-shell/PlanDirectorySidePane.js";
 import {
+  buildConversationStatusPanelModel,
   buildSessionPlansModel,
   conversationHasSandboxToolEvidence,
+  resolveSoleRunningWorkflowRunTarget,
   shouldCoverSandboxConsoleAsDead,
   shouldKeepConversationStatusPanel,
   shouldRenderSandboxSection,
@@ -260,5 +266,131 @@ test("沙盒控制台死亡覆盖：确认死才盖，未观测不盖，快照�
       snapshotAlive: false,
     }),
     true,
+  );
+});
+
+// ── 终端分区 = 后台任务 + 前台运行中的 Bash 工具调用
+// （docs/specs/conversation-status-panel-terminals.md）──
+
+/** 造一条 Bash 工具行（schema 最小必填集）。 */
+function bashRow(input: {
+  rowId: number;
+  toolCallId: string;
+  command?: string;
+  status?: ToolCallRow["status"];
+  toolName?: string;
+  backgrounded?: true;
+  workId?: string;
+  startedAt?: number;
+}): ToolCallRow {
+  const command = input.command ?? "pnpm typecheck";
+  return {
+    rowId: input.rowId,
+    turnId: "turn_1",
+    createdAt: 1_000,
+    createdAtSeq: input.rowId,
+    kind: "toolCall",
+    toolCallId: input.toolCallId,
+    toolName: input.toolName ?? "Bash",
+    status: input.status ?? "running",
+    inputText: JSON.stringify({ command }),
+    input: { command },
+    ...(input.backgrounded ? { backgrounded: true as const } : {}),
+    ...(input.workId ? { workId: input.workId } : {}),
+    ...(input.startedAt === undefined ? {} : { startedAt: input.startedAt }),
+  };
+}
+
+function backgroundBashWork(input: { workId: string; startedAt: number }): BackgroundWorkSummary {
+  return {
+    workId: input.workId,
+    kind: "bash",
+    title: "启动本机预览服务",
+    status: "running",
+    startedAt: input.startedAt,
+    anchorRowId: null,
+  };
+}
+
+test("终端分区并入前台运行中的 Bash 行：题名取命令、不可停止、身份取 toolCallId", () => {
+  const model = buildConversationStatusPanelModel({
+    conversationRows: [
+      bashRow({
+        rowId: 7,
+        toolCallId: "call_1",
+        command: "pnpm verify:pre-push",
+        startedAt: 5_000,
+      }),
+    ],
+  });
+  const work = model.runningBashWorks[0];
+  assert.equal(work?.kind, "bash");
+  assert.equal(work?.title, "pnpm verify:pre-push");
+  assert.equal(work?.foreground, true);
+  // 前台调用没有独立 cancel 入口，停止按钮必须缺席。
+  assert.equal(work?.cancellable, false);
+  assert.equal(work?.workId, "call_1");
+  assert.equal(work?.anchorRowId, 7);
+  assert.equal(work?.startedAt, 5_000);
+  // 只有前台 Bash 在跑、其余全空时面板也必须留下（卸载闸门）。
+  assert.equal(model.hasContent, true);
+});
+
+test("终端分区混排：后台任务与前台 Bash 行同时在场", () => {
+  const model = buildConversationStatusPanelModel({
+    backgroundWorks: [backgroundBashWork({ workId: "task_1", startedAt: 1_000 })],
+    conversationRows: [bashRow({ rowId: 7, toolCallId: "call_1", startedAt: 2_000 })],
+  });
+  assert.deepEqual(
+    model.runningBashWorks.map((work) => work.workId),
+    ["task_1", "call_1"],
+  );
+});
+
+test("转后台的行与已结束的行都不产生前台派生行", () => {
+  const model = buildConversationStatusPanelModel({
+    backgroundWorks: [backgroundBashWork({ workId: "task_1", startedAt: 3_000 })],
+    conversationRows: [
+      // 转后台：行带 backgrounded + workId，后台条目单独表达它。
+      bashRow({ rowId: 8, toolCallId: "call_2", backgrounded: true, workId: "task_1" }),
+      // 已结束：status 离开 running。
+      bashRow({ rowId: 9, toolCallId: "call_3", status: "success" }),
+      // 非运行中工具：不进终端分区。
+      bashRow({ rowId: 10, toolCallId: "call_4", toolName: "Read", command: "README.md" }),
+      // 真正的前台运行中命令。
+      bashRow({ rowId: 11, toolCallId: "call_5", command: "pnpm lint" }),
+    ],
+  });
+  assert.deepEqual(
+    model.runningBashWorks.map((work) => work.workId),
+    ["task_1", "call_5"],
+  );
+});
+
+test("前台 Bash 缺 startedAt 的旧行取哨兵值沉底，不编造假起点", () => {
+  const model = buildConversationStatusPanelModel({
+    conversationRows: [bashRow({ rowId: 12, toolCallId: "call_6" })],
+  });
+  assert.equal(model.runningBashWorks[0]?.startedAt, Number.MAX_SAFE_INTEGER);
+});
+
+test("前台 Bash 题名回退：input 缺命令字段时用 inputText 原文", () => {
+  const row = bashRow({ rowId: 13, toolCallId: "call_7" });
+  (row as { input?: unknown }).input = { description: "只有描述" };
+  const model = buildConversationStatusPanelModel({ conversationRows: [row] });
+  assert.equal(model.runningBashWorks[0]?.title, JSON.stringify({ command: "pnpm typecheck" }));
+});
+
+test("composer 徽标直达被前台运行中的 Bash 挡住：终端在场时 workflow 不得直达", () => {
+  const model = buildConversationStatusPanelModel({
+    conversationRows: [bashRow({ rowId: 14, toolCallId: "call_8" })],
+  });
+  assert.equal(
+    resolveSoleRunningWorkflowRunTarget({
+      runningBashWorks: model.runningBashWorks,
+      runningSubagentWorks: model.runningSubagentWorks,
+      runningWorkflowRuns: model.runningWorkflowRuns,
+    }),
+    null,
   );
 });
