@@ -220,12 +220,14 @@ export class EventReducer {
     [EventTypes.ModelComplete]: (p, e) => {
       const payload = e.payload as ModelCompletePayload;
       if (payload.querySource === GOAL_COMPLETION_VERIFICATION_QUERY_SOURCE) {
+        const verification =
+          (payload.toolCallCount ?? 0) > 0
+            ? undefined
+            : parseGoalCompletionVerificationText(payload.content);
+        if (!verification) return { ...p, updatedAt: e.timestamp };
         return {
           ...p,
-          targetCompletionVerifications: [
-            ...p.targetCompletionVerifications,
-            parseGoalCompletionVerificationText(payload.content),
-          ],
+          targetCompletionVerifications: [...p.targetCompletionVerifications, verification],
           updatedAt: e.timestamp,
         };
       }

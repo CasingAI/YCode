@@ -19,7 +19,6 @@ import type {
   TargetContinuationRuntimeCommand,
   TargetContinuationRuntimeCommandOptions,
 } from "../command-queue.js";
-import { hasRunningBackgroundRuntimeTask } from "../../runtime-task/registry.js";
 import { wrapSystemReminderForSource } from "../../system-reminder/source.js";
 import { verifyActiveTargetCompletionForContinuation } from "./target-completion-verification.js";
 import { enqueueCancellableRuntimeCommand } from "./runtime-command-submit.js";
@@ -82,20 +81,7 @@ export async function executeTargetContinuationCommand(
   const target = await targetContinuationCandidateForCommand.call(this, traceContext);
   if (!target) return null;
 
-  if (
-    options.verifyBeforeContinue === true &&
-    (await hasRunningBackgroundTaskForGoalContinuation.call(this))
-  ) {
-    this.logger?.info("Goal continuation deferred while background tasks are running", {
-      ...traceContextToLogContext(traceContext),
-      event: "target.continuation.deferred_background_running",
-      module: "core.runtime",
-      status: "waiting",
-      targetId: target.targetID,
-    });
-    return null;
-  }
-
+  // 常驻服务在验收时也需要运行；后台任务状态只作为校验证据，不拦截校验。
   const verificationResult = options.verifyBeforeContinue
     ? await verifyActiveTargetCompletionForContinuation.call(this, {
         abortSignal: options.abortSignal,
@@ -204,12 +190,6 @@ async function targetContinuationCandidateForCommand(
   const target = await this.readSessionTargetForContext(traceContext);
   if (!target || target.status !== "active") return null;
   return target;
-}
-
-async function hasRunningBackgroundTaskForGoalContinuation(
-  this: AgentRuntimeInternal,
-): Promise<boolean> {
-  return hasRunningBackgroundRuntimeTask(this.runtimeTaskRegistry);
 }
 
 export async function accountTargetTurnCompletion(

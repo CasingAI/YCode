@@ -2,9 +2,7 @@ import {
   SessionEventType,
   GOAL_COMPLETION_VERIFICATION_QUERY_SOURCE,
   createChildTraceContext,
-  failOpenGoalCompletionVerification,
   failedGoalCompletionVerification,
-  formatGoalCompletionVerificationPrompt,
   parseGoalCompletionVerificationText,
   traceContextToLogContext,
 } from "../deps.js";
@@ -14,16 +12,13 @@ import type {
   SessionGoal,
   TraceContext,
 } from "../deps.js";
-import {
-  buildRuntimeProviderRequestMessages,
-  isTurnCancellationError,
-  throwIfTurnAborted,
-} from "../helpers/index.js";
-import { projectMessagesForModelMediaPolicy } from "../helpers/media-budget.js";
+import { isTurnCancellationError, throwIfTurnAborted } from "../helpers/index.js";
 import type { AgentRuntimeInternal } from "../internal.js";
-import { isRuntimeAttachmentEntry, type RuntimeMessageEntry } from "../../agent/message-history.js";
 import { createRuntimeModel } from "./runtime-model.js";
-import { generateTargetCompletionVerificationText } from "./target-completion-verification-model.js";
+import {
+  buildTargetCompletionVerificationMessages,
+  generateTargetCompletionVerificationText,
+} from "./target-completion-verification-model.js";
 import { recordModelUsageFact } from "./usage-observability.js";
 import { runTargetCompletionVerificationWithTelemetry } from "./target-completion-verification-telemetry.js";
 import {
@@ -149,27 +144,7 @@ async function verifyTargetCompletion(
     ),
     modelTraceContext,
   );
-  const providerMessages = buildRuntimeProviderRequestMessages(this, {
-    entries: [
-      ...withoutTrailingPendingAssistantToolCallEntries(
-        this.messageHistory.borrowReadOnlyRuntimeEntries(),
-      ),
-      {
-        message: {
-          role: "user" as const,
-          content: formatGoalCompletionVerificationPrompt(input.target),
-        },
-      },
-    ],
-    applyCacheControl: true,
-    model,
-  }).messages;
-  // verifier 直接消费完整历史但曾绕过正常请求的媒体策略；只补 capability
-  // 仍会让聚合超限失败进入 fail-open。请求前统一执行能力和预算投影。
-  const messages = projectMessagesForModelMediaPolicy(
-    providerMessages,
-    model.properties.inputFormat,
-  ).messages;
+  const messages = buildTargetCompletionVerificationMessages(this, input.target, model);
   const modelRequestEvent = this.createEvent(
     SessionEventType.ModelRequest,
     {
@@ -187,9 +162,11 @@ async function verifyTargetCompletion(
   const networkEventStartIndex = input.events.length;
   let completedEvent: SessionEvent | undefined;
   let completedAdmission: SuccessTerminalAdmission | undefined;
+  let result: Awaited<ReturnType<typeof generateTargetCompletionVerificationText>> | undefined;
+  let toolCallCount = 0;
 
   try {
-    const result = await generateTargetCompletionVerificationText.call(this, {
+    result = await generateTargetCompletionVerificationText.call(this, {
       abortSignal: input.abortSignal,
       events: input.events,
       messages,
@@ -197,20 +174,27 @@ async function verifyTargetCompletion(
       traceContext: modelTraceContext,
     });
     throwIfTurnAborted(input.abortSignal);
-    const toolCalls = this.extractToolCallsFromResult(result);
+    toolCallCount = this.extractToolCallsFromResult(result).length;
     const modelCompleteEvent = this.createEvent(
       SessionEventType.ModelComplete,
       {
         content: result.text,
         querySource: GOAL_COMPLETION_VERIFICATION_QUERY_SOURCE,
         stopReason: result.finishReason,
-        toolCallCount: toolCalls.length,
+        toolCallCount,
         usage: result.usage,
       },
       modelTraceContext,
     );
     await this.appendEvent(modelCompleteEvent, modelTraceContext);
     input.events.push(modelCompleteEvent);
+    if (toolCallCount > 0) {
+      throw new Error("The completion verifier attempted to call tools instead of returning a result.");
+    }
+    const verification = parseGoalCompletionVerificationText(result.text);
+    if (!verification) {
+      throw new Error("The completion verifier did not return a valid result with a reason.");
+    }
     await recordModelUsageFact(this, {
       events: input.events,
       model,
@@ -219,15 +203,9 @@ async function verifyTargetCompletion(
       result,
       startedAt: modelStartedAt,
       status: "completed",
-      toolCallCount: toolCalls.length,
+      toolCallCount,
       traceContext: modelTraceContext,
     });
-    const verification =
-      toolCalls.length > 0
-        ? failOpenGoalCompletionVerification(
-            "The completion verifier attempted to call tools instead of returning a verification result.",
-          )
-        : parseGoalCompletionVerificationText(result.text);
     completedEvent = this.createEvent(
       SessionEventType.TargetCompletionVerification,
       {
@@ -298,8 +276,10 @@ async function verifyTargetCompletion(
       model,
       networkEventStartIndex,
       querySource: GOAL_COMPLETION_VERIFICATION_QUERY_SOURCE,
+      result,
       startedAt: modelStartedAt,
       status: cancelled ? "cancelled" : "error",
+      toolCallCount,
       traceContext: modelTraceContext,
     });
     if (cancelled) {
@@ -330,15 +310,15 @@ async function verifyTargetCompletion(
       await this.pauseActiveTargetForCancellation(modelTraceContext);
       throw error;
     }
-    this.logger?.warn("Goal completion verification failed open", {
+    this.logger?.warn("Goal completion verification failed", {
       ...traceContextToLogContext(modelTraceContext),
       errorMessage: error instanceof Error ? error.message : String(error),
-      event: "target.completion_verification.failed_open",
+      event: "target.completion_verification.failed_closed",
       module: "core.runtime",
       status: "failed",
       targetId: input.target.targetID,
     });
-    const verification = failOpenGoalCompletionVerification(
+    const verification = failedGoalCompletionVerification(
       error instanceof Error
         ? `Completion verifier request failed: ${error.message}`
         : "The completion verifier could not confirm that every goal requirement is complete.",
@@ -390,20 +370,4 @@ async function getNextTargetCompletionVerificationIteration(
   // goal 迭代由 verifier lifecycle 推进，而不是普通 turn 或用户继续次数。
   // runtime 在 started/completed/failed_closed/cancelled 上固定同一个编号，UI 与 snapshot 才不会各自猜。
   return latestIteration + 1;
-}
-
-function withoutTrailingPendingAssistantToolCallEntries(
-  entries: readonly RuntimeMessageEntry[],
-): readonly RuntimeMessageEntry[] {
-  const last = entries.at(-1);
-  if (
-    !last ||
-    isRuntimeAttachmentEntry(last) ||
-    last?.message.role !== "assistant" ||
-    !last.message.toolCalls ||
-    last.message.toolCalls.length === 0
-  ) {
-    return entries;
-  }
-  return entries.slice(0, -1);
 }

@@ -344,6 +344,49 @@ test("内部抢占 preserve 取消不 hold 队列；后续成功最终摘要为 
   }
 });
 
+for (const [passed, endPhase, goalStatus] of [
+  [true, "completedSuccess", "verified"],
+  [false, "error", "failed"],
+] as const) {
+  test(`目标校验${passed ? "通过" : "出错"}：桌面与手机收到相同终态`, async () => {
+    const chain = await setupChain();
+    try {
+      chain.projection.applyEvent(targetChanged("active", 0));
+      chain.projection.applyEvent(turnStarted(1, 1));
+      chain.projection.applyEvent(turnComplete("success", 2));
+      chain.ingest(T0 + 2);
+      chain.flush();
+
+      const lifecycle = { targetId: "goal-1", verificationId: "verification-1", goalIteration: 1 };
+      chain.projection.applyEvent(
+        event(SessionEventType.TargetCompletionVerification, { ...lifecycle, status: "started" }, 3),
+      );
+      chain.ingest(T0 + 3);
+      chain.flush();
+      for (const id of [chain.desktopSubscriptionId, chain.webSubscriptionId]) {
+        assert.equal(chain.finalSummaryFor(id)?.goalStatus, "verifying");
+      }
+
+      chain.projection.applyEvent(
+        event(SessionEventType.TargetCompletionVerification, {
+          ...lifecycle,
+          status: passed ? "completed" : "failed_closed",
+          verification: { passed, reason: passed ? "done" : "no valid verdict" },
+        }, 4),
+      );
+      chain.ingest(T0 + 4);
+      chain.flush();
+      for (const id of [chain.desktopSubscriptionId, chain.webSubscriptionId]) {
+        const terminal = chain.finalSummaryFor(id);
+        assert.equal(terminal?.phase, endPhase);
+        assert.equal(terminal?.goalStatus, goalStatus);
+      }
+    } finally {
+      chain.dispose();
+    }
+  });
+}
+
 test("plan/readonly 暂停与成功合帧：最终摘要保持 completedSuccess + paused", async () => {
   const chain = await setupChain();
   try {

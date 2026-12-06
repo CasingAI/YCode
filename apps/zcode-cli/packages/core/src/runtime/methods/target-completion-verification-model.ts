@@ -1,7 +1,14 @@
-import { runWithModelInvocationContext, traceContextToLogContext } from "../deps.js";
-import type { Model, SessionEvent, TraceContext } from "../deps.js";
+import {
+  formatGoalCompletionVerificationPrompt,
+  runWithModelInvocationContext,
+  traceContextToLogContext,
+} from "../deps.js";
+import type { Model, SessionEvent, SessionGoal, TraceContext } from "../deps.js";
 import { buildRuntimeProviderRequestMessages, throwIfTurnAborted } from "../helpers/index.js";
+import { projectMessagesForModelMediaPolicy } from "../helpers/media-budget.js";
+import { isRuntimeAttachmentEntry, type RuntimeMessageEntry } from "../../agent/message-history.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { formatGoalBackgroundTaskEvidence } from "./goal-background-task-evidence.js";
 import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
 import { resolveModelRequestSessionTypeFromTaskType } from "./model-request-session-type.js";
 import { isStartPlanBusyStreamRecoveryFailure } from "./streaming-recovery.js";
@@ -11,6 +18,48 @@ const START_PLAN_TARGET_VERIFIER_RETRY_PROVIDER_IDS = new Set([
   "account:bigmodel-start-plan",
   "account:zai-start-plan",
 ]);
+
+export function buildTargetCompletionVerificationMessages(
+  runtime: AgentRuntimeInternal,
+  target: SessionGoal,
+  model: Model,
+) {
+  const history = runtime.messageHistory.borrowReadOnlyRuntimeEntries();
+  const taskEvidence = formatGoalBackgroundTaskEvidence(
+    runtime.runtimeTaskRegistry,
+    runtime.branchGeneration,
+  );
+  const providerMessages = buildRuntimeProviderRequestMessages(runtime, {
+    entries: [
+      ...withoutTrailingPendingAssistantToolCallEntries(history),
+      {
+        message: {
+          role: "user" as const,
+          content: formatGoalCompletionVerificationPrompt(target, taskEvidence),
+        },
+      },
+    ],
+    applyCacheControl: true,
+    model,
+  }).messages;
+  // 校验直接消费完整历史，也必须按目标模型的能力和预算裁剪聚合媒体。
+  return projectMessagesForModelMediaPolicy(providerMessages, model.properties.inputFormat).messages;
+}
+
+function withoutTrailingPendingAssistantToolCallEntries(
+  entries: readonly RuntimeMessageEntry[],
+): readonly RuntimeMessageEntry[] {
+  const last = entries.at(-1);
+  if (
+    !last ||
+    isRuntimeAttachmentEntry(last) ||
+    last.message.role !== "assistant" ||
+    !last.message.toolCalls?.length
+  ) {
+    return entries;
+  }
+  return entries.slice(0, -1);
+}
 
 export async function generateTargetCompletionVerificationText(
   this: AgentRuntimeInternal,
@@ -58,8 +107,7 @@ export async function generateTargetCompletionVerificationText(
         throw error;
       }
 
-      // 目标完成验证发生在用户已看到 assistant 迭代之后；Start Plan busy
-      // 是 admission 瞬时并发。先短暂重试，避免直接走 fail-open 把可恢复并发误当完成。
+      // 上一轮刚结束时 Start Plan 可能尚未释放准入位；短暂重试可避免误报校验失败。
       this.logger?.warn("Goal completion verification retrying after Start Plan busy", {
         ...traceContextToLogContext(input.traceContext),
         attempt,

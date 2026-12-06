@@ -15,7 +15,7 @@ import type {
   TraceContext,
   TurnId,
 } from "@zcode/contracts";
-import { SessionEventType } from "@zcode/contracts";
+import { EventReducer, SessionEventType } from "@zcode/contracts";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import type { ActiveForegroundExecutionState } from "../src/runtime/types.js";
 import { executeTurnCommand } from "../src/runtime/methods/turn.js";
@@ -25,6 +25,11 @@ import {
   isSessionEventStoredError,
 } from "../src/runtime/methods/events.js";
 import { verifyActiveTargetCompletionForContinuation } from "../src/runtime/methods/target-completion-verification.js";
+import { executeTargetContinuationCommand } from "../src/runtime/methods/target.js";
+import {
+  InMemoryRuntimeTaskRegistry,
+  type RuntimeTaskSnapshot,
+} from "../src/runtime-task/registry.js";
 import { createExternalTurnFaultError } from "../src/runtime/helpers/turn-errors.js";
 import { recordBrowserTurnToolResult } from "../src/repl/browser-turn-state.js";
 
@@ -640,6 +645,8 @@ interface VerifierHarness {
 
 interface VerifierOptions {
   error?: Error;
+  attemptedToolCall?: boolean;
+  executeTurnCommand?: AgentRuntimeInternal["executeTurnCommand"];
   verificationText?: string;
 }
 
@@ -682,10 +689,17 @@ function createVerifierHarness(options: VerifierOptions = {}): VerifierHarness {
     setResultType: () => {},
   });
 
+  const runtimeTaskRegistry = new InMemoryRuntimeTaskRegistry();
   const runtime = {
     sessionId: SESSION_ID,
     config: { taskType: "agent" },
     activeForegroundExecution: execution,
+    branchGeneration: 0,
+    runtimeTaskRegistry,
+    sessionPersisted: true,
+    getPlanEnabled: () => false,
+    getReadOnlyEnabled: () => false,
+    getMode: () => "yolo",
     messageHistory: {
       borrowReadOnlyRuntimeEntries: () => [],
     },
@@ -786,7 +800,8 @@ function createVerifierHarness(options: VerifierOptions = {}): VerifierHarness {
       pendingSteerInputs: [],
       targetCompletionVerificationTimeline: [],
     }),
-    extractToolCallsFromResult: () => [],
+    extractToolCallsFromResult: () => (options.attemptedToolCall ? [{}] : []),
+    executeTurnCommand: options.executeTurnCommand ?? (() => assert.fail("unexpected continuation")),
     createModelStatusSink: () => ({ publish: async () => {} }),
     readSessionTargetForContext: async () => target,
     recordTargetChanged: async () => {
@@ -819,6 +834,82 @@ function runVerifier(harness: VerifierHarness) {
     abortSignal: harness.execution.controller.signal,
     target: harness.target,
     traceContext: TRACE,
+  });
+}
+
+function registerBashTask(harness: VerifierHarness, task: Partial<RuntimeTaskSnapshot> & { taskId: string }) {
+  harness.runtime.runtimeTaskRegistry.register({
+    agentId: "bash",
+    agentType: "bash",
+    description: "Vite development server",
+    isBackgrounded: true,
+    startedAt: new Date(1000),
+    status: "running",
+    type: "local_bash",
+    ...task,
+  });
+}
+
+function runGoalContinuation(harness: VerifierHarness) {
+  return executeTargetContinuationCommand.call(harness.runtime, {
+    abortSignal: harness.execution.controller.signal,
+    traceContext: TRACE,
+    verifyBeforeContinue: true,
+  });
+}
+
+test("goal: 常驻服务仍在运行时照常校验，并可在证据充分时完成", async () => {
+  const harness = createVerifierHarness({ verificationText: '{"passed":true,"reason":"UI verified"}' });
+  registerBashTask(harness, { taskId: "vite-server" });
+  registerBashTask(harness, { taskId: "old-branch-task", branchGeneration: 1 });
+
+  assert.equal(await runGoalContinuation(harness), null);
+
+  assert.deepEqual(verificationStatuses(harness.appended), ["started", "completed"]);
+  const request = harness.appended.find((event) => event.type === SessionEventType.ModelRequest);
+  assert.ok(request);
+  const payload = JSON.stringify(request.payload);
+  assert.match(payload, /vite-server/);
+  assert.match(payload, /running/);
+  assert.doesNotMatch(payload, /old-branch-task/);
+  assert.equal(harness.targetUpdates.length, 1);
+  const service = harness.runtime.runtimeTaskRegistry.get("vite-server");
+  assert.equal(service?.status, "running");
+  assert.equal(service?.notified, undefined);
+});
+
+test("goal: 缺少后台测试结果时按校验给出的任务 ID 继续", async () => {
+  let continuationPrompt: string | undefined;
+  const harness = createVerifierHarness({
+    verificationText: '{"passed":false,"reason":"Pending test result","nextAction":"Read TaskOutput for required-test"}',
+    executeTurnCommand: async (prompt) => {
+      continuationPrompt = prompt;
+      return {} as Awaited<ReturnType<AgentRuntimeInternal["executeTurnCommand"]>>;
+    },
+  });
+  registerBashTask(harness, { taskId: "vite-server" });
+  registerBashTask(harness, { taskId: "required-test", description: "Required tests" });
+
+  assert.ok(await runGoalContinuation(harness));
+
+  assert.match(continuationPrompt ?? "", /Read TaskOutput for required-test/);
+  assert.deepEqual(verificationStatuses(harness.appended), ["started", "completed"]);
+  assert.equal(harness.targetUpdates.length, 0);
+});
+
+for (const [name, options] of Object.entries<VerifierOptions>({
+  "格式错误": { verificationText: "not JSON" },
+  "缺少验收依据": { verificationText: '{"passed":true}' },
+  "试图调用工具": { attemptedToolCall: true, verificationText: '{"passed":true,"reason":"done"}' },
+  "模型请求失败": { error: new Error("provider unavailable") },
+})) {
+  test(`goal: 校验${name}不标记完成或续跑`, async () => {
+    const harness = createVerifierHarness(options);
+    assert.equal(await runGoalContinuation(harness), null);
+    assert.deepEqual(verificationStatuses(harness.appended), ["started", "failed_closed"]);
+    assert.equal(harness.targetUpdates.length, 0);
+    const replayed = new EventReducer().reduce(harness.appended);
+    assert.deepEqual(replayed.targetCompletionVerifications.map(({ passed }) => passed), [false]);
   });
 }
 
@@ -919,7 +1010,7 @@ test("verifier: 准入前已接受 Stop + 模型普通 Error 仍必须 cancelled
   await assert.rejects(run);
 
   // Stop 已被 foreground controller 接受，模型随后抛普通 Error 不能降级成
-  // failed_closed/fail-open；否则已停止的 goal 会被误判为完成。
+  // failed_closed；否则会把用户取消错误地呈现为校验故障。
   assert.deepEqual(verificationStatuses(harness.appended), ["started", "cancelled"]);
   assert.equal(harness.paused, 1);
   assert.equal(harness.targetUpdates.length, 0);
@@ -946,8 +1037,8 @@ test("verifier: 准入后未提交的真实错误 + 晚到 parent abort 仍走 f
   // 准入后才到达的 abort 不能把真实 append 故障伪装成 cancelled。
   assert.deepEqual(verificationStatuses(harness.appended), ["started", "failed_closed"]);
   assert.equal(harness.paused, 0);
-  assert.equal(result.verification.passed, true);
-  assert.equal(harness.targetUpdates.length, 1);
+  assert.equal(result.verification.passed, false);
+  assert.equal(harness.targetUpdates.length, 0);
 });
 
 test("verifier: 准入前 external fault 优先级高于已接受的 abort", async () => {
@@ -968,6 +1059,6 @@ test("verifier: 准入前 external fault 优先级高于已接受的 abort", asy
 
   assert.deepEqual(verificationStatuses(harness.appended), ["started", "failed_closed"]);
   assert.equal(harness.paused, 0);
-  assert.equal(result.verification.passed, true);
-  assert.equal(harness.targetUpdates.length, 1);
+  assert.equal(result.verification.passed, false);
+  assert.equal(harness.targetUpdates.length, 0);
 });
