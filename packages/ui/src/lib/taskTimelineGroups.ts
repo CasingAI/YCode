@@ -170,9 +170,8 @@ export function groupTaskTimelineItems<
     groups.push(group);
   }
 
-  // 输入行序带运行层置顶（compareTaskListItemsWithRunningFirst），不能作为组序依据：
-  // 昨天创建仍在运行的会话会排到全列表最前，组序跟随行序会让「昨天」组顶到「今天」前面。
-  // 组序由分组语义唯一决定（新 → 旧），组内行序保持不变。
+  // 组序不依赖输入行序（跨工作区合并、乐观覆盖都可能带来局部乱序）：
+  // 组序由分组语义唯一决定（新 → 旧），组内行序保持输入序（compareZCodeTaskListItems 的纯时间序）不变。
   groups.sort((left, right) =>
     compareTaskTimelineGroupKeys(left.label, right.label),
   );

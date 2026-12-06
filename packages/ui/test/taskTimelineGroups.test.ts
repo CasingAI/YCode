@@ -27,8 +27,8 @@ function item(
 }
 
 test("运行中的昨日会话不把「昨天」组顶到「今天」前面（回归）", () => {
-  // 行序模拟上游 compareTaskListItemsWithRunningFirst 在 sortBy=created 下的输出：
-  // 昨天创建仍在运行的会话被运行层置顶，其后才是按创建时间降序的普通行。
+  // 行序模拟上游合并后的一种跨组乱序输入（时间序被局部打乱），
+  // 组序仍必须按分组语义从新到旧，不跟随输入行序。
   const groups = groupTaskTimelineItems(
     [
       item("running-yesterday", daysAgoBeforeNow(1)),
@@ -43,7 +43,7 @@ test("运行中的昨日会话不把「昨天」组顶到「今天」前面（�
     groups.map((group) => group.key),
     ["today", "yesterday", "lastWeek"],
   );
-  // 组内行序保持输入序：运行置顶的行仍在「昨天」组内行首。
+  // 组内行序保持输入序。
   assert.deepEqual(
     groups
       .find((group) => group.key === "yesterday")
