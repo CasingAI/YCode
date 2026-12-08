@@ -46,6 +46,10 @@ import { Spinner } from "@/components/ui/spinner.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { ConversationTurnGroup } from "@/v4/ConversationTurnGroup.js";
+import {
+  revealConversationToolCall,
+  type ConversationTimelineRowTarget,
+} from "@/v4/conversationToolReveal.js";
 import { ConversationPendingGuideList } from "@/v4/ConversationPendingGuideList.js";
 import type { AssistantFeedbackHandler } from "@/v4/ConversationRowView.js";
 import { ConversationTurnNavigator } from "@/v4/ConversationTurnNavigator.js";
@@ -525,7 +529,7 @@ interface ConversationTimelineProps {
   scrollToBottomActionRef?: { current: (() => void) | null };
   /** 宿主可调用的一次性 query 定位动作；不改变分享面板 view。 */
   scrollToQueryActionRef?: {
-    current: ((target: { unitIndex?: number; rowId: number }) => void) | null;
+    current: ((target: ConversationTimelineRowTarget) => void) | null;
   };
   selectionActions?: {
     enabled: boolean;
@@ -1349,11 +1353,7 @@ function ConversationTimelineImpl({
    */
   const pendingScrollMemoryReplayRef = useRef<ChatSessionScrollMemoryState | null>(null);
   /** 首绘 staging 期间收到的 query 定位意图，挂载那一帧重放。 */
-  const pendingQueryTargetRef = useRef<{
-    unitIndex?: number;
-    rowId: number;
-    turnId?: string;
-  } | null>(null);
+  const pendingQueryTargetRef = useRef<ConversationTimelineRowTarget | null>(null);
   // 组件「已账目」的 scrollTop——scroll 事件读取值或组件自身
   // 程序化写入（贴底/prepend 平移）后的回读值。贴底 effect 拿它对账未观察滚动
   // （滚动已发生、scroll 事件未派发），防止过期 following=true 把用户/测试的上滚拽回底部。
@@ -3055,10 +3055,7 @@ function ConversationTimelineImpl({
   );
 
   const scrollToQuery = useCallback(
-    (
-      target: { unitIndex?: number; rowId: number; turnId?: string },
-      behavior: ScrollBehavior = "auto",
-    ) => {
+    (target: ConversationTimelineRowTarget, behavior: ScrollBehavior = "auto") => {
       clearUserScrollIntent();
       commitFollowing(false);
       if (turnNavigatorJumpFrameRef.current !== null) {
@@ -3072,7 +3069,6 @@ function ConversationTimelineImpl({
         return;
       }
       markProgrammaticScroll();
-
       // unitIndex 是旧 rail 的 renderUnits 下标（分享面板仍在用）；目录 rail 传 turnId。
       // 未挂载时按 turn 容器定位：先查已知的 unit 下标，查不到再按 turnId 在当前
       // 窗口里现找——找不到（目标不在本窗口）就直接等换窗后的 rAF 对齐。
@@ -3186,7 +3182,13 @@ function ConversationTimelineImpl({
 
   useLayoutEffect(() => {
     if (!scrollToQueryActionRef) return;
-    const action = (target: { unitIndex?: number; rowId: number; turnId?: string }) => {
+    const action = (target: ConversationTimelineRowTarget) => {
+      if (target.revealTool) {
+        const unit = unitsRef.current.find((candidate) => candidate.turnId === target.turnId);
+        if (!unit) return;
+        // 命令入口同步提交展开，再量行锚点；staging 的 layout effect 只重放滚动，不嵌套 flushSync。
+        flushSync(() => revealConversationToolCall(unit, target.rowId, rowContext));
+      }
       scrollToQuery(target);
     };
     scrollToQueryActionRef.current = action;
@@ -3195,7 +3197,7 @@ function ConversationTimelineImpl({
         scrollToQueryActionRef.current = null;
       }
     };
-  }, [scrollToQuery, scrollToQueryActionRef]);
+  }, [rowContext, scrollToQuery, scrollToQueryActionRef]);
 
   useEffect(
     () => () => {

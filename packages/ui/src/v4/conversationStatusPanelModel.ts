@@ -317,8 +317,8 @@ export function buildSessionPlansModel(
   return { items: [...entries] };
 }
 
-/** 前台 Bash 行题名按这个顺序取工具输入的命令字段；都没有时回退 inputText。 */
-const FOREGROUND_BASH_COMMAND_KEYS = ["command", "cmd", "script"] as const;
+// 终端列表曾只取命令，导致同一调用与聊天摘要名称不一致；描述必须优先。
+const FOREGROUND_BASH_TITLE_KEYS = ["description", "command", "cmd", "script"] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -327,7 +327,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function resolveForegroundBashWorkTitle(row: ToolCallRow): string {
   // 行上的 input 是工具输入对象；旧快照可能只剩序列化后的 inputText。
   const record = isPlainRecord(row.input) ? row.input : parseRecord(row.inputText);
-  for (const key of FOREGROUND_BASH_COMMAND_KEYS) {
+  for (const key of FOREGROUND_BASH_TITLE_KEYS) {
     const value = record?.[key];
     if (typeof value === "string" && value.trim().length > 0) {
       return value.trim();

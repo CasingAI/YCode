@@ -164,6 +164,7 @@ interface ConversationStatusPanelProps {
   onResumeGoal?: () => void;
   onOpenPlanDirectory?: (request: OpenPlanDirectorySideTabRequest) => void;
   onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
+  onOpenForegroundBash?: (work: ConversationStatusPanelTerminalWork) => void;
   onOpenSandboxConsole?: (request: OpenSandboxConsoleSideTabRequest) => void;
   /** 会话投影的沙盒实例存在性三态（docs/specs/sandbox-projection-push.md）：
       true=已确认活着 / false=已确认死亡 / null=未观测（回退工具卡证据）。 */
@@ -1098,15 +1099,19 @@ function SandboxStatusSection({
 function RunningStatusItem({
   now,
   onOpenBackgroundBash,
+  onOpenForegroundBash,
   onCancelBackgroundWork,
   work,
 }: {
   now: number;
   onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
+  onOpenForegroundBash?: (work: ConversationStatusPanelTerminalWork) => void;
   onCancelBackgroundWork?: (workId: string) => void;
   work: ConversationStatusPanelTerminalWork;
 }) {
   const { intl } = useZCodeIntl();
+  // 前台输出属于聊天工具卡，不能把 toolCallId 当作后台 taskId 打开侧栏。
+  const onOpen = work.foreground ? onOpenForegroundBash : onOpenBackgroundBash;
 
   return (
     <li
@@ -1114,16 +1119,18 @@ function RunningStatusItem({
       data-background-task-kind={work.kind}
       data-work-id={work.workId}
       data-work-status={work.status}
-      className="group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]"
+      className={cn(
+        "group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2",
+        onOpen && "hover:bg-[var(--color-hover)]",
+      )}
     >
-      {/* 前台派生行没有 taskId，后台输出侧栏读不到它；它的输出在时间线工具卡里流式展示。 */}
-      {onOpenBackgroundBash && !work.foreground ? (
+      {onOpen ? (
         <button
           type="button"
           className="absolute inset-0 rounded-lg focus-visible:outline-ring"
           aria-label={intl.formatMessage({ id: "bashOutput.open" }, { title: work.title })}
-          data-testid="background-bash-open"
-          onClick={() => onOpenBackgroundBash(work)}
+          data-testid={work.foreground ? "foreground-bash-open" : "background-bash-open"}
+          onClick={() => onOpen(work)}
         />
       ) : null}
       <SquareTerminalIcon className="pointer-events-none relative z-[1] mt-0.5 size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
@@ -1149,6 +1156,7 @@ function RunningStatusItem({
 
 function BackgroundWorkStatusSection({
   onOpenBackgroundBash,
+  onOpenForegroundBash,
   onCancelBackgroundWork,
   onOpenChange,
   open,
@@ -1158,6 +1166,7 @@ function BackgroundWorkStatusSection({
   works,
 }: {
   onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
+  onOpenForegroundBash?: (work: ConversationStatusPanelTerminalWork) => void;
   onCancelBackgroundWork?: (workId: string) => void;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
@@ -1231,6 +1240,7 @@ function BackgroundWorkStatusSection({
             work={work}
             now={now}
             onOpenBackgroundBash={onOpenBackgroundBash}
+            onOpenForegroundBash={onOpenForegroundBash}
             onCancelBackgroundWork={onCancelBackgroundWork}
           />
         ))}
@@ -1903,6 +1913,7 @@ function ConversationStatusPanelImpl({
   onResumeGoal,
   onOpenPlanDirectory,
   onOpenBackgroundBash,
+  onOpenForegroundBash,
   onOpenSandboxConsole,
   sandboxAlive = null,
   sandboxToolEvidence = false,
@@ -2206,6 +2217,7 @@ function ConversationStatusPanelImpl({
             {canRenderTerminals ? (
               <BackgroundWorkStatusSection
                 onOpenBackgroundBash={onOpenBackgroundBash}
+                onOpenForegroundBash={onOpenForegroundBash}
                 section="terminal"
                 title={intl.formatMessage({ id: "chat.statusPanel.terminals" })}
                 works={model.runningBashWorks}

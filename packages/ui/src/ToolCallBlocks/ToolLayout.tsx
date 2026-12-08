@@ -1,14 +1,22 @@
-import { memo, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible.js";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { ToolStatusWord } from "@/ToolCallBlocks/ToolStatusWord.js";
 import { ToolSummaryRow, type ToolSummaryAction } from "@/ToolCallBlocks/ToolSummaryRow.js";
-import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
-
-const toolLayoutOpenState = new Map<string, boolean>();
-// 内存诊断计数器：该表按 toolId 只增不减，先落日志。
-uiMemoryDiagnosticsRegistry.register("toolLayout", () => ({ openState: toolLayoutOpenState.size }));
+import {
+  readToolLayoutOpen,
+  setToolLayoutOpen,
+  subscribeToolLayoutOpen,
+} from "@/store/toolLayoutOpenStore.js";
 const TOOL_CONTENT_COLLAPSE_UNMOUNT_DELAY_MS = 300;
 const TOOL_CONTENT_SHELL_CLASSNAME = "text-popover-foreground outline-none";
 const TOOL_CONTENT_SPACING_CLASSNAME = "pt-2";
@@ -116,21 +124,24 @@ function ToolLayoutComponent({
 }: ToolLayoutProps) {
   const { intl } = useZCodeIntl();
   const resolvedPersistOpenKey = persistOpenKey ?? toolId;
-  const [isOpen, setIsOpen] = useState(
-    () => toolLayoutOpenState.get(resolvedPersistOpenKey) ?? false,
+  // 外部定位与用户点按共用展开态；只在挂载时读 Map 会漏掉已收起过程组的展开请求。
+  const subscribeOpen = useCallback(
+    (listener: () => void) => subscribeToolLayoutOpen(resolvedPersistOpenKey, listener),
+    [resolvedPersistOpenKey],
   );
-  // 用户是否已在本次 forceOpen 期间手动收起过（仅 forceOpenDismissible 生效）。
-  // 只作本次 forceOpen 周期的快路径：forceOpen 一断就清，交给下面的展开态表承接。
-  const [forceOpenDismissed, setForceOpenDismissed] = useState(false);
+  const readOpen = useCallback(
+    () => readToolLayoutOpen(resolvedPersistOpenKey),
+    [resolvedPersistOpenKey],
+  );
+  const persistedOpen = useSyncExternalStore(subscribeOpen, readOpen, readOpen);
+  const isOpen = persistedOpen ?? false;
   const hasSummaryAction = summaryAction !== undefined;
   // 用户是否已显式收起过这张卡：读展开态表，而不是只认组件实例内的临时 state。
   // 实例 state 撑不住长任务——forceOpen 中途被工作段尾部结构变化打断时它会被清掉，
   // 流式重挂载也让它归零，于是 running 再成立就把用户的收起顶开。展开态表跨重挂载
   // 存活，forceOpen 只当默认态：表里记着 false 就不再压过用户的选择。
-  const userDismissedPersisted =
-    forceOpenDismissible && toolLayoutOpenState.get(resolvedPersistOpenKey) === false;
-  const shouldForceOpen =
-    forceOpen && !(forceOpenDismissible && (forceOpenDismissed || userDismissedPersisted));
+  const userDismissedPersisted = forceOpenDismissible && persistedOpen === false;
+  const shouldForceOpen = forceOpen && !userDismissedPersisted;
   const isExpanded = !hasSummaryAction && (shouldForceOpen || (canToggle && isOpen));
   const [shouldRenderContent, setShouldRenderContent] = useState(isExpanded);
   const contentUnmountDelayRef = useRef<number | null>(null);
@@ -169,20 +180,6 @@ function ToolLayoutComponent({
   );
 
   useEffect(() => {
-    const persistedOpen = toolLayoutOpenState.get(resolvedPersistOpenKey);
-    setIsOpen(persistedOpen ?? false);
-  }, [resolvedPersistOpenKey]);
-
-  useEffect(() => {
-    // forceOpen 结束（如回合跑完不再强制展开）时清掉本次周期的临时收起标记。
-    // 用户的选择已经落在展开态表里，由 shouldForceOpen 读那份记录承接，清掉它不会
-    // 让用户的收起回弹——下一次 forceOpen 若该行仍在运行，表里的 false 照样压住默认展开。
-    if (!forceOpen) {
-      setForceOpenDismissed(false);
-    }
-  }, [forceOpen]);
-
-  useEffect(() => {
     // edit/read 这类工具有“完成后默认自动展开”的需求，
     // 但 forceOpen 会把卡片彻底锁死成不可收起。
     // 这里改成一次性的 autoOpen：首次满足条件时自动展开一次，之后仍允许用户手动关闭。
@@ -190,9 +187,8 @@ function ToolLayoutComponent({
       return;
     }
 
-    toolLayoutOpenState.set(resolvedPersistOpenKey, true);
+    setToolLayoutOpen(resolvedPersistOpenKey, true);
     setShouldRenderContent(true);
-    setIsOpen(true);
     hasAutoOpenedRef.current = true;
   }, [autoOpen, resolvedPersistOpenKey]);
 
@@ -204,8 +200,7 @@ function ToolLayoutComponent({
     // 聊天流里会迅速变得很长，也和“运行中自动展开、完成后回到摘要”这套交互不一致。
     // 这里只在 running -> completed 的边沿自动收起一次，不影响用户后续手动再次展开查看细节。
     if (autoCollapseOnComplete && !isRunning && wasRunning) {
-      toolLayoutOpenState.set(resolvedPersistOpenKey, false);
-      setIsOpen(false);
+      setToolLayoutOpen(resolvedPersistOpenKey, false);
     }
   }, [autoCollapseOnComplete, isRunning, resolvedPersistOpenKey]);
 
@@ -271,29 +266,11 @@ function ToolLayoutComponent({
         if (hasSummaryAction) {
           return;
         }
-        if (forceOpen) {
-          if (!forceOpenDismissible) {
-            return;
-          }
-          // 尊重用户本次 forceOpen 期间的选择：收起后不再自动弹开，再点开则回到强制展开。
-          // 同时落展开态表，让这份选择跨 forceOpen 中断与流式重挂载存活——running 只是
-          // 默认态，用户显式收起过就不再被顶开。只有用户点按才写表，自动行为不写，
-          // 免得把自动展开误当成用户意图。
-          setForceOpenDismissed(!open);
-          toolLayoutOpenState.set(resolvedPersistOpenKey, open);
-          // 同步 isOpen：forceOpen 结束后这行改由普通路径接管，那时判据是 isOpen，
-          // 不同步会让「运行中手动展开过」的行在 forceOpen 结束时又塌回收起。
-          setIsOpen(open);
-          if (open) {
-            setShouldRenderContent(true);
-          }
-          return;
-        }
-        toolLayoutOpenState.set(resolvedPersistOpenKey, open);
+        if (forceOpen && !forceOpenDismissible) return;
+        setToolLayoutOpen(resolvedPersistOpenKey, open);
         if (open) {
           setShouldRenderContent(true);
         }
-        setIsOpen(open);
       }}
       className="w-full flex flex-col"
     >

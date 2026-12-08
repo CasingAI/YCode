@@ -199,7 +199,11 @@ import {
   conversationHasSandboxToolEvidence,
   resolveSoleRunningWorkflowRunTarget,
 } from "@/v4/conversationStatusPanelModel.js";
-import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
+import type {
+  ConversationStatusPanelTerminalWork,
+  ConversationStatusPanelWorkflowRunTarget,
+} from "@/v4/conversationStatusPanelModel.js";
+import type { ConversationTimelineRowTarget } from "@/v4/conversationToolReveal.js";
 import {
   buildWorkflowRunByRunId,
   buildWorkflowRunByToolCallId,
@@ -1238,9 +1242,9 @@ export function SessionPane({
     previews: Map<string, string>;
   } | null>(null);
   const timelineScrollToBottomRef = useRef<(() => void) | null>(null);
-  const timelineScrollToQueryRef = useRef<
-    ((target: { unitIndex?: number; rowId: number; turnId?: string }) => void) | null
-  >(null);
+  const timelineScrollToQueryRef = useRef<((target: ConversationTimelineRowTarget) => void) | null>(
+    null,
+  );
   const conversationLayoutContainerRef = useRef<HTMLDivElement>(null);
   // pane 卸载时回收尚未交付 composer 的预览 URL；已交付的由附件 store 自己回收。
   useEffect(
@@ -4499,6 +4503,31 @@ export function SessionPane({
     [lease],
   );
 
+  const handleOpenForegroundBash = useCallback(
+    (work: ConversationStatusPanelTerminalWork) => {
+      const currentSnapshot = lease?.store.getState().snapshot;
+      if (!currentSnapshot || currentSnapshot.sessionId !== sessionId) return;
+      const row = currentSnapshot.rows.window.find(
+        (candidate) => candidate.rowId === work.anchorRowId,
+      );
+      // 点击时重新核对身份与生命周期，避免过期条目把已转后台的调用当作前台输出。
+      if (
+        row?.kind !== "toolCall" ||
+        row.toolCallId !== work.workId ||
+        row.status !== "running" ||
+        row.backgrounded ||
+        row.workId
+      )
+        return;
+      timelineScrollToQueryRef.current?.({
+        rowId: row.rowId,
+        turnId: row.turnId,
+        revealTool: true,
+      });
+    },
+    [lease, sessionId],
+  );
+
   // 向下补页（中部窗口未连尾部时）与回到尾部：只转发 store，触发时机在 Timeline 底边。
   const handleLoadNewer = useCallback(() => {
     return lease?.store.loadNewer();
@@ -5617,6 +5646,7 @@ export function SessionPane({
                 : undefined
             }
             onOpenPlanDirectory={onOpenPlanDirectory ? handleOpenPlanDirectoryForPanel : undefined}
+            onOpenForegroundBash={handleOpenForegroundBash}
             onOpenBackgroundBash={
               onOpenBackgroundBash && sessionId
                 ? (work) =>

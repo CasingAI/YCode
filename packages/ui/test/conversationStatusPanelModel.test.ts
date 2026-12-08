@@ -374,11 +374,43 @@ test("前台 Bash 缺 startedAt 的旧行取哨兵值沉底，不编造假起点
   assert.equal(model.runningBashWorks[0]?.startedAt, Number.MAX_SAFE_INTEGER);
 });
 
-test("前台 Bash 题名回退：input 缺命令字段时用 inputText 原文", () => {
+test("前台 Bash 题名优先使用与聊天一致的描述，不显示命令", () => {
   const row = bashRow({ rowId: 13, toolCallId: "call_7" });
-  (row as { input?: unknown }).input = { description: "只有描述" };
+  row.input = { description: "  检查工作区类型  ", command: "pnpm typecheck" };
   const model = buildConversationStatusPanelModel({ conversationRows: [row] });
-  assert.equal(model.runningBashWorks[0]?.title, JSON.stringify({ command: "pnpm typecheck" }));
+  assert.equal(model.runningBashWorks[0]?.title, "检查工作区类型");
+});
+
+test("前台 Bash 题名兼容仅有序列化输入的旧快照", () => {
+  const row = bashRow({ rowId: 13, toolCallId: "call_7" });
+  row.input = undefined;
+  row.inputText = JSON.stringify({ description: "运行类型检查", command: "pnpm typecheck" });
+  assert.equal(
+    buildConversationStatusPanelModel({ conversationRows: [row] }).runningBashWorks[0]?.title,
+    "运行类型检查",
+  );
+});
+
+test("前台 Bash 题名缺少有效描述时依次回退命令、原始输入与工具名", () => {
+  const row = bashRow({ rowId: 13, toolCallId: "call_7" });
+  for (const key of ["command", "cmd", "script"]) {
+    row.input = { description: "  ", [key]: " pnpm lint " };
+    assert.equal(
+      buildConversationStatusPanelModel({ conversationRows: [row] }).runningBashWorks[0]?.title,
+      "pnpm lint",
+    );
+  }
+  row.input = {};
+  row.inputText = "原始输入";
+  assert.equal(
+    buildConversationStatusPanelModel({ conversationRows: [row] }).runningBashWorks[0]?.title,
+    "原始输入",
+  );
+  row.inputText = " ";
+  assert.equal(
+    buildConversationStatusPanelModel({ conversationRows: [row] }).runningBashWorks[0]?.title,
+    "Bash",
+  );
 });
 
 test("composer 徽标直达被前台运行中的 Bash 挡住：终端在场时 workflow 不得直达", () => {
