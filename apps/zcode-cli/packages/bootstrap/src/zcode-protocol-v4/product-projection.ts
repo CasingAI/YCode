@@ -5920,12 +5920,21 @@ export class ProductProjection {
 
     // compacting 进出 activeWorks（guard 同源派生：compactOperationLock /
     // compactingAcceptsFutureInput 由此驱动，与 formal-proof evaluateCompacting 对齐）。
+    const compactWork = this.snapshot.control.activeWorks.find((work) => work.kind === "compact");
     const otherWorks = this.snapshot.control.activeWorks.filter((work) => work.kind !== "compact");
     if (status === "running") {
+      const compactPhase = payload.phase ?? compactWork?.compactPhase;
       deltas.push({
         op: "state.updated",
         patch: this.controlPatch({
-          activeWorks: [...otherWorks, { kind: "compact", startedAt: this.ms(event) }],
+          activeWorks: [
+            ...otherWorks,
+            {
+              kind: "compact",
+              ...(compactPhase ? { compactPhase } : {}),
+              startedAt: this.ms(event),
+            },
+          ],
           canStop: true,
           stopState: "stoppable",
           stopTargetKind: otherWorks.length > 0 ? "mixed" : "compact",
@@ -6329,15 +6338,7 @@ export class ProductProjection {
     const next: SessionControl = { ...this.snapshot.control, ...control };
     const nextGoal = goal === undefined ? this.snapshot.goal : goal;
     const nextQueue = queue ?? this.snapshot.queue;
-    const context = {
-      phase: next.phase,
-      goalStatus: nextGoal?.status ?? null,
-      // compacting 不是独立 phase（封闭枚举），从 activeWorks 派生。
-      compacting: next.activeWorks.some((work) => work.kind === "compact"),
-      goalVerifying: next.activeWorks.some((work) => work.kind === "goalVerifier"),
-      queueLength: nextQueue.items.length,
-      autoDrain: nextQueue.autoDrain,
-    };
+    const context = this.deriveContext({ control: next, goal: nextGoal, queue: nextQueue });
     return {
       control: next,
       ...(goal === undefined ? {} : { goal }),
@@ -6366,16 +6367,27 @@ export class ProductProjection {
   }
 
   private deriveContext(overrides: {
+    control?: SessionControl;
     goal?: GoalState | null;
     queue?: ConversationSnapshot["queue"];
   }) {
+    const control = overrides.control ?? this.snapshot.control;
     const goal = overrides.goal === undefined ? this.snapshot.goal : overrides.goal;
     const queue = overrides.queue ?? this.snapshot.queue;
+    const compactWork = control.activeWorks.find((work) => work.kind === "compact");
     return {
-      phase: this.snapshot.control.phase,
+      phase: control.phase,
       goalStatus: goal?.status ?? null,
-      compacting: this.snapshot.control.activeWorks.some((work) => work.kind === "compact"),
-      goalVerifying: this.snapshot.control.activeWorks.some((work) => work.kind === "goalVerifier"),
+      compacting: compactWork !== undefined,
+      compactAllowsGuide:
+        control.phase === "running" &&
+        control.activeWorks.some(
+          (work) => work.kind === "primaryTurn" || work.kind === "goalContinuation",
+        ) &&
+        (compactWork?.compactPhase === "pre_request" ||
+          compactWork?.compactPhase === "mid_turn" ||
+          compactWork?.compactPhase === "reactive"),
+      goalVerifying: control.activeWorks.some((work) => work.kind === "goalVerifier"),
       queueLength: queue.items.length,
       autoDrain: queue.autoDrain,
     };

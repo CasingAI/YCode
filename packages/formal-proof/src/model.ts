@@ -17,6 +17,8 @@ export interface ProductContext {
   readonly goal: GoalState;
   readonly selectedTurn: TurnTarget;
   readonly forked: boolean;
+  readonly compactAllowsGuide?: boolean;
+  readonly followupMode?: "queue" | "guide";
 }
 
 export interface Candidate {
@@ -232,6 +234,8 @@ export function contextLabel(context: ProductContext): string {
     context.canCompactAgain ? "canCompactAgain" : "cannotCompactAgain",
     `goal=${context.goal}`,
     `turn=${context.selectedTurn}`,
+    ...(context.compactAllowsGuide ? ["compactAllowsGuide"] : []),
+    ...(context.followupMode ? [`followup=${context.followupMode}`] : []),
     context.forked ? "forked" : "notForked",
   ].join(" / ");
 }
@@ -245,6 +249,8 @@ export function contextKey(context: ProductContext): string {
     context.goal,
     context.selectedTurn,
     String(context.forked),
+    String(context.compactAllowsGuide ?? false),
+    context.followupMode ?? "queue",
   ].join("|");
 }
 
@@ -551,8 +557,14 @@ function evaluateCompacting(context: ProductContext, candidate: Candidate): Deci
       "必须去重或禁用入口。",
     );
   }
-  // 重裁决（compactingAcceptsFutureInput）：
-  // compact 是维护步骤，用户输入是未来意图 → 入队，不打断 compact。
+  // 任务内压缩保留 guide，由当前 turn 在压缩后的安全边界消费；独立压缩仍入队。
+  if (
+    candidate.id === "sendText" &&
+    context.compactAllowsGuide &&
+    context.followupMode === "guide"
+  ) {
+    return allow(context, "compactingAllowsGuide", "压缩期间保留当前任务的引导意图", context);
+  }
   if (candidate.id === "sendText" || candidate.id === "setGoal") {
     return enqueue(
       context,
@@ -714,7 +726,8 @@ function evaluateSystem(context: ProductContext, candidate: Candidate): Decision
   if (candidate.id === "compactComplete") {
     return systemTransition(context, "compactComplete", "compact 完成", {
       ...context,
-      runPhase: "completed",
+      runPhase: context.compactAllowsGuide ? "running" : "completed",
+      compactAllowsGuide: false,
       compactMemory: "justCompacted",
       canCompactAgain: true,
     });
@@ -722,7 +735,8 @@ function evaluateSystem(context: ProductContext, candidate: Candidate): Decision
   if (candidate.id === "compactNoop") {
     return systemTransition(context, "compactNoop", "compact 判断无需继续", {
       ...context,
-      runPhase: "completed",
+      runPhase: context.compactAllowsGuide ? "running" : "completed",
+      compactAllowsGuide: false,
       compactMemory: "justCompacted",
       canCompactAgain: false,
     });

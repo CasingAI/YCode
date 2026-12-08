@@ -44,6 +44,7 @@ export function createInitialConversationSnapshot(
       phase: "draft",
       goalStatus: null,
       compacting: false,
+      compactAllowsGuide: false,
       goalVerifying: false,
       queueLength: 0,
       autoDrain: true,
@@ -53,6 +54,7 @@ export function createInitialConversationSnapshot(
         phase: "draft",
         goalStatus: null,
         compacting: false,
+        compactAllowsGuide: false,
         goalVerifying: false,
         queueLength: 0,
         autoDrain: true,
@@ -114,6 +116,7 @@ interface AvailabilityContext {
   phase: SessionControl["phase"];
   goalStatus: GoalState["status"] | null;
   compacting: boolean;
+  compactAllowsGuide: boolean;
   goalVerifying: boolean;
   queueLength: number;
   autoDrain: boolean;
@@ -161,9 +164,12 @@ export function computeInputRouting(
   context: AvailabilityContext,
   followupMode: "queue" | "guide",
 ): InputRouting {
-  // formal-proof: compactingAcceptsFutureInput
-  // —— compact 是维护步骤，输入是未来意图 → 入队，不打断 compact。
   if (context.compacting) {
+    // 任务内压缩不结束可引导的 turn；一律入队会丢失用户的引导意图。
+    // Core 的 pendingInputs 保留 guide，摘要写回后由既有安全边界消费。
+    if (context.compactAllowsGuide && !context.goalVerifying && followupMode === "guide") {
+      return { mode: "guide", reasonCode: "compactingAllowsGuide" };
+    }
     return { mode: "enqueue", reasonCode: "compactingAcceptsFutureInput" };
   }
   // goal verifier 是 completion-blocking active work，但不是普通
