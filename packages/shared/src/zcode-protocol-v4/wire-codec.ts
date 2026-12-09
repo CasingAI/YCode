@@ -12,6 +12,9 @@ import type {
 const CHANNEL_EVENT_RESPONSE_TYPE = 204;
 const SOCKET_PROTOCOL_HEADER_BYTES = 13;
 
+// TextEncoder 无状态：模块级单例复用，消除热点路径上每次 new 的分配成本。
+const SHARED_TEXT_ENCODER = /* @__PURE__ */ new TextEncoder();
+
 function vqlByteLength(value: number): number {
   let bytes = 1;
   for (let remaining = value >>> 7; remaining > 0; remaining >>>= 7) bytes += 1;
@@ -19,22 +22,27 @@ function vqlByteLength(value: number): number {
 }
 
 /**
- * 按当前生产三层真实承载计量 topic notification。mobile relay
- * 会把 Channel binary 再 base64，不能只测 CLI 的 logical JSON。
+ * 三层 envelope 对 `dataBase64Chars` 的线性常量项。measure 与闭式估算器共用
+ * 本函数，防两条公式漂移。线性依据：Base64 字母表全 ASCII 且不含 JSON 转义
+ * 字符，嵌在 JSON 文本里的 dataBase64 每字符恰好贡献 1 字节。
  */
-export function measureTopicNotificationEnvelopeBytes(wire: TopicWireFrameCandidate): {
-  cliNdjsonBytes: number;
-  channelSocketBytes: number;
-  mobileRelayBytes: number;
-  maxBytes: number;
-} {
-  const cliNdjsonBytes =
+interface TopicNotificationEnvelopeConstants {
+  cliNdjsonBaseBytes: number;
+  wireJsonBaseBytes: number;
+  channelHeaderBytes: number;
+  mobileRelayFixedBytes: number;
+}
+
+function computeEnvelopeConstants(
+  wire: TopicWireFrameCandidate,
+): TopicNotificationEnvelopeConstants {
+  const wireWithoutData = wire.kind === "fragment" ? { ...wire, dataBase64: "" } : wire;
+  const wireJsonBaseBytes = utf8JsonByteLength(wireWithoutData);
+  const cliNdjsonBaseBytes =
     utf8JsonByteLength({
       method: "v4/conversation/frame",
-      params: wire,
+      params: wireWithoutData,
     }) + 1;
-
-  const wireJsonBytes = utf8JsonByteLength(wire);
   // @zcode/rpc serialization：Array tag+length+[EventFire,id]，再加 Object tag+length+JSON。
   // ChannelClient 的 id 无 31-bit wrap；超过 signed int 后 serialize 会走 Object JSON
   // fallback。因此按 Number.MAX_SAFE_INTEGER 的 16-byte JSON 形态计算最坏 header。
@@ -46,13 +54,9 @@ export function measureTopicNotificationEnvelopeBytes(wire: TopicWireFrameCandid
     1 +
     vqlByteLength(CHANNEL_EVENT_RESPONSE_TYPE) +
     maxEventIdSerializedBytes;
-  const channelPayloadBytes = channelHeaderBytes + 1 + vqlByteLength(wireJsonBytes) + wireJsonBytes;
-  // SocketProtocol/PersistentProtocol 在 Channel payload 外再加固定 13-byte frame header。
-  const channelSocketBytes = channelPayloadBytes + SOCKET_PROTOCOL_HEADER_BYTES;
   // topic encoder 继续用 legacy 单片 outer 作为保守 logical budget；production 已不发送该形态，
   // Channel payload 会再经 acknowledged raw adapter 独立分片并按最终 JSON 精确计量。
   // 两层预算分别约束 topic logical frame 与 relay physical frame，不能互相替代。
-  const dataBase64Bytes = 4 * Math.ceil(channelPayloadBytes / 3);
   const transportId = "x".repeat(PROTOCOL_V4_LIMITS.transportEnvelopeIdMaxChars);
   const mobileRelayFixedBytes = utf8JsonByteLength({
     type: "data",
@@ -67,7 +71,25 @@ export function measureTopicNotificationEnvelopeBytes(wire: TopicWireFrameCandid
     client_ts: Number.MAX_SAFE_INTEGER,
     server_ts: Number.MAX_SAFE_INTEGER,
   });
-  const mobileRelayBytes = mobileRelayFixedBytes + dataBase64Bytes;
+  return { cliNdjsonBaseBytes, wireJsonBaseBytes, channelHeaderBytes, mobileRelayFixedBytes };
+}
+
+function envelopeBytesFromConstants(
+  constants: TopicNotificationEnvelopeConstants,
+  dataBase64Chars: number,
+): {
+  cliNdjsonBytes: number;
+  channelSocketBytes: number;
+  mobileRelayBytes: number;
+  maxBytes: number;
+} {
+  const cliNdjsonBytes = constants.cliNdjsonBaseBytes + dataBase64Chars;
+  const wireJsonBytes = constants.wireJsonBaseBytes + dataBase64Chars;
+  const channelPayloadBytes =
+    constants.channelHeaderBytes + 1 + vqlByteLength(wireJsonBytes) + wireJsonBytes;
+  // SocketProtocol/PersistentProtocol 在 Channel payload 外再加固定 13-byte frame header。
+  const channelSocketBytes = channelPayloadBytes + SOCKET_PROTOCOL_HEADER_BYTES;
+  const mobileRelayBytes = constants.mobileRelayFixedBytes + 4 * Math.ceil(channelPayloadBytes / 3);
   return {
     cliNdjsonBytes,
     channelSocketBytes,
@@ -76,12 +98,41 @@ export function measureTopicNotificationEnvelopeBytes(wire: TopicWireFrameCandid
   };
 }
 
+/**
+ * 按当前生产三层真实承载计量 topic notification。mobile relay
+ * 会把 Channel binary 再 base64，不能只测 CLI 的 logical JSON。
+ */
+export function measureTopicNotificationEnvelopeBytes(wire: TopicWireFrameCandidate): {
+  cliNdjsonBytes: number;
+  channelSocketBytes: number;
+  mobileRelayBytes: number;
+  maxBytes: number;
+} {
+  // candidate 的 dataBase64 在 route boundary 不校验（z.unknown），需运行时防御。
+  const dataBase64 =
+    wire.kind === "fragment" && typeof wire.dataBase64 === "string" ? wire.dataBase64 : "";
+  return envelopeBytesFromConstants(computeEnvelopeConstants(wire), dataBase64.length);
+}
+
+/**
+ * 闭式估算器工厂：输入按 worst-case 位数固定的骨架 wire（`dataBase64` 为空串），
+ * 返回对 `dataBase64Chars` 纯算术的 envelope 字节数估算。与
+ * `measureTopicNotificationEnvelopeBytes` 共用常量来源；差分测试在跨余数与
+ * 位数边界的采样点上钉住两者精确相等。
+ */
+export function createTopicNotificationEnvelopeEstimator(
+  wire: TopicWireFrameCandidate,
+): (dataBase64Chars: number) => number {
+  const constants = computeEnvelopeConstants(wire);
+  return (dataBase64Chars) => envelopeBytesFromConstants(constants, dataBase64Chars).maxBytes;
+}
+
 export function utf8JsonByteLength(value: unknown): number {
-  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  return SHARED_TEXT_ENCODER.encode(JSON.stringify(value)).byteLength;
 }
 
 function encodeJson(value: unknown): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(value));
+  return SHARED_TEXT_ENCODER.encode(JSON.stringify(value));
 }
 
 export class TopicWireFrameEncodingError extends Error {
@@ -108,6 +159,13 @@ export interface EncodeTopicWireFramesOptions<F> {
   maxPhysicalFrameBytes?: number;
   maxAssemblyBytes?: number;
   measurePhysicalFrameBytes(wire: TopicWireFrame<F>): number;
+  /**
+   * 声明 measure 具备三层闭式形状并授权预算搜索走纯算术估算。worst-case
+   * 骨架依赖 `logicalBytes`，只有 encode 内部同时持有全部骨架字段，因此以
+   * 开关授权 + shared 内部工厂实现，而不是让调用方注入闭式函数。估算漂移
+   * 只会被逐片 fail-closed 实测转成抛错或分片过小，不破坏正确性。
+   */
+  useClosedFormEnvelopeEstimate?: boolean;
 }
 
 function makeFragment<F>(params: {
@@ -139,24 +197,34 @@ function findFragmentByteBudget<F>(params: {
   logicalBytes: number;
   checksum: TopicWireChecksum;
   maxPhysicalFrameBytes: number;
+  worstCount: number;
+  estimateEnvelopeBytes: ((dataBase64Chars: number) => number) | null;
 }): number {
   let low = 1;
   let high = Math.min(params.logicalBytes, params.maxPhysicalFrameBytes);
   let best = 0;
   // 使用最坏索引位数测量，实际 fragment 的 envelope 只会更小。
-  const worstCount = params.logicalBytes;
+  const worstCount = params.worstCount;
+  const evaluate = (candidate: number): number => {
+    const dataBase64Chars = 4 * Math.ceil(candidate / 3);
+    if (params.estimateEnvelopeBytes) {
+      return params.estimateEnvelopeBytes(dataBase64Chars);
+    }
+    const dataBase64 = "A".repeat(dataBase64Chars);
+    return params.options.measurePhysicalFrameBytes(
+      makeFragment({
+        options: params.options,
+        fragmentIndex: Math.max(0, worstCount - 1),
+        fragmentCount: worstCount,
+        logicalBytes: params.logicalBytes,
+        checksum: params.checksum,
+        dataBase64,
+      }),
+    );
+  };
   while (low <= high) {
     const candidate = Math.floor((low + high) / 2);
-    const dataBase64 = "A".repeat(4 * Math.ceil(candidate / 3));
-    const wire = makeFragment({
-      options: params.options,
-      fragmentIndex: Math.max(0, worstCount - 1),
-      fragmentCount: worstCount,
-      logicalBytes: params.logicalBytes,
-      checksum: params.checksum,
-      dataBase64,
-    });
-    if (params.options.measurePhysicalFrameBytes(wire) <= params.maxPhysicalFrameBytes) {
+    if (evaluate(candidate) <= params.maxPhysicalFrameBytes) {
       best = candidate;
       low = candidate + 1;
     } else {
@@ -203,11 +271,29 @@ export function encodeTopicWireFrames<F>(
     algorithm: "crc32",
     value: crc32WireBytes(logical),
   };
+  const worstCount = logical.byteLength;
+  let estimateEnvelopeBytes: ((dataBase64Chars: number) => number) | null = null;
+  if (options.useClosedFormEnvelopeEstimate) {
+    // worst-case 骨架：fragmentIndex/fragmentCount/logicalBytes 都按 logicalBytes
+    // 的最坏位数固定，dataBase64 空串求常量项；候选评估零次全量序列化。
+    estimateEnvelopeBytes = createTopicNotificationEnvelopeEstimator(
+      makeFragment({
+        options,
+        fragmentIndex: Math.max(0, worstCount - 1),
+        fragmentCount: worstCount,
+        logicalBytes: worstCount,
+        checksum,
+        dataBase64: "",
+      }),
+    );
+  }
   const chunkBytes = findFragmentByteBudget({
     options,
     logicalBytes: logical.byteLength,
     checksum,
     maxPhysicalFrameBytes,
+    worstCount,
+    estimateEnvelopeBytes,
   });
   if (chunkBytes < 1) {
     throw new TopicWireFrameEncodingError("proto.frameEnvelopeTooLarge");

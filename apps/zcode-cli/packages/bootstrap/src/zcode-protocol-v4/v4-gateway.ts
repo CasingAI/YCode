@@ -637,6 +637,8 @@ function encodeReservedTopicFrame(
     logicalFrameId: reservation.logicalFrameId,
     logicalFrameOrdinal: reservation.logicalFrameOrdinal,
     measurePhysicalFrameBytes: (wire) => measureTopicNotificationEnvelopeBytes(wire).maxBytes,
+    // measure 即三层闭式形状，授权预算搜索走纯算术估算；逐片 fail-closed 实测保留。
+    useClosedFormEnvelopeEstimate: true,
   }) as RoutedTopicWireFrame[];
 }
 
