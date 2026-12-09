@@ -56,7 +56,7 @@
 
 - 取窗字节计量只测实际候选区间，不从索引 0 起点全量前缀测量；行字节缓存以不可变行对象身份为键，hydration 可变行未冻结不得复用缓存。四方向（before/after/around/tail）返回的窗口、拆轮、hasMore 与游标语义逐字节不变（规则见 `conversation-timeline-turn-window-fill.md`）。
 - wire 编码的分片预算使用闭式精确公式（固定 envelope + Base64 ASCII 长度），不再生成大占位字符串反复 JSON 序列化；最终帧保留逐片 fail-closed 实测，任何一层物理上限不可绕过。wire 格式、checksum、分片顺序、ACK/重传与 assembly 上限不变（先补黄金测试再改算法）。
-- 实时投影派生物（usage、command row actions、克隆）按受影响轮次增量维护，以按轮行索引替代全历史扫描；候选状态复制按写入集合局部化。等价不变量：同一事件序列直播与冷恢复的 usage 逐字段一致；原子拒绝零污染；派生物化不递增修订号（细节见 `conversation-work-segment-usage.md` 与投影 spec）。
+- 实时投影派生物（usage、command row actions、克隆）按受影响轮次增量维护，以按轮行索引替代全历史扫描；候选状态复制按写入集合局部化。等价不变量：同一事件序列直播与冷恢复的 usage 逐字段一致；原子拒绝零污染；派生物化不递增修订号（细节见 `conversation-work-segment-usage.md` 与 `command-row-actions-incremental-materialization.md`）。
 
 ## 计划执行反馈
 

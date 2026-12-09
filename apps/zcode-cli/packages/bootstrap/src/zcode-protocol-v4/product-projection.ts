@@ -652,6 +652,15 @@ export class ProductProjection {
   // append 时绑定、upsert 不漂移（rowId/turnId 是行身份），与 rowIndexById 对 rowId 的
   // 假设同源。
   private rowsByTurnId = new Map<string, number[]>();
+  // 每轮最新 assistantText 行（canFork 资格）与全时间线最新 assistantText 行
+  // （canRetry 资格锚点）。与 rowsByTurnId 同维护口径：appended 行增量更新
+  // （appended 的 rowId 总是 window 尾最大）、row.removed 全量重建、hydration
+  // 收口重建（批量期间 actions 不物化）、候选事务随 clone/adopt 迁移。
+  private latestAssistantRowIdByTurnId = new Map<string, number>();
+  private latestAssistantRowIdOverall: number | null = null;
+  // 上次物化实际发布的 retry 入口行。增量物化用它撤销旧入口——不维护的话，
+  // 资格换行时旧行不在本批触碰集合里，canRetry 残留会让客户端出现双入口。
+  private publishedRetryableRowId: number | null = null;
   private hydrationAccumulator: MutableConversationSnapshotAccumulator | null = null;
   private nextRowId = 1;
   private streamingTextRowId: number | null = null;
@@ -1405,7 +1414,11 @@ export class ProductProjection {
    */
   completeHydrationReplay(nowMs?: number): ConversationDelta[] {
     if (!this.hydrationAccumulator) throw new Error("hydration replay is not active");
-    const deltas = this.materializeCommandRowActions([]);
+    // 批量期间 actions 不物化（applyEventInternal materializeActions=false），
+    // assistant 最新行索引也没随 accumulator 推进；收口先从最终行集合重建一次，
+    // 再做一次全量 actions 物化（冷恢复的行带历史 actions 形态，必须整窗刷新）。
+    this.rebuildLatestAssistantIndexes();
+    const deltas = this.rebuildCommandRowActionsForAllRows([], new Map(), {});
     applyConversationDeltasMutable(this.hydrationAccumulator, deltas);
     // 批量期间跳过了逐事件 usage 物化（见 applyEventInternal），收口在 accumulator
     // 仍存活时从最终行集合强制重算全部 turnHeader 的工作段 usage 并原地写入。
@@ -1548,6 +1561,9 @@ export class ProductProjection {
     clone.rowsByTurnId = new Map(
       [...this.rowsByTurnId].map(([turnId, indexes]) => [turnId, [...indexes]]),
     );
+    clone.latestAssistantRowIdByTurnId = new Map(this.latestAssistantRowIdByTurnId);
+    clone.latestAssistantRowIdOverall = this.latestAssistantRowIdOverall;
+    clone.publishedRetryableRowId = this.publishedRetryableRowId;
     clone.hydrationAccumulator = null;
     clone.nextRowId = this.nextRowId;
     clone.streamingTextRowId = this.streamingTextRowId;
@@ -1624,6 +1640,9 @@ export class ProductProjection {
     this.snapshot = candidate.snapshot;
     this.rowIndexById = candidate.rowIndexById;
     this.rowsByTurnId = candidate.rowsByTurnId;
+    this.latestAssistantRowIdByTurnId = candidate.latestAssistantRowIdByTurnId;
+    this.latestAssistantRowIdOverall = candidate.latestAssistantRowIdOverall;
+    this.publishedRetryableRowId = candidate.publishedRetryableRowId;
     this.hydrationAccumulator = null;
     this.nextRowId = candidate.nextRowId;
     this.streamingTextRowId = candidate.streamingTextRowId;
@@ -1837,65 +1856,153 @@ export class ProductProjection {
    * 基于本事件归约后的 prospective rows 原子生成 edit/retry actions。
    * action=true 必须蕴含命令层同 revision 下能解析出持久 message target；最新目标
    * 改变时同时 upsert 旧、新两行，客户端不需要按数组位置补推断。
+   *
+   * 增量契约：actions 资格只由「行结构 + control/pendingInteractions guard + 行
+   * state + 权威 target 索引」驱动。纯流式文本增量（row.delta）不触碰任何一项，
+   * 直接空转——text chunk 不再付出任何全窗扫描。非全量批只重算本批触碰的行与
+   * 资格变化的波及行（旧 retry 入口、同轮旧 latest assistant）；row.removed、
+   * 新轮首行 append 与 guard 键变化（rewind、compact、运行状态切换）走全量重建。
+   * 可编辑资格
+   * （editableEntityIds）在非全量批只增不减：target 登记与 userInput 行登记同批
+   * （registerCanonicalUserRowTarget / onAssistantMessageStart），target 撤销只
+   * 发生在 rewind 删行（全量路径），增量路径因此不会漏撤销。
    */
   private materializeCommandRowActions(reduced: ConversationDelta[]): ConversationDelta[] {
-    const prospective = applyConversationDeltas(this.snapshot, reduced);
-    const rows = prospective.rows.window;
-    const rowById = new Map(rows.map((row) => [row.rowId, row]));
+    let hasRowStructure = false;
+    let needsFullRebuild = false;
+    const statePatch: Record<string, unknown> = {};
+    const batchOverlay = new Map<number, ConversationRow>();
+    let touchedUserInput = false;
+    for (const delta of reduced) {
+      if (delta.op === "row.appended" || delta.op === "row.upserted") {
+        hasRowStructure = true;
+        batchOverlay.set(delta.row.rowId, delta.row);
+        if (delta.row.kind === "userInput") touchedUserInput = true;
+        // 物化先于快照替换与 rowsByTurnId 推进：appended 行的轮此刻查不到即新轮。
+        // 新轮 append 让所有存量可编辑行的 editTruncateTurns 整体 +1，只有全量
+        // 重建能刷新存量行；轮内追加（工具、assistant 段）不升级。
+        if (delta.op === "row.appended" && !this.rowsByTurnId.has(delta.row.turnId)) {
+          needsFullRebuild = true;
+        }
+      } else if (delta.op === "row.removed") {
+        hasRowStructure = true;
+        needsFullRebuild = true;
+      } else if (delta.op === "state.updated") {
+        Object.assign(statePatch, delta.patch);
+        const activeWorks = (delta.patch.control as SessionControl | undefined)?.activeWorks;
+        if (
+          delta.patch.pendingInteractions !== undefined ||
+          (activeWorks !== undefined && activeWorks !== this.snapshot.control.activeWorks)
+        ) {
+          needsFullRebuild = true;
+        }
+      }
+    }
+    if (needsFullRebuild) {
+      return this.rebuildCommandRowActionsForAllRows(reduced, batchOverlay, statePatch);
+    }
+    if (!hasRowStructure) return [];
+    return this.updateCommandRowActionsForAffectedRows(
+      reduced,
+      batchOverlay,
+      statePatch,
+      touchedUserInput,
+    );
+  }
+
+  /** 物化的 guard 上下文：activeWorks/pendingInteractions 取 snapshot + 本批 state patch。 */
+  private commandActionsGuard(statePatch: Record<string, unknown>): {
+    compactActive: boolean;
+    completionBlockingActive: boolean;
+    pendingInteractionsEmpty: boolean;
+  } {
+    const control = (statePatch.control as SessionControl | undefined) ?? this.snapshot.control;
+    const pendingInteractions =
+      (statePatch.pendingInteractions as ConversationSnapshot["pendingInteractions"] | undefined) ??
+      this.snapshot.pendingInteractions;
+    return {
+      compactActive: control.activeWorks.some((work) => work.kind === "compact"),
+      completionBlockingActive: control.activeWorks.length > 0,
+      pendingInteractionsEmpty: pendingInteractions.length === 0,
+    };
+  }
+
+  /** 本批 overlay 优先的行读取：本批整行替换过的行必须读到新版本。 */
+  private prospectRow(
+    rowId: number,
+    overlay: ReadonlyMap<number, ConversationRow>,
+  ): ConversationRow | undefined {
+    return overlay.get(rowId) ?? this.findRow(rowId);
+  }
+
+  /**
+   * 全量重建（hydration 收口、rewind 删行、新轮 append、guard 键变化）：物化运行在
+   * 快照替换之前，snapshot/rowsByTurnId/latestAssistant 索引都还不含本批 appended、
+   * 仍含待删行，所以先构造展望行序列（window 裁掉 removed 后缀、叠加 appended、
+   * upserted 行取 overlay 新版本），一切派生量都在序列上重算。相比旧的
+   * applyConversationDeltas 整窗不可变复制，这里只复制一份行引用数组。
+   */
+  private rebuildCommandRowActionsForAllRows(
+    reduced: readonly ConversationDelta[],
+    batchOverlay: ReadonlyMap<number, ConversationRow>,
+    statePatch: Record<string, unknown>,
+  ): ConversationDelta[] {
+    let removedFromRowId = Number.POSITIVE_INFINITY;
+    const appendedRows: ConversationRow[] = [];
+    for (const delta of reduced) {
+      if (delta.op === "row.removed") {
+        removedFromRowId = Math.min(removedFromRowId, delta.fromRowId);
+      } else if (delta.op === "row.appended") {
+        appendedRows.push(delta.row);
+      }
+    }
+    const rows: ConversationRow[] = [];
+    for (const base of this.snapshot.rows.window) {
+      if (base.rowId >= removedFromRowId) continue;
+      rows.push(batchOverlay.get(base.rowId) ?? base);
+    }
+    for (const row of appendedRows) rows.push(row);
+    const guard = this.commandActionsGuard(statePatch);
+    // 展望序列上的轮序（首次出现序）与 per-turn 最新 assistant，取代尚未推进的
+    // rowsByTurnId / latestAssistantRowIdByTurnId 增量索引。
+    const ordinalByTurnId = new Map<string, number>();
+    let totalTurns = 0;
+    for (const row of rows) {
+      if (!ordinalByTurnId.has(row.turnId)) ordinalByTurnId.set(row.turnId, (totalTurns += 1));
+    }
     const latestAssistantRowIdByTurn = new Map<string, number>();
+    let latestAssistantRowId: number | null = null;
     for (const row of rows) {
       if (row.kind !== "assistantText") continue;
       const current = latestAssistantRowIdByTurn.get(row.turnId);
       if (current === undefined || row.rowId > current) {
         latestAssistantRowIdByTurn.set(row.turnId, row.rowId);
       }
+      if (latestAssistantRowId === null || row.rowId > latestAssistantRowId) {
+        latestAssistantRowId = row.rowId;
+      }
     }
-    const compactActive = prospective.control.activeWorks.some((work) => work.kind === "compact");
-    const completionBlockingActive = prospective.control.activeWorks.length > 0;
-    let latestAssistant: AssistantTextRow | undefined;
-    for (let index = rows.length - 1; index >= 0; index -= 1) {
-      const row = rows[index]!;
-      if (!latestAssistant && row.kind === "assistantText") {
-        latestAssistant = row;
-      }
-      if (latestAssistant) break;
-    }
-    // 旧逻辑只按“最新完整 assistant”挑 retry，background result 的
-    // synthetic turn 因此会错误获得入口；若只在 find 条件里过滤 synthetic，又会跳过
-    // 最新 background assistant，让更早真实用户轮的 retry 复活。这里必须先锁定全时间线
-    // 最新 assistant，再校验同轮 realUser canonical cause，保证普通 retry 不跨轮回退。
-    const latestRetryable = (() => {
-      if (
-        completionBlockingActive ||
-        !latestAssistant ||
-        latestAssistant.state !== "complete" ||
-        !this.messageIdByRowId.has(latestAssistant.rowId)
-      ) {
-        return undefined;
-      }
-      const headerId = this.turnHeaderRowIdByTurnId.get(latestAssistant.turnId);
-      const header = headerId === undefined ? undefined : rowById.get(headerId);
-      if (header?.kind !== "turnHeader" || header.state === "running") return undefined;
-      const canonicalUserRow = rows.find(
-        (row) =>
-          row.turnId === latestAssistant.turnId &&
-          row.kind === "userInput" &&
-          row.origin === "realUser",
-      );
-      const canonicalUserEntityId = canonicalUserRow
-        ? this.entityIdByRowId.get(canonicalUserRow.rowId)
-        : undefined;
-      if (!canonicalUserEntityId || !this.editTargetByEntityId.has(canonicalUserEntityId)) {
-        return undefined;
-      }
-      return latestAssistant;
-    })();
+    const latestAssistant =
+      latestAssistantRowId === null
+        ? undefined
+        : rows.find((row) => row.rowId === latestAssistantRowId);
+    const latestRetryable = this.resolveLatestRetryable(
+      latestAssistant,
+      guard,
+      batchOverlay,
+      (turnId) => {
+        const canonical = rows.find(
+          (row) => row.turnId === turnId && row.kind === "userInput" && row.origin === "realUser",
+        );
+        return canonical ? this.entityIdByRowId.get(canonical.rowId) : undefined;
+      },
+    );
     // 可编辑权威 = 本次物化中所有「有 canonical editTarget 的 realUser 行」。
     // 放开中间轮编辑（specs/message-history-edit.md）后不再取倒序第一条；
     // 与命令 resolver 共用同一 authority（editableEntityIds），UI 显示 Edit 的
     // 行提交必可解析，不再出现 action 与 resolver 结论相反。
     const editableEntityIds = new Set<string>();
-    if (!compactActive) {
+    if (!guard.compactActive) {
       for (const row of rows) {
         if (row.kind !== "userInput" || row.origin !== "realUser") continue;
         const entityId = this.entityIdByRowId.get(row.rowId);
@@ -1913,80 +2020,240 @@ export class ProductProjection {
     // materialization 中更新，resolver 不再遍历 rows，也不把 rowId 当 canonical key。
     this.editableEntityIds = editableEntityIds;
     // 每个可编辑行之后的 product turn 数（编辑截断范围，specs/message-history-edit.md
-    // 规则 13-14）：从后往前对 window 做去重 turnId 后缀计数，行自身 turn 不计入。
-    // 0 = 末轮（无截断确认），>0 = 中间轮（Undo 确认弹窗与时间线弱化的数据源）。
-    const editTruncateTurnsByRowId = new Map<number, number>();
-    // 曾经随 actions 下发的 editFileRewindFiles 粗判只服务工具条 rewind 按钮的
-    // 可用性；按钮已按用户决定移除（specs/message-history-edit.md 规则 40），
-    // 弹窗文件清单以提交前 fileRewindPreview 为准，信号一并下线。
-    {
-      const seenTurnIds = new Set<string>();
-      let distinctTurns = 0;
-      for (let index = rows.length - 1; index >= 0; index -= 1) {
-        const row = rows[index]!;
-        const rowEntityId = this.entityIdByRowId.get(row.rowId);
-        if (rowEntityId !== undefined && editableEntityIds.has(rowEntityId)) {
-          // 真机回归（2026-10-05）：同 turn 的后继行（回复、工具卡）在倒序遍历中
-          // 先于 userInput 出现，已把行自身 turn 计入 distinctTurns，直接记值会让
-          // 所有有回复的轮多算 1（末轮显示 1）。行自身 turn 不属于截断范围，
-          // 已计入时必须减掉；行是 turn 内唯一 row（尚无回复）时不减。
-          const ownTurnCounted = seenTurnIds.has(row.turnId) ? 1 : 0;
-          editTruncateTurnsByRowId.set(row.rowId, distinctTurns - ownTurnCounted);
-        }
-        if (!seenTurnIds.has(row.turnId)) {
-          seenTurnIds.add(row.turnId);
-          distinctTurns += 1;
-        }
-      }
-    }
+    // 规则 13-14）：行之后的不同轮数 = 总轮数 − 行所在轮的轮序（ordinal 取展望序列
+    // 首次出现序，与 rowsByTurnId key 插入序同口径）。0 = 末轮（无截断确认），
+    // >0 = 中间轮（Undo 确认弹窗与时间线弱化的数据源）。
     const latestRetryableRowId = latestRetryable?.rowId ?? null;
+    this.publishedRetryableRowId = latestRetryableRowId;
     const deltas: ConversationDelta[] = [];
-
     for (const row of rows) {
       if (row.kind !== "turnHeader" && row.kind !== "userInput" && row.kind !== "assistantText")
         continue;
-      const nextActions = { ...row.actions };
-      if (row.kind === "turnHeader") {
-        const canRewindFiles =
-          !completionBlockingActive &&
-          prospective.pendingInteractions.length === 0 &&
-          row.state !== "running" &&
-          row.fileChanges?.state === "active";
-        if (canRewindFiles) nextActions.canRewindFiles = true;
-        else delete nextActions.canRewindFiles;
-      } else if (row.kind === "userInput") {
-        const rowEntityId = this.entityIdByRowId.get(row.rowId);
-        if (rowEntityId !== undefined && editableEntityIds.has(rowEntityId)) {
-          nextActions.canEdit = true;
-          nextActions.editDisposition = "rewind";
-          nextActions.editTruncateTurns = editTruncateTurnsByRowId.get(row.rowId) ?? 0;
-        } else {
-          delete nextActions.canEdit;
-          delete nextActions.editDisposition;
-          delete nextActions.editTruncateTurns;
-        }
-      } else {
-        if (row.rowId === latestRetryableRowId) nextActions.canRetry = true;
-        else delete nextActions.canRetry;
-        const headerId = this.turnHeaderRowIdByTurnId.get(row.turnId);
-        const header = headerId === undefined ? undefined : rowById.get(headerId);
-        // 压缩只在持久历史尾部追加记录，不会改变已完成回复的 Fork 边界。
-        const canFork =
-          row.state === "complete" &&
-          header?.kind === "turnHeader" &&
-          header.state === "completedSuccess" &&
-          latestAssistantRowIdByTurn.get(row.turnId) === row.rowId &&
-          this.messageIdByRowId.has(row.rowId);
-        if (canFork) nextActions.canFork = true;
-        else delete nextActions.canFork;
-      }
-      const actions = Object.keys(nextActions).length > 0 ? nextActions : undefined;
-      if (JSON.stringify(actions) === JSON.stringify(row.actions)) continue;
-      const nextRow: ConversationRow = { ...row, actions };
-      if (!actions) delete nextRow.actions;
-      deltas.push({ op: "row.upserted", row: nextRow });
+      const delta = this.computeRowActionDelta(row, {
+        guard,
+        latestRetryableRowId,
+        editableEntityIds,
+        ordinalByTurnId,
+        totalTurns,
+        latestAssistantRowIdByTurn,
+        batchOverlay,
+      });
+      if (delta) deltas.push(delta);
     }
     return deltas;
+  }
+
+  /**
+   * 增量路径：只重算本批触碰的行与资格换行波及的行（旧 retry 入口、同轮旧
+   * latest assistant 的 canFork 撤销）。入口已保证本批无删行、无新轮，因此
+   * rowsByTurnId / latestAssistant 增量索引加上 appended 行兜底即覆盖全部展望
+   * 状态；可编辑集合在本批无 userInput 结构行时原样复用（资格只增不减的依据
+   * 见 materializeCommandRowActions 注释）。
+   */
+  private updateCommandRowActionsForAffectedRows(
+    reduced: readonly ConversationDelta[],
+    batchOverlay: ReadonlyMap<number, ConversationRow>,
+    statePatch: Record<string, unknown>,
+    touchedUserInput: boolean,
+  ): ConversationDelta[] {
+    const appendedRows: ConversationRow[] = [];
+    const affectedRowIds = new Set<number>();
+    for (const delta of reduced) {
+      if (delta.op !== "row.appended" && delta.op !== "row.upserted") continue;
+      affectedRowIds.add(delta.row.rowId);
+      if (delta.op !== "row.appended") continue;
+      appendedRows.push(delta.row);
+      // appended 的 rowId 总是 window 尾最大：assistantText append 直接接棒本轮
+      // latest；同轮旧 latest 的 canFork 随之撤销，必须并入受影响集合。
+      if (delta.row.kind === "assistantText") {
+        const previous = this.latestAssistantRowIdByTurnId.get(delta.row.turnId);
+        this.latestAssistantRowIdByTurnId.set(delta.row.turnId, delta.row.rowId);
+        if (previous !== undefined && previous !== delta.row.rowId) affectedRowIds.add(previous);
+        if (
+          this.latestAssistantRowIdOverall === null ||
+          delta.row.rowId > this.latestAssistantRowIdOverall
+        ) {
+          this.latestAssistantRowIdOverall = delta.row.rowId;
+        }
+      }
+    }
+    const guard = this.commandActionsGuard(statePatch);
+    const latestAssistant =
+      this.latestAssistantRowIdOverall === null
+        ? undefined
+        : this.prospectRow(this.latestAssistantRowIdOverall, batchOverlay);
+    // 同轮 realUser canonical cause：分组索引覆盖存量行，appended 行兜底在组后，
+    // 两者拼接即 window 序。
+    const latestRetryable = this.resolveLatestRetryable(
+      latestAssistant,
+      guard,
+      batchOverlay,
+      (turnId) => {
+        const indexes = this.rowsByTurnId.get(turnId);
+        if (indexes) {
+          for (const index of indexes) {
+            const row = this.snapshot.rows.window[index];
+            if (row?.kind === "userInput" && row.origin === "realUser") {
+              return this.entityIdByRowId.get(row.rowId);
+            }
+          }
+        }
+        for (const row of appendedRows) {
+          if (row.turnId === turnId && row.kind === "userInput" && row.origin === "realUser") {
+            return this.entityIdByRowId.get(row.rowId);
+          }
+        }
+        return undefined;
+      },
+    );
+    const latestRetryableRowId = latestRetryable?.rowId ?? null;
+    // retry 入口换行时旧入口不一定在本批触碰集合里，显式并入撤销范围。
+    if (
+      this.publishedRetryableRowId !== null &&
+      this.publishedRetryableRowId !== latestRetryableRowId
+    ) {
+      affectedRowIds.add(this.publishedRetryableRowId);
+    }
+    this.publishedRetryableRowId = latestRetryableRowId;
+    let editableEntityIds = this.editableEntityIds;
+    if (touchedUserInput) {
+      const recomputed = new Set<string>();
+      if (!guard.compactActive) {
+        const collect = (row: ConversationRow): void => {
+          if (row.kind !== "userInput" || row.origin !== "realUser") return;
+          const entityId = this.entityIdByRowId.get(row.rowId);
+          if (
+            entityId !== undefined &&
+            this.messageIdByRowId.has(row.rowId) &&
+            this.editTargetByEntityId.has(entityId)
+          ) {
+            recomputed.add(entityId);
+          }
+        };
+        for (const row of this.snapshot.rows.window) collect(row);
+        for (const row of appendedRows) collect(row);
+      }
+      this.editableEntityIds = recomputed;
+      editableEntityIds = recomputed;
+    }
+    // 新轮 append 已在入口升级为全量重建：rowsByTurnId keys 即全部展望轮。
+    const ordinalByTurnId = new Map<string, number>();
+    let totalTurns = 0;
+    for (const turnId of this.rowsByTurnId.keys()) ordinalByTurnId.set(turnId, (totalTurns += 1));
+    const deltas: ConversationDelta[] = [];
+    for (const rowId of affectedRowIds) {
+      const row = this.prospectRow(rowId, batchOverlay);
+      if (!row) continue;
+      if (row.kind !== "turnHeader" && row.kind !== "userInput" && row.kind !== "assistantText")
+        continue;
+      const delta = this.computeRowActionDelta(row, {
+        guard,
+        latestRetryableRowId,
+        editableEntityIds,
+        ordinalByTurnId,
+        totalTurns,
+        latestAssistantRowIdByTurn: this.latestAssistantRowIdByTurnId,
+        batchOverlay,
+      });
+      if (delta) deltas.push(delta);
+    }
+    return deltas;
+  }
+
+  /**
+   * retry 资格判定（全量/增量路径共用）。旧逻辑只按“最新完整 assistant”挑 retry，
+   * background result 的 synthetic turn 因此会错误获得入口；若只在 find 条件里过滤
+   * synthetic，又会跳过最新 background assistant，让更早真实用户轮的 retry 复活。
+   * 这里必须先锁定全时间线最新 assistant，再校验同轮 realUser canonical cause
+   * （由调用方按各自可用的索引提供查找闭包），保证普通 retry 不跨轮回退。
+   */
+  private resolveLatestRetryable(
+    latestAssistant: ConversationRow | undefined,
+    guard: { completionBlockingActive: boolean },
+    batchOverlay: ReadonlyMap<number, ConversationRow>,
+    firstRealUserEntityIdOfTurn: (turnId: string) => string | undefined,
+  ): AssistantTextRow | undefined {
+    if (
+      guard.completionBlockingActive ||
+      latestAssistant?.kind !== "assistantText" ||
+      latestAssistant.state !== "complete" ||
+      !this.messageIdByRowId.has(latestAssistant.rowId)
+    ) {
+      return undefined;
+    }
+    const headerId = this.turnHeaderRowIdByTurnId.get(latestAssistant.turnId);
+    const header = headerId === undefined ? undefined : this.prospectRow(headerId, batchOverlay);
+    if (header?.kind !== "turnHeader" || header.state === "running") return undefined;
+    const canonicalUserEntityId = firstRealUserEntityIdOfTurn(latestAssistant.turnId);
+    if (!canonicalUserEntityId || !this.editTargetByEntityId.has(canonicalUserEntityId)) {
+      return undefined;
+    }
+    return latestAssistant;
+  }
+
+  /** 单行 actions 重算（全量与增量共用）：返回 upsert delta，无变化返回 null。 */
+  private computeRowActionDelta(
+    row: ConversationRow,
+    context: {
+      guard: {
+        compactActive: boolean;
+        completionBlockingActive: boolean;
+        pendingInteractionsEmpty: boolean;
+      };
+      latestRetryableRowId: number | null;
+      editableEntityIds: ReadonlySet<string>;
+      ordinalByTurnId: ReadonlyMap<string, number>;
+      totalTurns: number;
+      latestAssistantRowIdByTurn: ReadonlyMap<string, number>;
+      batchOverlay: ReadonlyMap<number, ConversationRow>;
+    },
+  ): ConversationDelta | null {
+    if (row.kind !== "turnHeader" && row.kind !== "userInput" && row.kind !== "assistantText")
+      return null;
+    const nextActions = { ...row.actions };
+    if (row.kind === "turnHeader") {
+      const canRewindFiles =
+        !context.guard.completionBlockingActive &&
+        context.guard.pendingInteractionsEmpty &&
+        row.state !== "running" &&
+        row.fileChanges?.state === "active";
+      if (canRewindFiles) nextActions.canRewindFiles = true;
+      else delete nextActions.canRewindFiles;
+    } else if (row.kind === "userInput") {
+      const rowEntityId = this.entityIdByRowId.get(row.rowId);
+      if (rowEntityId !== undefined && context.editableEntityIds.has(rowEntityId)) {
+        nextActions.canEdit = true;
+        nextActions.editDisposition = "rewind";
+        // 行自身轮不计入截断范围（specs/message-history-edit.md 规则 13-14 与
+        // 2026-10-05 真机回归：同轮后继行不得让该轮多算 1）。
+        const ownOrdinal = context.ordinalByTurnId.get(row.turnId) ?? context.totalTurns;
+        nextActions.editTruncateTurns = context.totalTurns - ownOrdinal;
+      } else {
+        delete nextActions.canEdit;
+        delete nextActions.editDisposition;
+        delete nextActions.editTruncateTurns;
+      }
+    } else {
+      if (row.rowId === context.latestRetryableRowId) nextActions.canRetry = true;
+      else delete nextActions.canRetry;
+      const headerId = this.turnHeaderRowIdByTurnId.get(row.turnId);
+      const header =
+        headerId === undefined ? undefined : this.prospectRow(headerId, context.batchOverlay);
+      // 压缩只在持久历史尾部追加记录，不会改变已完成回复的 Fork 边界。
+      const canFork =
+        row.state === "complete" &&
+        header?.kind === "turnHeader" &&
+        header.state === "completedSuccess" &&
+        context.latestAssistantRowIdByTurn.get(row.turnId) === row.rowId &&
+        this.messageIdByRowId.has(row.rowId);
+      if (canFork) nextActions.canFork = true;
+      else delete nextActions.canFork;
+    }
+    const actions = Object.keys(nextActions).length > 0 ? nextActions : undefined;
+    if (JSON.stringify(actions) === JSON.stringify(row.actions)) return null;
+    const nextRow: ConversationRow = { ...row, actions };
+    if (!actions) delete nextRow.actions;
+    return { op: "row.upserted", row: nextRow };
   }
 
   // revision 递进：本事件含任一结构性 delta → revision +1，
@@ -6671,6 +6938,7 @@ export class ProductProjection {
         this.snapshot.rows.window.map((row, index) => [row.rowId, index]),
       );
       this.rowsByTurnId = rebuildRowsByTurnId(this.snapshot.rows.window);
+      this.rebuildLatestAssistantIndexes();
       return;
     }
     let nextIndex = previousRowsLength;
@@ -6680,8 +6948,31 @@ export class ProductProjection {
       const bucket = this.rowsByTurnId.get(delta.row.turnId);
       if (bucket) bucket.push(nextIndex);
       else this.rowsByTurnId.set(delta.row.turnId, [nextIndex]);
+      if (delta.row.kind === "assistantText") {
+        this.latestAssistantRowIdByTurnId.set(delta.row.turnId, delta.row.rowId);
+        this.latestAssistantRowIdOverall =
+          this.latestAssistantRowIdOverall === null ||
+          delta.row.rowId > this.latestAssistantRowIdOverall
+            ? delta.row.rowId
+            : this.latestAssistantRowIdOverall;
+      }
       nextIndex += 1;
     }
+  }
+
+  /** 从当前快照重建 assistant 最新行索引（row.removed 与 hydration 收口之后）。 */
+  private rebuildLatestAssistantIndexes(): void {
+    this.latestAssistantRowIdByTurnId = new Map<string, number>();
+    let overall: number | null = null;
+    for (const row of this.snapshot.rows.window) {
+      if (row.kind !== "assistantText") continue;
+      const current = this.latestAssistantRowIdByTurnId.get(row.turnId);
+      if (current === undefined || row.rowId > current) {
+        this.latestAssistantRowIdByTurnId.set(row.turnId, row.rowId);
+      }
+      if (overall === null || row.rowId > overall) overall = row.rowId;
+    }
+    this.latestAssistantRowIdOverall = overall;
   }
 
   private findToolRow(toolCallId: string): ToolCallRow | undefined {
