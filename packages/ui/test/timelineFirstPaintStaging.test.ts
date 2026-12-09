@@ -67,8 +67,38 @@ test("首绘挂载帧对 prepend 锚定免补偿：落点由跟随态决定", ()
   );
   assert.match(
     timelineSource,
-    /if \(initialMountCommitRef\.current\) \{[\s\S]*?prependAnchorRef\.current = \{\s*firstRowId: nextFirstRowId,\s*totalSize: nextTotalSize,\s*\};\s*return;/,
+    /if \(initialMountCommitRef\.current\) \{[\s\S]*?prependAnchorRef\.current = \{\s*firstRowId: nextFirstRowId,\s*totalSize: nextTotalSize,\s*windowEpoch: currentWindowEpoch,\s*\};\s*return;/,
     "prepend effect 必须在首绘挂载帧整段让位，只对齐基线不写 scrollTop",
+  );
+});
+
+test("挂载身份只跟整窗替换代际走：普通快照不重新 staging（规则 9c）", () => {
+  // windowEpoch 曾同时承担「数据更新」与「换窗复位」两种职责：流式期间每帧 overflow
+  // 快照都让已挂载正文整批撤下重排。staging 判据必须只认整窗替换代际。
+  assert.match(
+    timelineSource,
+    /firstPaintMount\.windowReplaceEpoch !== windowReplaceEpoch;/,
+    "stagingActive 必须按整窗替换代际判定",
+  );
+  assert.match(
+    timelineSource,
+    /setFirstPaintMount\(\{\s*sessionKey: sessionKeyRef\.current,\s*windowReplaceEpoch: windowReplaceEpochRef\.current,\s*\}\);/,
+    "挂载记录必须使用整窗替换代际",
+  );
+  assert.match(
+    timelineSource,
+    /useEffect\(\(\) => \{\s*setCommittedPrependTurnIds\(\[\]\);\s*setPrependReachedTop\(false\);\s*\}, \[sessionKey, windowReplaceEpoch\]\);/,
+    "committed 前插集合与到顶状态只跟整窗替换复位",
+  );
+});
+
+test("权威整换不是前插：didPrepend 必须带数据代际守卫（规则 9d）", () => {
+  // 快照换到更早首行（rewind/换分支）若被误判为前插会吃一笔 scrollTop 平移；
+  // 快照后的基线清空还会让流式期间第一次块提交丢掉补偿。
+  assert.match(
+    timelineSource,
+    /const didPrepend =\s*prev\.windowEpoch === currentWindowEpoch &&\s*prev\.firstRowId !== null &&\s*nextFirstRowId !== null &&\s*nextFirstRowId < prev\.firstRowId;/,
+    "前插判据必须要求同一数据代际内首行变小",
   );
 });
 

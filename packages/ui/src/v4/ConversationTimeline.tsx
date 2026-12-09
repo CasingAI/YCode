@@ -480,10 +480,20 @@ interface ConversationTimelineProps {
    */
   turnNavigatorDirectory?: readonly ConversationQueryDirectoryEntry[];
   /**
-   * 跳转换窗代际（store windowEpoch）：loadWindowAround/loadTailWindow
-   * 整替换窗口时递增，Timeline 据此复位 prepend 块与滚动记忆。
+   * 窗口数据代际（store windowEpoch）：snapshot 整换与 loadWindowAround/
+   * loadTailWindow 换窗都递增。prepend 闸门重新求值、staged 折叠高度与补齐
+   * 截止的身份记账按它走——任何权威行集变化都必须重新求值。
    */
   windowEpoch?: number;
+  /**
+   * 整窗替换代际（store windowReplaceEpoch）：只在跳转（loadWindowAround）与
+   * 回尾（loadTailWindow）换窗时递增，订阅 snapshot 不递增。
+   *
+   * 首绘挂载身份、committed 前插集合与用户测高基线的复位只跟它走
+   * （specs/conversation-timeline-turn-window-fill.md 9c）：已挂载会话收到普通
+   * 快照是权威内容更新，不撤下可见列表重新 staging。
+   */
+  windowReplaceEpoch?: number;
   /** 还有更新历史可拉（中部窗口未连尾部时向下补页）。 */
   canLoadNewer?: boolean;
   /** 向下拉取更新一窗（接近底部时自动预取，换窗后未连尾部时）。 */
@@ -592,6 +602,7 @@ function ConversationTimelineImpl({
   queryDirectoryLoading = false,
   turnNavigatorDirectory,
   windowEpoch = 0,
+  windowReplaceEpoch = 0,
   canLoadNewer = false,
   onLoadNewer,
   onLoadTailWindow,
@@ -663,17 +674,20 @@ function ConversationTimelineImpl({
    * 派生而非 state 位：换会话/换窗与新窗口内容在同一次 store 更新里落地，用 state
    * 记「已挂载过哪一窗」会在那一次渲染里短暂沿用旧窗口的挂载判定，把新窗口先画半截。
    *
-   * 挂载事实按 (会话, 窗口代际) 记账：窗口中途再换代（jump 又 jump）时派生值自动回到
-   * staging，不需要谁去把标记改回来。
+   * 挂载事实按 (会话, 整窗替换代际) 记账（turn-window-fill 规则 9c）：整窗替换
+   * = 跳转/回尾换窗（windowReplaceEpoch），窗口中途再换代（jump 又 jump）时派生值
+   * 自动回到 staging。订阅 snapshot 不进本判据——已挂载正文收到权威快照时就地更新，
+   * 不撤下重排；旧实现把两者混在 windowEpoch 上，流式期间每帧 overflow 快照都把
+   * 可见列表整批隐藏、重测、再挂载，表现为正文反复消失和上下跳动。
    */
   const [firstPaintMount, setFirstPaintMount] = useState<{
     sessionKey: string;
-    windowEpoch: number;
+    windowReplaceEpoch: number;
   } | null>(null);
   const stagingActive =
     firstPaintMount === null ||
     firstPaintMount.sessionKey !== sessionKey ||
-    firstPaintMount.windowEpoch !== windowEpoch;
+    firstPaintMount.windowReplaceEpoch !== windowReplaceEpoch;
   const stagingActiveRef = useRef(stagingActive);
   stagingActiveRef.current = stagingActive;
   /**
@@ -1183,6 +1197,10 @@ function ConversationTimelineImpl({
   sessionKeyRef.current = sessionKey;
   const windowEpochRef = useRef(windowEpoch);
   windowEpochRef.current = windowEpoch;
+  // 挂载身份只跟整窗替换走（规则 9c）；数据代际 windowEpochRef 供测高/截止身份与
+  // 前插基线的代际守卫使用，两者不得混用。
+  const windowReplaceEpochRef = useRef(windowReplaceEpoch);
+  windowReplaceEpochRef.current = windowReplaceEpoch;
   /**
    * 首绘挂载那一帧的标记：供 prepend 锚定 effect 让位。
    *
@@ -1358,11 +1376,14 @@ function ConversationTimelineImpl({
   // 程序化写入（贴底/prepend 平移）后的回读值。贴底 effect 拿它对账未观察滚动
   // （滚动已发生、scroll 事件未派发），防止过期 following=true 把用户/测试的上滚拽回底部。
   const lastObservedScrollTopRef = useRef(0);
-  // prepend 锚定基线（上一 commit 的首行/总高度），见下方对账效应。
+  // prepend 锚定基线（上一 commit 的首行/总高度/数据代际），见下方对账效应。
+  // windowEpoch 记录基线所属的数据代际：snapshot 整换与换窗都递增，而真实前插
+  // （块提交 / loadAllOlder 合并）不递增——「同代内首行变小」因此是前插的充分判据。
   const prependAnchorRef = useRef<{
     firstRowId: number | null;
     totalSize: number;
-  }>({ firstRowId: null, totalSize: 0 });
+    windowEpoch: number;
+  }>({ firstRowId: null, totalSize: 0, windowEpoch: 0 });
   /**
    * scrollTop 已经为哪个顶部 inset 做过补偿。它是那本账：prepend effect 与独立的
    * inset 补偿 effect 共用同一份「已结算」状态，先跑的那个结清，后跑的那个看到
@@ -1553,7 +1574,7 @@ function ConversationTimelineImpl({
     initialMountCommitRef.current = true;
     setFirstPaintMount({
       sessionKey: sessionKeyRef.current,
-      windowEpoch: windowEpochRef.current,
+      windowReplaceEpoch: windowReplaceEpochRef.current,
     });
   }, []);
 
@@ -1700,15 +1721,15 @@ function ConversationTimelineImpl({
     onLoadOlder,
   ]);
 
-  // 切会话 / 换窗时清空 committed 集合并复位前插基线：块内容与 store 行是同一
+  // 切会话 / 整窗替换时清空 committed 集合并复位前插基线状态：块内容与 store 行是同一
   // 数据源的派生，窗口换了旧前缀不再成立，必须整体回退让虚拟列表接管。
-  // prependAnchor 基线同步归零，否则换窗首行会被误判为前插（didPrepend）吃一笔
-  // scrollTop 补偿；测高缓存与投影帧不归零——同会话内 turnId 稳定，留着继续命中。
+  // 只跟 windowReplaceEpoch 走（规则 9c）：订阅 snapshot 的行集替换会让失效 id 在
+  // 认领处自然落空，不需要在这里抢跑；旧依赖 windowEpoch 的版本还在每次快照后把
+  // prependAnchor 基线清成 null，流式期间第一次块提交因此丢掉补偿（规则 9d）。
   useEffect(() => {
     setCommittedPrependTurnIds([]);
     setPrependReachedTop(false);
-    prependAnchorRef.current = { firstRowId: null, totalSize: 0 };
-  }, [sessionKey, windowEpoch]);
+  }, [sessionKey, windowReplaceEpoch]);
 
   // 作废闸门里的待提交请求只留给「换会话」，不能跟着 windowEpoch 走。
   //
@@ -1766,9 +1787,10 @@ function ConversationTimelineImpl({
   }, []);
 
   useLayoutEffect(() => {
-    // 同会话 rewind / 重订阅也会换窗，不能将上一窗口的测量坐标带入新窗口。
+    // 整窗替换（跳转/回尾）不携带旧窗口坐标；同会话 snapshot 是内容更新，用户锚点
+    // 保留——锚点 turn 消失时由消费端按「稳定 key 不存在」丢弃过期校正，不在这里抢清。
     clearUserScrollAnchor();
-  }, [clearUserScrollAnchor, sessionKey, windowEpoch]);
+  }, [clearUserScrollAnchor, sessionKey, windowReplaceEpoch]);
 
   const hasActiveUserScrollInteraction = useCallback(() => {
     const current = userScrollIntentRef.current;
@@ -3397,7 +3419,12 @@ function ConversationTimelineImpl({
     agentSessionMemoRef.current?.clear();
     workTitleMemoRef.current?.clear();
     // prepend 锚定基线一并重置：rowId 跨会话可重复，禁止拿旧会话首行比较。
-    prependAnchorRef.current = { firstRowId: null, totalSize: 0 };
+    // 代际取新会话当前值：基线清空（firstRowId=null）已足以阻断跨会话误判。
+    prependAnchorRef.current = {
+      firstRowId: null,
+      totalSize: 0,
+      windowEpoch: windowEpochRef.current,
+    };
     // draft 默认吸底会留下旧 virtualizer.scrollOffset；在恢复写入派发 scroll 事件前，
     // 测高若继续按旧 offset 校正，会把刚恢复的历史位置重新推回 draft 的落点。
     suppressVirtualizerAdjustmentDuringRestoreRef.current = true;
@@ -3524,6 +3551,7 @@ function ConversationTimelineImpl({
     const prev = prependAnchorRef.current;
     const nextFirstRowId = rowsRef.current[0]?.rowId ?? null;
     const nextTotalSize = virtualizer.getTotalSize();
+    const currentWindowEpoch = windowEpochRef.current;
     if (initialMountCommitRef.current) {
       // 首绘挂载帧：只把基线对齐到新窗口，不补任何 scrollTop（见 initialMountCommitRef）。
       // 紧随其后的底部锚定 effect 会按跟随态贴到最新消息。
@@ -3531,16 +3559,25 @@ function ConversationTimelineImpl({
       prependAnchorRef.current = {
         firstRowId: nextFirstRowId,
         totalSize: nextTotalSize,
+        windowEpoch: currentWindowEpoch,
       };
       return;
     }
-    // 没有真实前插时只更新基线后返回：不得读取恢复上下文或任何 DOM 几何。
+    // 权威整换不是前插（turn-window-fill 规则 9d）：snapshot 整换与换窗都递增
+    // windowEpoch，一律只对齐基线、不写 scrollTop。真实前插只有两条路径——块提交与
+    // loadAllOlder 合并——都不递增 windowEpoch，「同代内首行变小」因此是充分判据。
+    // 旧实现只比 rowId：快照换到更早首行（rewind / 换分支）会被误补一笔平移。
     const didPrepend =
-      prev.firstRowId !== null && nextFirstRowId !== null && nextFirstRowId < prev.firstRowId;
+      prev.windowEpoch === currentWindowEpoch &&
+      prev.firstRowId !== null &&
+      nextFirstRowId !== null &&
+      nextFirstRowId < prev.firstRowId;
     if (!didPrepend) {
+      // 没有真实前插时只更新基线后返回：不得读取恢复上下文或任何 DOM 几何。
       prependAnchorRef.current = {
         firstRowId: nextFirstRowId,
         totalSize: nextTotalSize,
+        windowEpoch: currentWindowEpoch,
       };
       return;
     }
@@ -3611,6 +3648,7 @@ function ConversationTimelineImpl({
     prependAnchorRef.current = {
       firstRowId: nextFirstRowId,
       totalSize: nextTotalSize,
+      windowEpoch: currentWindowEpoch,
     };
   });
 

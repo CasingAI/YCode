@@ -292,6 +292,7 @@ function TimelineHost() {
           pendingOlderRows={state.pendingOlder ? state.pendingOlder.rows : undefined}
           olderFillPageCount={state.olderFillPageCount}
           windowEpoch={state.windowEpoch}
+          windowReplaceEpoch={state.windowReplaceEpoch}
         />
       </div>
       <div style={{ position: "fixed", left: 8, bottom: 8, zIndex: 100, display: "flex", gap: 4 }}>

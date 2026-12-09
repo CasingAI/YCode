@@ -23,6 +23,7 @@ const CLOSED_STATE: ConversationStoreState = {
   queryDirectoryLoading: false,
   queryDirectoryError: null,
   windowEpoch: 0,
+  windowReplaceEpoch: 0,
   contiguousToTail: true,
 };
 

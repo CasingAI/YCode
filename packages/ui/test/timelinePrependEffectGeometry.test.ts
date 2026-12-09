@@ -56,8 +56,12 @@ interface HarnessOptions {
   initialMount?: boolean;
   prevFirstRowId?: number | null;
   prevTotalSize?: number;
+  /** 基线所属的数据代际；默认与当前代际相同（真实前插路径不递增 windowEpoch）。 */
+  prevWindowEpoch?: number;
   nextFirstRowId?: number | null;
   nextTotalSize?: number;
+  /** 当前数据代际（snapshot 整换 / 换窗递增，真实前插不递增）。 */
+  windowEpoch?: number;
   pendingRestoreKey?: string | null;
   scrollMemoryKey?: string;
   blockCommitInFlight?: boolean;
@@ -77,8 +81,10 @@ function createHarness(options: HarnessOptions = {}) {
     initialMount = false,
     prevFirstRowId = 100,
     prevTotalSize = 1000,
+    prevWindowEpoch = 1,
     nextFirstRowId = 100,
     nextTotalSize = 1000,
+    windowEpoch = 1,
     pendingRestoreKey = null,
     scrollMemoryKey = "session-a",
     blockCommitInFlight = false,
@@ -126,7 +132,10 @@ function createHarness(options: HarnessOptions = {}) {
   };
 
   const calls = { guard: 0, sync: 0, cache: 0, notify: 0, refresh: 0, clear: 0 };
-  const prependAnchorRef = { current: { firstRowId: prevFirstRowId, totalSize: prevTotalSize } };
+  const prependAnchorRef = {
+    current: { firstRowId: prevFirstRowId, totalSize: prevTotalSize, windowEpoch: prevWindowEpoch },
+  };
+  const windowEpochRef = { current: windowEpoch };
   const initialMountCommitRef = { current: initialMount };
   const lastObservedScrollTopRef = { current: state.scrollTop };
   const pendingUserScrollAnchorCorrectionRef = { current: false };
@@ -135,6 +144,7 @@ function createHarness(options: HarnessOptions = {}) {
 
   const bindings: Record<string, unknown> = {
     prependAnchorRef,
+    windowEpochRef,
     rowsRef: {
       current: nextFirstRowId === null ? [] : [{ rowId: nextFirstRowId }],
     },
@@ -226,7 +236,7 @@ test("初始挂载帧不读几何、不写 scrollTop，只对齐基线", () => {
   assert.equal(h.geometryReads(), 0, "初始挂载不依赖容器几何");
   assert.equal(h.writes.length, 0);
   assert.equal(h.initialMountCommitRef.current, false);
-  assert.deepEqual(h.prependAnchorRef.current, { firstRowId: 10, totalSize: 720 });
+  assert.deepEqual(h.prependAnchorRef.current, { firstRowId: 10, totalSize: 720, windowEpoch: 1 });
 });
 
 test("无 prepend 的提交不读取 scrollTop，也不写补偿", () => {
@@ -237,7 +247,11 @@ test("无 prepend 的提交不读取 scrollTop，也不写补偿", () => {
   assert.equal(h.geometryReads(), 0, "无 prepend 路径不得触发任何几何 getter");
   assert.equal(h.writes.length, 0);
   assert.equal(h.calls.notify, 0);
-  assert.deepEqual(h.prependAnchorRef.current, { firstRowId: 100, totalSize: 1400 });
+  assert.deepEqual(h.prependAnchorRef.current, {
+    firstRowId: 100,
+    totalSize: 1400,
+    windowEpoch: 1,
+  });
 });
 
 test("真实前插的正差值单笔补偿 scrollTop", () => {
@@ -316,7 +330,11 @@ test("待恢复的离底记忆拥有坐标系：前插不写、不读诊断几�
   assert.equal(h.geometryReads(), 0);
   assert.equal(h.writes.length, 0, "恢复 effect 会在同一 commit 重放原始位置");
   assert.equal(h.calls.clear, 1, "前插结束用户测高校正所有权");
-  assert.deepEqual(h.prependAnchorRef.current, { firstRowId: 100, totalSize: 1600 });
+  assert.deepEqual(h.prependAnchorRef.current, {
+    firstRowId: 100,
+    totalSize: 1600,
+    windowEpoch: 1,
+  });
 });
 
 test("没有活跃用户滚动时前插后清理锚点，不重新锚定", () => {
@@ -343,5 +361,30 @@ test("会话切换后基线归零，跨会话 rowId 不被误判为前插", () =
   h.run();
   assert.equal(h.writes.length, 0);
   assert.equal(h.geometryReads(), 0);
-  assert.deepEqual(h.prependAnchorRef.current, { firstRowId: 999, totalSize: 2500 });
+  assert.deepEqual(h.prependAnchorRef.current, {
+    firstRowId: 999,
+    totalSize: 2500,
+    windowEpoch: 1,
+  });
+});
+
+test("权威整换（windowEpoch 递增）不判前插：快照换到更早首行不补 scrollTop", () => {
+  // turn-window-fill 规则 9d：snapshot 整换 / 换窗递增 windowEpoch，一律按整换
+  // 对齐基线。旧实现只比 rowId，rewind / 换分支把窗口首行换小会吃一笔平移。
+  const h = createHarness({
+    prevFirstRowId: 200,
+    nextFirstRowId: 100,
+    prevTotalSize: 1000,
+    nextTotalSize: 1600,
+    prevWindowEpoch: 1,
+    windowEpoch: 2,
+  });
+  h.run();
+  assert.equal(h.writes.length, 0, "权威整换不得写任何补偿");
+  assert.equal(h.geometryReads(), 0, "整换对齐基线不需要几何值");
+  assert.deepEqual(h.prependAnchorRef.current, {
+    firstRowId: 100,
+    totalSize: 1600,
+    windowEpoch: 2,
+  });
 });

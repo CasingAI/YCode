@@ -214,6 +214,14 @@ export interface ConversationStoreState {
    * Timeline 据此复位 prepend 块与滚动记忆（与 sessionKey 复位同款语义）。 */
   windowEpoch: number;
   /**
+   * 整窗替换代际：只在 loadWindowAround/loadTailWindow 递增，订阅 snapshot 不递增。
+   *
+   * 首绘挂载身份只跟本字段走（specs/conversation-timeline-turn-window-fill.md 9c）：
+   * 已挂载会话收到普通快照是权威内容更新，不得撤下可见列表重新 staging——
+   * windowEpoch 混用两件事曾让流式期间的每帧 overflow 快照都把正文整批隐藏重排。
+   */
+  windowReplaceEpoch: number;
+  /**
    * 当前窗口是否连着尾部（= 订阅流新行可直接 append 进窗口）。
    *
    * 换窗（loadWindowAround）把窗口搬到中部时置 false；向下补页（loadNewer）
@@ -253,6 +261,7 @@ const INITIAL_STATE: ConversationStoreState = {
   queryDirectoryLoading: false,
   queryDirectoryError: null,
   windowEpoch: 0,
+  windowReplaceEpoch: 0,
   contiguousToTail: true,
 };
 
@@ -466,6 +475,12 @@ export class ConversationProjectionStore {
    * 自然取代旧身份，旧代 finally 不误清新代的标记。
    */
   private activeConnectGeneration: number | null = null;
+  /**
+   * 换窗请求序（specs/conversation-timeline-turn-window-fill.md 9e latest-wins）：
+   * loadWindowAround/loadTailWindow 发起时递增；在途结果回来时序号已变，说明用户
+   * 又发起了更新的跳转/回尾意图，旧结果整体作废，不覆盖新窗口。
+   */
+  private windowReplaceRequestSeq = 0;
   /**
    * subscribe ACK mode 持久到该代首个 logical frame；不能只依赖同步 activate 栈，
    * 因为 notification 可在 ACK Promise resolve 后异步到达。
@@ -1541,6 +1556,7 @@ export class ConversationProjectionStore {
     const sessionId = parseConversationTopic(this.topic);
     if (!snapshot || !sessionId) return false;
     const requestLogEpoch = snapshot.logEpoch;
+    const requestSeq = ++this.windowReplaceRequestSeq;
     try {
       const result = await this.transport.rowsRange({
         sessionId,
@@ -1559,6 +1575,8 @@ export class ConversationProjectionStore {
         });
         return false;
       }
+      // latest-wins：更新的跳转/回尾意图已发起，本窗口作废（返回 false 交还定位失败）。
+      if (requestSeq !== this.windowReplaceRequestSeq) return false;
       if (result.rows.length === 0) return false;
       this.setState({
         snapshot: {
@@ -1570,6 +1588,7 @@ export class ConversationProjectionStore {
         loadingOlder: false,
         fetchingOlder: false,
         windowEpoch: this.state.windowEpoch + 1,
+        windowReplaceEpoch: this.state.windowReplaceEpoch + 1,
         // around 返回的 hasMoreNewer 为 false ⇔ 窗口已连尾部。
         contiguousToTail: result.hasMoreNewer !== true,
       });
@@ -1643,6 +1662,7 @@ export class ConversationProjectionStore {
     const sessionId = parseConversationTopic(this.topic);
     if (!snapshot || !sessionId) return;
     const requestLogEpoch = snapshot.logEpoch;
+    const requestSeq = ++this.windowReplaceRequestSeq;
     try {
       const result = await this.transport.rowsRange({ sessionId, limit });
       if (this.closed) return;
@@ -1655,6 +1675,8 @@ export class ConversationProjectionStore {
         logger.warn(`[v4-store] ${this.topic} 回尾部纪元不匹配，整体丢弃`);
         return;
       }
+      // latest-wins：更新的跳转意图已发起，本窗口作废。
+      if (requestSeq !== this.windowReplaceRequestSeq) return;
       this.setState({
         snapshot: {
           ...current,
@@ -1665,6 +1687,7 @@ export class ConversationProjectionStore {
         loadingOlder: false,
         fetchingOlder: false,
         windowEpoch: this.state.windowEpoch + 1,
+        windowReplaceEpoch: this.state.windowReplaceEpoch + 1,
         contiguousToTail: true,
       });
     } catch (error) {

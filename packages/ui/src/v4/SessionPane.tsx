@@ -5855,6 +5855,7 @@ export function SessionPane({
                 queryDirectoryLoading={state.queryDirectoryLoading}
                 turnNavigatorDirectory={state.queryDirectory}
                 windowEpoch={state.windowEpoch}
+                windowReplaceEpoch={state.windowReplaceEpoch}
                 canLoadNewer={!state.contiguousToTail}
                 onLoadNewer={handleLoadNewer}
                 onLoadTailWindow={handleLoadTailWindow}
