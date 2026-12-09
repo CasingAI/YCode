@@ -41,4 +41,5 @@
 - `packages/shared/test` 黄金向量 + 差分测试（`mise exec -- node --import tsx --test`）。
 - 隔离 Chromium fixture 跑浏览器侧同一向量。
 - 独立基准 `packages/shared/scripts/bench-wire-encoding.mjs`（`mise exec -- node --import tsx packages/shared/scripts/bench-wire-encoding.mjs`）：内联复刻旧实现作基线，产出 P50/P95 与 ≥40% 对比；报告以端到端 encode 为准，孤立的大数组 Base64 单发尺寸（超过分片上限，非 wire 真实形态）仅记录不设目标。
+- 基准判定口径（历史报告曾把 speedup 1.4 当 40% 结项，1.4x 只等于下降 28.6%，此处钉死）：**耗时下降比例 = 1 - newP50/oldP50**，40% 目标等价 `new/old ≤ 0.60`（speedup ≥ 1.6667）；speedup 只作参考列，不参与判定。双方相同预热、相同样本数、交替顺序取样；CRC32/Base64/measure 分场景披露但不设硬目标（端到端收益主要来自 CRC 查表与闭式 measure，Base64 编码单看可能近零甚至持平，报告必须如实分列，不得只给端到端汇总）。
 - `pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed`。

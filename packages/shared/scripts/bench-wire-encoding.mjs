@@ -1,7 +1,13 @@
 // wire 编码正式基准（阶段 8 交付）：旧实现按 ecd9d24f^ 的源码内联复刻作基线，
 // 新实现走当前生产入口。正确性由 packages/shared/test/wireFrameEncodingGolden.test.ts
 // 的黄金向量钉死（含 zlib/Buffer oracle），本脚本只负责数值验收：P50/P95 与
-// ≥40% 目标对比。wall-clock 含 GC/JIT 噪声，结论以倍数级差异为准。
+// ≥40% 下降目标对比。wall-clock 含 GC/JIT 噪声，结论以倍数级差异为准。
+//
+// 判定口径（历史报告曾把 speedup 1.4 当 40% 结项，此处钉死）：
+// - 耗时下降比例 = 1 - newP50/oldP50；40% 目标等价 speedup ≥ 1.6667；
+// - speedup 1.4 只等于下降 28.6%，只能作参考值，不得作为达标判定；
+// - 双方相同预热、相同样本数、交替顺序取样；encode 端到端按 40% 判定，
+//   其余分组分场景披露但不设硬目标（spec §验证）。
 //
 // 运行：mise exec -- node --import tsx packages/shared/scripts/bench-wire-encoding.mjs
 import os from "node:os";
@@ -272,24 +278,48 @@ function stableStringify(value) {
   return JSON.stringify(value);
 }
 
-function bench({ warmup, samples }, fn) {
-  for (let index = 0; index < warmup; index += 1) fn();
-  const durations = [];
-  for (let index = 0; index < samples; index += 1) {
-    const start = process.hrtime.bigint();
-    fn();
-    durations.push(Number(process.hrtime.bigint() - start) / 1e6);
-  }
+function summarizeDurations(durations) {
   durations.sort((left, right) => left - right);
   const pick = (ratio) =>
     durations[Math.min(durations.length - 1, Math.floor(durations.length * ratio))];
   return { p50: pick(0.5), p95: pick(0.95), min: durations[0], samples: durations.length };
 }
 
+function timeCall(fn) {
+  const start = process.hrtime.bigint();
+  fn();
+  return Number(process.hrtime.bigint() - start) / 1e6;
+}
+
+/**
+ * 双方相同预热、相同样本数、交替顺序取样（docs/specs/wire-frame-encoding-budget.md
+ * §验证的口径要求）：偶数轮旧先新后、奇数轮新先旧后，消除 JIT/GC 的顺序漂移。
+ */
+function benchPair({ warmup, samples }, oldFn, newFn) {
+  for (let index = 0; index < warmup; index += 1) {
+    oldFn();
+    newFn();
+  }
+  const oldDurations = [];
+  const newDurations = [];
+  for (let index = 0; index < samples; index += 1) {
+    if (index % 2 === 0) {
+      oldDurations.push(timeCall(oldFn));
+      newDurations.push(timeCall(newFn));
+    } else {
+      newDurations.push(timeCall(newFn));
+      oldDurations.push(timeCall(oldFn));
+    }
+  }
+  return [summarizeDurations(oldDurations), summarizeDurations(newDurations)];
+}
+
 const rows = [];
-function compare(group, scenario, bytesPerOp, oldResult, newResult, target) {
+function compare(group, scenario, bytesPerOp, oldResult, newResult, hardTarget) {
   const speedupP50 = oldResult.p50 / newResult.p50;
-  const speedupP95 = oldResult.p95 / newResult.p95;
+  // 判定口径：耗时下降比例 = 1 - new/old。spec 条目 5 的「改善 ≥ 40%」指下降比例，
+  // speedup 1.4 只等于下降 28.6%，不得用 speedup 冒充 40% 结项。
+  const reductionP50 = 1 - newResult.p50 / oldResult.p50;
   rows.push({
     group,
     scenario,
@@ -299,9 +329,13 @@ function compare(group, scenario, bytesPerOp, oldResult, newResult, target) {
     newP50: newResult.p50,
     newP95: newResult.p95,
     speedupP50,
-    speedupP95,
+    reductionP50,
     samples: `${oldResult.samples}/${newResult.samples}`,
-    verdict: speedupP50 >= target ? `≥${target} 达标` : `未达 ${target}`,
+    verdict: hardTarget
+      ? reductionP50 >= 0.4
+        ? "下降 ≥40% 达标"
+        : `未达 40%（下降 ${(reductionP50 * 100).toFixed(1)}%）`
+      : "记录（不设目标）",
   });
 }
 
@@ -318,38 +352,28 @@ function deterministicBytes(byteLength) {
 
 for (const byteLength of [4_096, 65_537, 1_048_576]) {
   const bytes = deterministicBytes(byteLength);
-  compare(
-    "CRC32",
-    `${byteLength} B`,
-    byteLength,
-    bench({ warmup: 3, samples: 15 }, () => oldCrc32(bytes)),
-    bench({ warmup: 3, samples: 200 }, () => newCrc32(bytes)),
-    1.4,
+  const [oldResult, newResult] = benchPair({ warmup: 3, samples: 15 }, () => oldCrc32(bytes), () =>
+    newCrc32(bytes),
   );
+  compare("CRC32", `${byteLength} B`, byteLength, oldResult, newResult, false);
 }
 
 for (const byteLength of [16_384, 262_144, 1_048_576]) {
   const bytes = deterministicBytes(byteLength);
-  compare(
-    "Base64 编码",
-    `${byteLength} B`,
-    byteLength,
-    bench({ warmup: 2, samples: 12 }, () => oldEncode(bytes)),
-    bench({ warmup: 2, samples: 200 }, () => newEncode(bytes)),
-    1.4,
+  const [oldResult, newResult] = benchPair({ warmup: 2, samples: 12 }, () => oldEncode(bytes), () =>
+    newEncode(bytes),
   );
+  compare("Base64 编码", `${byteLength} B`, byteLength, oldResult, newResult, false);
 }
 
 for (const byteLength of [16_384, 262_144]) {
   const encoded = newEncode(deterministicBytes(byteLength));
-  compare(
-    "Base64 解码",
-    `${byteLength} B`,
-    byteLength,
-    bench({ warmup: 2, samples: 12 }, () => oldDecode(encoded)),
-    bench({ warmup: 2, samples: 200 }, () => newDecode(encoded)),
-    1.4,
+  const [oldResult, newResult] = benchPair(
+    { warmup: 2, samples: 12 },
+    () => oldDecode(encoded),
+    () => newDecode(encoded),
   );
+  compare("Base64 解码", `${byteLength} B`, byteLength, oldResult, newResult, false);
 }
 
 // measure：分片 envelope（dataBase64 20000 字符）单次全量测量。
@@ -368,14 +392,12 @@ for (const byteLength of [16_384, 262_144]) {
     checksum: { algorithm: "crc32", value: "deadbeef" },
     dataBase64: "A".repeat(20_000),
   };
-  compare(
-    "envelope 测量",
-    "20000 chars",
-    20_000,
-    bench({ warmup: 20, samples: 200 }, () => oldMeasure(wire)),
-    bench({ warmup: 20, samples: 200 }, () => newMeasure(wire)),
-    1.4,
+  const [oldMeasureResult, newMeasureResult] = benchPair(
+    { warmup: 20, samples: 200 },
+    () => oldMeasure(wire),
+    () => newMeasure(wire),
   );
+  compare("envelope 测量", "20000 chars", 20_000, oldMeasureResult, newMeasureResult, false);
 }
 
 // encodeTopicWireFrames 端到端：逻辑帧 64KB / 256KB，物理预算 16300。
@@ -416,42 +438,48 @@ for (const payloadBytes of [64_000, 256_000]) {
     throw new Error(`encode 输出不一致 payloadBytes=${payloadBytes}`);
   }
   const label = `逻辑帧 ${payloadBytes} B（${oldFrames.length} 片）`;
-  compare(
-    "encode 端到端",
-    `${label}｜旧 → 新精确`,
-    payloadBytes,
-    bench({ warmup: 1, samples }, () =>
+  const [oldPrecise, newPrecise] = benchPair(
+    { warmup: 1, samples },
+    () =>
       oldEncodeFrames(frame, {
         ...encodeOptions,
         measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes,
       }),
-    ),
-    bench({ warmup: 1, samples }, () =>
+    () =>
       newEncodeFrames(frame, {
         ...encodeOptions,
         measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
       }),
-    ),
-    1.4,
   );
   compare(
     "encode 端到端",
-    `${label}｜旧 → 新闭式（生产）`,
+    `${label}｜旧 → 新精确`,
     payloadBytes,
-    bench({ warmup: 1, samples }, () =>
+    oldPrecise,
+    newPrecise,
+    true,
+  );
+  const [oldClosed, newClosed] = benchPair(
+    { warmup: 1, samples },
+    () =>
       oldEncodeFrames(frame, {
         ...encodeOptions,
         measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes,
       }),
-    ),
-    bench({ warmup: 1, samples }, () =>
+    () =>
       newEncodeFrames(frame, {
         ...encodeOptions,
         useClosedFormEnvelopeEstimate: true,
         measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
       }),
-    ),
-    1.4,
+  );
+  compare(
+    "encode 端到端",
+    `${label}｜旧 → 新闭式（生产）`,
+    payloadBytes,
+    oldClosed,
+    newClosed,
+    true,
   );
 }
 
@@ -472,6 +500,7 @@ console.log(
     "新 P50".padStart(10) +
     "新 P95".padStart(10) +
     "加速 P50".padStart(10) +
+    "下降 P50".padStart(10) +
     "样本".padStart(8) +
     "  结论",
 );
@@ -484,6 +513,7 @@ for (const row of rows) {
       row.newP50.toFixed(3).padStart(10) +
       row.newP95.toFixed(3).padStart(10) +
       `${row.speedupP50.toFixed(2)}×`.padStart(10) +
+      `${(row.reductionP50 * 100).toFixed(1)}%`.padStart(10) +
       row.samples.padStart(8) +
       "  " +
       row.verdict,
@@ -491,5 +521,10 @@ for (const row of rows) {
 }
 
 const encodeRows = rows.filter((row) => row.group === "encode 端到端");
-const allPass = encodeRows.every((row) => row.speedupP50 >= 1.4);
-console.log(`\n端到端 ≥40% 目标：${allPass ? "全部达标" : "存在未达标项（见上表结论列）"}`);
+// 判定口径是下降比例（40% 要求 new/old ≤ 0.60）：speedup 1.4 只等于下降 28.6%，
+// 用 speedup 冒充 40% 结项曾在历史报告发生过，这里钉死按 reduction 判定。
+const allPass = encodeRows.every((row) => row.reductionP50 >= 0.4);
+console.log(`\n端到端 ≥40% 下降目标：${allPass ? "全部达标" : "存在未达标项（见上表结论列）"}`);
+console.log(
+  "口径：下降比例 = 1 - new/old；speedup 仅作参考。分场景披露未达标项，不只给汇总。",
+);
