@@ -65,6 +65,7 @@ export function SessionStorageWarning({
   const autoScanFlight = useRef(false);
   const queuedAutoScan = useRef(false);
   const autoScanCallback = useRef<() => void>(() => {});
+  const autoScanPromise = useRef<Promise<V4ConversationSessionStorageResult> | null>(null);
   const autoRequestId = useRef(0);
   const detailRequestId = useRef(0);
   const previousSessionPhase = useRef(sessionPhase);
@@ -79,7 +80,9 @@ export function SessionStorageWarning({
     }
     const requestId = ++autoRequestId.current;
     autoScanFlight.current = true;
-    void sessionStorageUsage({ sessionId })
+    const request = sessionStorageUsage({ sessionId });
+    autoScanPromise.current = request;
+    void request
       .then((result) => {
         if (requestId !== autoRequestId.current || result.sessionId !== sessionId) return;
         setUsage(result);
@@ -94,6 +97,7 @@ export function SessionStorageWarning({
         });
       })
       .finally(() => {
+        if (autoScanPromise.current === request) autoScanPromise.current = null;
         autoScanFlight.current = false;
         if (queuedAutoScan.current) {
           queuedAutoScan.current = false;
@@ -109,7 +113,10 @@ export function SessionStorageWarning({
     setDetailsFailed(false);
     setDetailsUsage(null);
     try {
-      const result = await sessionStorageUsage({ sessionId });
+      // 在途自动扫描的 promise 直接作为详情结果（Host 侧 join 同一扫描，不重复扫盘）；
+      // 没有在途时详情仍发起全新扫描——join 不能替代重新扫描的语义。
+      const inFlight = autoScanFlight.current ? autoScanPromise.current : null;
+      const result = inFlight ? await inFlight : await sessionStorageUsage({ sessionId });
       if (requestId !== detailRequestId.current || result.sessionId !== sessionId) return;
       setDetailsUsage(result);
       setUsage(result);

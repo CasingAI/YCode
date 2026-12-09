@@ -72,43 +72,99 @@ export function createSessionStorageWarningHost(
     return collectSubagentDescendantIds(sessionId, links);
   };
 
+  // 扫描合并（docs/specs/session-storage-warning.md §查询通道与扫描调度）：
+  // 同会话并发查询共享一个在途扫描（settle 即释放，不缓存结果）；
+  // 全 Host 同时至多运行一个实际目录扫描，其余会话排队合并，避免 IO 洪峰。
+  // 排队等待计入每个调用方自己的 30 秒预算；底层扫描由发起方的 deadline 控制。
+  type ScanOutput = Omit<V4ConversationSessionStorageResult, "sessionId" | "dismissed">;
+  const inflightScans = new Map<string, Promise<ScanOutput>>();
+  let scanChain: Promise<unknown> = Promise.resolve();
+
+  const executeScan = async (
+    sessionIds: string[],
+  ): Promise<ScanOutput> => {
+    const roots = context.deps.sessionStorageRoots;
+    if (!roots || roots.length === 0) {
+      throw new Error("fault.sessionStorage.unavailable");
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutError = new Error("fault.sessionStorage.scanTimeout");
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, scanTimeoutMs);
+    });
+    try {
+      return await Promise.race([
+        scanSessionStorageUsage({
+          storageRoots: roots,
+          sessionIds,
+          signal: controller.signal,
+          ...(options.beforeFilesystemOperation
+            ? { beforeFilesystemOperation: options.beforeFilesystemOperation }
+            : {}),
+        }),
+        timeout,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const acquireScan = (
+    sessionId: string,
+    sessionIds: string[],
+  ): Promise<ScanOutput> => {
+    const existing = inflightScans.get(sessionId);
+    if (existing) return existing;
+    const scan = scanChain.then(() => executeScan(sessionIds));
+    // 失败不阻断后续扫描的全局单飞链。
+    scanChain = scan.then(
+      () => undefined,
+      () => undefined,
+    );
+    inflightScans.set(sessionId, scan);
+    void scan.catch(() => undefined).then(() => {
+      // settle 即释放：后续查询拿到的是新扫描，不是缓存结果。
+      if (inflightScans.get(sessionId) === scan) inflightScans.delete(sessionId);
+    });
+    return scan;
+  };
+
+  const readSessionStorageUsage = async (
+    sessionId: string,
+  ): Promise<V4ConversationSessionStorageResult> => {
+    const stateRoot = context.deps.sessionStorageWarningStateRoot;
+    if (!stateRoot) {
+      throw new Error("fault.sessionStorage.unavailable");
+    }
+    // 调用方自己的 30 秒预算覆盖后代解析、排队等待与实际遍历全程。
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutError = new Error("fault.sessionStorage.scanTimeout");
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, scanTimeoutMs);
+    });
+    try {
+      const sessionIds = await Promise.race([resolveSessionIds(sessionId), timeout]);
+      const scan = await Promise.race([acquireScan(sessionId, sessionIds), timeout]);
+      const dismissed = await Promise.race([
+        isSessionStorageWarningDismissed(stateRoot, sessionId),
+        timeout,
+      ]);
+      return { sessionId, ...scan, dismissed };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   return {
-    readSessionStorageUsage: async (
-      sessionId: string,
-    ): Promise<V4ConversationSessionStorageResult> => {
-      const sessionIds = await resolveSessionIds(sessionId);
-      const roots = context.deps.sessionStorageRoots;
-      const stateRoot = context.deps.sessionStorageWarningStateRoot;
-      if (!roots || roots.length === 0 || !stateRoot) {
-        throw new Error("fault.sessionStorage.unavailable");
-      }
-      const controller = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutError = new Error("fault.sessionStorage.scanTimeout");
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort(timeoutError);
-          reject(timeoutError);
-        }, scanTimeoutMs);
-      });
-      try {
-        const scan = await Promise.race([
-          scanSessionStorageUsage({
-            storageRoots: roots,
-            sessionIds,
-            signal: controller.signal,
-            ...(options.beforeFilesystemOperation
-              ? { beforeFilesystemOperation: options.beforeFilesystemOperation }
-              : {}),
-          }),
-          timeout,
-        ]);
-        const dismissed = await isSessionStorageWarningDismissed(stateRoot, sessionId);
-        return { sessionId, ...scan, dismissed };
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    },
+    readSessionStorageUsage,
     dismissSessionStorageWarning: async (sessionId: string): Promise<void> => {
       await resolveSessionIds(sessionId);
       const stateRoot = context.deps.sessionStorageWarningStateRoot;

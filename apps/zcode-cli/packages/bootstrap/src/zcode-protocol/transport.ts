@@ -8,6 +8,7 @@ import type {
 } from "@zcode/shared";
 import { zcodeProtocolMessageSchema, zcodeProtocolMethods } from "@zcode/shared";
 import type { Logger } from "@zcode/contracts";
+import { V4_METHODS } from "@zcode/shared/zcode-protocol-v4";
 
 type ZCodeProtocolOutgoingMessage =
   | ZCodeProtocolError
@@ -20,6 +21,15 @@ type ZCodeProtocolMessageHandler = (
 ) => Promise<ZCodeProtocolOutgoingMessage | undefined>;
 
 const PROTOCOL_EOF_DRAIN_MS = 100;
+
+// 请求通道归类（docs/specs/long-conversation-performance.md §请求通道与扫描调度）：
+// serial 是默认 FIFO 串行链；control 是既有 stop/cancel 旁路；
+// read-only-storage 仅收纳 sessionStorageUsage——存储占用扫描是长耗时只读 IO，
+// 占住串行链时会把发送/退订挡住数秒到数十秒，因此与普通请求解耦。
+type RequestLane = "serial" | "control" | "read-only-storage";
+
+// 慢请求摘要阈值：超过后用 warn 记录阶段组成（生产可见），其余只走 debug。
+const SLOW_REQUEST_LOG_THRESHOLD_MS = 1000;
 
 interface ZCodeProtocolNdjsonConnectionOptions {
   signal?: AbortSignal;
@@ -159,6 +169,7 @@ export class ZCodeProtocolNdjsonConnection {
     if (!message) {
       return;
     }
+    const queuedAt = performance.now();
     if ("id" in message && ("result" in message || "error" in message)) {
       // Agent 发出反向 request 前已同步登记 pending response。
       // 若 response 等待“最后一个排队请求开始”，后续普通请求会把等待点推到当前长请求之后，
@@ -172,7 +183,18 @@ export class ZCodeProtocolNdjsonConnection {
       // 停止/取消控制必须等它前面的普通请求真正进入 handler、建立 abort
       // controller，再越过该请求的异步执行；只延后一轮微任务会让控制请求提前成为空操作。
       void this.lastQueuedMessageStarted
-        .then(() => this.handleMessage(message))
+        .then(() => this.runMessageOnLane(message, "control", queuedAt))
+        .catch((error: unknown) => {
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+      return;
+    }
+    if (this.shouldUseReadOnlyStorageLane(message)) {
+      // 只读存储查询等前序普通请求真正开始（不越过初始化），但不等它完成，
+      // 也不进 processing 链——后续普通请求/退订不被存储扫描阻塞。
+      // server 侧授权与 residency operation lease 不旁路。
+      void this.lastQueuedMessageStarted
+        .then(() => this.runMessageOnLane(message, "read-only-storage", queuedAt))
         .catch((error: unknown) => {
           this.fail(error instanceof Error ? error : new Error(String(error)));
         });
@@ -189,10 +211,69 @@ export class ZCodeProtocolNdjsonConnection {
         markStarted();
         await handling;
       })
-      .catch((error: unknown) => {
-        markStarted();
-        this.fail(error instanceof Error ? error : new Error(String(error)));
-      });
+      .then(
+        () => this.reportLaneTiming(message, "serial", queuedAt, performance.now()),
+        (error: unknown) => {
+          // handleMessage 同步抛错时 markStarted 尚未执行，必须补上，
+          // 否则后续 control/只读通道会在 lastQueuedMessageStarted 上永久等待。
+          markStarted();
+          this.reportLaneTiming(message, "serial", queuedAt, performance.now());
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+  }
+
+  /**
+   * 只读存储查询通道的唯一成员。该方法是长耗时只读扫描的唯一入口，
+   * 新增通道成员必须先更新 long-conversation-performance.md 的通道契约。
+   */
+  private shouldUseReadOnlyStorageLane(message: ZCodeProtocolMessage): boolean {
+    return (
+      "id" in message &&
+      "method" in message &&
+      message.method === V4_METHODS.conversationSessionStorageUsage
+    );
+  }
+
+  /** handler 执行 + 阶段计时。排队耗时在上游已用 queuedAt 捕获。 */
+  private async runMessageOnLane(
+    message: ZCodeProtocolMessage,
+    lane: RequestLane,
+    queuedAt: number,
+  ): Promise<void> {
+    try {
+      await this.handleMessage(message);
+      this.reportLaneTiming(message, lane, queuedAt, performance.now());
+    } catch (error) {
+      this.reportLaneTiming(message, lane, queuedAt, performance.now());
+      throw error;
+    }
+  }
+
+  /**
+   * 请求的阶段计时摘要：queueMs（入队→handler 开始）+ handlingMs（handler 耗时）。
+   * 慢请求（阈值上）用 warn 让生产可见排队阻塞，其余只走 debug（生产不落盘）。
+   */
+  private reportLaneTiming(
+    message: ZCodeProtocolMessage,
+    lane: RequestLane,
+    queuedAt: number,
+    finishedAt: number,
+  ): void {
+    const method = "method" in message ? message.method : "unknown";
+    const totalMs = finishedAt - queuedAt;
+    const context = {
+      durationMs: Math.round(totalMs * 100) / 100,
+      event: "zcode_protocol.request_lane",
+      lane,
+      method,
+      module: "bootstrap.zcode_protocol",
+    };
+    if (totalMs >= SLOW_REQUEST_LOG_THRESHOLD_MS) {
+      this.options.logger?.warn("ZCode Protocol slow request on lane", context);
+      return;
+    }
+    this.options.logger?.debug("ZCode Protocol request lane timing", context);
   }
 
   private decodeLine(line: string): ZCodeProtocolMessage | null {
