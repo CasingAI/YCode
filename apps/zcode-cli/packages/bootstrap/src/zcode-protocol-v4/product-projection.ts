@@ -12,6 +12,7 @@ import {
 // 覆盖：session/turn 生命周期、流式文本/思考、tool call 状态机、
 // 权限交互、turn-steer 队列、usage、错误态、迟到终态拒收、
 // compact marker、goal 状态机、fork marker。传输外壳（TopicFrame/subscribe）在后续片。
+import { CowMap, CowSet, materializeCollection } from "./copy-on-write-collections.js";
 import {
   projectToolActivity,
   clearSettledOutputPreviews,
@@ -1555,13 +1556,15 @@ export class ProductProjection {
   }
 
   private cloneProjection(): ProductProjection {
+    // 候选事务按需复制（docs/specs/projection-candidate-copy-on-write.md）：集合
+    // 字段共享已发布投影的表，候选首次写入时由 CowMap/CowSet 整表复制，拒绝
+    // 丢弃候选即零污染。字段保持 Map/Set 类型，reducer 的调用点零改动。
+    // 前提：全部条目值整值替换、不原地改写（审计见 spec）。
     const clone = Object.create(ProductProjection.prototype) as ProductProjection;
     clone.snapshot = this.snapshot;
-    clone.rowIndexById = new Map(this.rowIndexById);
-    clone.rowsByTurnId = new Map(
-      [...this.rowsByTurnId].map(([turnId, indexes]) => [turnId, [...indexes]]),
-    );
-    clone.latestAssistantRowIdByTurnId = new Map(this.latestAssistantRowIdByTurnId);
+    clone.rowIndexById = new CowMap(this.rowIndexById);
+    clone.rowsByTurnId = new CowMap(this.rowsByTurnId);
+    clone.latestAssistantRowIdByTurnId = new CowMap(this.latestAssistantRowIdByTurnId);
     clone.latestAssistantRowIdOverall = this.latestAssistantRowIdOverall;
     clone.publishedRetryableRowId = this.publishedRetryableRowId;
     clone.hydrationAccumulator = null;
@@ -1570,60 +1573,39 @@ export class ProductProjection {
     clone.streamingReasoningRowId = this.streamingReasoningRowId;
     clone.streamingReasoningPartBoundaryPending = this.streamingReasoningPartBoundaryPending;
     clone.outputContinuationTextRowId = this.outputContinuationTextRowId;
-    clone.toolRowIdByCallId = new Map(this.toolRowIdByCallId);
+    clone.toolRowIdByCallId = new CowMap(this.toolRowIdByCallId);
     // 实时发布逐事件走原子 clone；遗漏该侧表会让成功的 list_apps 快照在提交时丢失。
-    clone.latestListAppsSnapshot = new Map(this.latestListAppsSnapshot);
-    clone.openForegroundToolCallIds = new Set(this.openForegroundToolCallIds);
-    clone.fileToolInputPreviewByCallId = new Map(
-      [...this.fileToolInputPreviewByCallId].map(([toolCallId, state]) => [
-        toolCallId,
-        { ...state },
-      ]),
-    );
-    clone.subagentRowIdByAgentId = new Map(this.subagentRowIdByAgentId);
-    clone.subagentReportedUsageByAgentId = new Map(
-      [...this.subagentReportedUsageByAgentId].map(([agentId, usage]) => [agentId, { ...usage }]),
-    );
-    clone.subagentContinuationRunByAgentId = new Map(
-      [...this.subagentContinuationRunByAgentId].map(([agentId, run]) => [
-        agentId,
-        { anchorToolCallId: run.anchorToolCallId, baseline: { ...run.baseline } },
-      ]),
-    );
-    clone.hookRowIdByInvocationId = new Map(this.hookRowIdByInvocationId);
-    clone.pendingSessionHookInvocations = new Map(
-      [...this.pendingSessionHookInvocations].map(([invocationId, pending]) => [
-        invocationId,
-        {
-          firstEvent: pending.firstEvent,
-          content: {
-            ...pending.content,
-            executions: pending.content.executions.map((execution) => ({ ...execution })),
-          },
-        },
-      ]),
-    );
-    clone.rewoundHookInvocationIds = new Set(this.rewoundHookInvocationIds);
-    clone.invalidSubagentChildSessionIds = new Set(this.invalidSubagentChildSessionIds);
-    clone.messageIdByRowId = new Map(this.messageIdByRowId);
-    clone.outputContinuationRowIdByMessageId = new Map(this.outputContinuationRowIdByMessageId);
-    clone.entityIdByRowId = new Map(this.entityIdByRowId);
-    clone.editTargetByEntityId = new Map(this.editTargetByEntityId);
-    clone.editableEntityIds = new Set(this.editableEntityIds);
+    clone.latestListAppsSnapshot = new CowMap(this.latestListAppsSnapshot);
+    clone.openForegroundToolCallIds = new CowSet(this.openForegroundToolCallIds);
+    clone.fileToolInputPreviewByCallId = new CowMap(this.fileToolInputPreviewByCallId);
+    clone.subagentRowIdByAgentId = new CowMap(this.subagentRowIdByAgentId);
+    clone.subagentReportedUsageByAgentId = new CowMap(this.subagentReportedUsageByAgentId);
+    clone.subagentContinuationRunByAgentId = new CowMap(this.subagentContinuationRunByAgentId);
+    clone.hookRowIdByInvocationId = new CowMap(this.hookRowIdByInvocationId);
+    clone.pendingSessionHookInvocations = new CowMap(this.pendingSessionHookInvocations);
+    clone.rewoundHookInvocationIds = new CowSet(this.rewoundHookInvocationIds);
+    clone.invalidSubagentChildSessionIds = new CowSet(this.invalidSubagentChildSessionIds);
+    clone.messageIdByRowId = new CowMap(this.messageIdByRowId);
+    clone.outputContinuationRowIdByMessageId = new CowMap(this.outputContinuationRowIdByMessageId);
+    clone.entityIdByRowId = new CowMap(this.entityIdByRowId);
+    clone.editTargetByEntityId = new CowMap(this.editTargetByEntityId);
+    clone.editableEntityIds = new CowSet(this.editableEntityIds);
     clone.stableCompactCoverageBoundaryRowId = this.stableCompactCoverageBoundaryRowId;
-    clone.turnHeaderRowIdByTurnId = new Map(this.turnHeaderRowIdByTurnId);
-    clone.compactMarkerRowIdByOperationId = new Map(this.compactMarkerRowIdByOperationId);
-    clone.goalVerifyMarkerRowIdByLifecycleKey = new Map(this.goalVerifyMarkerRowIdByLifecycleKey);
-    clone.withdrawnReplyMarkerRowIdByAssistantMessageId = new Map(
+    clone.turnHeaderRowIdByTurnId = new CowMap(this.turnHeaderRowIdByTurnId);
+    clone.compactMarkerRowIdByOperationId = new CowMap(this.compactMarkerRowIdByOperationId);
+    clone.goalVerifyMarkerRowIdByLifecycleKey = new CowMap(
+      this.goalVerifyMarkerRowIdByLifecycleKey,
+    );
+    clone.withdrawnReplyMarkerRowIdByAssistantMessageId = new CowMap(
       this.withdrawnReplyMarkerRowIdByAssistantMessageId,
     );
-    clone.productTurnIdByRuntimeTurnId = new Map(this.productTurnIdByRuntimeTurnId);
-    clone.runtimeTurnIdByProductTurnId = new Map(this.runtimeTurnIdByProductTurnId);
-    clone.productTurnSplitOrdinalByRuntimeTurnId = new Map(
+    clone.productTurnIdByRuntimeTurnId = new CowMap(this.productTurnIdByRuntimeTurnId);
+    clone.runtimeTurnIdByProductTurnId = new CowMap(this.runtimeTurnIdByProductTurnId);
+    clone.productTurnSplitOrdinalByRuntimeTurnId = new CowMap(
       this.productTurnSplitOrdinalByRuntimeTurnId,
     );
     clone.currentProductTurnStartedAtMs = this.currentProductTurnStartedAtMs;
-    clone.deliveryByPendingInputId = new Map(this.deliveryByPendingInputId);
+    clone.deliveryByPendingInputId = new CowMap(this.deliveryByPendingInputId);
     clone.currentTurnId = this.currentTurnId;
     clone.currentTurnStartedModelOnly = this.currentTurnStartedModelOnly;
     clone.contextWindowState = { ...this.contextWindowState };
@@ -1637,10 +1619,14 @@ export class ProductProjection {
   }
 
   private adoptProjection(candidate: ProductProjection): void {
+    // 集合字段物化为原生集合（CowMap/CowSet 只存在于候选生命周期内）；
+    // 候选在整表重赋值后字段已是原生集合，materializeCollection 原样放行。
     this.snapshot = candidate.snapshot;
-    this.rowIndexById = candidate.rowIndexById;
-    this.rowsByTurnId = candidate.rowsByTurnId;
-    this.latestAssistantRowIdByTurnId = candidate.latestAssistantRowIdByTurnId;
+    this.rowIndexById = materializeCollection(candidate.rowIndexById);
+    this.rowsByTurnId = materializeCollection(candidate.rowsByTurnId);
+    this.latestAssistantRowIdByTurnId = materializeCollection(
+      candidate.latestAssistantRowIdByTurnId,
+    );
     this.latestAssistantRowIdOverall = candidate.latestAssistantRowIdOverall;
     this.publishedRetryableRowId = candidate.publishedRetryableRowId;
     this.hydrationAccumulator = null;
@@ -1649,33 +1635,56 @@ export class ProductProjection {
     this.streamingReasoningRowId = candidate.streamingReasoningRowId;
     this.streamingReasoningPartBoundaryPending = candidate.streamingReasoningPartBoundaryPending;
     this.outputContinuationTextRowId = candidate.outputContinuationTextRowId;
-    this.toolRowIdByCallId = candidate.toolRowIdByCallId;
-    this.latestListAppsSnapshot = candidate.latestListAppsSnapshot;
-    this.openForegroundToolCallIds = candidate.openForegroundToolCallIds;
-    this.fileToolInputPreviewByCallId = candidate.fileToolInputPreviewByCallId;
-    this.subagentRowIdByAgentId = candidate.subagentRowIdByAgentId;
-    this.subagentReportedUsageByAgentId = candidate.subagentReportedUsageByAgentId;
-    this.subagentContinuationRunByAgentId = candidate.subagentContinuationRunByAgentId;
-    this.hookRowIdByInvocationId = candidate.hookRowIdByInvocationId;
-    this.pendingSessionHookInvocations = candidate.pendingSessionHookInvocations;
-    this.rewoundHookInvocationIds = candidate.rewoundHookInvocationIds;
-    this.invalidSubagentChildSessionIds = candidate.invalidSubagentChildSessionIds;
-    this.messageIdByRowId = candidate.messageIdByRowId;
-    this.outputContinuationRowIdByMessageId = candidate.outputContinuationRowIdByMessageId;
-    this.entityIdByRowId = candidate.entityIdByRowId;
-    this.editTargetByEntityId = candidate.editTargetByEntityId;
-    this.editableEntityIds = candidate.editableEntityIds;
+    this.toolRowIdByCallId = materializeCollection(candidate.toolRowIdByCallId);
+    this.latestListAppsSnapshot = materializeCollection(candidate.latestListAppsSnapshot);
+    this.openForegroundToolCallIds = materializeCollection(candidate.openForegroundToolCallIds);
+    this.fileToolInputPreviewByCallId = materializeCollection(
+      candidate.fileToolInputPreviewByCallId,
+    );
+    this.subagentRowIdByAgentId = materializeCollection(candidate.subagentRowIdByAgentId);
+    this.subagentReportedUsageByAgentId = materializeCollection(
+      candidate.subagentReportedUsageByAgentId,
+    );
+    this.subagentContinuationRunByAgentId = materializeCollection(
+      candidate.subagentContinuationRunByAgentId,
+    );
+    this.hookRowIdByInvocationId = materializeCollection(candidate.hookRowIdByInvocationId);
+    this.pendingSessionHookInvocations = materializeCollection(
+      candidate.pendingSessionHookInvocations,
+    );
+    this.rewoundHookInvocationIds = materializeCollection(candidate.rewoundHookInvocationIds);
+    this.invalidSubagentChildSessionIds = materializeCollection(
+      candidate.invalidSubagentChildSessionIds,
+    );
+    this.messageIdByRowId = materializeCollection(candidate.messageIdByRowId);
+    this.outputContinuationRowIdByMessageId = materializeCollection(
+      candidate.outputContinuationRowIdByMessageId,
+    );
+    this.entityIdByRowId = materializeCollection(candidate.entityIdByRowId);
+    this.editTargetByEntityId = materializeCollection(candidate.editTargetByEntityId);
+    this.editableEntityIds = materializeCollection(candidate.editableEntityIds);
     this.stableCompactCoverageBoundaryRowId = candidate.stableCompactCoverageBoundaryRowId;
-    this.turnHeaderRowIdByTurnId = candidate.turnHeaderRowIdByTurnId;
-    this.compactMarkerRowIdByOperationId = candidate.compactMarkerRowIdByOperationId;
-    this.goalVerifyMarkerRowIdByLifecycleKey = candidate.goalVerifyMarkerRowIdByLifecycleKey;
-    this.withdrawnReplyMarkerRowIdByAssistantMessageId =
-      candidate.withdrawnReplyMarkerRowIdByAssistantMessageId;
-    this.productTurnIdByRuntimeTurnId = candidate.productTurnIdByRuntimeTurnId;
-    this.runtimeTurnIdByProductTurnId = candidate.runtimeTurnIdByProductTurnId;
-    this.productTurnSplitOrdinalByRuntimeTurnId = candidate.productTurnSplitOrdinalByRuntimeTurnId;
+    this.turnHeaderRowIdByTurnId = materializeCollection(candidate.turnHeaderRowIdByTurnId);
+    this.compactMarkerRowIdByOperationId = materializeCollection(
+      candidate.compactMarkerRowIdByOperationId,
+    );
+    this.goalVerifyMarkerRowIdByLifecycleKey = materializeCollection(
+      candidate.goalVerifyMarkerRowIdByLifecycleKey,
+    );
+    this.withdrawnReplyMarkerRowIdByAssistantMessageId = materializeCollection(
+      candidate.withdrawnReplyMarkerRowIdByAssistantMessageId,
+    );
+    this.productTurnIdByRuntimeTurnId = materializeCollection(
+      candidate.productTurnIdByRuntimeTurnId,
+    );
+    this.runtimeTurnIdByProductTurnId = materializeCollection(
+      candidate.runtimeTurnIdByProductTurnId,
+    );
+    this.productTurnSplitOrdinalByRuntimeTurnId = materializeCollection(
+      candidate.productTurnSplitOrdinalByRuntimeTurnId,
+    );
     this.currentProductTurnStartedAtMs = candidate.currentProductTurnStartedAtMs;
-    this.deliveryByPendingInputId = candidate.deliveryByPendingInputId;
+    this.deliveryByPendingInputId = materializeCollection(candidate.deliveryByPendingInputId);
     this.currentTurnId = candidate.currentTurnId;
     this.currentTurnStartedModelOnly = candidate.currentTurnStartedModelOnly;
     this.contextWindowState = candidate.contextWindowState;
@@ -4119,19 +4128,26 @@ export class ProductProjection {
       return [{ op: "row.delta", rowId, path: "inputText", append: payload.delta }];
     }
 
-    state.pendingAppend += payload.delta;
+    // 值对象只整值替换（docs/specs/projection-candidate-copy-on-write.md）：
+    // pending 累计与发布时间戳都写进副本，不原地改写共享的预览状态。
+    const pendingAppend = state.pendingAppend + payload.delta;
     const now = this.ms(event);
     if (
       state.lastPublishedAt !== null &&
       now - state.lastPublishedAt < ZCODE_FILE_STREAMING_TOOL_INPUT_PREVIEW_MIN_INTERVAL_MS
     ) {
+      this.fileToolInputPreviewByCallId.set(toolCallId, { ...state, pendingAppend });
       return [];
     }
 
-    const append = state.pendingAppend;
-    state.pendingAppend = "";
-    state.lastPublishedAt = now;
-    return append === "" ? [] : [{ op: "row.delta", rowId, path: "inputText", append }];
+    this.fileToolInputPreviewByCallId.set(toolCallId, {
+      ...state,
+      pendingAppend: "",
+      lastPublishedAt: now,
+    });
+    return pendingAppend === ""
+      ? []
+      : [{ op: "row.delta", rowId, path: "inputText", append: pendingAppend }];
   }
 
   private flushStreamingToolInput(toolCallId: string): ConversationDelta[] {
@@ -6945,9 +6961,10 @@ export class ProductProjection {
     for (const delta of deltas) {
       if (delta.op !== "row.appended") continue;
       this.rowIndexById.set(delta.row.rowId, nextIndex);
+      // 值对象只整值替换（docs/specs/projection-candidate-copy-on-write.md）：
+      // 原地 push 共享数组会让拒绝路径的候选污染已发布投影的下标分组。
       const bucket = this.rowsByTurnId.get(delta.row.turnId);
-      if (bucket) bucket.push(nextIndex);
-      else this.rowsByTurnId.set(delta.row.turnId, [nextIndex]);
+      this.rowsByTurnId.set(delta.row.turnId, bucket ? [...bucket, nextIndex] : [nextIndex]);
       if (delta.row.kind === "assistantText") {
         this.latestAssistantRowIdByTurnId.set(delta.row.turnId, delta.row.rowId);
         this.latestAssistantRowIdOverall =
