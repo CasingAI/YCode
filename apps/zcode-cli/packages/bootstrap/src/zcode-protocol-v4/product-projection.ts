@@ -129,6 +129,7 @@ import {
   applyConversationDeltas,
   applyConversationDeltasMutable,
   createMutableConversationSnapshotAccumulator,
+  rebuildRowsByTurnId,
   reduceWorkflowRunsState,
   workspaceHookReviewRequestPayloadSchema,
 } from "@zcode/shared/zcode-protocol-v4";
@@ -642,6 +643,15 @@ export class ProductProjection {
   // reducer 内部的 rowId 查找必须与 rows.window 同步；冷恢复过去每次 find 都扫描全表，
   // tool/turn 终态越多退化越明显。普通归约增量维护，rewind 才重建。
   private rowIndexById = new Map<number, number>();
+  // turnId → 该轮行在 rows.window 中的下标列表（升序）。工作段 usage 与 command actions
+  // 的派生物化只对本事件实际写入的轮次重算（spec 规则见
+  // docs/specs/conversation-work-segment-usage.md 的「直播逐事件物化的增量契约」），
+  // 不再对每个触发事件做全历史扫描。维护口径与 rowIndexById 一致：普通归约增量维护
+  // （appended 行下标 = 当时的 window 尾），row.removed 让下标整体位移、全量重建；
+  // hydration accumulator 期间与 accumulator.rowsByTurnId 是同一张表。行的 turnId 在
+  // append 时绑定、upsert 不漂移（rowId/turnId 是行身份），与 rowIndexById 对 rowId 的
+  // 假设同源。
+  private rowsByTurnId = new Map<string, number[]>();
   private hydrationAccumulator: MutableConversationSnapshotAccumulator | null = null;
   private nextRowId = 1;
   private streamingTextRowId: number | null = null;
@@ -1366,6 +1376,7 @@ export class ProductProjection {
     this.hydrationAccumulator = createMutableConversationSnapshotAccumulator(this.snapshot);
     this.snapshot = this.hydrationAccumulator.snapshot;
     this.rowIndexById = this.hydrationAccumulator.rowIndexById;
+    this.rowsByTurnId = this.hydrationAccumulator.rowsByTurnId;
   }
 
   applyHydrationEvent(event: SessionEvent, lastActivityAt?: number): ConversationDelta[] {
@@ -1412,19 +1423,32 @@ export class ProductProjection {
    * 收口专用：只读当前快照、强制重算全部工作段 usage。与直播复用的
    * materializeWorkSegmentUsageDeltas 不同，这里没有「本批 delta 必须碰到工具/
    * 思考/子代理/回合头/删行」的准入——结构已在快照上，触发集为空，带准入会空跑。
+   * 按轮分组参与（spec 收口不变量）：每个 header 只遍历自己那一轮的行，总成本
+   * O(行数)，不构成 headers×全部 rows 的乘积。分组来自 accumulator（begin 时已
+   * 与 projection 的 rowsByTurnId 共享同一张表，收口时随 actions delta 原地推进）。
    */
   private recomputeAllWorkSegmentUsageOnReplayClose(nowMs: number): ConversationDelta[] {
     const rows = this.snapshot.rows.window;
+    const indexByTurn = this.hydrationAccumulator?.rowsByTurnId ?? this.rowsByTurnId;
     const usageDeltas: ConversationDelta[] = [];
-    for (const row of rows) {
-      if (row.kind !== "turnHeader" || !row.workSegments?.length) continue;
-      const segments = this.resolveWorkSegmentUsage(row, rows, nowMs);
-      const changed = row.workSegments.some((segment, index) => {
+    for (const indexes of indexByTurn.values()) {
+      let header: TurnHeaderRow | undefined;
+      for (const index of indexes) {
+        const row = rows[index];
+        if (row?.kind === "turnHeader") {
+          header = row;
+          break;
+        }
+      }
+      if (!header || !header.workSegments?.length) continue;
+      const turnRows = indexes.map((index) => rows[index]!);
+      const segments = this.resolveWorkSegmentUsage(header, turnRows, nowMs);
+      const changed = header.workSegments.some((segment, index) => {
         const next = segments[index];
         return !next || !sameWorkSegmentUsage(segment.usage, next.usage);
       });
       if (!changed) continue;
-      usageDeltas.push({ op: "row.upserted", row: { ...row, workSegments: segments } });
+      usageDeltas.push({ op: "row.upserted", row: { ...header, workSegments: segments } });
     }
     return usageDeltas;
   }
@@ -1521,6 +1545,9 @@ export class ProductProjection {
     const clone = Object.create(ProductProjection.prototype) as ProductProjection;
     clone.snapshot = this.snapshot;
     clone.rowIndexById = new Map(this.rowIndexById);
+    clone.rowsByTurnId = new Map(
+      [...this.rowsByTurnId].map(([turnId, indexes]) => [turnId, [...indexes]]),
+    );
     clone.hydrationAccumulator = null;
     clone.nextRowId = this.nextRowId;
     clone.streamingTextRowId = this.streamingTextRowId;
@@ -1596,6 +1623,7 @@ export class ProductProjection {
   private adoptProjection(candidate: ProductProjection): void {
     this.snapshot = candidate.snapshot;
     this.rowIndexById = candidate.rowIndexById;
+    this.rowsByTurnId = candidate.rowsByTurnId;
     this.hydrationAccumulator = null;
     this.nextRowId = candidate.nextRowId;
     this.streamingTextRowId = candidate.streamingTextRowId;
@@ -1647,7 +1675,6 @@ export class ProductProjection {
     // 热路径是逐 chunk 事件。usage 只由 toolCall / reasoning / subagent 行与
     // 段边界（turnHeader upsert）驱动，纯文本增量重算只会白付一次全窗口物化。
     if (!deltas.some(affectsWorkSegmentUsage)) return [];
-    const prospective = applyConversationDeltas(this.snapshot, deltas);
     const usageDeltas: ConversationDelta[] = [];
     // 本批已整行替换过的 header 就地合并 usage：turn 收口与 guide 开段都会先写
     // 一条 header upsert，再补一条会让同一 revision 内出现同 rowId 的两个 row.upserted。
@@ -1657,28 +1684,105 @@ export class ProductProjection {
         batchRowIndex.set(delta.row.rowId, index);
       }
     });
-
-    for (const header of prospective.rows.window) {
-      if (header.kind !== "turnHeader" || !header.workSegments?.length) continue;
-      const segments = this.resolveWorkSegmentUsage(header, prospective.rows.window, nowMs);
-      const changed = header.workSegments.some((segment, index) => {
+    const mergeComputed = (header: TurnHeaderRow, segments: TurnWorkSegment[]) => {
+      const changed = header.workSegments?.some((segment, index) => {
         const next = segments[index];
         return !next || !sameWorkSegmentUsage(segment.usage, next.usage);
       });
-      if (!changed) continue;
+      if (!changed) return;
       const merged = { ...header, workSegments: segments };
       const batchIndex = batchRowIndex.get(header.rowId);
       if (batchIndex === undefined) {
         usageDeltas.push({ op: "row.upserted", row: merged });
-        continue;
+        return;
       }
       const batchRow = deltas[batchIndex];
       if (batchRow?.op === "row.upserted" || batchRow?.op === "row.appended") {
         batchRow.row = merged;
       }
+    };
+
+    // 增量契约（spec「直播逐事件物化的增量契约」）：只对本事件实际写入的轮次重算，
+    // 参与聚合的行 = rowsByTurnId 分组 + 本批整行替换的 overlay 版本，不再做
+    // 不可变整窗复制的 prospective，也不遍历全部历史行。聚合是加法，与行遍历顺序无关。
+    // row.removed 的删除范围可能横跨多轮且让下标整体位移、受影响集合未知——
+    // rewind/分支切换是罕见路径，退回全量重算（含一次 prospective 复制）保正确性。
+    let removalUnknown = false;
+    const affectedTurnIds = new Set<string>();
+    const batchOverlay = new Map<number, ConversationRow>();
+    for (const delta of deltas) {
+      if (delta.op === "row.removed") {
+        removalUnknown = true;
+        break;
+      }
+      if (delta.op !== "row.appended" && delta.op !== "row.upserted") continue;
+      batchOverlay.set(delta.row.rowId, delta.row);
+      if (affectsWorkSegmentUsage(delta)) affectedTurnIds.add(delta.row.turnId);
+    }
+    if (removalUnknown) {
+      const rows = applyConversationDeltas(this.snapshot, deltas).rows.window;
+      for (const header of rows) {
+        if (header.kind !== "turnHeader" || !header.workSegments?.length) continue;
+        mergeComputed(header, this.resolveWorkSegmentUsage(header, rows, nowMs));
+      }
+      return usageDeltas;
     }
 
+    // 旧实现进入物化后重算全部 header，隐含承载了「运行中思考耗时的时刻口径」：
+    // 含 streaming reasoning 的轮，其实时耗时随任意触发事件按 nowMs 推进（spec 76 行）。
+    // 增量路径把该轮显式加入受影响集合，保持并发多轮下实时耗时照常刷新。
+    const streamingReasoningRowId = this.streamingReasoningRowId;
+    if (streamingReasoningRowId !== null) {
+      const streamingRow =
+        batchOverlay.get(streamingReasoningRowId) ?? this.findRow(streamingReasoningRowId);
+      if (streamingRow) affectedTurnIds.add(streamingRow.turnId);
+    }
+
+    for (const turnId of affectedTurnIds) {
+      const headerRowId = this.turnHeaderRowIdByTurnId.get(turnId);
+      let header: ConversationRow | undefined =
+        headerRowId === undefined
+          ? undefined
+          : (batchOverlay.get(headerRowId) ?? this.findRow(headerRowId));
+      if (header?.kind !== "turnHeader") {
+        // 本批刚 append 的 header 万一还没登记进 turnHeaderRowIdByTurnId（reduce 阶段
+        // 登记先于 delta 应用，正常已可用），从 overlay 兜底，不漏新轮的首段重算。
+        for (const row of batchOverlay.values()) {
+          if (row.kind === "turnHeader" && row.turnId === turnId) {
+            header = row;
+            break;
+          }
+        }
+      }
+      if (header?.kind !== "turnHeader" || !header.workSegments?.length) continue;
+      mergeComputed(
+        header,
+        this.resolveWorkSegmentUsage(header, this.collectTurnRows(turnId, batchOverlay), nowMs),
+      );
+    }
     return usageDeltas;
+  }
+
+  /** 受影响轮的参与行：rowsByTurnId 分组（snapshot 版本）+ 本批 overlay 的新版本/新追加行。 */
+  private collectTurnRows(
+    turnId: string,
+    batchOverlay: ReadonlyMap<number, ConversationRow>,
+  ): ConversationRow[] {
+    const rows: ConversationRow[] = [];
+    const indexes = this.rowsByTurnId.get(turnId);
+    if (indexes) {
+      for (const index of indexes) {
+        const base = this.snapshot.rows.window[index];
+        if (base === undefined) continue;
+        rows.push(batchOverlay.get(base.rowId) ?? base);
+      }
+    }
+    // 本批 appended 的行还没进 rowsByTurnId（应用发生在派生物化之后），按 overlay 补齐；
+    // 聚合是加法，追加顺序不影响结果。
+    for (const row of batchOverlay.values()) {
+      if (row.turnId === turnId && !this.rowIndexById.has(row.rowId)) rows.push(row);
+    }
+    return rows;
   }
 
   private resolveWorkSegmentUsage(
@@ -5199,10 +5303,8 @@ export class ProductProjection {
         this.subagentContinuationRunByAgentId.set(agentId, {
           anchorToolCallId: parentToolCallId,
           baseline:
-            maxWorkSegmentUsage(
-              this.subagentReportedUsageByAgentId.get(agentId),
-              existing.usage,
-            ) ?? {},
+            maxWorkSegmentUsage(this.subagentReportedUsageByAgentId.get(agentId), existing.usage) ??
+            {},
         });
       }
       const row: SubagentRow = {
@@ -5356,10 +5458,7 @@ export class ProductProjection {
     reported: WorkSegmentUsage | undefined,
   ): void {
     if (!reported) return;
-    const merged = maxWorkSegmentUsage(
-      this.subagentReportedUsageByAgentId.get(agentId),
-      reported,
-    );
+    const merged = maxWorkSegmentUsage(this.subagentReportedUsageByAgentId.get(agentId), reported);
     if (merged) this.subagentReportedUsageByAgentId.set(agentId, merged);
   }
 
@@ -5390,7 +5489,8 @@ export class ProductProjection {
       // 基线推进到终态累计值：迟到的进度事件增量恒为 0，下一次续跑重新起算。
       this.subagentContinuationRunByAgentId.set(agentId, {
         anchorToolCallId: continuationRun.anchorToolCallId,
-        baseline: maxWorkSegmentUsage(reported, continuationRun.baseline) ?? continuationRun.baseline,
+        baseline:
+          maxWorkSegmentUsage(reported, continuationRun.baseline) ?? continuationRun.baseline,
       });
     }
     const row: SubagentRow = existing
@@ -5427,10 +5527,7 @@ export class ProductProjection {
         };
 
     this.subagentRowIdByAgentId.set(agentId, row.rowId);
-    return [
-      ...delegatedDeltas,
-      { op: existing ? "row.upserted" : "row.appended", row },
-    ];
+    return [...delegatedDeltas, { op: existing ? "row.upserted" : "row.appended", row }];
   }
 
   // cancelBackgroundWork：后台任务生命周期（BackgroundTaskStarted/Updated/Completed）
@@ -6573,12 +6670,16 @@ export class ProductProjection {
       this.rowIndexById = new Map(
         this.snapshot.rows.window.map((row, index) => [row.rowId, index]),
       );
+      this.rowsByTurnId = rebuildRowsByTurnId(this.snapshot.rows.window);
       return;
     }
     let nextIndex = previousRowsLength;
     for (const delta of deltas) {
       if (delta.op !== "row.appended") continue;
       this.rowIndexById.set(delta.row.rowId, nextIndex);
+      const bucket = this.rowsByTurnId.get(delta.row.turnId);
+      if (bucket) bucket.push(nextIndex);
+      else this.rowsByTurnId.set(delta.row.turnId, [nextIndex]);
       nextIndex += 1;
     }
   }

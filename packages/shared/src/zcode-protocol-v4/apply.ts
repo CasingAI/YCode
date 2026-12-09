@@ -18,6 +18,24 @@ import type { StreamablePath } from "./core.js";
 export interface MutableConversationSnapshotAccumulator {
   snapshot: ConversationSnapshot;
   rowIndexById: Map<number, number>;
+  /**
+   * turnId → 该轮行在 rows.window 中的下标列表（升序），与 snapshot 同生命周期原地维护。
+   * 服务端投影用它按轮聚合派生物（工作段 usage），避免每个事件全历史扫描。
+   * 行的 turnId 在 append 时绑定且 upsert 不漂移（rowId/turnId 是行身份，黄金测试钉住）；
+   * row.removed 让下标整体位移，触发全量重建。
+   */
+  rowsByTurnId: Map<string, number[]>;
+}
+
+/** 从行集合重建 turn→下标分组（accumulator 初始化与 row.removed 之后）。 */
+export function rebuildRowsByTurnId(window: readonly ConversationRow[]): Map<string, number[]> {
+  const rowsByTurnId = new Map<string, number[]>();
+  window.forEach((row, index) => {
+    const bucket = rowsByTurnId.get(row.turnId);
+    if (bucket) bucket.push(index);
+    else rowsByTurnId.set(row.turnId, [index]);
+  });
+  return rowsByTurnId;
 }
 
 export function createMutableConversationSnapshotAccumulator(
@@ -30,6 +48,7 @@ export function createMutableConversationSnapshotAccumulator(
       rows: { ...snapshot.rows, window },
     },
     rowIndexById: new Map(window.map((row, index) => [row.rowId, index])),
+    rowsByTurnId: rebuildRowsByTurnId(window),
   };
 }
 
@@ -143,12 +162,17 @@ export function applyConversationDeltaMutable(
 ): void {
   const snapshot = accumulator.snapshot;
   switch (delta.op) {
-    case "row.appended":
-      accumulator.rowIndexById.set(delta.row.rowId, snapshot.rows.window.length);
+    case "row.appended": {
+      const index = snapshot.rows.window.length;
+      accumulator.rowIndexById.set(delta.row.rowId, index);
       snapshot.rows.window.push(delta.row);
       snapshot.rows.totalCount += 1;
       snapshot.rows.firstRowId ??= delta.row.rowId;
+      const bucket = accumulator.rowsByTurnId.get(delta.row.turnId);
+      if (bucket) bucket.push(index);
+      else accumulator.rowsByTurnId.set(delta.row.turnId, [index]);
       return;
+    }
     case "row.upserted": {
       const index = accumulator.rowIndexById.get(delta.row.rowId);
       if (index === undefined) return;
@@ -172,6 +196,7 @@ export function applyConversationDeltaMutable(
       snapshot.rows.firstRowId = removesEntireActiveBranch ? null : snapshot.rows.firstRowId;
       accumulator.rowIndexById.clear();
       snapshot.rows.window.forEach((row, index) => accumulator.rowIndexById.set(row.rowId, index));
+      accumulator.rowsByTurnId = rebuildRowsByTurnId(snapshot.rows.window);
       return;
     }
     case "row.delta": {

@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionEventType, type SessionEvent } from "@zcode/contracts";
-import type {
-  ToolCallRow,
-  TurnHeaderRow,
-  WorkSegmentUsage,
-} from "@zcode/shared/zcode-protocol-v4";
+import type { ToolCallRow, TurnHeaderRow, WorkSegmentUsage } from "@zcode/shared/zcode-protocol-v4";
 import { ProductProjection } from "../src/zcode-protocol-v4/product-projection.js";
 
 // spec（conversation-work-segment-usage.md）冷恢复收口不变量的等价性守卫：
@@ -251,9 +247,7 @@ function replayBatch(events: SessionEvent[]): ProductProjection {
   projection.beginHydrationReplay();
   for (const item of events) projection.applyHydrationEvent(item);
   // 收口时间 = 最后一条事件时间（与 publisher tryBatchHydration 的传参一致）。
-  projection.completeHydrationReplay(
-    events[events.length - 1]?.timestamp.getTime() ?? T0,
-  );
+  projection.completeHydrationReplay(events[events.length - 1]?.timestamp.getTime() ?? T0);
   return projection;
 }
 
@@ -284,11 +278,7 @@ test("冷恢复批量收口与直播逐事件收敛的 turnHeader usage 逐字�
 
   const liveHeaders = headerUsages(live);
   const batchHeaders = headerUsages(batch);
-  assert.equal(
-    liveHeaders.size,
-    batchHeaders.size,
-    "两条路径收敛后的 turnHeader 集合必须一致",
-  );
+  assert.equal(liveHeaders.size, batchHeaders.size, "两条路径收敛后的 turnHeader 集合必须一致");
   for (const [entityId, liveHeader] of liveHeaders) {
     const batchHeader = batchHeaders.get(entityId);
     assert.ok(batchHeader, `批量路径缺少 turnHeader ${entityId}`);
@@ -319,7 +309,11 @@ test("rewind 删行后，被删 turn 的工具与思考不计入任何剩余段"
   assert.equal(headers.length, 1);
   const totalToolCalls = headers.reduce(
     (sum, header) =>
-      sum + header.segmentUsages.reduce((segmentSum, usage) => segmentSum + (usage?.toolCallCount ?? 0), 0),
+      sum +
+      header.segmentUsages.reduce(
+        (segmentSum, usage) => segmentSum + (usage?.toolCallCount ?? 0),
+        0,
+      ),
     0,
   );
   const totalReasoningMs = headers.reduce(
@@ -419,4 +413,36 @@ test("单字段子代理用量的直播与冷恢复收口逐字段一致", () =>
   assert.deepEqual(headerUsages(batch), headerUsages(live));
   const header = [...headerUsages(batch).values()][0];
   assert.deepEqual(header?.segmentUsages[0], { toolCallCount: 4, reasoningDurationMs: 0 });
+});
+
+// 增量索引回归：rewind 的 row.removed 会让 turn→行 分组整体位移（触发重建），
+// 重建后继续直播的新轮必须落进正确的分组——增量收敛与收口重算仍逐字段一致。
+test("rewind 删行后继续直播新轮：重建后的增量收敛与收口一致", () => {
+  const events = [
+    ...scenarioEvents(),
+    startTurn("turn-3", "m-user-3", 3, 29_000),
+    toolScheduled("call-4", "Bash", 30_000, "turn-3"),
+    toolCompleted("call-4", 31_000, "turn-3"),
+    ...reasoningSpan("part-4", 32_000, 34_000, "turn-3"),
+    turnComplete(35_000, "turn-3"),
+  ];
+  const live = replayLive(events);
+  const batch = replayBatch(events);
+  const liveHeaders = headerUsages(live);
+  const batchHeaders = headerUsages(batch);
+  assert.equal(liveHeaders.size, 2, "rewind 后保留 turn-1 与新 turn-3 两个 header");
+  for (const [entityId, liveHeader] of liveHeaders) {
+    assert.deepEqual(
+      batchHeaders.get(entityId)?.segmentUsages,
+      liveHeader.segmentUsages,
+      `turnHeader ${entityId} 在索引重建后的增量收敛与收口不一致`,
+    );
+  }
+  // 新轮计数进入正确的轮：turn-3 = 1 次工具 + 2000ms 思考，且 turn-1 不受污染。
+  const headers = [...headerUsages(live).values()];
+  assert.deepEqual(headers[0]?.segmentUsages, [
+    { toolCallCount: 5, reasoningDurationMs: 26_000 },
+    { toolCallCount: 1, reasoningDurationMs: 2_000 },
+  ]);
+  assert.deepEqual(headers[1]?.segmentUsages, [{ toolCallCount: 1, reasoningDurationMs: 2_000 }]);
 });
