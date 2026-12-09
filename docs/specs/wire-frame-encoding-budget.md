@@ -40,4 +40,5 @@
 
 - `packages/shared/test` 黄金向量 + 差分测试（`mise exec -- node --import tsx --test`）。
 - 隔离 Chromium fixture 跑浏览器侧同一向量。
+- 独立基准 `packages/shared/scripts/bench-wire-encoding.mjs`（`mise exec -- node --import tsx packages/shared/scripts/bench-wire-encoding.mjs`）：内联复刻旧实现作基线，产出 P50/P95 与 ≥40% 对比；报告以端到端 encode 为准，孤立的大数组 Base64 单发尺寸（超过分片上限，非 wire 真实形态）仅记录不设目标。
 - `pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed`。
