@@ -75,8 +75,12 @@ async function writeLine(harness: Harness, payload: Record<string, unknown>): Pr
   return drained;
 }
 
-function request(id: number, method: string): Record<string, unknown> {
-  return { id: String(id), method, params: {} };
+function request(
+  id: number,
+  method: string,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
+  return { id: String(id), method, params: {}, ...(extra ?? {}) };
 }
 
 async function settleMacrotasks(): Promise<void> {
@@ -213,4 +217,96 @@ test("两个并发 sessionStorageUsage 互不阻塞（通道内允许并发）",
   ]);
 
   await closeHarness(harness);
+});
+
+test("request_lane 阶段计时拆分 queueMs/handlingMs 并随请求 trace 关联", async () => {
+  // 回归点：注释承诺 queueMs/handlingMs 两段拆分，实现一度只有 durationMs 总和，
+  // 慢请求无法区分「排队等前序」与「handler 执行慢」。trace 关联让 Host 侧
+  // 主链路日志（subscribe completed / command slow）与这里的阶段日志互查。
+  type TimingRecord = {
+    durationMs?: number;
+    handlingMs?: number;
+    lane?: string;
+    method?: string;
+    queueMs?: number;
+    traceId?: string;
+  };
+  const timingRecords: TimingRecord[] = [];
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const gates = new Map<string, Deferred>();
+  const connection = new ZCodeProtocolNdjsonConnection({
+    input,
+    output,
+    handleMessage: async (message) => {
+      if (!("method" in message)) return undefined;
+      const gate = gates.get(message.method);
+      if (gate) await gate.promise;
+      return {
+        id: typeof message.id === "string" ? message.id : String(message.id),
+        result: { ok: true },
+      } as never;
+    },
+    logger: {
+      debug: (_message: string, context: TimingRecord) => {
+        timingRecords.push(context);
+      },
+      warn: (_message: string, context: TimingRecord) => {
+        timingRecords.push(context);
+      },
+    } as unknown as never,
+  });
+  connection.start();
+  const waitForClose = connection.waitForClose();
+
+  // A 占住串行链并挂起；B 排队等待 A 执行，携带协议 trace。
+  gates.set(V4_METHODS.conversationRowsRange, createDeferred());
+  input.write(`${JSON.stringify(request(1, V4_METHODS.conversationRowsRange))}\n`);
+  await settleMacrotasks();
+  const unsubTraceId = "ab".repeat(16);
+  input.write(
+    `${JSON.stringify(
+      request(2, V4_METHODS.conversationUnsubscribe, {
+        trace: { traceId: unsubTraceId, spanId: "cd".repeat(8) },
+      }),
+    )}\n`,
+  );
+  await new Promise<void>((resolve) => setTimeout(resolve, 30));
+
+  gates.get(V4_METHODS.conversationRowsRange)!.resolve();
+  await settleMacrotasks();
+  input.end();
+  await waitForClose;
+
+  const rowsTiming = timingRecords.find(
+    (record) => record.method === V4_METHODS.conversationRowsRange,
+  );
+  const unsubTiming = timingRecords.find(
+    (record) => record.method === V4_METHODS.conversationUnsubscribe,
+  );
+  assert.ok(rowsTiming, "rowsRange 应有 lane 计时记录");
+  assert.ok(unsubTiming, "unsubscribe 应有 lane 计时记录");
+  assert.equal(rowsTiming.lane, "serial");
+  assert.equal(unsubTiming.lane, "serial");
+  // 两段拆分真实存在：A 基本不排队，B 的耗时主要是排队等待 A 执行。
+  assert.ok(
+    rowsTiming.queueMs !== undefined && rowsTiming.handlingMs !== undefined,
+    "queueMs/handlingMs 必须分别记录",
+  );
+  assert.ok(
+    (unsubTiming.queueMs ?? 0) >= 20,
+    "B 排队等待挂起的 A，queueMs 应覆盖等待时长",
+  );
+  assert.ok((rowsTiming.queueMs ?? 99) < 20, "A 先到先执行，queueMs 应接近零");
+  assert.ok(
+    (unsubTiming.handlingMs ?? 99) < 20,
+    "B 的 handler 无挂起，handlingMs 应接近零",
+  );
+  assert.ok(
+    (unsubTiming.durationMs ?? 0) >= (unsubTiming.queueMs ?? 0),
+    "durationMs 覆盖排队与执行两段",
+  );
+  // 协议 trace 随请求记录：Host 侧慢请求日志按同一 traceId 互查。
+  assert.equal(unsubTiming.traceId, unsubTraceId);
+  assert.equal(rowsTiming.traceId, undefined, "不带 trace 的请求不得伪造 traceId");
 });

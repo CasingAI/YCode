@@ -329,6 +329,7 @@ import { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
 import { ZCodeAgentMcpStatusModeUnsupportedError } from "#src/zcode-agent/zcodeAgentErrors.js";
 import { ZCodeAgentProcessManager } from "./zcodeAgentProcessManager.js";
 import type { ZCodeAgentProcessManagerOptions } from "./zcodeAgentProcessManager.js";
+import { createZCodeProtocolTrace } from "./zcodeProtocolTrace.js";
 import type { IOffPeakTaskService } from "#src/session/offPeakTask.js";
 import {
   ZCodeProtocolRequestTimeoutError,
@@ -5134,6 +5135,7 @@ export function createZCodeAgentService(
         });
       const taskMetaReadMs = Math.max(0, Math.round(performance.now() - taskMetaStartedAt));
       const cliRequestStartedAt = performance.now();
+      const subscribeTrace = createZCodeProtocolTrace();
       const result = await client.request(
         V4_METHODS.conversationSubscribe,
         {
@@ -5148,6 +5150,9 @@ export function createZCodeAgentService(
           ...(params.visibility ? { visibility: params.visibility } : {}),
         },
         v4ConversationSubscribeResultSchema,
+        // 主链路 trace 关联：CLI 侧 request_lane 阶段计时按同一 traceId 落日志，
+        // 慢订阅可在 Host 与 CLI 两条日志间互查。
+        { trace: subscribeTrace },
       );
       const cliRequestMs = Math.max(0, Math.round(performance.now() - cliRequestStartedAt));
       const hostPrepareMs = Math.max(0, Math.round(cliRequestStartedAt - subscribeStartedAt));
@@ -5182,6 +5187,8 @@ export function createZCodeAgentService(
         snapshotRowCount: result.ack.openTiming?.snapshotRowCount ?? null,
         taskMetaReadMs,
         totalMs: Math.max(0, Math.round(performance.now() - subscribeStartedAt)),
+        // 与 CLI request_lane 日志互查的关联键（慢订阅归因，见 subscribeTrace 下发处）。
+        traceId: subscribeTrace.traceId,
         workspaceKey: resolveWorkspaceKey(params),
       });
       return {
@@ -5251,7 +5258,27 @@ export function createZCodeAgentService(
           };
         }
       }
-      const ack: CommandAck = await client.request(V4_METHODS.command, envelope, commandAckSchema);
+      const commandStartedAt = performance.now();
+      const commandTrace = createZCodeProtocolTrace();
+      const ack: CommandAck = await client.request(V4_METHODS.command, envelope, commandAckSchema, {
+        // 主链路 trace 关联（与 conversationSubscribe 同一防线）：发送命令在 CLI
+        // request_lane 的排队/执行分段按同一 traceId 可与 Host 侧互查。
+        trace: commandTrace,
+      });
+      const commandMs = Math.round(performance.now() - commandStartedAt);
+      if (commandMs >= 1000) {
+        // 与 CLI 侧 SLOW_REQUEST_LOG_THRESHOLD_MS 同阈值：只有慢命令占用日志，
+        // traceId 是两侧互查的关联键。
+        logger.warn(undefined, "v4 conversation command slow", {
+          commandId: envelope.commandId,
+          commandMs,
+          event: "v4.conversation.command.slow",
+          sessionId: envelope.sessionId,
+          traceId: commandTrace.traceId,
+          type: envelope.type,
+          workspaceKey: resolveWorkspaceKey(params),
+        });
+      }
       // Prompt command 在 committed TurnStarted 或 committed WorkspaceHookReviewRequested
       // 任一 authority 到达后即返回；人工审核不能占用 Host RPC，因此继续使用统一默认
       // timeout/watchdog。放宽到审核领域 deadline 只会掩盖串行协议队列死锁。

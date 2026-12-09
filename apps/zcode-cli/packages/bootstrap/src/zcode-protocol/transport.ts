@@ -207,17 +207,29 @@ export class ZCodeProtocolNdjsonConnection {
     this.lastQueuedMessageStarted = started;
     this.processing = this.processing
       .then(async () => {
+        // 排队耗时到此为止；handler 执行段的计时起点必须在 handleMessage 之前取。
+        const handlingStartedAt = performance.now();
         const handling = this.handleMessage(message);
         markStarted();
         await handling;
+        return handlingStartedAt;
       })
       .then(
-        () => this.reportLaneTiming(message, "serial", queuedAt, performance.now()),
+        (handlingStartedAt) => {
+          markStarted();
+          this.reportLaneTiming(message, "serial", queuedAt, handlingStartedAt, performance.now());
+        },
         (error: unknown) => {
           // handleMessage 同步抛错时 markStarted 尚未执行，必须补上，
           // 否则后续 control/只读通道会在 lastQueuedMessageStarted 上永久等待。
           markStarted();
-          this.reportLaneTiming(message, "serial", queuedAt, performance.now());
+          this.reportLaneTiming(
+            message,
+            "serial",
+            queuedAt,
+            performance.now(),
+            performance.now(),
+          );
           this.fail(error instanceof Error ? error : new Error(String(error)));
         },
       );
@@ -241,11 +253,12 @@ export class ZCodeProtocolNdjsonConnection {
     lane: RequestLane,
     queuedAt: number,
   ): Promise<void> {
+    const handlingStartedAt = performance.now();
     try {
       await this.handleMessage(message);
-      this.reportLaneTiming(message, lane, queuedAt, performance.now());
+      this.reportLaneTiming(message, lane, queuedAt, handlingStartedAt, performance.now());
     } catch (error) {
-      this.reportLaneTiming(message, lane, queuedAt, performance.now());
+      this.reportLaneTiming(message, lane, queuedAt, handlingStartedAt, performance.now());
       throw error;
     }
   }
@@ -253,21 +266,28 @@ export class ZCodeProtocolNdjsonConnection {
   /**
    * 请求的阶段计时摘要：queueMs（入队→handler 开始）+ handlingMs（handler 耗时）。
    * 慢请求（阈值上）用 warn 让生产可见排队阻塞，其余只走 debug（生产不落盘）。
+   * 协议请求自带的 trace.traceId 一并记录，慢请求可在 Host 侧日志按同一 traceId 互查。
    */
   private reportLaneTiming(
     message: ZCodeProtocolMessage,
     lane: RequestLane,
     queuedAt: number,
+    handlingStartedAt: number,
     finishedAt: number,
   ): void {
     const method = "method" in message ? message.method : "unknown";
     const totalMs = finishedAt - queuedAt;
     const context = {
       durationMs: Math.round(totalMs * 100) / 100,
+      queueMs: Math.round((handlingStartedAt - queuedAt) * 100) / 100,
+      handlingMs: Math.round((finishedAt - handlingStartedAt) * 100) / 100,
       event: "zcode_protocol.request_lane",
       lane,
       method,
       module: "bootstrap.zcode_protocol",
+      ...(("trace" in message && message.trace?.traceId)
+        ? { traceId: message.trace.traceId }
+        : {}),
     };
     if (totalMs >= SLOW_REQUEST_LOG_THRESHOLD_MS) {
       this.options.logger?.warn("ZCode Protocol slow request on lane", context);

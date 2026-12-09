@@ -26,8 +26,10 @@
 | 渲染           | renderer          | 建帧、React commit、布局、首屏内容 commit                          |
 
 - 计时使用各进程自己的单调时钟，分别计段；跨进程关联靠请求/帧标识，**不得直接相减未对齐的跨进程时钟**。
+- CLI transport 的 `request_lane` 阶段计时必须拆出 `queueMs`（请求帧到达 → handler 开始）与 `handlingMs`（handler 执行耗时），二者之和即 `durationMs`；只记总耗时不满足本节归属要求。慢请求（≥ 1000ms）的 warn 记录必须带阶段组成，可区分「排队等前序」与「handler 执行慢」。
+- 主链路（`v4/conversation/subscribe` 与 `v4/command`）的 Host → CLI 请求必须携带协议 trace（`traceId` 32 位 hex / `spanId` 16 位 hex，Host 生成）；CLI 的 `request_lane` 日志与 Host 的 `subscribe completed` / `command slow` 日志按同一 `traceId` 互查。关联字段有界：不含输入正文、工具输出、凭据与内部服务地址。
 - 诊断日志分级：高频逐事件明细走 `debug`（生产不落盘）；生产只保留有界聚合或慢请求摘要（超过阈值的请求记录阶段组成）。日志不含输入正文、工具输出、凭据与内部服务地址。
-- renderer 侧诊断能把用户动作、请求接受、首个权威 frame、首屏内容 commit、输入可响应关联成时间线；现有 rendererPerformanceDiagnostics 是它的数据源之一。
+- renderer 侧诊断能把用户动作、请求接受、首个权威 frame、首屏内容 commit、输入可响应关联成时间线；现有 rendererPerformanceDiagnostics 是它的数据源之一。renderer 侧发送分段（点击 → 下发 → ACK → 投影回流）由既有 localTtft 观测承载，与 Host/CLI 分段靠 commandId 关联，不重复建测量。
 
 ## 请求通道与扫描调度
 
