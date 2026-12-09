@@ -7,7 +7,7 @@ import type {
   ZCodeProtocolResponse,
 } from "@zcode/shared";
 import { zcodeProtocolMessageSchema, zcodeProtocolMethods } from "@zcode/shared";
-import type { Logger } from "@zcode/contracts";
+import type { Logger, TraceId } from "@zcode/contracts";
 import { V4_METHODS } from "@zcode/shared/zcode-protocol-v4";
 
 type ZCodeProtocolOutgoingMessage =
@@ -286,7 +286,7 @@ export class ZCodeProtocolNdjsonConnection {
       method,
       module: "bootstrap.zcode_protocol",
       ...(("trace" in message && message.trace?.traceId)
-        ? { traceId: message.trace.traceId }
+        ? { traceId: message.trace.traceId as TraceId }
         : {}),
     };
     if (totalMs >= SLOW_REQUEST_LOG_THRESHOLD_MS) {
