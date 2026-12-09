@@ -57,7 +57,13 @@
 
 - **「有内容」不只看正文。** 折叠卡的成形条件是「有正文**或**有标题/概述」：模型按 `title` → `overview` → `plan` 流出，流式早期正文还没到，但标题与概述已经能让卡片成形。若要求正文在场，那一段窗口里卡片是空白的——而旧实现恰恰是靠「整句摘要当标题」来填补它的。**「查看」按钮以正文为门禁**：正文没到之前不渲染（详情面板读的是正文，此时打开是空面板），不留点了没反应的死按钮。
 
-- **流式期间「执行计划」置为加载态且不可点。** 计划还没写完就谈不上执行，所以按钮**保留原位、保留文案**，只把右侧箭头换成 spinner（`LoaderIcon` + `animate-spin`）并加 `disabled` + `aria-busy`（仓库既有约定，见 `DeleteAllArchivedTasksButton.tsx`）。定稿后自动恢复可点。保留文案与位置是为了让状态切换不发生位移——「执行计划」的 label 同时就是发送正文（见上），不能换成「生成中」之类的新词。
+- **流式期间「执行计划」置为加载态且不可点。** 计划还没写完就谈不上执行，所以按钮**保留原位、保留文案**，只把右侧箭头换成 spinner（`LoaderIcon` + `animate-spin`）并加 `disabled` + `aria-busy`（仓库既有约定，见 `DeleteAllArchivedTasksButton.tsx`）。定稿后自动恢复可点。保留文案与位置是为了让状态切换不发生位移——「执行计划」的 label 同时就是发送正文（见上），不能换成「生成中」之类的新词。两种卡片形态（折叠卡与旧全文预览卡）的执行按钮适用同一加载态规则。
+- **提交结果不静默：一次点击必须有一个可见结果。** 执行计划提交经 `executePlanSubmission` 返回完整提交结果（`sent` / `blocked` / `confirmationRequired`，与 composer 发送结果同构），调用方不得丢弃：
+  - `sent`：走既有发送呈现（用户气泡、optimistic overlay、accepted/queued 状态），不新增第二份成功标记。
+  - `blocked`：本次提交被本地条件拦下（如发送通道未就绪）时，在会话面板给出可见的失败反馈与重试入口（横幅），不得静默吞掉——用户点了按钮却没有任何反应是行为缺陷。原因文案指向既有的错误/配置入口，不新造一套诊断体系。
+  - `confirmationRequired`：会话处于暂停队列确认态时，提交被暂停队列拦下并需要用户确认。确认弹窗状态由**唯一的所有者**持有（pane 级确认控制器），计划卡与 composer 输入条共用同一控制器、同一份弹窗状态；计划卡不得因为拿不到 composer 内部状态而表现为「点了没反应」。确认后继续该次冻结的提交；取消则不发送、不丢草稿、不残留加载态。
+- **一次在途动作只形成一次提交。** 从点击到提交结果明确（发出、被拦下或进入确认流）期间，执行按钮进入本次动作的在途态（busy/disabled + aria-busy），重复点击不产生第二次提交；确认弹窗打开期间再次点击复用当前确认，不叠加。这是**防重复提交**，不是「提交条件未就绪」门禁——后者仍按负面边界保持不加。结果明确后立即解除在途态；accepted/queued 之后不再保持禁用（用户可以再次点击旧计划，按既有规则允许）。
+- **提交反馈复用既有 pending/optimistic 机制。** 提交后的权威接受呈现走既有 pending command 与 optimistic overlay 通道，本规则只补「本地拦截类结果不再静默」的缺口，不新增协议字段、不新增全局提交状态。
 - **「查看」流式期间照常可用。** 详情面板读的是投影实时值，计划还在写的时候打开也能看，且随流更新，不需要门禁。
 - **卡片数据来源仍是 transcript。** 标题/概述从计划工具行的 input 读取（`extractPlanToolCallContent` 扩展返回 `title`/`overview`）；`planFilePath` 也随行下发——运行时在落盘后经 `plan_file_written` 事件补到这个字段（见 `session-plan-files.md`），不是 UI 算出来的——但卡片**不渲染**它，只透传给详情面板作复制与打开的操作目标。两侧都不读落盘文件，frontmatter 也不进 UI。
 - **计划目录不是计划卡的展开态。** 状态面板、侧边栏启动器和 `ListPlans` 工具摘要打开的是会话级 `plan-directory` side-pane tab，目录数据来自 `state.sessionPlans`，详情行再按 `toolCallId` 打开现有 `PlanDetailSidePane`。`ListPlans` 的模型输出不注入目录；目录页不提供"执行计划"。
@@ -111,6 +117,7 @@ flowchart TD
 - **判定（跨端唯一实现）**：`packages/shared/src/zcode-protocol-v4/plan-approval.ts` — `isPlanApprovalToolName(value)`（`CreatePlan` 或 `ExitPlanMode`，大小写不敏感）。`isPlanApprovalUserInputRequest` 与 `isPlanApprovalPendingSummary` 已随交互链删除。`packages/ui/src/lib/planApproval.ts` 如仍存在，只做 re-export，不再持有实现。
 - **执行目标（runtime 权威）**：`ExecutionState.planExecuteMode?: "team" | "yolo"`（`packages/shared/src/execution-state.ts`）；持久化仍用 `SESSION_ENTRY_EXECUTION_STATE`；事件 `SessionModeChangedPayload.planExecuteMode?`（`apps/zcode-cli/packages/contracts/src/events/session.events.ts`）；v4 快照 `sessionConfigStateSchema.planExecuteMode?`（`packages/shared/src/zcode-protocol-v4/session-config.ts`）。投影由 `product-projection.ts` 的 `onSessionModeChanged` 写事件值、`seedConfig` 写冷启动种子；种子来源是 runtime `getPlanExecuteMode()`（`v4-bridge.ts` 的 `getSessionConfigSeed`）。UI 只读，不直接设置。
 - **UI（执行入口）**：`ToolCallBlockRenderContext.onExecutePlan?: () => void`，与 `onOpenPlanDetail` 同构，由会话宿主（`SessionPane`）绑定会话与发送能力；缺席即不渲染按钮。
+- **UI（提交结果）**：`executePlanSubmission`（`packages/ui/src/lib/planExecutionMode.ts`）在既有 target 之外回传完整提交结果（`sent` / `blocked` / `confirmationRequired`，与 composer 发送结果类型同构）；`SessionPane` 持有结果处理与暂停队列确认控制器，`ConversationComposer` 复用同一控制器，双方不再各持一份确认状态。
 - **UI（卡片渲染）**：`packages/ui/src/ToolCallBlocks/renderers/switch-mode.tsx`（计划工具行，新老工具名都走同一渲染分支）；`extractPlanToolCallContent` 返回扩展 `title`/`overview`（正文缺席时仍返回这两个字段），形态判定抽成纯函数 `isPlanToolCallInputStreaming` / `shouldRenderCollapsedPlanCard`（`packages/ui/src/lib/planToolCall.ts`），规则由单测锁定。正文提取读 `plan`/`text`/`content` 三选一，`title`/`overview` 可选读——V1 无 `title`/`overview` 的旧行零额外成本。
 - **UI（流式预览字段）**：`packages/shared/src/streaming-tool-input-preview.ts` 的半截 JSON 字段白名单已纳入 `title`/`overview`/`plan`，让折叠卡的三个字段都能在 `input_end` 之前随流补进卡片。该白名单的消费方是 UI 适配层与 services 的工具名推断（只看文件路径/Edit/Write 字段），加这两个字段对后者无影响。字段**回收时机**由上一条的入参顺序决定，不由白名单决定。
 - **UI（详情面板）**：`packages/ui/src/app-shell/PlanDetailSidePane.tsx`（固定头部：标题行左标签右操作 + 加粗标题；纯函数 `stripLeadingPlanTitleHeading`）；`planFilePath` 仍随行下发，仅作为「…」复制与「在编辑器中打开」的操作目标，不再渲染任何路径文本。
@@ -135,7 +142,8 @@ flowchart TD
 - 不得以 `errorText` 有无决定计划卡形态：历史搁置行在桥接层之后恒无 `errorText`；不得用 reason 文案区分拒绝来源（旧 reason 可能是默认文案也可能是用户反馈）。
 - 卡片形态在一次调用内不得跳变：不得出现「流式期间全文预览 → 定稿后折叠」这种翻牌。
 - `CreatePlan` 入参的 provider 可见字段顺序必须是 `title` → `overview` → `plan`：短字段在前，长正文在后。顺序回退会让流式期卡片退化成「正文首行当标题」，有单测钉住。
-- 流式期间「执行计划」必须不可点（加载态），不得让用户对还没写完的计划发起执行。
+- 流式期间「执行计划」必须不可点（加载态），不得让用户对还没写完的计划发起执行。折叠卡与旧全文预览卡两种形态都适用。
+- 执行计划提交的每个可能结果（sent / blocked / confirmationRequired / 失败）都必须有可见呈现；不得静默吞掉 `blocked` 或 `confirmationRequired`。在途动作期间按钮防连点；确认弹窗状态全组件树只有一份。
 - 只读视图不得出现写入性质的执行入口。
 - 详情面板头部各行独立降级：字段缺席不渲染空行，不出现「undefined」或空白占位。
 - 详情面板与卡片不得读计划文件：标题只来自工具行 input 与 tab 冻结值，路径只来自工具行 `planFilePath` 字段（前端不解析 frontmatter，不从文件正文取任何东西）。
@@ -187,3 +195,5 @@ flowchart TD
 21. 分发回归：新会话里 `CreatePlan` 的工具行走 `resolveToolCallIdentity` 得到 `switch-mode` 展示 family、`resolveRenderer` 返回 `SwitchModeToolCallBlock`（不是 `FallbackToolCallBlock`），因此渲染出的是计划卡而不是通用工具行；九月老会话的 `ExitPlanMode` 行仍走同一条卡片分支。
 22. 脱流回归：计划行与气泡内最后一次响应同 `assistantResponseId`（如同一响应里的多个工具调用）→ 原位紧凑记录 + 段末完整卡，两者不重复；计划行属于更早的响应、其后还有别次响应产出的工具行与最终正文（长会话形态，即统计标题下不该插队的场景）→ 不脱流，计划行落回过程桶，收起态只有统计标题与最终正文，无孤儿小字行、无段末重复卡；Plan 档段末计划行只产出一份可见的完整卡、不补原位记录；**同一轮被 steer 拆成多个工作段、末段没有最终正文、只以 `CreatePlan` 收口时**，末段过程行默认收起，段末计划卡仍直接可见（不能跟着进折叠桶，也不能因此把前几段展开）；行缺 `assistantResponseId` 时同样不脱流。
 23. `EnterPlanMode` 成功调用在时间线与公开分享页收敛为不可展开的「已进入计划模式」分隔线摘要，不显示工具名、「已执行」、展开按钮或详情；运行中 / 失败 / 拒绝仍以普通工具行出现并保留状态，`success + permissionDenial` 也按显式拒绝保留为普通工具行，不会被计划卡替换；同一回合随后的 `CreatePlan` 仍渲染独立计划卡。
+24. 提交反馈：正常提交后出现用户消息「执行计划」；被本地条件拦下时面板出现可见失败反馈与重试入口，不再无反应；会话处于暂停队列确认态时点击执行，弹出与 composer 提交相同的确认弹窗——确认后继续发送、取消后既不发送也不丢草稿。
+25. 在途防连点：一次点击形成的提交在结果明确前重复点击不产生第二次提交（按钮 busy/disabled + aria-busy）；确认弹窗打开期间再次点击复用当前确认；流式定稿后按钮恢复可点；accepted 后再次点击旧计划按既有规则允许（不被永久禁用）。

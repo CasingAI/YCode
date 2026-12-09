@@ -1,5 +1,7 @@
 # Spec: 运行中轮冷恢复的压缩与模型标记落位
 
+> 恢复期的 transcript 材料去重与产物目录索引见 `cold-resume-material-dedup.md`；本 spec 的 marker 落位规则在该改造中保持不变（材料只读一次不改变合并语义）。
+
 ## 目标
 
 子智能体 / 主会话的轮**运行中**订阅会话 tab（hydration 重放）后，时间线必须与 live 投影同形：

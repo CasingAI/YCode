@@ -1,0 +1,90 @@
+# Spec: 超长会话全链路性能治理
+
+## 目标
+
+超长会话（数万行历史、百 MB 级工具产物、深子代理树）的打开、实时运行、翻页、后台扫描与计划执行不因历史规模退化到不可用。本 spec 是这些链路性能改造的总纲：定义指标口径、阶段计时归属、扫描与恢复的调度规则、编码计量的精确性要求，以及性能验收方式。各链路的细节规则分布在既有 spec 中（见「关联 spec」），本文件只保留跨链路的公共契约，不重复它们的产品规则。
+
+## 性能指标口径
+
+- 指标按**操作类别**测量，不按全局平均：冷打开（进程或 Host 无该会话驻留时首次订阅）、热打开（已驻留会话再次订阅）、实时事件 ingest（工具/推理/模型事件到达）、历史翻页（rowsRange 四方向）、存储扫描（自动与详情）、计划执行提交、断线重连恢复。
+- wall time 报告 P50/P95 与采样次数；CPU 报告累计与单事件 P95；另有 JSON 序列化调用次数、目录读取次数、SQL 查询次数、峰值内存与 GC 次数。不把不同分母的改善率相加成单一数字。
+- 基线与优化版本在同一数据快照、同一机器、同一 Node 版本（`mise.toml` 固定的 24.14.0）上交替运行至少 7 次取中位数；预热不计入样本。
+- 性能 wall-time 数值不进普通单测断言（脆弱）；单测用**可计数的代理证据**证明复杂度：访问行数、序列化调用次数、目录读取次数、消息查询次数、共享扫描只执行一次等。绝对数值由独立基准 harness 验收。
+
+## 阶段计时归属
+
+每个跨进程操作被拆成互不重叠的阶段段，每段有唯一所有者，禁止嵌套重复计时（内层段的时间不得再计进外层段的「自身耗时」）：
+
+| 阶段           | 所有者            | 说明                                                               |
+| -------------- | ----------------- | ------------------------------------------------------------------ |
+| 请求排队       | CLI transport     | 请求帧到达 → 进入执行通道开始                                      |
+| 授权与驻留等待 | protocol server   | handler 开始前的 sessionResidentPool 等待                          |
+| 恢复读取       | resume 协调器     | store.messages 读取、分支合成、artifact 摘要、usage/subagent seeds |
+| 投影物化       | ProductProjection | merge、hydration replay、派生物化                                  |
+| 编码           | wire codec        | 取窗、字节计量、分片编码                                           |
+| 传输           | transport         | 帧写出与网络/stdio                                                 |
+| 渲染           | renderer          | 建帧、React commit、布局、首屏内容 commit                          |
+
+- 计时使用各进程自己的单调时钟，分别计段；跨进程关联靠请求/帧标识，**不得直接相减未对齐的跨进程时钟**。
+- 诊断日志分级：高频逐事件明细走 `debug`（生产不落盘）；生产只保留有界聚合或慢请求摘要（超过阈值的请求记录阶段组成）。日志不含输入正文、工具输出、凭据与内部服务地址。
+- renderer 侧诊断能把用户动作、请求接受、首个权威 frame、首屏内容 commit、输入可响应关联成时间线；现有 rendererPerformanceDiagnostics 是它的数据源之一。
+
+## 请求通道与扫描调度
+
+- transport 按请求类别分通道执行：**串行通道**（默认，保持既有 FIFO 与顺序语义）、**控制旁路**（既有 stop/cancel 特例，不变）、**受限只读通道**（仅 `v4/conversation/sessionStorageUsage`）。只读通道必须等前序请求真正开始执行后才可并行（不越过初始化），不得越过 server 授权与 residency operation lease，也不承载任何会改变状态的方法；`unsubscribe`、`rowsRange`、`subscribe`、`dismissStorageWarning`、cleanup 一律留在原通道。
+- 只读通道的存在理由是存储扫描属于长耗时 IO，不应阻塞发送与退订；它不是通用并行化。新增通道成员必须先在本 spec 记录类别、理由与风险。
+- 存储扫描在 Host 内按会话合并：同一会话的并发查询共享同一个在途 promise，settle 即释放，不做长寿命结果缓存；全 Host 同时至多运行一个实际目录扫描，其余会话的查询排队合并，避免 IO 洪峰。
+- 扫描 30 秒预算覆盖**准备（会话与后代解析）、排队等待与实际遍历**全程；超时后当前遍历在最近一次文件系统调用返回后停止，不返回部分统计当完整结果。预算不用于掩盖同步阻塞：扫描实现必须是有界异步工作 + 每次调用后检查取消信号，保证事件循环可响应。
+- 自动扫描与详情扫描共用同一请求入口：详情点击加入在途扫描；没有在途时发起新扫描。扫描期间新到达的终态事件合并为一次补扫，不被共享 promise 吞掉。
+- 连接断开、Host dispose、超时、队列取消都释放 waiter；一个客户端离开不取消其他调用方仍在等待的共享扫描。
+- UI 侧扫描状态仍归当前 SessionPane（见 `session-storage-warning.md`），本次只统一**请求发起**入口，不改横幅与详情的产品规则。
+
+## 恢复读取去重
+
+- 冷恢复的父 transcript 读取（`store.messages`）在同一恢复代次内只执行一次：activation/resume 产生的 `persistedMessages` 是该次恢复的权威材料，首次 READY hydrate、usage 统计与 subagent seeds 共用它，不再各自重读。
+- 材料交接有一次性、代次绑定的作用域：成功 hydrate、分支更改（revert/rewind）、消息持久变更（补投、compact 修复）、会话关闭/deactivate、失败、Host dispose 时消费或失效；无 TTL、无永久缓存，不保留第二份百 MB 历史。
+- 没有真实持久变更时 resume→首次 subscribe 只读一次；恢复补投、compact timeline 修复等明确改变持久数据时允许一次必要重读并记录原因（日志事件，非性能数字）。
+- raw seq 缺口回填是**轻量通道**：只读持久 raw events（保留原始 seq/id），不得为补 seq 触发完整冷物化（transcript、artifact、usage、subagent 全量合并），也不得把冷合成 1..N 当 raw seq。
+- 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
+
+## 产物定位与历史读取
+
+- artifact 定位在同一次恢复作用域内按目录建一次索引（artifactId→文件名），read/stat 共用；索引随恢复作用域结束释放，写入/删除按 exact miss 刷新，不用定时器。URI、文件名与持久格式不变。
+- 单次完整 `store.messages` 读取依旧是恢复权威材料；数据库读取优化（排序键前置、减少大 JSON 参与临时排序）必须有前后查询计划、输出等价与峰值内存数据支持，message/part 的 sequence 与 tie-break 顺序不得改变。
+
+## 取窗与编码计量
+
+- 取窗字节计量只测实际候选区间，不从索引 0 起点全量前缀测量；行字节缓存以不可变行对象身份为键，hydration 可变行未冻结不得复用缓存。四方向（before/after/around/tail）返回的窗口、拆轮、hasMore 与游标语义逐字节不变（规则见 `conversation-timeline-turn-window-fill.md`）。
+- wire 编码的分片预算使用闭式精确公式（固定 envelope + Base64 ASCII 长度），不再生成大占位字符串反复 JSON 序列化；最终帧保留逐片 fail-closed 实测，任何一层物理上限不可绕过。wire 格式、checksum、分片顺序、ACK/重传与 assembly 上限不变（先补黄金测试再改算法）。
+- 实时投影派生物（usage、command row actions、克隆）按受影响轮次增量维护，以按轮行索引替代全历史扫描；候选状态复制按写入集合局部化。等价不变量：同一事件序列直播与冷恢复的 usage 逐字段一致；原子拒绝零污染；派生物化不递增修订号（细节见 `conversation-work-segment-usage.md` 与投影 spec）。
+
+## 计划执行反馈
+
+- 「执行计划」点击后有完整的提交反馈：进行中防连点、blocked 有可见原因与重试入口、confirmationRequired 走唯一确认控制器、accepted/queued 复用既有呈现。规则细节在 `plan-card-execute.md`；本 spec 只约束「不允许静默吞掉提交结果」这一性能无关的行为契约。
+
+## 验收场景
+
+1. 固定样本会话（约 1.4 万行、百 MB 工具产物）冷打开端到端耗时较基线中位数改善 ≥ 35%；未达标时按新的阶段计时继续定位最大剩余阶段，不以局部优化通过结项。
+2. 同一 60 事件批量在相同大历史上 ingest，累计 CPU 较基线降低 ≥ 85%；单事件 P95 与最长同步阻塞一并报告。
+3. 存储扫描挂起期间，发送与退订请求在扫描释放前进入 handler；同会话并发查询 Host 只执行一次扫描；跨会话扫描并发有界；超时后无持续遍历。
+4. 慢速 monkeypatch 证明：恢复链路对 `store.messages` 的调用次数为 1（无持久变更时）；artifact 摘要的目录枚举次数等于目录数，不与 checkpoint 数相乘。
+5. 取窗加入无关历史前缀后，新增行的序列化调用次数不增加；四方向输出与参考实现随机差分一致。
+6. wire 黄金向量（多字节 UTF-8、Base64 余数、VQL 跨位、接近上限、坏 CRC、缺片/重片/乱序）在新旧实现间逐字节一致；分片编码中位数改善 ≥ 40%。
+7. 计划卡在确认/阻止/失败场景下都有可见结果；一次在途动作只形成一次提交。
+8. `pnpm typecheck`、`pnpm --dir apps/zcode-cli typecheck`、`pnpm lint`、`pnpm fmt:check`、`pnpm architecture:check --changed` 通过；改动涉及的 bootstrap/adapters/shared/services/UI 测试真实执行并报告结果。
+
+## 关联 spec
+
+- `session-storage-warning.md`：扫描产品规则、超时与取消、UI 状态。
+- `conversation-timeline-turn-window-fill.md`：取窗整轮契约与补齐事务。
+- `conversation-work-segment-usage.md`：usage 口径、冷恢复收口不变量。
+- `plan-card-execute.md`：执行入口、目标档位、确认弹窗。
+- `cold-hydration-running-turn-marker-order.md`：冷恢复事件合并顺序。
+
+## 负面边界
+
+- 不删除历史、不迁移新会话、不降低字节安全上限、不跳过校验、不缩短历史内容、不用延时兜底掩盖同步问题。
+- 不承诺加快模型推理与工具实际执行；不把纯函数改善宣传为端到端改善。
+- 不把所有查询并行化；CommandInbox 准入、owner/lease、stale run、workspaceIdentity 隔离不变。
+- 不引入通用持久化集合库或跨模块 COW 框架；不为本项引入数据库迁移。
+- 真实会话数据只读测量，诊断与测试写入只发生在临时 fixture；不操作正在运行的 YCode。

@@ -76,6 +76,13 @@ child session 事件 → runner 递归合并（含嵌套子代理合计）→ te
 - **运行中思考耗时的时刻口径**：`durationMs` 缺失且行仍在 streaming 时，耗时取「触发重算那一刻」的事件时间；直播用当前触发事件时间，冷恢复收口用最后一条事件时间。已闭合行带 `durationMs`，两条路径同值——等价性断言只对已闭合行成立。
 - **严格回退路径不受益**：批量路径体积校验失败时走逐事件 `ingest`（live 语义），usage 逐事件物化照旧；该回退是慢路径保护，不改变正确性。
 
+### 直播逐事件物化的增量契约
+
+- **逐事件物化按受影响轮次增量计算**（性能契约见 `long-conversation-performance.md`）：projection 维护 turn→行 的索引（与 hydration accumulator、rowIndexById 同生命周期），事件到达时只对其实际写入的轮次重算 usage，不遍历全部历史行。委托归并、reasoning 求和、工作段拆分与重叠归属的计算规则不变——增量的只是参与计算的行集合。
+- **索引与快照同步演进**：hydration replay 的可变 accumulator 期间索引随写入原地更新；候选被接受或克隆时索引随行集合一致迁移，不允许出现指向已替换行对象的 stale 引用。拒绝（校验失败回滚）后索引与快照一同恢复，零污染。
+- **收口重算保持整窗**：`completeHydrationReplay` 的收口重算维持「全部 turnHeader 一次统一重算」不变，但按轮分组参与——每个 turnHeader 只遍历自己那一轮的行，不构成 headers×全部 rows 的乘积。
+- 等价不变量不变：同一事件序列，逐事件增量物化与收口整窗重算的最终 usage 逐字段一致（`workSegmentUsageHydrationEquivalence` 测试继续钉住）。
+
 ## 接口
 
 - `packages/shared/src/zcode-protocol-v4/rows.ts`
