@@ -37,10 +37,25 @@ export function resolveRowsRangeFrameBudgetBytes(): number {
   );
 }
 
-/** 单行 UTF-8 字节数。CLI 固定跑在 Node，直接算精确值，不做近似估算。 */
+// 行字节缓存以行对象身份为键（spec 规则 2b）：delta 应用的规范语义（apply.ts，黄金测试
+// 钉住）中行对象的任何修改都是「换成新行对象」——不可变 apply 与 hydration 的 mutable
+// accumulator 都只做整行替换，写入 window 后行对象不再被原地修改，字节值与行对象身份
+// 一一对应。行对象被投影丢弃后条目随 GC 释放（随 publisher/projection 生命周期）。
+// 若未来引入原地修改行对象的路径，必须同步失效本缓存，否则取窗会按 stale 字节切页。
+const rowBytesByIdentity = new WeakMap<ConversationRow, number>();
+
+/** 诊断计数：rowByteLength 的实际 JSON 序列化次数。测试用它钉住「不上溯无关前缀、同行不重复序列化」。 */
+export const rowByteSerializationCount = { value: 0 };
+
+/** 单行 UTF-8 字节数。CLI 固定跑在 Node，直接算精确值，不做近似估算；同一行对象只序列化一次。 */
 function rowByteLength(row: ConversationRow): number {
+  const cached = rowBytesByIdentity.get(row);
+  if (cached !== undefined) return cached;
   const json = JSON.stringify(row);
-  return json === undefined ? 0 : Buffer.byteLength(json, "utf8");
+  const bytes = json === undefined ? 0 : Buffer.byteLength(json, "utf8");
+  rowBytesByIdentity.set(row, bytes);
+  rowByteSerializationCount.value += 1;
+  return bytes;
 }
 
 /** 行所属轮的起点下标（`index` 所在轮的 turnHeader 行位置；无 header 时取该轮首行）。 */
@@ -61,17 +76,41 @@ export function turnEndAt(rows: readonly ConversationRow[], index: number): numb
   return end;
 }
 
-/** 区间字节数的累计测量器：每行只测一次，后续查询都是 O(1)。 */
-function createRangeByteCounter(rows: readonly ConversationRow[]): (start: number, end: number) => number {
-  // 只按需测到实际走到的位置之前：整段投影可能有十万行，逐行 JSON 序列化不可接受。
-  const prefix = [0];
-  let measuredUpTo = 0;
+/**
+ * 区间字节数的累计测量器：以首次查询的起点为锚，向两侧按需扩展（spec 规则 2b——
+ * 只测实际候选区间，不上溯索引 0；旧实现首查会把 `[0, end)` 全部序列化，尾部取窗
+ * 因此浪费整个无关前缀）。锚两侧各持一条前缀累计，查询 O(1)、扩展摊销 O(新覆盖行数)；
+ * 行字节值经 rowByteLength 的行对象缓存复用，同一行跨多次取窗只序列化一次。
+ * 导出仅供测试做差分对照（@internal）。
+ */
+export function createRangeByteCounter(
+  rows: readonly ConversationRow[],
+): (start: number, end: number) => number {
+  let originAnchor = -1; // 首查起点：两条前缀的共同基准，之后不再移动
+  let leftBoundary = 0; // 已测区间的当前左界（≤ originAnchor，随左扩展前移）
+  let measuredEnd = 0; // 已测区间的右端（不含）
+  const rightPrefix = [0]; // rightPrefix[i] = bytes([originAnchor, originAnchor + i))
+  const leftPrefix = [0]; // leftPrefix[i] = bytes([originAnchor - i, originAnchor))
   return (start, end) => {
-    while (measuredUpTo < end) {
-      prefix.push(prefix[prefix.length - 1]! + rowByteLength(rows[measuredUpTo]!));
-      measuredUpTo += 1;
+    if (originAnchor === -1) {
+      originAnchor = start;
+      leftBoundary = start;
+      measuredEnd = start;
     }
-    return prefix[end]! - prefix[start]!;
+    while (measuredEnd < end) {
+      rightPrefix.push(rightPrefix[rightPrefix.length - 1]! + rowByteLength(rows[measuredEnd]!));
+      measuredEnd += 1;
+    }
+    while (leftBoundary > start) {
+      leftBoundary -= 1;
+      leftPrefix.push(leftPrefix[leftPrefix.length - 1]! + rowByteLength(rows[leftBoundary]!));
+    }
+    if (start >= originAnchor) {
+      return rightPrefix[end - originAnchor]! - rightPrefix[start - originAnchor]!;
+    }
+    const leftPortion = leftPrefix[originAnchor - start]!;
+    if (end <= originAnchor) return leftPortion - leftPrefix[originAnchor - end]!;
+    return leftPortion + rightPrefix[end - originAnchor]!;
   };
 }
 

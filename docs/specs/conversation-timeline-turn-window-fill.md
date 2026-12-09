@@ -19,7 +19,7 @@
 
 1. **页 = 整轮集合**：候选行选定后按 `row.turnId` 向两侧扩展到轮边界。`turnHeader` 行属于它那一轮，因此整轮必然含 turnHeader——`shouldAutoLoadIncompleteLeadingTurn` 随之删除。
 2. **页预算 = 单帧体积**：用 `utf8JsonByteLength` 按轮累计序列化字节，预算 = `maxFrameBytes` − `rowsRangeFrameOverheadBytes`（新增限额常量）。行数上限 `rowsRangeMaxLimit` 升为 schema 兜底（不再参与产品切页），且取值保证「字节预算先于行数兜底生效」。
-   2b. **字节计量只测实际候选区间**（性能契约见 `long-conversation-performance.md`）：尾部窗口从其首行起测，不上溯到索引 0；`beforeRowId` 方向从锚点向前测，`afterRowId`/`aroundRowId` 从各自起点测。行字节缓存以**不可变行对象身份**为键——hydration replay 期间的可变行（accumulator 原地写入、尚未冻结）不得复用跨修改的缓存值，收口冻结后重建。缓存随 publisher/projection 生命周期释放，不跨会话留存。该条只改变测量成本，不改变任何一方向的返回内容：窗口边界、拆轮、`totalCount`、hasMore 与游标语义与从 0 起点的全量测量逐字节一致（随机差分测试钉住）。
+   2b. **字节计量只测实际候选区间**（性能契约见 `long-conversation-performance.md`）：尾部窗口从其首行起测，不上溯到索引 0；`beforeRowId` 方向从锚点向前测，`afterRowId`/`aroundRowId` 从各自起点测。行字节缓存以**行对象身份**为键（WeakMap）：delta 应用的规范语义（`packages/shared/src/zcode-protocol-v4/apply.ts`，黄金测试钉住）中行对象的任何修改都是「换成新行对象」——不可变 apply 复制数组后替换、hydration 的 mutable accumulator 同样只做整行替换（`window[index] = delta.row` / `appendToRow` 返回新对象），写入 window 后行对象不再被原地修改，字节值因此与行对象身份一一对应，缓存不会 stale；行对象被投影丢弃后由 GC 释放条目，不跨会话留存。若未来引入原地修改行对象的路径，必须同步失效该缓存。该条只改变测量成本，不改变任何一方向的返回内容：窗口边界、拆轮、`totalCount`、hasMore 与游标语义与从 0 起点的全量测量逐字节一致（随机差分测试钉住）。
 3. **只有撞上单帧上限才允许拆轮**：某轮整体超预算且页内没有任何其它整轮时才对该轮按行切分（切在预算允许的最大行数处）。这是拆轮的唯一许可。
 4. `aroundRowId` 的基线是目标行的**整轮**，再向上下交替扩整轮直到预算用尽，目标轮始终完整。
 5. 首窗尾窗：自尾向前按整轮累计，直到行数达到 `snapshotTailWindowRows` 且预算允许；不足 60 行时把首个整轮向上补全。该常量从此只是「至少覆盖多少行」的下限，不是切页边界。
