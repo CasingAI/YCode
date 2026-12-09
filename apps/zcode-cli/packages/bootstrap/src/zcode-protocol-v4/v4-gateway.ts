@@ -347,6 +347,11 @@ export interface V4GatewayHost {
     sessionId: string,
     input: { mode: "before" | "archived"; before?: string; preserveModelTrajectory: boolean },
   ): Promise<V4SessionArtifactCleanupResult>;
+  /**
+   * 进程清理钩子（server.disposeProjections → gateway.dispose 调用）：停止接受
+   * 新的占用/关闭/清理查询并中止在途扫描，退出不为等扫描延长。
+   */
+  disposeStorageWarningHost?(): void;
   /** 执行 accepted 命令的副作用；返回值进 ACK.result（fork/createSession 带 sessionId）。 */
   executeCommand(
     envelope: CommandEnvelope,
@@ -3382,6 +3387,9 @@ export class ConversationV4Gateway {
     this.indexPublishers.dispose();
     this.configPublishers.clear();
     this.pausedConnections.clear();
+    // 存储扫描 host 的进程清理：停止接新查询并中止在途扫描（spec
+    // 「通道与进程退出」），在既有清理预算内完成。
+    this.host.disposeStorageWarningHost?.();
   }
 
   /** 测试探针：立即排空某订阅（绕过定时器）。 */

@@ -173,3 +173,144 @@ test("扫描超时传播给所有等待方，settle 释放后新查询可重新�
     await rm(temporaryRoot, { recursive: true, force: true });
   }
 });
+
+test("排队中的 job 失去全部 waiter 后不再启动（无人认领的扫描不自跑）", async () => {
+  const temporaryRoot = await mkdtemp(join(tmpdir(), "session-storage-nowaiter-"));
+  try {
+    await writeSizedFile(join(temporaryRoot, ".zcode", "cli", "exec", SESSION_A, "a.bin"), 256);
+
+    let fileSystemCalls = 0;
+    let releaseFirst!: () => void;
+    const firstOperation = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    // 缩短预算：让排队中的 waiter 在拿到执行槽之前就到期离开。
+    const context = {
+      deps: {
+        sessionStore: {
+          getSession: async (sessionId: string) => ({ id: sessionId }),
+          listSessions: async () => [],
+        },
+        sessionStorageRoots: [join(temporaryRoot, ".zcode")],
+        sessionStorageWarningStateRoot: join(temporaryRoot, ".ycode"),
+      },
+      sessions: new Map(),
+    } as unknown as ZCodeProtocolAgentServerContext;
+    const host = createSessionStorageWarningHost(context, {
+      scanTimeoutMs: 20,
+      beforeFilesystemOperation: async () => {
+        fileSystemCalls += 1;
+        if (fileSystemCalls === 1) await firstOperation;
+      },
+    });
+
+    // A 占住全局槽且第一个 fs 操作挂起；B 排队后预算到期离开。
+    const scanA = host.readSessionStorageUsage(SESSION_A);
+    await settleMacrotasks();
+    assert.equal(fileSystemCalls, 1, "A 的扫描应已进入 fs 阶段并挂起");
+    const scanB = host.readSessionStorageUsage(SESSION_B);
+    await settleMacrotasks();
+    assert.equal(fileSystemCalls, 1, "B 只能排队，不能与 A 并发遍历");
+
+    await assert.rejects(scanA, /scanTimeout/);
+    await assert.rejects(scanB, /scanTimeout/);
+
+    // A 的底层 IO 真实停止（放行挂起的 fs 调用，abort 信号生效）后，全局槽放行；
+    // 此时 B 已无有效 waiter：排队 job 必须直接失败，不得发起目录 IO。
+    releaseFirst();
+    await settleMacrotasks();
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    assert.equal(fileSystemCalls, 1, "失去全部 waiter 的排队 job 不得启动目录扫描");
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("超时让等待方提前失败，但全局槽等底层 IO 真实停止才放行", async () => {
+  const temporaryRoot = await mkdtemp(join(tmpdir(), "session-storage-slot-"));
+  try {
+    await writeSizedFile(join(temporaryRoot, ".zcode", "cli", "exec", SESSION_A, "a.bin"), 256);
+    await writeSizedFile(join(temporaryRoot, ".zcode", "cli", "exec", SESSION_B, "b.bin"), 512);
+
+    let fileSystemCalls = 0;
+    let releaseFirst!: () => void;
+    const firstOperation = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const context = {
+      deps: {
+        sessionStore: {
+          getSession: async (sessionId: string) => ({ id: sessionId }),
+          listSessions: async () => [],
+        },
+        sessionStorageRoots: [join(temporaryRoot, ".zcode")],
+        sessionStorageWarningStateRoot: join(temporaryRoot, ".ycode"),
+      },
+      sessions: new Map(),
+    } as unknown as ZCodeProtocolAgentServerContext;
+    const host = createSessionStorageWarningHost(context, {
+      scanTimeoutMs: 40,
+      beforeFilesystemOperation: async () => {
+        fileSystemCalls += 1;
+        if (fileSystemCalls === 1) await firstOperation;
+      },
+    });
+
+    const scanA = host.readSessionStorageUsage(SESSION_A);
+    await settleMacrotasks();
+    // A 超时失败后，其底层扫描仍挂在第一个 fs 调用上（取消只停止后续遍历）。
+    await assert.rejects(scanA, /scanTimeout/);
+    assert.equal(fileSystemCalls, 1);
+
+    // 旧实现会在这里立即放行全局槽，B 与 A 未停止的遍历并发；
+    // 正确行为是 B 只排队，等 A 的底层 IO 真实 settle。
+    const scanB = host.readSessionStorageUsage(SESSION_B);
+    await settleMacrotasks();
+    assert.equal(fileSystemCalls, 1, "A 的底层 IO 停止前，B 不得开始目录遍历");
+
+    releaseFirst();
+    await settleMacrotasks();
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    assert.ok(fileSystemCalls > 1, "A 的 IO 停止后 B 才开始扫描");
+    await scanB.then(
+      () => undefined,
+      () => undefined,
+    );
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("dispose 停止接新查询并中止在途扫描", async () => {
+  const temporaryRoot = await mkdtemp(join(tmpdir(), "session-storage-dispose-"));
+  try {
+    await writeSizedFile(join(temporaryRoot, ".zcode", "cli", "exec", SESSION_A, "a.bin"), 256);
+
+    let fileSystemCalls = 0;
+    let releaseFirst!: () => void;
+    const firstOperation = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const host = createContext(temporaryRoot, async () => {
+      fileSystemCalls += 1;
+      if (fileSystemCalls === 1) await firstOperation;
+    });
+
+    const scanA = host.readSessionStorageUsage(SESSION_A);
+    await settleMacrotasks();
+    assert.equal(fileSystemCalls, 1);
+
+    host.dispose();
+    // 在途扫描在当前 fs 调用返回后被中止，不是永久挂起。
+    releaseFirst();
+    await assert.rejects(scanA, /disposed/);
+
+    // dispose 后停止接新任务：新查询立即失败，不发起目录 IO。
+    await assert.rejects(host.readSessionStorageUsage(SESSION_B), /unavailable/);
+    await assert.rejects(host.readSessionStorageUsage(SESSION_A), /unavailable/);
+    await settleMacrotasks();
+    assert.equal(fileSystemCalls, 1, "dispose 后不得发起新的目录扫描");
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});

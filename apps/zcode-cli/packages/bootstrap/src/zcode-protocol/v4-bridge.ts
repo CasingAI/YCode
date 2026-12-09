@@ -1774,8 +1774,12 @@ export function createConversationV4Gateway(
       return [];
     }
   };
+  // 存储扫描 host 的 dispose 经 gateway 挂进 server 既有清理链
+  // （disposeProjections → gateway.dispose），不在 server 另开生命周期。
+  const sessionStorageWarningHost = createSessionStorageWarningHost(context);
   return new ConversationV4Gateway({
-    ...createSessionStorageWarningHost(context),
+    ...sessionStorageWarningHost,
+    disposeStorageWarningHost: () => sessionStorageWarningHost.dispose(),
     cliVersion: context.deps.version,
     sessionExists: (sessionId) => context.sessions.has(sessionId),
     onDebug: (message) => log?.debug(message),
