@@ -2539,11 +2539,18 @@ export function SessionPane({
   // Composer 的常规发送与计划卡「执行计划」的提交都经 replace 上报冻结的继续闭包，
   // 确认/取消都经同一份弹窗落定。
   const heldQueueSendConfirmation = useHeldQueueSendConfirmation();
-  // 会话/快照代际切换时丢弃未决的确认请求：继续闭包冻结在旧会话的提交上，
-  // 跨代际继续会把消息发进错误的会话（与 handleExecutePlan 的迟到守卫同一防线）。
+  // 会话/快照代际切换时丢弃未决的确认请求：继续闭包经 submitRef 晚绑定、读取
+  // 的是确认时刻的当前作用域，留着弹窗会把旧队列命令发往新会话（与
+  // handleExecutePlan 的迟到守卫同一防线）。丢弃前先调未决请求自带的 cancel
+  // 收尾遥测，replace(null) 只关弹窗不清账。控制器经 ref 读取：直接依赖 memo
+  // 对象会在弹窗刚打开（request 变化）时重跑本 effect，把新弹窗立即自取消。
+  const heldQueueSendConfirmationRef = useRef(heldQueueSendConfirmation);
+  heldQueueSendConfirmationRef.current = heldQueueSendConfirmation;
   useEffect(() => {
-    heldQueueSendConfirmation.replace(null);
-  }, [heldQueueSendConfirmation.replace, sessionId, snapshot?.logEpoch]);
+    const controller = heldQueueSendConfirmationRef.current;
+    controller.request?.cancel();
+    controller.replace(null);
+  }, [sessionId, workspaceKey, snapshot?.logEpoch]);
   // 计划卡执行入口的在途聚合窗口：提交进行中、确认弹窗开着或确认后的继续提交进行中，
   // 卡片按钮一律禁用，防止并发第二份提交。
   const planExecutionBusy =

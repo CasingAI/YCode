@@ -632,10 +632,17 @@ function ConversationComposerImpl({
   // 二次确认的继续闭包在 submit 内部构建，届时 submit 还没完成赋值，经 ref 晚绑定；
   // 弹窗状态本体归 SessionPane（规则 61/64），composer 只在上报闭包时用到它。
   const submitRef = useRef<ConversationComposerSubmit | null>(null);
-  // submit 经 ref 读取最新文本/pending，避免回调随每次输入变更引用。
+  // submit 经 ref 读取最新文本，避免回调随每次输入变更引用。
   const textRef = useRef("");
   const contentRevisionRef = useRef(0);
-  const pendingRef = useRef(false);
+  // 一次点击形成一次提交 attempt（docs/specs/web-remote-command-recovery.md
+  // 「提交 attempt 有会话归属」）：home 记录发起会话（draft 发起记为 null）。
+  // 在途态（Spinner + 闸门 + pending 派生的按钮状态）只属于该会话：固定 key 的
+  // Composer 跨会话复用，旧会话的 ACK 等待不得阻塞其他会话的发送。
+  const submitAttemptSeqRef = useRef(0);
+  const pendingAttemptRef = useRef<{ id: number; homeSessionId: string | null } | null>(null);
+  const sessionIdRef = useRef<string | null>(sessionId ?? null);
+  sessionIdRef.current = sessionId ?? null;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   // sendQueuedNow 是 fire-and-forget 命令，dispatch.state 要等下一帧快照才回流；
@@ -1238,6 +1245,21 @@ function ConversationComposerImpl({
     if (!canSend) setSendTooltipOpen(false);
   }, [canSend]);
 
+  // 在途 attempt 的可见转圈跟随会话切换：切到无关会话立即解除——旧会话的 ACK
+  // 等待不得让新会话继承转圈（闸门按 home 比较，天然放行新会话的发送）；回到
+  // 发起会话且仍在途则恢复显示，与闸门一致。draft 首发视为 promotion 跟随，
+  // 不因 sessionId 离开 null 而误判为无关切换。
+  useEffect(() => {
+    const pendingAttempt = pendingAttemptRef.current;
+    if (pendingAttempt === null) return;
+    if (pendingAttempt.homeSessionId === null) return;
+    if (pendingAttempt.homeSessionId === (sessionId ?? null)) {
+      setPending(true);
+      return;
+    }
+    setPending(false);
+  }, [sessionId]);
+
   const submit = useCallback(
     async (
       heldQueueDisposition?: "clearQueueAndSend" | "keepQueueAndSend",
@@ -1263,6 +1285,13 @@ function ConversationComposerImpl({
       let cleanupRevision = contentRevisionRef.current;
       const submission = createSubmissionFromComposer?.() ?? null;
       const submittedAttachmentIds = attachmentsApi.attachments.map((item) => item.id);
+      // 闸门按 attempt 归属判定：同会话在途（防双发）或 draft 视图在途时挡住；
+      // 其他会话的旧 attempt 不阻塞当前会话发送。
+      const pendingAttempt = pendingAttemptRef.current;
+      const blockedByInFlightAttempt =
+        pendingAttempt !== null &&
+        (pendingAttempt.homeSessionId === (sessionId ?? null) ||
+          (pendingAttempt.homeSessionId === null && sessionId == null));
       if (
         (!trimmed &&
           !hasPendingAttachments &&
@@ -1271,7 +1300,7 @@ function ConversationComposerImpl({
           !hasPendingPptxElementReferences &&
           !hasPendingConversationSelections &&
           !submittedShareContext) ||
-        pendingRef.current ||
+        blockedByInFlightAttempt ||
         !submissionReady ||
         (createSubmissionFromComposer !== undefined && submission === null) ||
         attachmentsApi.hasUnreadyAttachments
@@ -1284,7 +1313,10 @@ function ConversationComposerImpl({
         trigger: sendTriggerRef.current === "button" ? "button" : "shortcut",
         workspaceKind: workspaceIdentity?.trim() ? "remote" : "local",
       });
-      pendingRef.current = true;
+      // attempt 槽位在此登记：早于任何 await，闭包内后续收尾都以 id 校验归属。
+      const attemptId = ++submitAttemptSeqRef.current;
+      const attemptHomeSessionId = sessionId ?? null;
+      pendingAttemptRef.current = { id: attemptId, homeSessionId: attemptHomeSessionId };
       setPending(true);
       // Bug 根因：草稿 intent 只保存用户显式改动，正常继承模型位于冻结初始化 config。
       // prewarm snapshot 尚未到达时若只读 draftConfig，send_btn 会错误落成空模型/glm。
@@ -1332,6 +1364,12 @@ function ConversationComposerImpl({
       let promptHistoryAfterAppend: readonly string[] | null = null;
       let promptHistoryWasPersisted = false;
       let draftSubmissionClaimed = false;
+      // 归属判定：draft 首发视为 promotion 跟随（home 为 null，作用域随后切到
+      // 新建会话）；否则只有当前会话仍是发起会话时，attempt 才继续拥有可见状态
+      // （编辑器清空、确认弹窗关闭）的收尾权。旧会话的迟到收尾只释放自己的在途
+      // 标记，不触碰当前会话的新事实。
+      const attemptOwnsCurrentScope = () =>
+        attemptHomeSessionId === null || sessionIdRef.current === attemptHomeSessionId;
       const claimSubmittedDraft = () => {
         if (draftPersistTimerRef.current !== null) {
           window.clearTimeout(draftPersistTimerRef.current);
@@ -1361,6 +1399,9 @@ function ConversationComposerImpl({
         suppressDraftPersistRef.current = false;
         draftSubmissionClaimed = false;
         if (!untouched) return;
+        // 归属校验：旧会话的 attempt 迟到成功只释放自己的在途标记，不得清空当前
+        // 会话编辑器里的新正文；draft 首发视为 promotion 跟随（attemptOwnsCurrentScope）。
+        if (!attemptOwnsCurrentScope()) return;
         // 确认已落库，正文有了 DB 副本，此刻才清草稿与编辑器。
         // 首发场景 promoteComposerDraft 已把草稿从 root scope 搬到 session scope，
         // 这里清的正是搬过去的那份，不会把已发送的正文留在 __draft__ 里。
@@ -1498,7 +1539,10 @@ function ConversationComposerImpl({
           sendAction.noop();
           return;
         }
-        onHeldQueueConfirmationRequest?.(null);
+        // 归属校验：旧会话的迟到成功不得关掉新会话自己打开的确认弹窗。
+        if (attemptOwnsCurrentScope()) {
+          onHeldQueueConfirmationRequest?.(null);
+        }
         // 暂存内容只有在发送成功后才移交给 task；失败仍保留为可重试草稿。
         await attachmentsApi.adoptSentAttachments(submittedAttachmentIds);
         // 收口点唯一：草稿与编辑器都在这里清。守卫只在此处求值一次——
@@ -1535,8 +1579,12 @@ function ConversationComposerImpl({
         });
         sendAction.fail({ failureStage: "composer_send" });
       } finally {
-        pendingRef.current = false;
-        setPending(false);
+        // 只有仍持有槽位的 attempt 才解除在途态；槽位被新 attempt 顶替后（用户
+        // 已在其他会话发起新提交），旧 attempt 的收尾不得清掉新会话正在转圈的提交。
+        if (pendingAttemptRef.current?.id === attemptId) {
+          pendingAttemptRef.current = null;
+          setPending(false);
+        }
       }
     },
     [

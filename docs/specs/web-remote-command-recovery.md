@@ -93,6 +93,8 @@ V4 transport attachment 换代后，新的 live connection 对账必须先使用
 
 **跨作用域竞态防护要收窄而不是删除。** 首发成功后作用域会从草稿作用域切到会话作用域，切换 effect 会先落旧作用域草稿再恢复新作用域——若在途正文被落进去，新 Composer 会把已发送的正文当草稿恢复。防护仍需要，但只作用于「在途时禁止跨作用域落盘」，不再全局禁止落盘。
 
+**提交 attempt 有会话归属。** 一次点击形成一次 attempt，`ConversationComposer` 的槽位（`pendingAttemptRef`，`{ id, homeSessionId }`，draft 发起记为 null）记录发起会话。在途态（Spinner + 提交闸门 + 由 `pending` 派生的按钮状态）只属于该会话：切到无关会话时立即解除显示与闸门——旧会话的 ACK 等待不得阻塞其他会话的发送，也不得被新会话的转圈继承；回到发起会话时若 attempt 仍在途则恢复显示，与闸门一致（防同会话双发）。旧 attempt 的收尾逐项校验槽位归属：槽位被新 attempt 顶替后，旧 attempt 的 finally 不清新 attempt 的在途态；迟到成功只释放自己的草稿在途标记，不触碰当前会话编辑器里的新正文（revision 副作用守卫之外再加显式归属判定），也不关当前会话自己打开的暂停队列确认弹窗。draft 首发的 attempt 视为 promotion 跟随：`promoteComposerDraft` 把作用域切到新建会话不算无关切换，attempt 继续持有在途态直至落定，成功收口清的正是被搬到新会话作用域的那份草稿。
+
 ## 明确不做
 
 - 不通过新 commandId 偷偷重发旧意图。
