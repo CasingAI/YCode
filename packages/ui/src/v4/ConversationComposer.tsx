@@ -31,12 +31,9 @@ import {
   TID_CHAT_ATTACHMENT_BUTTON,
   TID_CHAT_ATTACHMENT_MENU_ITEM,
   TID_V4_COMPOSER,
-  TID_V4_COMPOSER_CLEAR_QUEUE_SEND,
   TID_V4_COMPOSER_INPUT,
-  TID_V4_COMPOSER_KEEP_QUEUE_SEND,
   TID_V4_COMPOSER_SEND,
   TID_V4_COMPOSER_UNSUPPORTED_ATTACHMENT_NOTICE,
-  TID_V4_PAUSED_QUEUE_SEND_DIALOG,
   TID_V4_ATTACHMENT,
   TID_V4_ATTACHMENT_UPLOAD_PROGRESS,
   TID_V4_ATTACHMENT_UPLOAD_RETRY,
@@ -71,15 +68,6 @@ import {
   AttachmentPreview,
 } from "@/components/ai-elements/attachments.js";
 import { Button } from "@/components/ui/button.js";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog.js";
 import { Spinner } from "@/components/ui/spinner.js";
 import { ImagePreviewDialog } from "@/components/ai-elements/image-preview-dialog.js";
 import {
@@ -167,6 +155,7 @@ import { ConversationSelectionReferenceChip } from "@/v4/composer/ConversationSe
 import { resolveDraftDisplayedConfig } from "@/v4/composer/draftWorkspaceDefaults.js";
 import { resolveUnsupportedAttachmentKinds } from "@/v4/composer/unsupportedAttachmentNotice.js";
 import type { AttachmentPutFn } from "@/v4/composer/attachmentUpload.js";
+import type { HeldQueueSendConfirmationRequest } from "@/v4/composer/heldQueueSendConfirmation.js";
 import { useScopedConversationTelemetrySupervisor } from "@/v4/telemetry/ConversationTelemetryAttachment.js";
 import type { ConversationPromptTelemetrySeed } from "@/v4/telemetry/conversationTelemetrySupervisor.js";
 import type { ComposerSubmissionConfig } from "@/v4/composer/composerSubmissionConfig.js";
@@ -193,6 +182,18 @@ export interface ConversationComposerSendOptions {
 }
 
 export type ConversationComposerSendResult = "sent" | "blocked" | "confirmationRequired";
+
+/**
+ * submit 的去依赖类型：二次确认的继续闭包在 submit 内部构建，引用不到尚未完成
+ * 赋值的 submit 本体，经 submitRef 晚绑定到最新实现（与 snapshotRef 同一渲染期赋值）。
+ */
+type ConversationComposerSubmit = (
+  heldQueueDisposition?: "clearQueueAndSend" | "keepQueueAndSend",
+  expectedHeldQueueItemIds?: readonly string[],
+  existingTelemetrySeed?: ConversationPromptTelemetrySeed,
+  requestedDelivery?: "startNow" | "queue" | "guide",
+) => Promise<void>;
+
 /** 附件 chip 的类型标签（扩展名优先，回退 mime 子类型）；主 composer 与编辑卡共用。 */
 export function getComposerAttachmentTypeLabel(filename: string, mimeType: string): string {
   const leaf = filename.split(/[\\/]/u).at(-1) ?? filename;
@@ -432,6 +433,12 @@ interface ConversationComposerProps {
     text: string,
     options?: ConversationComposerSendOptions,
   ) => Promise<ConversationComposerSendResult | void>;
+  /**
+   * 暂停队列二次确认请求的上报口：SessionPane 是确认弹窗的唯一所有者
+   * （docs/specs/plan-card-execute.md 规则 61/64），Composer 只上报冻结的继续闭包，
+   * 不再自持弹窗状态。缺席时 confirmationRequired 只回滚草稿、不开弹窗。
+   */
+  onHeldQueueConfirmationRequest?: (request: HeldQueueSendConfirmationRequest | null) => void;
   /** 把当前输入文本上抛给父组件（editUserQuery 用 composer 文本作 newText）。 */
   onTextChange?: (text: string) => void;
   /** queue 撤回 admission 读取的完整 composer 占用态；附件包含上传中状态。 */
@@ -543,6 +550,7 @@ function ConversationComposerImpl({
   telemetryVisible = true,
   readPlanIdentitySnapshot,
   onSendText,
+  onHeldQueueConfirmationRequest,
   onTextChange,
   onDraftStateChange,
   onStop,
@@ -620,12 +628,10 @@ function ConversationComposerImpl({
     },
     [configPickerScopeKey],
   );
-  const [heldQueueConfirmation, setHeldQueueConfirmation] = useState<{
-    queueItemIds: readonly string[];
-    telemetrySeed: ConversationPromptTelemetrySeed;
-    requestedDelivery?: "startNow" | "queue" | "guide";
-  } | null>(null);
   const [sendTooltipOpen, setSendTooltipOpen] = useState(false);
+  // 二次确认的继续闭包在 submit 内部构建，届时 submit 还没完成赋值，经 ref 晚绑定；
+  // 弹窗状态本体归 SessionPane（规则 61/64），composer 只在上报闭包时用到它。
+  const submitRef = useRef<ConversationComposerSubmit | null>(null);
   // submit 经 ref 读取最新文本/pending，避免回调随每次输入变更引用。
   const textRef = useRef("");
   const contentRevisionRef = useRef(0);
@@ -1470,17 +1476,29 @@ function ConversationComposerImpl({
           const latestQueueItemIds =
             snapshotRef.current?.queue.items.map((item) => item.queueItemId) ?? [];
           // 首次提交冻结当前队列；跨端 stale 后用最新投影替换，要求用户重新确认。
-          setHeldQueueConfirmation({
-            // 标记 queueConfirmed：确认后复用该 seed 落定，send_cost_ms 含用户在弹窗上的停留。
-            telemetrySeed: { ...telemetrySeed, queueConfirmed: true },
-            ...(requestedDelivery ? { requestedDelivery } : {}),
+          // 弹窗唯一所有者是 SessionPane（docs/specs/plan-card-execute.md 规则 61/64）：
+          // 这里只上报冻结的继续闭包。submit 经 ref 取最新实现，确认时读到的是
+          // 当时的草稿/附件/引用快照，而不是 confirmationRequired 这一帧的。
+          onHeldQueueConfirmationRequest?.({
             queueItemIds:
               latestQueueItemIds.length > 0 ? latestQueueItemIds : submittedQueueItemIds,
+            continueWithDisposition: (disposition) =>
+              submitRef.current?.(
+                disposition,
+                latestQueueItemIds.length > 0 ? latestQueueItemIds : submittedQueueItemIds,
+                // 标记 queueConfirmed：确认后复用该 seed 落定，send_cost_ms 含用户在弹窗上的停留。
+                { ...telemetrySeed, queueConfirmed: true },
+                requestedDelivery,
+              ) ?? Promise.resolve(),
+            cancel: () => {
+              if (telemetrySeed.localTtft)
+                getLocalTtftObserver()?.exclude(telemetrySeed.localTtft, "cancelled");
+            },
           });
           sendAction.noop();
           return;
         }
-        setHeldQueueConfirmation(null);
+        onHeldQueueConfirmationRequest?.(null);
         // 暂存内容只有在发送成功后才移交给 task；失败仍保留为可重试草稿。
         await attachmentsApi.adoptSentAttachments(submittedAttachmentIds);
         // 收口点唯一：草稿与编辑器都在这里清。守卫只在此处求值一次——
@@ -1532,6 +1550,7 @@ function ConversationComposerImpl({
       telemetryDraftConfig,
       modelSelectionView,
       onSendText,
+      onHeldQueueConfirmationRequest,
       pendingShareContext,
       provider,
       readPlanIdentitySnapshot,
@@ -1549,6 +1568,7 @@ function ConversationComposerImpl({
       workspacePath,
     ],
   );
+  submitRef.current = submit;
 
   // Lexical onChange（首字符也稳定回传，见 LexicalChatInput.TextContentPlugin）。
   const handleEditorChange = useCallback(
@@ -1625,26 +1645,6 @@ function ConversationComposerImpl({
     },
     [submit],
   );
-
-  const handleClearQueueSend = useCallback(() => {
-    if (!heldQueueConfirmation) return;
-    void submit(
-      "clearQueueAndSend",
-      heldQueueConfirmation.queueItemIds,
-      heldQueueConfirmation.telemetrySeed,
-      heldQueueConfirmation.requestedDelivery,
-    );
-  }, [heldQueueConfirmation, submit]);
-
-  const handleKeepQueueSend = useCallback(() => {
-    if (!heldQueueConfirmation) return;
-    void submit(
-      "keepQueueAndSend",
-      heldQueueConfirmation.queueItemIds,
-      heldQueueConfirmation.telemetrySeed,
-      heldQueueConfirmation.requestedDelivery,
-    );
-  }, [heldQueueConfirmation, submit]);
 
   const handleStopClick = useCallback(() => {
     runUserAction({
@@ -2450,75 +2450,6 @@ function ConversationComposerImpl({
           if (!open) setPdfAttachmentPreview(null);
         }}
       />
-      <Dialog
-        open={heldQueueConfirmation !== null}
-        onOpenChange={(open) => {
-          if (!open && !pendingRef.current) {
-            if (heldQueueConfirmation?.telemetrySeed.localTtft)
-              getLocalTtftObserver()?.exclude(
-                heldQueueConfirmation.telemetrySeed.localTtft,
-                "cancelled",
-              );
-            setHeldQueueConfirmation(null);
-          }
-        }}
-      >
-        <DialogContent
-          data-testid={TID_V4_PAUSED_QUEUE_SEND_DIALOG}
-          showCloseButton={false}
-          className="max-w-xl gap-6 p-6 sm:p-8"
-        >
-          <DialogClose asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-md"
-              disabled={pending}
-              aria-label={intl.formatMessage({ id: "common.close" })}
-              className="absolute top-4 right-4"
-            >
-              <XIcon className="size-5" />
-            </Button>
-          </DialogClose>
-          <DialogHeader className="gap-3 pr-8">
-            <DialogTitle className="text-xl font-semibold sm:text-2xl">
-              {intl.formatMessage({ id: "chat.queue.sendConfirm.title" })}
-            </DialogTitle>
-            <DialogDescription className="text-ui-base sm:text-ui-lg">
-              {intl.formatMessage(
-                { id: "chat.queue.sendConfirm.description" },
-                {
-                  count: String(heldQueueConfirmation?.queueItemIds.length ?? 0),
-                },
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="gap-3 sm:gap-3">
-            <Button
-              type="button"
-              variant="destructive"
-              size="lg"
-              data-testid={TID_V4_COMPOSER_CLEAR_QUEUE_SEND}
-              disabled={pending}
-              className="min-w-32 rounded-full"
-              onClick={handleClearQueueSend}
-            >
-              {intl.formatMessage({ id: "chat.queue.sendConfirm.clear" })}
-            </Button>
-            <Button
-              type="button"
-              size="lg"
-              data-testid={TID_V4_COMPOSER_KEEP_QUEUE_SEND}
-              disabled={pending}
-              className="min-w-32 rounded-full"
-              onClick={handleKeepQueueSend}
-            >
-              {pending ? <Spinner className="size-4" /> : null}
-              {intl.formatMessage({ id: "chat.queue.sendConfirm.keep" })}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

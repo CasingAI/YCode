@@ -3036,6 +3036,7 @@ const ToolCallRowView = memo(function ToolCallRowView({
               : undefined
           }
           onExecutePlan={context.onExecutePlan}
+          planExecutionBusy={context.planExecutionBusy}
           onOpenWorkflowRun={
             context.onOpenWorkflowRun && context.sessionId && workflowRun
               ? (request) =>

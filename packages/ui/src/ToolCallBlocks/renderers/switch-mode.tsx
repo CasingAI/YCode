@@ -41,6 +41,9 @@ export function SwitchModeToolCallBlock(context: ToolCallBlockRenderContext) {
   const cardTitle =
     title ?? (hasMarkdown && markdown ? getPlanDirectoryTitle(markdown) : undefined);
   const streaming = isPlanToolCallInputStreaming(toolCall);
+  // 执行入口的在途窗口：提交进行中或暂停队列二次确认弹窗开着时按钮禁用并转加载态，
+  // 与流式 busy 同形——避免在途提交未落定时再点出第二份（plan-card-execute.md 规则 24）。
+  const executeBusy = streaming || (context.planExecutionBusy ?? false);
   const collapsed = shouldRenderCollapsedPlanCard({
     hasMarkdown,
     hasTitleOrOverview: title !== undefined || overview !== undefined,
@@ -117,13 +120,13 @@ export function SwitchModeToolCallBlock(context: ToolCallBlockRenderContext) {
                 type="button"
                 variant="default"
                 size="sm"
-                disabled={streaming}
-                aria-busy={streaming}
+                disabled={executeBusy}
+                aria-busy={executeBusy}
                 onClick={() => context.onExecutePlan?.()}
               >
                 {intl.formatMessage({ id: "planTool.panel.execute" })}
-                {/* 流式期间置加载态：计划还没写完就谈不上执行。文案与位置都不变，只换图标，避免状态切换时按钮位移。 */}
-                {streaming ? (
+                {/* 流式/在途期间置加载态：计划还没写完或提交未落定时谈不上执行。文案与位置都不变，只换图标，避免状态切换时按钮位移。 */}
+                {executeBusy ? (
                   <LoaderIcon data-icon="inline-end" className="size-4 animate-spin" />
                 ) : (
                   <ArrowRightIcon data-icon="inline-end" className="size-4" />
@@ -189,10 +192,16 @@ export function SwitchModeToolCallBlock(context: ToolCallBlockRenderContext) {
                 variant="default"
                 size="lg"
                 className="absolute bottom-6 left-1/2 h-10 -translate-x-1/2 rounded-full !pr-4.5 pl-6 shadow-xs"
+                disabled={executeBusy}
+                aria-busy={executeBusy}
                 onClick={() => context.onExecutePlan?.()}
               >
                 {intl.formatMessage({ id: "planTool.panel.execute" })}
-                <ArrowRightIcon data-icon="inline-end" className="size-4" />
+                {executeBusy ? (
+                  <LoaderIcon data-icon="inline-end" className="size-4 animate-spin" />
+                ) : (
+                  <ArrowRightIcon data-icon="inline-end" className="size-4" />
+                )}
               </Button>
             ) : null}
           </div>

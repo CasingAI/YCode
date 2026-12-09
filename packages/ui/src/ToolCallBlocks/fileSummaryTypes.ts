@@ -279,6 +279,11 @@ export interface ToolCallBlockRenderContext {
    */
   onExecutePlan?: () => void;
   /**
+   * 「执行计划」的在途窗口：提交进行中或暂停队列二次确认弹窗开着时为 true，
+   * 两个执行按钮禁用并转加载态，防止并发第二份提交（plan-card-execute.md 规则 24）。
+   */
+  planExecutionBusy?: boolean;
+  /**
    * CreateWorkflow 运行详情入口。
    *
    * 卡片只发展示名——`toolCallId`、`runId` 与会话身份全部由宿主绑定。**它的存在本身就是门控**：

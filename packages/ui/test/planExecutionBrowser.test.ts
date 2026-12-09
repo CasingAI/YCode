@@ -13,10 +13,14 @@ import { loadChromium, resolveSource, uiRoot } from "./helpers/chromiumFixture.j
 // 点击真实计划卡的「执行计划」按钮后，走 SessionPane 同一个 executePlanSubmission
 // （解析目标 → 同步切草稿 → 发送），发送侧用真实 createComposerSubmissionConfig
 // 冻结 submission。断言的是提交载荷 mode，而不是另写一套平行 handler。
+// 确认流挂载真实的 pane 级控制器（useHeldQueueSendConfirmation）与唯一弹窗
+// HeldQueueSendConfirmationDialog：confirmationRequired 后弹窗打开、确认按
+// disposition 只继续一次、取消不发送。
 //
-// 覆盖 docs/specs/plan-card-execute.md 规则 21-22 的浏览器侧行为：
+// 覆盖 docs/specs/plan-card-execute.md 规则 21-22 与 24-25 的浏览器侧行为：
 //   Plan 内 Team 目标 → 提交 team；冷快照 → yolo；旧字段 yolo → yolo；
-//   readonly 不恢复；Team 执行后再次点击旧卡仍是 Team；非 Plan 草稿优先级。
+//   readonly 不恢复；Team 执行后再次点击旧卡仍是 Team；非 Plan 草稿优先级；
+//   confirmationRequired → 确认弹窗 → 继续/取消/防重复提交。
 
 const sourcePath = (name: string) => JSON.stringify(join(uiRoot, "src", name).replace(/\\/g, "/"));
 
@@ -27,6 +31,8 @@ import { createRoot } from "react-dom/client";
 import { buildConversationTurnRenderUnitFrame } from ${sourcePath("v4/conversationTurnRenderUnits.ts")};
 import { ConversationTurnGroup } from ${sourcePath("v4/ConversationTurnGroup.tsx")};
 import { executePlanSubmission } from ${sourcePath("lib/planExecutionMode.ts")};
+import { useHeldQueueSendConfirmation } from ${sourcePath("v4/composer/heldQueueSendConfirmation.ts")};
+import { HeldQueueSendConfirmationDialog } from ${sourcePath("v4/composer/HeldQueueSendConfirmationDialog.tsx")};
 import { createComposerSubmissionConfig } from ${sourcePath("v4/composer/composerSubmissionConfig.ts")};
 import { ZCodeIntlProvider } from ${sourcePath("i18n/IntlProvider.tsx")};
 import { TooltipProvider } from ${sourcePath("components/ui/tooltip.tsx")};
@@ -68,6 +74,8 @@ const SCENARIOS = {
   "not-plan-readonly": { snapshot: { mode: "readonly" }, draft: "plan" },
   "not-plan-draft-yolo": { snapshot: { mode: "team" }, draft: "yolo" },
   "not-plan-draft-missing": { snapshot: { mode: "team" }, draft: undefined },
+  // 暂停队列确认态：首次提交被拦（confirmationRequired），确认弹窗接管后续。
+  "plan-confirm": { snapshot: { mode: "plan", planExecuteMode: "team" }, draft: "plan" },
 };
 
 function headerRow() {
@@ -128,16 +136,27 @@ const SERVICES = {
   fileService: { readMediaPreview: async () => ({ dataBase64: "", mimeType: "image/png" }) },
 };
 
+// 确认弹窗看到的暂停队列（描述计数 + CLI 拦跨端竞态的冻结值）。
+const HELD_QUEUE_IDS = ["queue-1", "queue-2"];
+
 function Fixture() {
   const [scenario, setScenario] = useState("plan-team");
   const [snapshot, setSnapshot] = useState(SCENARIOS[scenario].snapshot);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const scenarioRef = useRef(scenario);
+  scenarioRef.current = scenario;
   const [draftMode, setDraftMode] = useState(SCENARIOS[scenario].draft);
   const draftRef = useRef(draftMode);
   draftRef.current = draftMode;
   const [payload, setPayload] = useState("");
   const [events, setEvents] = useState([]);
+
+  // SessionPane 同款 pane 级确认控制器；Dialog 是它的唯一渲染处。
+  const confirmation = useHeldQueueSendConfirmation();
+  const requestOpenRef = useRef(false);
+  requestOpenRef.current = confirmation.request !== null;
+  const inFlightRef = useRef(false);
 
   const unit = useMemo(() => {
     const frame = buildConversationTurnRenderUnitFrame(
@@ -152,10 +171,12 @@ function Fixture() {
     setScenario(name);
     setSnapshot(next.snapshot);
     snapshotRef.current = next.snapshot;
+    scenarioRef.current = name;
     setDraftMode(next.draft);
     draftRef.current = next.draft;
     setPayload("");
     setEvents([]);
+    confirmation.replace(null);
   };
 
   // 模拟 runtime 接纳「执行计划」后离开 Plan：会话档变 Team，草稿保持 Team。
@@ -165,26 +186,80 @@ function Fixture() {
     snapshotRef.current = next;
   };
 
+  // SessionPane.handleSendText 的同构最小实现：冻结 submission 并按场景返回发送结果。
+  // 确认后的继续提交与 SessionPane 一样直发，不再经 executePlanSubmission 重切档。
+  const sendOnce = (disposition, expectedHeldQueueItemIds) => {
+    const submission = createComposerSubmissionConfig(
+      { mode: draftRef.current, modelSelection: DRAFT_SELECTION },
+      MODEL_VIEW,
+    );
+    setEvents((current) => [
+      ...current,
+      disposition ? "confirm:" + disposition : "send:" + draftRef.current,
+    ]);
+    setPayload(JSON.stringify({
+      mode: submission ? submission.mode : null,
+      ...(disposition ? { disposition } : {}),
+      ...(expectedHeldQueueItemIds ? { expectedHeldQueueItemIds } : {}),
+    }));
+    if (disposition && scenarioRef.current === "plan-confirm") {
+      // 确认后的继续提交挂起，由测试显式放行，用来断言 settling 防连点。
+      return new Promise((resolveSend) => {
+        window.__releaseConfirm = () => resolveSend("sent");
+      });
+    }
+    if (!disposition && scenarioRef.current === "plan-confirm") {
+      return Promise.resolve("confirmationRequired");
+    }
+    return Promise.resolve("sent");
+  };
+
+  // SessionPane.handleExecutePlan 的同构最小实现：在途互斥 → executePlanSubmission →
+  // outcome 分流（confirmationRequired 上报确认请求，其余落 result 事件）。
+  // 确认请求带 SessionPane 同款收尾闭包：继续提交 sent/blocked 后关闭弹窗并落结果事件，
+  // stale（confirmationRequired）则以新请求整体替换。
+  const buildConfirmationRequest = () => ({
+    queueItemIds: HELD_QUEUE_IDS,
+    continueWithDisposition: (d) =>
+      sendOnce(d, HELD_QUEUE_IDS).then((result) => {
+        if (result === "confirmationRequired") {
+          confirmation.replace(buildConfirmationRequest());
+          return;
+        }
+        setEvents((current) => [...current, "result:" + result]);
+        confirmation.replace(null);
+      }),
+    cancel: () => setEvents((current) => [...current, "cancel"]),
+  });
+  const runExecute = () => {
+    const start = executePlanSubmission({
+      snapshotConfig: snapshotRef.current,
+      draftMode: draftRef.current,
+      switchMode: (mode) => {
+        draftRef.current = mode;
+        setDraftMode(mode);
+        setEvents((current) => [...current, "switch:" + mode]);
+      },
+      sendText: () => sendOnce(undefined, undefined),
+    });
+    inFlightRef.current = true;
+    start.outcome.then((outcome) => {
+      inFlightRef.current = false;
+      if (outcome.status === "confirmationRequired") {
+        confirmation.replace(buildConfirmationRequest());
+        return;
+      }
+      setEvents((current) => [...current, "result:" + outcome.status]);
+      confirmation.replace(null);
+    });
+  };
+
   const context = {
     ...CONTEXT,
     onExecutePlan: () => {
-      executePlanSubmission({
-        snapshotConfig: snapshotRef.current,
-        draftMode: draftRef.current,
-        switchMode: (mode) => {
-          draftRef.current = mode;
-          setDraftMode(mode);
-          setEvents((current) => [...current, "switch:" + mode]);
-        },
-        sendText: () => {
-          const submission = createComposerSubmissionConfig(
-            { mode: draftRef.current, modelSelection: DRAFT_SELECTION },
-            MODEL_VIEW,
-          );
-          setEvents((current) => [...current, "send:" + draftRef.current]);
-          setPayload(JSON.stringify({ mode: submission ? submission.mode : null }));
-        },
-      });
+      // 一次在途动作一次提交（规则 24/25）：在途或确认弹窗开着时不叠加第二次提交。
+      if (inFlightRef.current || requestOpenRef.current) return;
+      runExecute();
     },
   };
 
@@ -203,7 +278,14 @@ function Fixture() {
               <div data-testid="draft-mode">{String(draftMode)}</div>
               <div data-testid="events">{JSON.stringify(events)}</div>
               <pre data-testid="payload">{payload}</pre>
+              <div data-testid="dialog-open">{confirmation.request === null ? "closed" : "open"}</div>
               {unit ? <ConversationTurnGroup unit={unit} context={context} /> : null}
+              <HeldQueueSendConfirmationDialog
+                request={confirmation.request}
+                settling={confirmation.settling}
+                onSettle={confirmation.settleWith}
+                onCancel={confirmation.cancelAndClose}
+              />
             </main>
           </PlatformProvider>
         </ServiceProvider>
@@ -310,9 +392,15 @@ test(
         assert.match(await planRow.innerText(), /概述/);
         const executeButton = planRow.getByRole("button", { name: "执行计划" });
         const readPayload = async () => JSON.parse(await page.getByTestId("payload").innerText());
-        const readEvents = async () =>
-          JSON.parse(await page.getByTestId("events").innerText());
+        const readEvents = async () => JSON.parse(await page.getByTestId("events").innerText());
         const readDraft = async () => (await page.getByTestId("draft-mode").innerText()).trim();
+        const waitForDialog = async (open: boolean) => {
+          await page.waitForFunction(
+            (expected) =>
+              document.querySelector('[data-testid="dialog-open"]')?.textContent === expected,
+            open ? "open" : "closed",
+          );
+        };
         const run = async (scenario: string) => {
           await page.getByTestId(`scenario-${scenario}`).click();
           await executeButton.click();
@@ -321,7 +409,7 @@ test(
         // Plan 内 Team 目标：提交 team，先切档后发送，顺序在同一同步栈。
         await executeButton.click();
         assert.deepEqual(await readPayload(), { mode: "team" });
-        assert.deepEqual(await readEvents(), ["switch:team", "send:team"]);
+        assert.deepEqual(await readEvents(), ["switch:team", "send:team", "result:sent"]);
         assert.equal(await readDraft(), "team");
 
         // 重复点击旧卡：runtime 已离开 Plan（会话 Team、草稿 Team），仍提交 team，不降 Agent。
@@ -333,7 +421,7 @@ test(
         // 冷快照：Plan 内 planExecuteMode 缺席按 yolo，忽略草稿里的 team。
         await run("plan-cold");
         assert.deepEqual(await readPayload(), { mode: "yolo" });
-        assert.deepEqual(await readEvents(), ["switch:yolo", "send:yolo"]);
+        assert.deepEqual(await readEvents(), ["switch:yolo", "send:yolo", "result:sent"]);
 
         // 旧字段显式 yolo：仍按快照权威 yolo。
         await run("plan-legacy-yolo");
@@ -351,6 +439,56 @@ test(
         // 非 Plan 草稿缺失：回退会话 Team。
         await run("not-plan-draft-missing");
         assert.deepEqual(await readPayload(), { mode: "team" });
+
+        // ── 暂停队列确认流（规则 24/25，规则 61 的 confirmationRequired 分支）──
+        await run("plan-confirm");
+        // 首次提交被拦：事件里没有 result（不静默，弹窗接管），确认弹窗打开并展示队列计数。
+        await waitForDialog(true);
+        assert.deepEqual(await readEvents(), ["switch:team", "send:team"]);
+        assert.match(await page.getByTestId("v4-paused-queue-send-dialog").innerText(), /2/);
+
+        // 取消：Escape 触发 onOpenChange(false)，不发送、不丢草稿、弹窗关闭。
+        await page.keyboard.press("Escape");
+        await waitForDialog(false);
+        assert.deepEqual(await readEvents(), ["switch:team", "send:team", "cancel"]);
+        assert.equal(await readDraft(), "team");
+
+        // 再次走确认流：先重置事件与弹窗，再点击执行（在途与请求都已解除）。
+        await page.getByTestId("scenario-plan-confirm").click();
+        await executeButton.click();
+        await waitForDialog(true);
+        assert.deepEqual(await readEvents(), ["switch:team", "send:team"]);
+
+        // 确认后的继续提交挂起：keep 按钮进入 settling（禁用 + spinner），DOM click 被禁用态拦下。
+        const keepButton = page.getByTestId("v4-composer-keep-queue-send");
+        await keepButton.click();
+        await page.waitForFunction(
+          () =>
+            document.querySelector('[data-testid="v4-composer-keep-queue-send"]')?.disabled ===
+            true,
+        );
+        await keepButton.evaluate((element) => (element as HTMLElement).click());
+        // 放行挂起的继续提交前，事件里只应有首次提交与一次确认，没有重复确认。
+        assert.deepEqual(await readEvents(), [
+          "switch:team",
+          "send:team",
+          "confirm:keepQueueAndSend",
+        ]);
+        assert.deepEqual(await readPayload(), {
+          mode: "team",
+          disposition: "keepQueueAndSend",
+          expectedHeldQueueItemIds: ["queue-1", "queue-2"],
+        });
+
+        // 放行：继续提交落定 sent，弹窗关闭，结果事件恰好多一条。
+        await page.evaluate(() => window.__releaseConfirm());
+        await waitForDialog(false);
+        assert.deepEqual(await readEvents(), [
+          "switch:team",
+          "send:team",
+          "confirm:keepQueueAndSend",
+          "result:sent",
+        ]);
 
         assert.deepEqual(errors, []);
       } finally {

@@ -184,6 +184,11 @@ export interface ConversationRowRenderContext {
   onOpenPlanDirectory?: () => void;
   /** 计划卡片「执行计划」：由 SessionPane 注入「切完全访问 + 发送执行计划」；只读视图不注入。 */
   onExecutePlan?: () => void;
+  /**
+   * 计划卡「执行计划」的在途窗口：提交进行中或二次确认弹窗开着时为 true，
+   * 卡片按钮随之禁用（docs/specs/plan-card-execute.md 规则 24：一次在途动作一次提交）。
+   */
+  planExecutionBusy?: boolean;
   onOpenWorkflowRun?: (request: OpenWorkflowRunSideTabRequest) => void;
   /**
    * 后台任务输出预览入口：TaskOutput 卡片点它打开既有的 Bash 输出 Side Pane。

@@ -48,11 +48,13 @@ function makeContext({
   forceOpen = false,
   onExecutePlan,
   onOpenPlanDetail,
+  planExecutionBusy,
 }: {
   toolCall: ReturnType<typeof failedLegacyNode> | Record<string, unknown>;
   forceOpen?: boolean;
   onExecutePlan?: () => void;
   onOpenPlanDetail?: (request: { toolCallId: string; markdown: string }) => void;
+  planExecutionBusy?: boolean;
 }): ToolCallBlockRenderContext {
   return {
     toolCallNode: {
@@ -82,6 +84,7 @@ function makeContext({
     forceOpen,
     onExecutePlan,
     onOpenPlanDetail,
+    ...(planExecutionBusy === undefined ? {} : { planExecutionBusy }),
   };
 }
 
@@ -224,6 +227,73 @@ test("定稿但无 overview 的历史行仍走全文预览，不套通用工具�
 
   assert.match(markup, /历史计划/);
   assert.doesNotMatch(markup, /执行失败/);
+});
+
+// docs/specs/plan-card-execute.md 规则 65：在途窗口（提交进行中或确认弹窗开着）时，
+// 两种卡片形态的执行按钮都禁用并转加载态；全文预览卡原先没有 streaming disabled，
+// planExecutionBusy 对它同样适用。
+test("执行入口在途窗口：busy 时两种卡片形态的执行按钮禁用并转加载态", () => {
+  const collapsedInput = {
+    toolId: "exit-plan-mode-render-test",
+    toolName: "ExitPlanMode",
+    kind: "ExitPlanMode",
+    title: "缓存验收",
+    input: {
+      title: "缓存验收",
+      overview: "收口缓存验收清单，不改代码。",
+      plan: "# 缓存验收\n正文",
+    },
+    status: "completed",
+    raw: {},
+  };
+  const busyCollapsed = renderContext(
+    makeContext({
+      toolCall: collapsedInput,
+      onExecutePlan: () => undefined,
+      planExecutionBusy: true,
+    }),
+  );
+  assert.match(busyCollapsed, /aria-busy="true"/);
+  assert.match(busyCollapsed, /disabled=""/);
+  assert.match(busyCollapsed, /animate-spin/);
+  const idleCollapsed = renderContext(
+    makeContext({
+      toolCall: collapsedInput,
+      onExecutePlan: () => undefined,
+      planExecutionBusy: false,
+    }),
+  );
+  assert.doesNotMatch(idleCollapsed, /aria-busy="true"/);
+  assert.doesNotMatch(idleCollapsed, /disabled=""/);
+
+  const fullPreviewInput = {
+    toolId: "exit-plan-mode-render-test",
+    toolName: "ExitPlanMode",
+    kind: "ExitPlanMode",
+    title: "ExitPlanMode",
+    input: { plan: "# 历史计划\n\n没有 overview 的旧调用。" },
+    status: "completed",
+    raw: {},
+  };
+  const busyFullPreview = renderContext(
+    makeContext({
+      toolCall: fullPreviewInput,
+      onExecutePlan: () => undefined,
+      planExecutionBusy: true,
+    }),
+  );
+  assert.match(busyFullPreview, /aria-busy="true"/);
+  assert.match(busyFullPreview, /disabled=""/);
+  assert.match(busyFullPreview, /animate-spin/);
+  const idleFullPreview = renderContext(
+    makeContext({
+      toolCall: fullPreviewInput,
+      onExecutePlan: () => undefined,
+      planExecutionBusy: false,
+    }),
+  );
+  assert.doesNotMatch(idleFullPreview, /aria-busy="true"/);
+  assert.doesNotMatch(idleFullPreview, /disabled=""/);
 });
 
 test("定稿 title-only 的旧 ExitPlanMode 渲染折叠卡，不退回普通工具输出", () => {

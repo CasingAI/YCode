@@ -87,6 +87,11 @@ import { usePlanIdentitySnapshot } from "@/hooks/usePlanIdentitySnapshot.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useWorkspaceHomePath } from "@/hooks/useWorkspaceHomePath.js";
 import { executePlanSubmission } from "@/lib/planExecutionMode.js";
+import { HeldQueueSendConfirmationDialog } from "@/v4/composer/HeldQueueSendConfirmationDialog.js";
+import {
+  useHeldQueueSendConfirmation,
+  type HeldQueueSendConfirmationRequest,
+} from "@/v4/composer/heldQueueSendConfirmation.js";
 import { captureComposerRecentSubmission } from "@/lib/composerRecent.js";
 import {
   recordComposerDisplayedModel,
@@ -1169,6 +1174,9 @@ export function SessionPane({
   );
   const [dismissedErrorKeys, setDismissedErrorKeys] = useState<readonly string[]>([]);
   const [sendSubmissionError, setSendSubmissionError] = useState<ZCodeUiError | null>(null);
+  // 计划卡「执行计划」的在途窗口（docs/specs/plan-card-execute.md 规则 24）：
+  // 从点击到提交结果（sent/blocked/error/confirmationRequired）落定之间为 true。
+  const [planExecutionInFlight, setPlanExecutionInFlight] = useState(false);
   const [paneLocalSummaryPanelVariantOverride, setPaneLocalSummaryPanelVariantOverride] =
     useState<ChatViewSummaryPanelVariant | null>(null);
   const [terminalSectionOpen, setTerminalSectionOpen] = useState(false);
@@ -2527,6 +2535,22 @@ export function SessionPane({
     executePlanHandlerRef.current?.();
   }, []);
 
+  // 暂停队列二次确认弹窗的唯一所有者（docs/specs/plan-card-execute.md 规则 61/64）：
+  // Composer 的常规发送与计划卡「执行计划」的提交都经 replace 上报冻结的继续闭包，
+  // 确认/取消都经同一份弹窗落定。
+  const heldQueueSendConfirmation = useHeldQueueSendConfirmation();
+  // 会话/快照代际切换时丢弃未决的确认请求：继续闭包冻结在旧会话的提交上，
+  // 跨代际继续会把消息发进错误的会话（与 handleExecutePlan 的迟到守卫同一防线）。
+  useEffect(() => {
+    heldQueueSendConfirmation.replace(null);
+  }, [heldQueueSendConfirmation.replace, sessionId, snapshot?.logEpoch]);
+  // 计划卡执行入口的在途聚合窗口：提交进行中、确认弹窗开着或确认后的继续提交进行中，
+  // 卡片按钮一律禁用，防止并发第二份提交。
+  const planExecutionBusy =
+    planExecutionInFlight ||
+    heldQueueSendConfirmation.request !== null ||
+    heldQueueSendConfirmation.settling;
+
   // 用户气泡裸 token 白名单 + Skill 卡片展示名查找表：整个 pane 只取一次目录，
   // 两个视图由同一个 useSkills 实例派生，再经 rowContext 下发给气泡与卡片。
   // 必须收口在 pane 级——`getSkillReferenceCatalog` 无缓存层，放进 memo 行组件会按
@@ -2768,6 +2792,7 @@ export function SessionPane({
       onOpenBackgroundBash: readOnly ? undefined : handleOpenBackgroundBashForRows,
       // 只读/分享视图不给「执行计划」入口：它会把会话切到完全访问并发消息。
       onExecutePlan: readOnly ? undefined : handleExecutePlanRequest,
+      planExecutionBusy,
       onOpenWorkflowRun: onOpenWorkflowRun ? handleOpenWorkflowRun : undefined,
       onOpenWorkflowActor: onOpenWorkflowActorSession ? handleOpenWorkflowActorSession : undefined,
       onOpenWorkflowWorkspace: onOpenWorkflowWorkspace ? handleOpenWorkflowWorkspace : undefined,
@@ -2855,6 +2880,7 @@ export function SessionPane({
       handleOpenPlanDirectoryFromTool,
       handleOpenBackgroundBashForRows,
       handleExecutePlanRequest,
+      planExecutionBusy,
       onOpenWorkflowRun,
       handleOpenWorkflowRun,
       onOpenWorkflowActorSession,
@@ -4343,18 +4369,83 @@ export function SessionPane({
   // 分两帧会让发送带上旧的计划档。点击时经 ref 读最新快照与草稿，避免旧闭包。
   // 正文与按钮文案取同一个 key，随界面语言走。目标档随同一次 sendText 上行，不单独切档。
   const handleExecutePlan = useCallback(() => {
-    executePlanSubmission({
+    // 一次在途动作一次提交（docs/specs/plan-card-execute.md 规则 24）：上一份提交未落定
+    // 或确认弹窗开着时，点击不再产生第二份提交。
+    if (planExecutionInFlight || heldQueueSendConfirmation.request !== null) return;
+    const executedAtSessionId = sessionIdRef.current;
+    const executedAtLogEpoch = snapshotRef.current?.logEpoch ?? null;
+    const start = executePlanSubmission({
       snapshotConfig: snapshotRef.current?.config,
       draftMode: draftConfigRef.current.mode,
       switchMode: handleSwitchMode,
-      // handleSendText 内部已落 pane-local 错误横幅；这里只负责不产生未处理拒绝。
-      sendText: () => {
-        void handleSendText(intl.formatMessage({ id: "planTool.panel.execute" })).catch(
-          () => undefined,
-        );
-      },
+      sendText: () => handleSendText(intl.formatMessage({ id: "planTool.panel.execute" })),
     });
-  }, [draftConfigRef, handleSendText, handleSwitchMode, intl]);
+    setPlanExecutionInFlight(true);
+    const buildConfirmationRequest = (
+      queueItemIds: readonly string[],
+    ): HeldQueueSendConfirmationRequest => ({
+      queueItemIds,
+      continueWithDisposition: (disposition) =>
+        handleSendText(intl.formatMessage({ id: "planTool.panel.execute" }), {
+          heldQueueDisposition: disposition,
+          expectedHeldQueueItemIds: queueItemIds,
+        }).then((result) => {
+          if (result === "confirmationRequired") {
+            // stale 重确认：队列在用户确认期间被跨端增删，用最新投影替换请求，
+            // 要求基于新队列再确认一轮（与 Composer 路径同形）。
+            const latestIds =
+              snapshotRef.current?.queue.items.map((item) => item.queueItemId) ?? [];
+            heldQueueSendConfirmation.replace(buildConfirmationRequest(latestIds));
+            return;
+          }
+          if (result === "blocked") {
+            // 提交结果不静默（规则 61）：blocked 没有草稿可回滚，复用 pane-local 横幅。
+            setSendSubmissionError({
+              code: "SEND_FAILED",
+              message: intl.formatMessage({ id: "chat.error.sendFailed" }),
+              ...(sessionId ? { taskId: sessionId } : {}),
+            });
+          }
+          // sent：消息进时间线即呈现；blocked：横幅呈现。两者都关闭弹窗。
+          heldQueueSendConfirmation.replace(null);
+        }),
+      cancel: () => undefined,
+    });
+    void start.outcome.then((outcome) => {
+      // 任何结果都解除在途窗口；确认路径的互斥由 heldQueueSendConfirmation 接管。
+      setPlanExecutionInFlight(false);
+      // 迟到守卫：结果回来时已切会话/快照代际，横幅与确认都不再对当前 pane 生效。
+      if (
+        sessionIdRef.current !== executedAtSessionId ||
+        (snapshotRef.current?.logEpoch ?? null) !== executedAtLogEpoch
+      ) {
+        return;
+      }
+      if (outcome.status === "error" || outcome.status === "blocked") {
+        setSendSubmissionError({
+          code: "SEND_FAILED",
+          message: intl.formatMessage({ id: "chat.error.sendFailed" }),
+          // error 才有异常 detail；blocked 是正常拒绝路径。
+          ...(outcome.status === "error" ? { detail: outcome.message } : {}),
+          ...(sessionId ? { taskId: sessionId } : {}),
+        });
+        return;
+      }
+      if (outcome.status === "confirmationRequired") {
+        const queueItemIds = snapshotRef.current?.queue.items.map((item) => item.queueItemId) ?? [];
+        heldQueueSendConfirmation.replace(buildConfirmationRequest(queueItemIds));
+      }
+      // sent：handleSendText 成功路径已清横幅并聚焦时间线，无需额外呈现。
+    });
+  }, [
+    draftConfigRef,
+    handleSendText,
+    handleSwitchMode,
+    heldQueueSendConfirmation,
+    intl,
+    planExecutionInFlight,
+    sessionId,
+  ]);
 
   useEffect(() => {
     executePlanHandlerRef.current = handleExecutePlan;
@@ -5357,6 +5448,7 @@ export function SessionPane({
       telemetryVisible={telemetryVisible && conversationTelemetryForegroundEnabled}
       readPlanIdentitySnapshot={readPlanIdentitySnapshot}
       onSendText={handleSendText}
+      onHeldQueueConfirmationRequest={heldQueueSendConfirmation.replace}
       onDraftStateChange={handleComposerDraftStateChange}
       composerRestoreRequest={composerRestoreRequest}
       onComposerRestoreApplied={handleComposerRestoreApplied}
@@ -5494,6 +5586,14 @@ export function SessionPane({
         />
       ) : null}
       {composerNode}
+      {/* 暂停队列二次确认弹窗的唯一渲染处（docs/specs/plan-card-execute.md 规则 61/64）：
+          Composer 与计划卡的提交都把冻结的继续闭包上报到 pane，这里统一确认/取消。 */}
+      <HeldQueueSendConfirmationDialog
+        request={heldQueueSendConfirmation.request}
+        settling={heldQueueSendConfirmation.settling}
+        onSettle={heldQueueSendConfirmation.settleWith}
+        onCancel={heldQueueSendConfirmation.cancelAndClose}
+      />
       {/* 办公模式显示主动任务推荐；编程模式保留原有小型场景入口。 */}
       {isDraft && (!isOfficeMode || sharedSettings?.proactiveSuggestionsEnabled === true) ? (
         <ConversationDraftSuggestedPromptsContainer

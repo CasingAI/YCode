@@ -42,20 +42,46 @@ export function resolvePlanExecuteTarget(input: {
   return "yolo";
 }
 
+/** 与 composer 发送结果同构（ConversationComposerSendResult）。 */
+export type PlanSubmissionSendStatus = "sent" | "blocked" | "confirmationRequired";
+
 /**
- * 执行计划：解析目标后必须在同一同步栈内先切档、再发送。
+ * 一次执行计划提交的完整结果。`blocked` / `confirmationRequired` / `error`
+ * 都必须由调用方给出可见呈现，不得静默丢弃（plan-card-execute.md 规则 61）。
+ */
+export type PlanSubmissionOutcome =
+  | { target: PlanExecuteTarget; status: PlanSubmissionSendStatus }
+  | { target: PlanExecuteTarget; status: "error"; message: string };
+
+/** 同步发起部分的结果：target 立即可用，outcome 随 sendText 的 promise 落定。 */
+export interface PlanSubmissionStart {
+  target: PlanExecuteTarget;
+  outcome: Promise<PlanSubmissionOutcome>;
+}
+
+/**
+ * 执行计划：解析目标后必须在同一同步栈内先切档、再发起发送。
  *
  * `switchMode` 走既有草稿写入路径（useDraftConfigControl 会同步更新 draftConfigRef），
  * `sendText` 紧随其后冻结本次 submission；分两帧会让提交带上旧的 Plan 档。
+ * 发送是异步的：发起在同步栈内完成，最终结果经 outcome 回传，reject 一律
+ * 归一成 status:"error"，调用方不会遇到未处理拒绝。
  */
 export function executePlanSubmission(input: {
   snapshotConfig?: PlanExecutionConfigSource | null;
   draftMode?: unknown;
   switchMode: (mode: PlanExecuteTarget) => void;
-  sendText: () => void;
-}): PlanExecuteTarget {
+  sendText: () => Promise<PlanSubmissionSendStatus>;
+}): PlanSubmissionStart {
   const target = resolvePlanExecuteTarget(input);
   input.switchMode(target);
-  input.sendText();
-  return target;
+  const outcome = input.sendText().then(
+    (status): PlanSubmissionOutcome => ({ target, status }),
+    (error: unknown): PlanSubmissionOutcome => ({
+      target,
+      status: "error",
+      message: error instanceof Error ? error.message : String(error),
+    }),
+  );
+  return { target, outcome };
 }
