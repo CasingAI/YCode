@@ -457,7 +457,15 @@ export class ConversationProjectionStore {
   private generation = 0;
   // 首次订阅尚未拿到 ACK 时，runtime available 只是当前启动流程的正常完成信号；
   // 记录在途数量，避免生命周期通知再次启动 connect，制造同 topic 的订阅替换竞态。
-  private connectInFlight = 0;
+  /**
+   * 当前代在途 connect 的 generation；null = 无在途请求。
+   *
+   * runtime 换代竞态（specs/conversation-subscription-lifecycle.md 不变量 I1）：
+   * unavailable 升代后，旧代 connect 已是死请求，「在途数量 > 0」不能证明「有人
+   * 负责启动」。只有 generation 等于当前值的 connect 才是有效接棒人；新 connect
+   * 自然取代旧身份，旧代 finally 不误清新代的标记。
+   */
+  private activeConnectGeneration: number | null = null;
   /**
    * subscribe ACK mode 持久到该代首个 logical frame；不能只依赖同步 activate 栈，
    * 因为 notification 可在 ACK Promise resolve 后异步到达。
@@ -628,7 +636,7 @@ export class ConversationProjectionStore {
       rendererPrepareMs: roundedDuration(connectStartedAt, subscribeStartedAt),
     };
     this.initialSubscribeAckAt = null;
-    this.connectInFlight += 1;
+    this.activeConnectGeneration = generation;
     this.setState({
       status: "connecting",
       rendererTiming: this.sessionOpenRendererTiming,
@@ -726,7 +734,11 @@ export class ConversationProjectionStore {
       logger.warn(`[v4-store] subscribe ${this.topic} 失败: ${message}`);
       this.setState({ status: "error", lastError: message });
     } finally {
-      this.connectInFlight -= 1;
+      // 只结算自己的代际身份：新代 connect 已取代身份时不清除（specs/
+      // conversation-subscription-lifecycle.md 不变量 I3）。
+      if (this.activeConnectGeneration === generation) {
+        this.activeConnectGeneration = null;
+      }
     }
   }
 
@@ -791,13 +803,17 @@ export class ConversationProjectionStore {
     if (this.closed) return;
     this.clearRuntimeRecycleRetry();
     this.runtimeRecycleRetryAttempt = 0;
-    if (this.connectInFlight > 0) {
-      // 冷启动 spawn 会在首次 subscribe ACK
-      // 返回前广播 available。若这里立即再 connect，服务端会按同一 connection/topic
-      // 替换旧订阅；旧 ACK 随即被本地代际防护退订，首帧交接存在竞态，面板可能永久无快照。
-      // 当前在途 connect 已经负责完成这次启动，不需要重复重订阅。
+    if (this.activeConnectGeneration === this.generation) {
+      // 冷启动 spawn 会在首次 subscribe ACK 返回前广播 available。若这里立即再
+      // connect，服务端会按同一 connection/topic 替换旧订阅；旧 ACK 随即被本地
+      // 代际防护退订，首帧交接存在竞态。当前代在途 connect 已经负责完成这次启动，
+      // 重复 available 也合并进它（specs/conversation-subscription-lifecycle.md
+      // 不变量 I2/I4）。
       return;
     }
+    // 在途 connect 属旧代（unavailable 已升代）：其 ACK 注定被代际防护丢弃，等待
+    // 没有意义。清掉退避 timer 的同时必须有人接棒，否则 connecting 无 timer、无
+    // 在途请求、无 error 出口，成为永久转圈（不变量 I1）。
     this.handleRuntimeRestart("runtimeRestart");
   }
 
