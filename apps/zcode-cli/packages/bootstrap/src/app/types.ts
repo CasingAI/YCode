@@ -374,6 +374,12 @@ export interface ZCodeApp {
   setCustomSessionTitle(input: { title: string; traceContext?: TraceContext }): Promise<void>;
   readToolResultArtifact(uri: string): Promise<ToolArtifactReadResult>;
   /**
+   * 恢复读取作用域透传（语义见 ToolArtifactStorePort.runWithArtifactReadScope）：
+   * work 期间 read/stat 共享按会话目录的产物目录索引。缺席即 artifact store
+   * 不支持，调用方按原逐条读取路径执行。
+   */
+  runWithArtifactReadScope?<T>(work: () => Promise<T>): Promise<T>;
+  /**
    * 非媒体上传附件（writePromptAttachment 按原扩展名寄存的原始字节 artifact）→
    * agent 可读的物理路径。缺席或引用失效返回 null，调用方回退旧的文本解码/元信息分支。
    */

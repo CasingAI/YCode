@@ -1,5 +1,6 @@
 // Storage adapters - EventStore, ArtifactStore, MemoryStore implementations
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -47,6 +48,19 @@ export interface NodeToolArtifactStoreOptions {
   /** New YCode root used for all writes and ycode-artifact reads. */
   ycodeRootDir: string;
   videoCacheRootDir: string;
+  /**
+   * 会话目录枚举入口（默认 readdir）。仅测试注入以计数/伪造目录内容；
+   * 生产不得替换，语义必须与 readdir 一致（含错误抛出）。
+   */
+  listSessionDir?: (sessionDir: string) => Promise<string[]>;
+}
+
+/** 恢复读取作用域内的会话目录索引态（见 runWithArtifactReadScope）。 */
+interface ArtifactReadScopeState {
+  /** sessionDir → 目录文件名集合（插入序 = readdir 序，保证重复匹配语义不变）。 */
+  indexes: Map<string, Set<string>>;
+  /** sessionDir → exact miss 刷新单飞；settle 即删，不缓存刷新结果本身。 */
+  refreshFlights: Map<string, Promise<void>>;
 }
 
 export class NodeToolArtifactStore implements ToolArtifactStorePort {
@@ -55,10 +69,17 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
   private readonly rootDir: string;
   private readonly ycodeRootDir: string;
   private readonly videoCacheRootDir: string;
+  private readonly listSessionDir: (sessionDir: string) => Promise<string[]>;
   private readonly mediaAttachmentPathFlights = new Map<
     string,
     Promise<MediaAttachmentPathResult>
   >();
+  /**
+   * 恢复读取作用域（docs/specs/cold-resume-material-dedup.md）。AsyncLocalStorage
+   * 让作用域沿 readArtifact 调用链自动传播（含摘要聚合的 8 worker 并发），
+   * 中间纯函数层不需要透传 scope 参数；作用域结束索引整体释放，不做跨代次缓存。
+   */
+  private readonly artifactReadScope = new AsyncLocalStorage<ArtifactReadScopeState>();
 
   constructor(options: NodeToolArtifactStoreOptions) {
     this.imageCacheRootDir = options.imageCacheRootDir;
@@ -66,6 +87,11 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
     this.ycodeRootDir = options.ycodeRootDir;
     this.pdfCacheRootDir = options.pdfCacheRootDir ?? join(dirname(options.rootDir), "pdf-cache");
     this.videoCacheRootDir = options.videoCacheRootDir;
+    this.listSessionDir = options.listSessionDir ?? readdir;
+  }
+
+  runWithArtifactReadScope<T>(work: () => Promise<T>): Promise<T> {
+    return this.artifactReadScope.run({ indexes: new Map(), refreshFlights: new Map() }, work);
   }
 
   async writeToolResultArtifact(
@@ -89,6 +115,7 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
     await mkdir(sessionDir, { recursive: true });
     maybeThrowStorageFsFault({ operation: "writeFile", path });
     await writeFile(path, request.content, "utf8");
+    this.indexWrittenArtifact(sessionDir, fileName);
 
     return {
       id: artifactId,
@@ -123,6 +150,7 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
     await mkdir(sessionDir, { recursive: true });
     maybeThrowStorageFsFault({ operation: "writeFile", path });
     await writeFile(path, content);
+    this.indexWrittenArtifact(sessionDir, fileName);
 
     return {
       id: artifactId,
@@ -180,13 +208,112 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
   ): Promise<{ path: string; contentType: string; bytes: Buffer }> {
     const { artifactId, sessionId, scheme } = parseArtifactUri(uri);
     const sessionDir = join(this.rootForScheme(scheme), sanitizePathSegment(sessionId));
-    const entries = await readdir(sessionDir);
+    const scope = this.artifactReadScope.getStore();
+    if (!scope) {
+      const fileName = await this.locateByEnumeration(sessionDir, artifactId, uri);
+      const path = join(sessionDir, fileName);
+      return { path, contentType: contentTypeForFileName(fileName), bytes: await readFile(path) };
+    }
+    const fileName = await this.locateArtifact(scope, sessionDir, artifactId, uri);
+    const path = join(sessionDir, fileName);
+    return {
+      path,
+      contentType: contentTypeForFileName(fileName),
+      bytes: await this.readScopedFile(scope, sessionDir, artifactId, uri, path),
+    };
+  }
+
+  /** 无作用域时的定位：逐条枚举（与历史行为一致，每次 read/stat 都枚举目录）。 */
+  private async locateByEnumeration(
+    sessionDir: string,
+    artifactId: string,
+    uri: string,
+  ): Promise<string> {
+    const entries = await this.listSessionDir(sessionDir);
     const fileName = entries.find((entry) => entry.includes(artifactId));
     if (!fileName) {
       throw new Error(`Tool artifact not found: ${uri}`);
     }
-    const path = join(sessionDir, fileName);
-    return { path, contentType: contentTypeForFileName(fileName), bytes: await readFile(path) };
+    return fileName;
+  }
+
+  /**
+   * 作用域内定位：同目录首读建一次索引；未命中按 exact miss 刷新一次再找
+   * （恢复期间新写入的产物因此可见）。Set 插入序 = 枚举序，重复匹配取第一个
+   * 的语义与逐条 readdir 基线一致。
+   */
+  private async locateArtifact(
+    scope: ArtifactReadScopeState,
+    sessionDir: string,
+    artifactId: string,
+    uri: string,
+  ): Promise<string> {
+    let entries = scope.indexes.get(sessionDir);
+    if (!entries) {
+      entries = await this.enumerateSessionDir(sessionDir);
+      scope.indexes.set(sessionDir, entries);
+    }
+    let fileName = findArtifactFileName(entries, artifactId);
+    if (fileName) return fileName;
+    await this.refreshSessionDirIndex(scope, sessionDir);
+    const refreshed = scope.indexes.get(sessionDir);
+    fileName = refreshed ? findArtifactFileName(refreshed, artifactId) : undefined;
+    if (!fileName) {
+      throw new Error(`Tool artifact not found: ${uri}`);
+    }
+    return fileName;
+  }
+
+  /**
+   * 索引命中但文件已被删除（恢复期间外部清理）：刷新一次索引重试定位，
+   * 保持 "not found" 错误语义与逐条枚举基线一致，不把过期索引泄漏成裸 ENOENT。
+   */
+  private async readScopedFile(
+    scope: ArtifactReadScopeState,
+    sessionDir: string,
+    artifactId: string,
+    uri: string,
+    path: string,
+  ): Promise<Buffer> {
+    try {
+      return await readFile(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await this.refreshSessionDirIndex(scope, sessionDir);
+      const refreshed = scope.indexes.get(sessionDir);
+      const fileName = refreshed ? findArtifactFileName(refreshed, artifactId) : undefined;
+      if (!fileName) {
+        throw new Error(`Tool artifact not found: ${uri}`, { cause: error });
+      }
+      return readFile(join(sessionDir, fileName));
+    }
+  }
+
+  /** exact miss 刷新单飞：并发 miss 共享同一次枚举，settle 即删，不缓存刷新本身。 */
+  private refreshSessionDirIndex(scope: ArtifactReadScopeState, sessionDir: string): Promise<void> {
+    const existing = scope.refreshFlights.get(sessionDir);
+    if (existing) return existing;
+    const flight = this.enumerateSessionDir(sessionDir)
+      .then((entries) => {
+        scope.indexes.set(sessionDir, entries);
+      })
+      .finally(() => {
+        if (scope.refreshFlights.get(sessionDir) === flight) {
+          scope.refreshFlights.delete(sessionDir);
+        }
+      });
+    scope.refreshFlights.set(sessionDir, flight);
+    return flight;
+  }
+
+  private enumerateSessionDir(sessionDir: string): Promise<Set<string>> {
+    return this.listSessionDir(sessionDir).then((entries) => new Set(entries));
+  }
+
+  /** 作用域内写入后同步进索引：写后立读不触发 exact miss 刷新。 */
+  private indexWrittenArtifact(sessionDir: string, fileName: string): void {
+    const entries = this.artifactReadScope.getStore()?.indexes.get(sessionDir);
+    if (entries) entries.add(fileName);
   }
 
   private rootForScheme(scheme: "zcode-artifact:" | "ycode-artifact:"): string {
@@ -204,9 +331,10 @@ export class NodeToolArtifactStore implements ToolArtifactStorePort {
     }
     const { artifactId, sessionId, scheme } = parseArtifactUri(request.uri);
     const sessionDir = join(this.rootForScheme(scheme), sanitizePathSegment(sessionId));
-    const entries = await readdir(sessionDir);
-    const fileName = entries.find((entry) => entry.includes(artifactId));
-    if (!fileName) throw new Error(`Tool artifact not found: ${request.uri}`);
+    const scope = this.artifactReadScope.getStore();
+    const fileName = scope
+      ? await this.locateArtifact(scope, sessionDir, artifactId, request.uri)
+      : await this.locateByEnumeration(sessionDir, artifactId, request.uri);
     const path = join(sessionDir, fileName);
     const artifactStat = await stat(path);
     return {
@@ -320,6 +448,14 @@ export function createNodeToolArtifactStore(
 
 function sanitizePathSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
+}
+
+/** 与逐条枚举基线同序的匹配：首个文件名包含 artifactId 的条目。 */
+function findArtifactFileName(entries: Set<string>, artifactId: string): string | undefined {
+  for (const entry of entries) {
+    if (entry.includes(artifactId)) return entry;
+  }
+  return undefined;
 }
 
 function extensionForContentType(contentType: string): string {

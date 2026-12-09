@@ -1045,6 +1045,13 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         modelAdapter.setModelIoFullRetentionEnabled(enabled),
       readToolResultArtifact: (uri) =>
         artifactStore.readToolResultArtifact({ uri, trace: traceContext }),
+      // 恢复读取作用域透传：store 不支持（旧实现/测试夹具）时缺席，调用方逐条读取。
+      ...(artifactStore.runWithArtifactReadScope
+        ? {
+            runWithArtifactReadScope: <T>(work: () => Promise<T>): Promise<T> =>
+              artifactStore.runWithArtifactReadScope!(work),
+          }
+        : {}),
       // wire/staging 全程是 decoded chunk；只有完整 checksum commit 后才在
       // CLI 进程内恢复既有 data-URL artifact 形态，保持 provider 读取链兼容。
       writePromptAttachment: async (input) => {

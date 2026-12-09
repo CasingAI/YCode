@@ -129,6 +129,15 @@ export interface ToolArtifactStorePort {
     request: ToolArtifactStatRequest,
     options?: { signal?: AbortSignal },
   ): Promise<ToolArtifactStatResult>;
+  /**
+   * 恢复读取作用域：`work` 执行期间，read/stat 按（存储根、scheme、会话目录）
+   * 共享一份产物目录索引，同目录只枚举一次；索引未命中（exact miss）刷新一次
+   * 目录枚举再查找，不用定时刷新。索引随作用域结束释放，不跨作用域、不跨恢复
+   * 代次留存。冷恢复对同一会话目录的成百上千条产物摘要逐条 `readdir` 是主热点
+   * （docs/specs/cold-resume-material-dedup.md）。可选：未实现时调用方按原逐条
+   * 读取路径执行，行为不变。
+   */
+  runWithArtifactReadScope?<T>(work: () => Promise<T>): Promise<T>;
   primeImageAttachmentPath?(
     request: ImageAttachmentPathPrimeRequest,
   ): Promise<MediaAttachmentPathResult>;

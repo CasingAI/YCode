@@ -2236,20 +2236,26 @@ export function createConversationV4Gateway(
       // transcript 为正文权威时会压掉该事件，而 transcript 本身没有文件摘要字段。
       // workspace checkpoint + artifact 才是跨进程持久事实，这里按 user messageId
       // 重建摘要，再交给 transcript hydration 合成同构 ModelComplete。
-      const fileChangeSummariesByMessageId = await buildColdFileChangeSummaries({
-        events: source.memoryEvents,
-        messageIds: source.messages.map((message) => String(message.info.id)),
-        readArtifact: async (snapshotRef) =>
-          (await record.app.readToolResultArtifact(snapshotRef)).content,
-        onArtifactError: (messageId, error) =>
-          context.logger?.warn("v4 cold file change artifact read failed", {
-            error: error instanceof Error ? error.message : String(error),
-            event: "zcode_protocol.v4.hydrate_file_changes_failed",
-            messageId,
-            module: "bootstrap.zcode_protocol",
-            sessionId,
-          }),
-      });
+      // 摘要读取走恢复读取作用域：同一会话目录只枚举一次（8 worker 并发共享同一
+      // 索引，exact miss 刷新一次），store 不支持时按原逐条读取路径执行。
+      const summarizeFileChanges = () =>
+        buildColdFileChangeSummaries({
+          events: source.memoryEvents,
+          messageIds: source.messages.map((message) => String(message.info.id)),
+          readArtifact: async (snapshotRef) =>
+            (await record.app.readToolResultArtifact(snapshotRef)).content,
+          onArtifactError: (messageId, error) =>
+            context.logger?.warn("v4 cold file change artifact read failed", {
+              error: error instanceof Error ? error.message : String(error),
+              event: "zcode_protocol.v4.hydrate_file_changes_failed",
+              messageId,
+              module: "bootstrap.zcode_protocol",
+              sessionId,
+            }),
+        });
+      const fileChangeSummariesByMessageId = record.app.runWithArtifactReadScope
+        ? await record.app.runWithArtifactReadScope(summarizeFileChanges)
+        : await summarizeFileChanges();
       // 冷恢复 transcript 不保存模型能力，旧 hydration 自行填 20 万；
       // provider registry 已在 resume 前同步完成，应按恢复/退避后的当前模型精确取值。
       const contextWindow = resolveSessionModelContextWindow(context, record);
