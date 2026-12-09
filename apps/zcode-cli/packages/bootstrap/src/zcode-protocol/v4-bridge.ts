@@ -81,6 +81,7 @@ import type {
   ForkCommitBundle,
   GoalStatus,
   MessageId,
+  MessageWithParts,
   ModelSelection,
   SessionEvent,
   SessionId,
@@ -398,6 +399,66 @@ async function resolveConversationBackingRecord(
   const stored = await context.deps.sessionStore?.getSession(sessionId as SessionId);
   const parentSessionId = stored?.parentID ? String(stored.parentID) : null;
   return parentSessionId ? context.sessions.get(parentSessionId) : undefined;
+}
+
+/**
+ * 会话内存事件快照：hydration 与 raw 回填共用的唯一事件来源。
+ * record 解析（父 record 兜底）→ eventStore 一致快照（getEvents 与水位之间无 await）
+ * → dwf journal 冷回放 → 计划落盘事实合成。不读 transcript、不算 artifact/usage/
+ * subagent——完整物化的成本对 raw seq 缺口回填全是浪费。
+ * 返回 undefined 表示连父 record 兜底都落空（会话不可恢复）。
+ */
+async function loadConversationMemoryEventSnapshot(
+  context: ZCodeProtocolAgentServerContext,
+  sessionId: string,
+): Promise<
+  | {
+      record: ZCodeProtocolSessionRecord;
+      events: SessionEvent[];
+      sourceEventSeq: number;
+    }
+  | undefined
+> {
+  const record = await resolveConversationBackingRecord(context, sessionId);
+  if (!record) return undefined;
+  // message/part 与 session_entry 的异步读取期间 live sink 仍可收到新事件。
+  // gateway 必须知道 memory eventStore 取快照时的 raw cursor，才能只补 await 窗口内
+  // 的尾部，并把 transcript 合成的 1..N 序列稳定映射回后续 runtime raw seq。
+  // 内存 event store 会淘汰已完成 turn 的瞬态事件，max(events.seq) 会小于真实
+  // 游标，让已淘汰的 delta 被当成 await 窗口尾部重放。两次调用之间没有 await，拿到的是
+  // 同一时刻的一致快照。
+  const [liveEvents, sourceEventSeq] = await Promise.all([
+    record.eventStore.getEvents(sessionId as SessionId),
+    record.eventStore.getLatestSequenceNumber(sessionId as SessionId),
+  ]);
+  // workflow run 的冷回放：journal 回放出的进度
+  // 事件前置到内存事件之前——cold merge 已把该类型归为 memory-only 权威（保序进 supplements），
+  // 投影经同一个 reducer 归约，`workflowRuns` 因此在重启前后一致。
+  const replayed = await replayDynamicWorkflowRunEvents(context, sessionId, record, liveEvents);
+  const replayedEvents = replayed.length === 0 ? liveEvents : [...replayed, ...liveEvents];
+  // 计划落盘事实的第二来源：内存事件重启即失，transcript 不记落盘路径，
+  // 所以从会话计划目录重推导同一份 `plan_file_written`，再交给 merge 按 memory-only
+  // 权威保留。投影按 toolCallId 打行、按值去重，与 live 事件并存是幂等的。
+  // 读目录由运行时自己做（workspaceRoot 与计划子目录是它的知识，远程工作区靠它的 FS 端口落远端）；
+  // 读失败只丢这一条展示事实，不能让整次冷恢复失败，所以就地兜住并记日志。
+  let planFileFacts: SessionPlanFileWrittenFact[] = [];
+  try {
+    planFileFacts = await record.app.runtime.listSessionPlanFileWrittenFacts();
+  } catch (error) {
+    context.logger?.warn("v4 hydrate plan file directory read failed", {
+      error: error instanceof Error ? error.message : String(error),
+      event: "zcode_protocol.v4.hydrate_plan_files_failed",
+      module: "bootstrap.zcode_protocol",
+      sessionId,
+    });
+  }
+  const planFileEvents = synthesizePlanFileWrittenEvents({
+    facts: planFileFacts,
+    sessionId,
+  });
+  const events =
+    planFileEvents.length === 0 ? replayedEvents : [...replayedEvents, ...planFileEvents];
+  return { record, events, sourceEventSeq };
 }
 
 async function previewConversationFileRewind(
@@ -753,6 +814,13 @@ export function createConversationV4Gateway(
     },
   });
   let nativeExecutor: V4CommandExecutor;
+  // 恢复材料作用域（docs/specs/cold-resume-material-dedup.md）：
+  // activateSessionForResume 读取的 persistedMessages 是该次恢复代次的权威
+  // transcript 材料。会话已 live 但首次 READY hydration 未收口时，subscribe 走
+  // hydrate 的 live 分支、不带消息参数——这里暂存 resume 的读取结果，hydrate
+  // 物化成功时消费（删除），失败保留供下次订阅重试。无 TTL、不跨恢复代次复用；
+  // 每次成功 resume 覆盖写入，保证 persistedMessagesReloadRequired 的重读生效。
+  const resumeMaterialScope = new Map<string, MessageWithParts[]>();
   const autoDrainRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const autoDrainV4QueueIfReady = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
     const head = context.v4Gateway?.getQueueHead(record.app.sessionId);
@@ -1753,6 +1821,10 @@ export function createConversationV4Gateway(
         },
         { reusePersistedMessages: true },
       );
+      if (activated.persistedMessages) {
+        // 首次 READY hydration 的 live 分支从这里取材料，不再重读父 transcript。
+        resumeMaterialScope.set(sessionId, activated.persistedMessages);
+      }
       return {
         status: "resumed",
         persistedMessages: activated.persistedMessages,
@@ -2088,22 +2160,24 @@ export function createConversationV4Gateway(
     // 是已完成正文权威，session_entry 只补 legacy goal，内存事件只补
     // 未持久 in-flight 和 queue/permission/control 等 ephemeral 状态。
     loadPersistedEvents: async (sessionId, persistedMessages) => {
-      // dwf workflow actor / subagent 这类 detached live child 没有自己的
-      // bootstrap record（事件经 ingestDetachedLiveSession 走父 record 的 sink 路由）。
-      // context.sessions.get 取不到 record 时不能直接返回 synthesized:false——
-      // 否则首次订阅的 performHydration 会走"保留健康 live publisher"早退分支，
-      // durable transcript 三源合并从不执行——只由 live 事件喂养的投影会丢掉所有
-      // 不以 live 事件形式出现的持久正文。amend-resume 把前驱 transcript 前缀直接
-      // 复制进 session store 来播种 actor 会话，
-      // 这段前缀正属于此类，于是侧栏 actor transcript 只剩本次 live 增量；
-      // 普通崩溃恢复后 warm 窗口同样看不到 crash 前的 actor 消息。
-      // 改用 resolveConversationBackingRecord：child 自身没有 record 时按持久
-      // parentID 落到父 record，只借它的共享 event/artifact store，事件读取仍显式用
-      // child 自己的 sessionId（script workflow child runtime 共享父 event store，
-      // 事件按 child sessionId 归档），因此 sourceEventSeq 仍是 child 的真实水位。
-      // 代价：contextWindow 分母会按父 record 的当前模型解析而不是 actor 模型，纯展示层偏差。
-      const record = await resolveConversationBackingRecord(context, sessionId);
-      if (!record) {
+      // 恢复材料作用域：显式参数优先（冷恢复路径由 ensureResumed 直传），
+      // 其次消费 resume 暂存（live-未-READY 路径），都没有才回退 store.messages
+      // 重读——兜底触发时留 debug 现场便于发现意外重读。
+      const scopedMessages = persistedMessages ?? resumeMaterialScope.get(sessionId);
+      const materialFromScope = persistedMessages === undefined && scopedMessages !== undefined;
+      if (persistedMessages === undefined && !materialFromScope) {
+        log?.debug("v4 hydrate falling back to store.messages re-read", {
+          event: "zcode_protocol.v4.hydrate_material_fallback",
+          module: "bootstrap.zcode_protocol",
+          sessionId,
+        });
+      }
+      // dwf workflow actor / subagent 这类 detached live child 没有自己的 bootstrap
+      // record：快照经 resolveConversationBackingRecord 落到父 record 借共享
+      // event/artifact store，事件读取仍用 child 自己的 sessionId，sourceEventSeq
+      // 仍是 child 的真实水位。
+      const snapshot = await loadConversationMemoryEventSnapshot(context, sessionId);
+      if (!snapshot) {
         // 诊断：hydrate 预期在 runtime 已由 cold-resume 激活后执行；连父 record 兜底
         // 都落空时，返回空事件会把真实的生命周期竞态伪装成“历史为空”，必须留下明确现场。
         context.logger?.warn("ZCode Protocol v4 hydrate has no active runtime", {
@@ -2115,43 +2189,7 @@ export function createConversationV4Gateway(
         });
         return { events: [], synthesized: false, sourceEventSeq: 0 };
       }
-      // message/part 与 session_entry 的异步读取期间 live sink 仍可收到新事件。
-      // gateway 必须知道 memory eventStore 取快照时的 raw cursor，才能只补 await 窗口内
-      // 的尾部，并把 transcript 合成的 1..N 序列稳定映射回后续 runtime raw seq。
-      // 内存 event store 会淘汰已完成 turn 的瞬态事件，max(events.seq) 会小于真实
-      // 游标，让已淘汰的 delta 被当成 await 窗口尾部重放。两次调用之间没有 await，拿到的是
-      // 同一时刻的一致快照。
-      const [liveEvents, sourceEventSeq] = await Promise.all([
-        record.eventStore.getEvents(sessionId as SessionId),
-        record.eventStore.getLatestSequenceNumber(sessionId as SessionId),
-      ]);
-      // workflow run 的冷回放：journal 回放出的进度
-      // 事件前置到内存事件之前——cold merge 已把该类型归为 memory-only 权威（保序进 supplements），
-      // 投影经同一个 reducer 归约，`workflowRuns` 因此在重启前后一致。
-      const replayed = await replayDynamicWorkflowRunEvents(context, sessionId, record, liveEvents);
-      const replayedEvents = replayed.length === 0 ? liveEvents : [...replayed, ...liveEvents];
-      // 计划落盘事实的第二来源：内存事件重启即失，transcript 不记落盘路径，
-      // 所以从会话计划目录重推导同一份 `plan_file_written`，再交给 merge 按 memory-only
-      // 权威保留。投影按 toolCallId 打行、按值去重，与 live 事件并存是幂等的。
-      // 读目录由运行时自己做（workspaceRoot 与计划子目录是它的知识，远程工作区靠它的 FS 端口落远端）；
-      // 读失败只丢这一条展示事实，不能让整次冷恢复失败，所以就地兜住并记日志。
-      let planFileFacts: SessionPlanFileWrittenFact[] = [];
-      try {
-        planFileFacts = await record.app.runtime.listSessionPlanFileWrittenFacts();
-      } catch (error) {
-        context.logger?.warn("v4 hydrate plan file directory read failed", {
-          error: error instanceof Error ? error.message : String(error),
-          event: "zcode_protocol.v4.hydrate_plan_files_failed",
-          module: "bootstrap.zcode_protocol",
-          sessionId,
-        });
-      }
-      const planFileEvents = synthesizePlanFileWrittenEvents({
-        facts: planFileFacts,
-        sessionId,
-      });
-      const events =
-        planFileEvents.length === 0 ? replayedEvents : [...replayedEvents, ...planFileEvents];
+      const { record, events, sourceEventSeq } = snapshot;
       const store = context.deps.sessionStore;
       let detachedModeSeed: CollaborationMode | undefined;
       if (!context.sessions.has(sessionId) && store) {
@@ -2169,7 +2207,7 @@ export function createConversationV4Gateway(
       }
       const source = await loadPersistedConversationMaterialization({
         memoryEvents: events,
-        persistedMessages,
+        persistedMessages: scopedMessages,
         sessionId,
         ...(store
           ? {
@@ -2250,11 +2288,19 @@ export function createConversationV4Gateway(
       // transcript 可恢复 Agent row，却不能证明 child session 已经落库。
       // 这里在 gateway 的 raw-event buffer 补回前生成校验种子，既排除旧幽灵引用，
       // 又避免异步查询覆盖 seed 之后新到达的 live spawn/stop。
+      // 用 source.messages（与投影同一条裁剪后分支）而非原始全量：rewind/revert
+      // 裁掉的 Agent row 投影里没有，seed 收进它们反而会造出幽灵 child 引用；
+      // 原实现传原始 persistedMessages（live 分支为 undefined），会触发第三次
+      // 全量 transcript 读取。
       const subagents = await listSessionSubagents(
         context,
         { sessionId, endedLimit: 1 },
-        persistedMessages,
+        source.messages,
       );
+      // 物化成功即消费作用域材料；失败时保留，下次订阅重试仍可复用。
+      if (materialFromScope) {
+        resumeMaterialScope.delete(sessionId);
+      }
       return {
         events: merged.events,
         // 与合成事件共用本次查询结果；不在后续回填阶段重新读取另一份容量。
@@ -2270,6 +2316,19 @@ export function createConversationV4Gateway(
         ...(source.sharedContextImport ? { sharedContextImport: source.sharedContextImport } : {}),
         ...(detachedModeSeed ? { configSeed: { mode: detachedModeSeed } } : {}),
         sourceEventSeq,
+      };
+    },
+    // raw seq 缺口回填的轻量通道：只回内存事件快照，不触发 transcript 物化
+    // （transcript 读取、artifact 摘要、usage 统计、subagent seeds 对补 seq 全是浪费）。
+    // synthesized 恒为 false：hydrate 是否由 transcript 反向合成由 gateway 的
+    // synthesizedHydrations 记忆判定并 fail-closed，这里不再为判定重读 transcript。
+    loadConversationMemoryEvents: async (sessionId) => {
+      const snapshot = await loadConversationMemoryEventSnapshot(context, sessionId);
+      if (!snapshot) return { events: [], synthesized: false, sourceEventSeq: 0 };
+      return {
+        events: snapshot.events,
+        synthesized: false,
+        sourceEventSeq: snapshot.sourceEventSeq,
       };
     },
     onError: (scope, error, errorContext) =>

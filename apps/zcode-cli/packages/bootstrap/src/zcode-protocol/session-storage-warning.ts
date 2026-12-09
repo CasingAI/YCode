@@ -80,9 +80,7 @@ export function createSessionStorageWarningHost(
   const inflightScans = new Map<string, Promise<ScanOutput>>();
   let scanChain: Promise<unknown> = Promise.resolve();
 
-  const executeScan = async (
-    sessionIds: string[],
-  ): Promise<ScanOutput> => {
+  const executeScan = async (sessionIds: string[]): Promise<ScanOutput> => {
     const roots = context.deps.sessionStorageRoots;
     if (!roots || roots.length === 0) {
       throw new Error("fault.sessionStorage.unavailable");
@@ -113,10 +111,7 @@ export function createSessionStorageWarningHost(
     }
   };
 
-  const acquireScan = (
-    sessionId: string,
-    sessionIds: string[],
-  ): Promise<ScanOutput> => {
+  const acquireScan = (sessionId: string, sessionIds: string[]): Promise<ScanOutput> => {
     const existing = inflightScans.get(sessionId);
     if (existing) return existing;
     const scan = scanChain.then(() => executeScan(sessionIds));
@@ -126,10 +121,12 @@ export function createSessionStorageWarningHost(
       () => undefined,
     );
     inflightScans.set(sessionId, scan);
-    void scan.catch(() => undefined).then(() => {
-      // settle 即释放：后续查询拿到的是新扫描，不是缓存结果。
-      if (inflightScans.get(sessionId) === scan) inflightScans.delete(sessionId);
-    });
+    void scan
+      .catch(() => undefined)
+      .then(() => {
+        // settle 即释放：后续查询拿到的是新扫描，不是缓存结果。
+        if (inflightScans.get(sessionId) === scan) inflightScans.delete(sessionId);
+      });
     return scan;
   };
 

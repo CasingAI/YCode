@@ -31,7 +31,7 @@ interface Harness {
 }
 
 /** method 进入 handler 时若登记了 gate 则挂起，直到测试释放。 */
-function createHarness(handledMethods: Set<string>): Harness {
+function createHarness(): Harness {
   const input = new PassThrough();
   const output = new PassThrough();
   const received: string[] = [];
@@ -56,7 +56,15 @@ function createHarness(handledMethods: Set<string>): Harness {
     },
   });
   connection.start();
-  return { connection, input, output, received, gates, finished, waitForClose: connection.waitForClose() };
+  return {
+    connection,
+    input,
+    output,
+    received,
+    gates,
+    finished,
+    waitForClose: connection.waitForClose(),
+  };
 }
 
 async function writeLine(harness: Harness, payload: Record<string, unknown>): Promise<void> {
@@ -84,7 +92,7 @@ async function closeHarness(harness: Harness): Promise<void> {
 }
 
 test("慢 sessionStorageUsage 不阻塞后续 unsubscribe（只读通道）", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationSessionStorageUsage, createDeferred());
   void writeLine(harness, request(1, V4_METHODS.conversationSessionStorageUsage));
   await settleMacrotasks();
@@ -107,7 +115,7 @@ test("慢 sessionStorageUsage 不阻塞后续 unsubscribe（只读通道）", as
 });
 
 test("慢 sessionStorageUsage 不阻塞后续普通请求（不占串行链）", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationSessionStorageUsage, createDeferred());
   void writeLine(harness, request(1, V4_METHODS.conversationSessionStorageUsage));
   await settleMacrotasks();
@@ -125,7 +133,7 @@ test("慢 sessionStorageUsage 不阻塞后续普通请求（不占串行链）",
 });
 
 test("普通请求保持 FIFO 串行", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationRowsRange, createDeferred());
   void writeLine(harness, request(1, V4_METHODS.conversationRowsRange));
   await settleMacrotasks();
@@ -146,7 +154,7 @@ test("普通请求保持 FIFO 串行", async () => {
 });
 
 test("只读通道等待前序普通请求真正开始（同一批输入不越过初始化）", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationRowsRange, createDeferred());
   // 同一 chunk：rowsRange 先入串行链，storageUsage 随后到。storageUsage 必须等
   // rowsRange 真正开始 handler 后才进入，不得越过未开始的普通请求。
@@ -175,7 +183,7 @@ test("只读通道等待前序普通请求真正开始（同一批输入不越�
 });
 
 test("控制旁路保持：sessionStop 越过挂起的普通请求进入 handler", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationRowsRange, createDeferred());
   void writeLine(harness, request(1, V4_METHODS.conversationRowsRange));
   await settleMacrotasks();
@@ -192,7 +200,7 @@ test("控制旁路保持：sessionStop 越过挂起的普通请求进入 handler
 });
 
 test("两个并发 sessionStorageUsage 互不阻塞（通道内允许并发）", async () => {
-  const harness = createHarness(new Set());
+  const harness = createHarness();
   harness.gates.set(V4_METHODS.conversationSessionStorageUsage, createDeferred());
   void writeLine(harness, request(1, V4_METHODS.conversationSessionStorageUsage));
   await settleMacrotasks();

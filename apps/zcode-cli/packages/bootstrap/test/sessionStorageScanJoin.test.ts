@@ -26,9 +26,10 @@ function createContext(temporaryRoot: string, fileSystemGate?: () => Promise<voi
     },
     sessions: new Map(),
   } as unknown as ZCodeProtocolAgentServerContext;
-  return createSessionStorageWarningHost(context, {
-    ...(fileSystemGate ? { beforeFilesystemOperation: fileSystemGate } : {}),
-  });
+  return createSessionStorageWarningHost(
+    context,
+    fileSystemGate ? { beforeFilesystemOperation: fileSystemGate } : {},
+  );
 }
 
 async function settleMacrotasks(): Promise<void> {

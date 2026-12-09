@@ -38,11 +38,7 @@ import type {
   FileSystemErrorCode,
 } from "@zcode/contracts";
 import type { ConversationSnapshot } from "@zcode/shared/zcode-protocol-v4";
-import {
-  SessionEventType,
-  isFileSystemPortError,
-  type ModelStreamingKind,
-} from "@zcode/contracts";
+import { SessionEventType, isFileSystemPortError, type ModelStreamingKind } from "@zcode/contracts";
 import type { ZCodeWorkspaceRef } from "@zcode/shared";
 import { extractMarkdownArtifactImageRefs, isToolArtifactUri } from "@zcode/shared";
 import {
@@ -493,6 +489,13 @@ export interface V4GatewayHost {
     sessionId: string,
     persistedMessages?: MessageWithParts[],
   ): Promise<PersistedEventsLoadResult>;
+  /**
+   * raw seq 缺口回填的轻量通道（docs/specs/cold-resume-material-dedup.md）：
+   * 只取内存事件快照 + dwf/planFile 补充，不读 durable transcript、不算
+   * artifact 摘要 / usage / subagent 种子——回填只消费事件，完整物化的成本
+   * 对它全是浪费。宿主未实现时回退 loadPersistedEvents（旧宿主兼容）。
+   */
+  loadConversationMemoryEvents?(sessionId: string): Promise<PersistedEventsLoadResult>;
   /** 仅用于低频生命周期和恢复裁决；高频 event/stream trace 禁止走生产日志。 */
   onDebug?(message: string): void;
   onError?(scope: string, error: unknown, context?: V4GatewayErrorContext): void;
@@ -724,6 +727,11 @@ export class ConversationV4Gateway {
   private readonly configPublishers = new Map<string, WorkspaceConfigPublisher>();
   /** 已完成首次 hydration 的 session（避免重复重建 / 双计，见 hydratePublisher）。 */
   private readonly hydratedSessions = new Set<string>();
+  /**
+   * 首次 hydration 的 synthesized 结果（transcript 反向合成 = 投影以持久转录为权威）。
+   * raw seq 回填据此决定是否可以信任内存事件流；该状态与 hydratedSessions 同生命周期。
+   */
+  private readonly synthesizedHydrations = new Set<string>();
   /** 首次 hydration 按 session 单飞；并发 pane 共享同一份重建结果。 */
   private readonly hydrationInFlight = new Map<string, Promise<ConversationTopicPublisher>>();
   /** cold activation 到 hydration 的 READY 水位；只阻塞本次恢复期间的 command/query。 */
@@ -1080,6 +1088,7 @@ export class ConversationV4Gateway {
       }
       await this.hydrationInFlight.get(sessionId);
       this.hydratedSessions.delete(sessionId);
+      this.synthesizedHydrations.delete(sessionId);
       await this.hydratePublisher(sessionId, undefined, true);
     }
     await this.waitForProjectionEventCommit(sessionId, eventId);
@@ -1187,6 +1196,8 @@ export class ConversationV4Gateway {
     // hydration 补齐缺段——静默丢会让内容缺失直到用户手动刷新才恢复。
     if (publisher.getDroppedContentStreamEventCount() > 0 && this.hydratedSessions.has(sessionId)) {
       this.hydratedSessions.delete(sessionId);
+      // assistant 守恒触发的强制重建会让 synthesized 状态在重建时重写；先按未知处理。
+      this.synthesizedHydrations.delete(sessionId);
       this.host.onError?.(
         "v4.assistantConservation",
         new Error(
@@ -3293,6 +3304,7 @@ export class ConversationV4Gateway {
     if (disposedPublisher) this.streamingPlanToolIds.delete(disposedPublisher);
     this.publishers.delete(sessionId);
     this.hydratedSessions.delete(sessionId);
+    this.synthesizedHydrations.delete(sessionId);
     const hydrationBuffer = this.hydrationBuffers.get(sessionId);
     if (hydrationBuffer) hydrationBuffer.cancelled = true;
     this.hydrationBuffers.delete(sessionId);
@@ -3349,6 +3361,7 @@ export class ConversationV4Gateway {
     this.indexFlushTimers.clear();
     this.publishers.clear();
     this.hydratedSessions.clear();
+    this.synthesizedHydrations.clear();
     for (const buffer of this.hydrationBuffers.values()) buffer.cancelled = true;
     this.hydrationBuffers.clear();
     this.hydrationInFlight.clear();
@@ -3562,6 +3575,8 @@ export class ConversationV4Gateway {
         loaded.usageSeed,
       );
       this.hydratedSessions.add(sessionId);
+      // 保留分支的前提是 !loaded.synthesized：事件日志完整，回填可信任内存事件。
+      this.synthesizedHydrations.delete(sessionId);
       this.publishCurrentSummaryToIndex(sessionId);
       return latestPublisher;
     }
@@ -3730,6 +3745,11 @@ export class ConversationV4Gateway {
       }
     }
     this.hydratedSessions.add(sessionId);
+    if (loaded.synthesized) {
+      this.synthesizedHydrations.add(sessionId);
+    } else {
+      this.synthesizedHydrations.delete(sessionId);
+    }
     this.publishCurrentSummaryToIndex(sessionId);
     return publisher;
   }
@@ -3976,10 +3996,18 @@ export class ConversationV4Gateway {
     wantedEventIds: string[] | null,
     missingRawSeq: number | null,
   ): Promise<boolean> {
-    if (!this.host.loadPersistedEvents) return false;
+    // 回填只消费事件流：优先走宿主的轻量通道（内存事件快照，不读 transcript、
+    // 不算 artifact/usage/subagent——完整物化的成本对回填全是浪费）。
+    // synthesized 会话的合成序列不是 raw seq，混进来会伪造顺序事实，
+    // 直接放弃；synthesized 状态来自首次 hydration 的记录，宿主未记录时
+    // fail-closed 按 synthesized 处理。
+    if (this.synthesizedHydrations.has(sessionId)) return false;
+    if (!this.host.loadConversationMemoryEvents && !this.host.loadPersistedEvents) return false;
     let loaded: PersistedEventsLoadResult;
     try {
-      loaded = await this.host.loadPersistedEvents(sessionId);
+      loaded = this.host.loadConversationMemoryEvents
+        ? await this.host.loadConversationMemoryEvents(sessionId)
+        : await this.host.loadPersistedEvents!(sessionId);
     } catch (error) {
       this.host.onError?.("fault.rawSeq.gapBackfill", error, {
         missingRawSeq,
@@ -3988,7 +4016,6 @@ export class ConversationV4Gateway {
       });
       return false;
     }
-    // synthesized 的 1..N 是冷合成编号，不是 runtime raw seq，混进来会伪造顺序事实。
     if (this.disposed || loaded.synthesized) return false;
     const wanted = wantedEventIds === null ? undefined : new Set(wantedEventIds);
     const fill = loaded.events
