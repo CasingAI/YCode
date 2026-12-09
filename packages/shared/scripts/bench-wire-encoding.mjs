@@ -95,12 +95,17 @@ function vqlByteLength(value) {
 
 // 旧 measure 全量复刻（含每调用新建 TextEncoder 与三层完整序列化）。
 function oldMeasure(wire) {
-  const cliNdjsonBytes = oldUtf8JsonByteLength({ method: "v4/conversation/frame", params: wire }) + 1;
+  const cliNdjsonBytes =
+    oldUtf8JsonByteLength({ method: "v4/conversation/frame", params: wire }) + 1;
   const wireJsonBytes = oldUtf8JsonByteLength(wire);
   const maxEventIdJsonBytes = String(Number.MAX_SAFE_INTEGER).length;
   const maxEventIdSerializedBytes = 1 + vqlByteLength(maxEventIdJsonBytes) + maxEventIdJsonBytes;
   const channelHeaderBytes =
-    1 + vqlByteLength(2) + 1 + vqlByteLength(CHANNEL_EVENT_RESPONSE_TYPE) + maxEventIdSerializedBytes;
+    1 +
+    vqlByteLength(2) +
+    1 +
+    vqlByteLength(CHANNEL_EVENT_RESPONSE_TYPE) +
+    maxEventIdSerializedBytes;
   const channelPayloadBytes = channelHeaderBytes + 1 + vqlByteLength(wireJsonBytes) + wireJsonBytes;
   const channelSocketBytes = channelPayloadBytes + SOCKET_PROTOCOL_HEADER_BYTES;
   const dataBase64Bytes = 4 * Math.ceil(channelPayloadBytes / 3);
@@ -136,14 +141,22 @@ class EncodeError extends Error {
 
 function oldHardBound(value, maximum, name) {
   const resolved = value ?? maximum;
-  if (!Number.isFinite(resolved) || resolved <= 0) throw new EncodeError(`proto.invalidLimit.${name}`);
+  if (!Number.isFinite(resolved) || resolved <= 0)
+    throw new EncodeError(`proto.invalidLimit.${name}`);
   return Math.min(Math.floor(resolved), maximum);
 }
 
 const TOPIC = "conversation/bench";
 const SUBSCRIPTION_ID = "sub-bench";
 
-function oldMakeFragment(options, fragmentIndex, fragmentCount, logicalBytes, checksum, dataBase64) {
+function oldMakeFragment(
+  options,
+  fragmentIndex,
+  fragmentCount,
+  logicalBytes,
+  checksum,
+  dataBase64,
+) {
   return {
     wireVersion: V4_WIRE_PROTOCOL_VERSION,
     kind: "fragment",
@@ -169,7 +182,14 @@ function oldFindBudget(options, logicalBytes, checksum, maxPhysicalFrameBytes) {
   while (low <= high) {
     const candidate = Math.floor((low + high) / 2);
     const dataBase64 = "A".repeat(4 * Math.ceil(candidate / 3));
-    const wire = oldMakeFragment(options, Math.max(0, worstCount - 1), worstCount, logicalBytes, checksum, dataBase64);
+    const wire = oldMakeFragment(
+      options,
+      Math.max(0, worstCount - 1),
+      worstCount,
+      logicalBytes,
+      checksum,
+      dataBase64,
+    );
     if (oldMeasure(wire).maxBytes <= maxPhysicalFrameBytes) {
       best = candidate;
       low = candidate + 1;
@@ -182,8 +202,16 @@ function oldFindBudget(options, logicalBytes, checksum, maxPhysicalFrameBytes) {
 
 // 旧 encodeTopicWireFrames 完整流程（旧 CRC/旧 Base64/旧 measure 预算搜索）。
 function oldEncodeFrames(frame, options) {
-  const maxPhysicalFrameBytes = oldHardBound(options.maxPhysicalFrameBytes, PROTOCOL_V4_LIMITS.maxFrameBytes, "maxPhysicalFrameBytes");
-  const maxAssemblyBytes = oldHardBound(options.maxAssemblyBytes, PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxBytes, "maxAssemblyBytes");
+  const maxPhysicalFrameBytes = oldHardBound(
+    options.maxPhysicalFrameBytes,
+    PROTOCOL_V4_LIMITS.maxFrameBytes,
+    "maxPhysicalFrameBytes",
+  );
+  const maxAssemblyBytes = oldHardBound(
+    options.maxAssemblyBytes,
+    PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxBytes,
+    "maxAssemblyBytes",
+  );
   const logical = new TextEncoder().encode(JSON.stringify(frame));
   if (logical.byteLength > maxAssemblyBytes) throw new EncodeError("proto.frameAssemblyTooLarge");
 
@@ -218,7 +246,8 @@ function oldEncodeFrames(frame, options) {
       checksum,
       oldEncode(logical.subarray(start, end)),
     );
-    if (oldMeasure(wire).maxBytes > maxPhysicalFrameBytes) throw new EncodeError("proto.frameEnvelopeTooLarge");
+    if (oldMeasure(wire).maxBytes > maxPhysicalFrameBytes)
+      throw new EncodeError("proto.frameEnvelopeTooLarge");
     frames.push(wire);
   }
   return frames;
@@ -235,7 +264,10 @@ function payloadOfByteLength(byteLength) {
 function stableStringify(value) {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
   if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(",")}}`;
   }
   return JSON.stringify(value);
 }
@@ -249,7 +281,8 @@ function bench({ warmup, samples }, fn) {
     durations.push(Number(process.hrtime.bigint() - start) / 1e6);
   }
   durations.sort((left, right) => left - right);
-  const pick = (ratio) => durations[Math.min(durations.length - 1, Math.floor(durations.length * ratio))];
+  const pick = (ratio) =>
+    durations[Math.min(durations.length - 1, Math.floor(durations.length * ratio))];
   return { p50: pick(0.5), p95: pick(0.95), min: durations[0], samples: durations.length };
 }
 
@@ -285,17 +318,38 @@ function deterministicBytes(byteLength) {
 
 for (const byteLength of [4_096, 65_537, 1_048_576]) {
   const bytes = deterministicBytes(byteLength);
-  compare("CRC32", `${byteLength} B`, byteLength, bench({ warmup: 3, samples: 15 }, () => oldCrc32(bytes)), bench({ warmup: 3, samples: 200 }, () => newCrc32(bytes)), 1.4);
+  compare(
+    "CRC32",
+    `${byteLength} B`,
+    byteLength,
+    bench({ warmup: 3, samples: 15 }, () => oldCrc32(bytes)),
+    bench({ warmup: 3, samples: 200 }, () => newCrc32(bytes)),
+    1.4,
+  );
 }
 
 for (const byteLength of [16_384, 262_144, 1_048_576]) {
   const bytes = deterministicBytes(byteLength);
-  compare("Base64 编码", `${byteLength} B`, byteLength, bench({ warmup: 2, samples: 12 }, () => oldEncode(bytes)), bench({ warmup: 2, samples: 200 }, () => newEncode(bytes)), 1.4);
+  compare(
+    "Base64 编码",
+    `${byteLength} B`,
+    byteLength,
+    bench({ warmup: 2, samples: 12 }, () => oldEncode(bytes)),
+    bench({ warmup: 2, samples: 200 }, () => newEncode(bytes)),
+    1.4,
+  );
 }
 
 for (const byteLength of [16_384, 262_144]) {
   const encoded = newEncode(deterministicBytes(byteLength));
-  compare("Base64 解码", `${byteLength} B`, byteLength, bench({ warmup: 2, samples: 12 }, () => oldDecode(encoded)), bench({ warmup: 2, samples: 200 }, () => newDecode(encoded)), 1.4);
+  compare(
+    "Base64 解码",
+    `${byteLength} B`,
+    byteLength,
+    bench({ warmup: 2, samples: 12 }, () => oldDecode(encoded)),
+    bench({ warmup: 2, samples: 200 }, () => newDecode(encoded)),
+    1.4,
+  );
 }
 
 // measure：分片 envelope（dataBase64 20000 字符）单次全量测量。
@@ -314,13 +368,24 @@ for (const byteLength of [16_384, 262_144]) {
     checksum: { algorithm: "crc32", value: "deadbeef" },
     dataBase64: "A".repeat(20_000),
   };
-  compare("envelope 测量", "20000 chars", 20_000, bench({ warmup: 20, samples: 200 }, () => oldMeasure(wire)), bench({ warmup: 20, samples: 200 }, () => newMeasure(wire)), 1.4);
+  compare(
+    "envelope 测量",
+    "20000 chars",
+    20_000,
+    bench({ warmup: 20, samples: 200 }, () => oldMeasure(wire)),
+    bench({ warmup: 20, samples: 200 }, () => newMeasure(wire)),
+    1.4,
+  );
 }
 
 // encodeTopicWireFrames 端到端：逻辑帧 64KB / 256KB，物理预算 16300。
 // 三条路径：旧实现、新精确路径（预留的通用二分）、新闭式路径（生产授权）。
 for (const payloadBytes of [64_000, 256_000]) {
-  const frame = { topic: TOPIC, subscriptionId: SUBSCRIPTION_ID, payload: payloadOfByteLength(payloadBytes) };
+  const frame = {
+    topic: TOPIC,
+    subscriptionId: SUBSCRIPTION_ID,
+    payload: payloadOfByteLength(payloadBytes),
+  };
   const encodeOptions = {
     deliveryKind: "online",
     topic: TOPIC,
@@ -330,15 +395,24 @@ for (const payloadBytes of [64_000, 256_000]) {
     maxPhysicalFrameBytes: 16_300,
   };
   const samples = payloadBytes >= 256_000 ? 9 : 15;
-  const oldFrames = oldEncodeFrames(frame, { ...encodeOptions, measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes });
-  const newPreciseFrames = newEncodeFrames(frame, { ...encodeOptions, measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes });
+  const oldFrames = oldEncodeFrames(frame, {
+    ...encodeOptions,
+    measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes,
+  });
+  const newPreciseFrames = newEncodeFrames(frame, {
+    ...encodeOptions,
+    measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
+  });
   const newClosedFrames = newEncodeFrames(frame, {
     ...encodeOptions,
     useClosedFormEnvelopeEstimate: true,
     measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
   });
   // 三路径输出必须逐字节一致（golden 钉住，这里对当前负载再自证一次）。
-  if (stableStringify(oldFrames) !== stableStringify(newPreciseFrames) || stableStringify(oldFrames) !== stableStringify(newClosedFrames)) {
+  if (
+    stableStringify(oldFrames) !== stableStringify(newPreciseFrames) ||
+    stableStringify(oldFrames) !== stableStringify(newClosedFrames)
+  ) {
     throw new Error(`encode 输出不一致 payloadBytes=${payloadBytes}`);
   }
   const label = `逻辑帧 ${payloadBytes} B（${oldFrames.length} 片）`;
@@ -346,21 +420,37 @@ for (const payloadBytes of [64_000, 256_000]) {
     "encode 端到端",
     `${label}｜旧 → 新精确`,
     payloadBytes,
-    bench({ warmup: 1, samples }, () => oldEncodeFrames(frame, { ...encodeOptions, measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes })),
-    bench({ warmup: 1, samples }, () => newEncodeFrames(frame, { ...encodeOptions, measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes })),
+    bench({ warmup: 1, samples }, () =>
+      oldEncodeFrames(frame, {
+        ...encodeOptions,
+        measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes,
+      }),
+    ),
+    bench({ warmup: 1, samples }, () =>
+      newEncodeFrames(frame, {
+        ...encodeOptions,
+        measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
+      }),
+    ),
     1.4,
   );
   compare(
     "encode 端到端",
     `${label}｜旧 → 新闭式（生产）`,
     payloadBytes,
-    bench({ warmup: 1, samples }, () => oldEncodeFrames(frame, { ...encodeOptions, measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes })),
+    bench({ warmup: 1, samples }, () =>
+      oldEncodeFrames(frame, {
+        ...encodeOptions,
+        measurePhysicalFrameBytes: (wire) => oldMeasure(wire).maxBytes,
+      }),
+    ),
     bench({ warmup: 1, samples }, () =>
       newEncodeFrames(frame, {
         ...encodeOptions,
         useClosedFormEnvelopeEstimate: true,
         measurePhysicalFrameBytes: (wire) => newMeasure(wire).maxBytes,
-      })),
+      }),
+    ),
     1.4,
   );
 }
@@ -369,23 +459,34 @@ for (const payloadBytes of [64_000, 256_000]) {
 
 const cpu = os.cpus()[0];
 console.log("== wire 编码基准（旧实现复刻 vs 当前实现） ==");
-console.log(`node ${process.version} | ${os.platform()} ${os.arch()} | ${cpu?.model ?? "unknown"} × ${os.cpus().length}`);
+console.log(
+  `node ${process.version} | ${os.platform()} ${os.arch()} | ${cpu?.model ?? "unknown"} × ${os.cpus().length}`,
+);
 console.log(`时间单位 ms（P50/P95，wall-clock 含 GC/JIT 噪声；正确性由 golden 黄金向量保证）\n`);
 
 const nameWidth = 34;
 console.log(
   "场景".padEnd(nameWidth) +
-    "旧 P50".padStart(10) + "旧 P95".padStart(10) +
-    "新 P50".padStart(10) + "新 P95".padStart(10) +
-    "加速 P50".padStart(10) + "样本".padStart(8) + "  结论",
+    "旧 P50".padStart(10) +
+    "旧 P95".padStart(10) +
+    "新 P50".padStart(10) +
+    "新 P95".padStart(10) +
+    "加速 P50".padStart(10) +
+    "样本".padStart(8) +
+    "  结论",
 );
 for (const row of rows) {
   const label = `${row.group}｜${row.scenario}`;
   console.log(
     label.padEnd(nameWidth) +
-      row.oldP50.toFixed(3).padStart(10) + row.oldP95.toFixed(3).padStart(10) +
-      row.newP50.toFixed(3).padStart(10) + row.newP95.toFixed(3).padStart(10) +
-      `${row.speedupP50.toFixed(2)}×`.padStart(10) + row.samples.padStart(8) + "  " + row.verdict,
+      row.oldP50.toFixed(3).padStart(10) +
+      row.oldP95.toFixed(3).padStart(10) +
+      row.newP50.toFixed(3).padStart(10) +
+      row.newP95.toFixed(3).padStart(10) +
+      `${row.speedupP50.toFixed(2)}×`.padStart(10) +
+      row.samples.padStart(8) +
+      "  " +
+      row.verdict,
   );
 }
 
