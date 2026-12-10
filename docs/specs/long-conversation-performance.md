@@ -52,6 +52,7 @@
 - 没有真实持久变更时 resume→首次 subscribe 只读一次；恢复补投、compact timeline 修复等明确改变持久数据时允许一次必要重读并记录原因（日志事件，非性能数字）。
 - raw seq 缺口回填是**轻量通道**：只读持久 raw events（保留原始 seq/id），不得为补 seq 触发完整冷物化（transcript、artifact、usage、subagent 全量合并），也不得把冷合成 1..N 当 raw seq。
 - 同一次 legacy 快照装配内，协议序号、rewind 事件与 context usage 派生应复用同一份事件材料快照，避免为同一目标重复全量读取和复制事件数组。复用只限本次装配作用域，不形成跨请求历史缓存；runtime 自身投影的既有读取不计入也不被承诺消除。事件顺序、delta 合并结果和协议序号必须与逐次读取路径逐字段一致；不得把 raw seq 直接冒充协议序号。
+- 文件回退预览的 checkpoint artifact 读取与当前文件状态读取采用有界并发（上限 8）、单次计划内同 URI／同路径只读一次；结果按 checkpoint 与 operations 原顺序回填，unsafe／ignored 分类、冲突判定与 apply 复检语义不变；不按 revision 缓存预览结果，执行时文件状态复检保留。
 - 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
 
 ## 产物定位与历史读取

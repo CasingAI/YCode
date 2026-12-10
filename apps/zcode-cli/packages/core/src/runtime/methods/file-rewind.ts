@@ -20,6 +20,7 @@ import type {
 } from "../deps.js";
 import {
   WORKSPACE_CHECKPOINT_CONTENT_TYPE,
+  runKeyedBoundedIo,
   selectCheckpointForRewind,
   selectCheckpointsForMessages,
   stringifyWorkspaceCheckpointArtifact,
@@ -407,6 +408,9 @@ async function buildWorkspaceFileRewindPlan(
     traceContext?: TraceContext;
   },
 ): Promise<WorkspaceFileRewindPlan> {
+  // 文件预览有界 IO 上限（docs/specs/long-conversation-performance.md）：只改读取调度，
+  // 两段读取共用同一上限；结果按原顺序回填，分类与复检语义不变。
+  const FILE_REWIND_IO_CONCURRENCY = 8;
   const traceContext = options.traceContext ?? getCurrentTraceContext() ?? this.rootTraceContext;
   if (!this.artifactStore || !this.fileSystemPort) {
     return {
@@ -450,16 +454,44 @@ async function buildWorkspaceFileRewindPlan(
   }> = [];
   const unreadableFiles: WorkspaceFileRewindUnsafeFile[] = [];
 
+  // checkpoint artifact 读取并行化（docs/specs/long-conversation-performance.md
+  // 验收 9 判定回补）：慢 IO fixture 下串行等待占预览墙钟主导。有界并发只改
+  // 读取调度：同 snapshotRef 在单次计划内只读一次，结果按 checkpoints 原顺序
+  // 回填（unreadable 顺序与串行路径一致）；structuredPatch 解析仍同步按序执行。
+  // 中途中止在回填循环逐项检查（worker 池内部不再逐项检查，信号经
+  // readToolResultArtifact 的 signal 透传），与串行路径的逐项检查有弱化，
+  // 但在途读取均受 signal 约束，不会继续占满池槽位以外的资源。
+  throwIfTurnAborted(options.abortSignal);
+  const artifactReadsByUri = await runKeyedBoundedIo(
+    checkpoints.map((checkpoint) => checkpoint.snapshotRef),
+    FILE_REWIND_IO_CONCURRENCY,
+    async (uri) => {
+      try {
+        const read = await this.artifactStore!.readToolResultArtifact(
+          { uri, trace: traceContext },
+          { signal: options.abortSignal },
+        );
+        return { content: read.content } as { content: string } | { error: Error };
+      } catch (error) {
+        return { error: error instanceof Error ? error : new Error(String(error)) };
+      }
+    },
+  );
+
   for (const checkpoint of checkpoints) {
     throwIfTurnAborted(options.abortSignal);
+    const read = artifactReadsByUri.get(checkpoint.snapshotRef)!;
+    if ("error" in read) {
+      unreadableFiles.push({
+        operationCount: Math.max(1, checkpoint.fileCount ?? 1),
+        path: `checkpoint:${checkpoint.checkpointId}`,
+        reason: "checkpoint_unreadable",
+        toolNames: [],
+        message: read.error.message,
+      });
+      continue;
+    }
     try {
-      const read = await this.artifactStore.readToolResultArtifact(
-        {
-          uri: checkpoint.snapshotRef,
-          trace: traceContext,
-        },
-        { signal: options.abortSignal },
-      );
       artifacts.push({
         artifact: parseWorkspaceCheckpointArtifact(JSON.parse(read.content)),
         checkpoint,
@@ -556,6 +588,21 @@ async function buildWorkspaceFileRewindPlan(
   const unsafeByPath = new Map<string, FileAggregate>(unsupportedByPath);
   const applyOperations: FileCheckpointOperation[] = [];
 
+  // 当前文件状态读取有界并发预取（与 checkpoint artifact 读取同一口径）：原主循环
+  // 按逆序逐文件串行读磁盘，慢 IO 下等待占预览墙钟主导。只预取主循环真正会读的
+  // 路径集合（排除已被 unsupported 标记的路径），同路径在单次计划内只读一次；
+  // 主循环仍按逆序消费预取结果，simulatedByPath 与冲突判定语义不变。
+  const pathsToRead = operations
+    .filter((operation) => !unsupportedByPath.has(operation.path))
+    .map((operation) => operation.path);
+  throwIfTurnAborted(options.abortSignal);
+  const currentFileStatesByPath = await runKeyedBoundedIo(
+    pathsToRead,
+    FILE_REWIND_IO_CONCURRENCY,
+    async (path) =>
+      readCurrentFileState.call(this, path, traceContext, options.abortSignal),
+  );
+
   for (const operation of [...operations].reverse()) {
     throwIfTurnAborted(options.abortSignal);
     const aggregate = ensureFileAggregate(safeByPath, operation);
@@ -569,6 +616,7 @@ async function buildWorkspaceFileRewindPlan(
 
     const currentState =
       simulatedByPath.get(operation.path) ??
+      currentFileStatesByPath.get(operation.path) ??
       (await readCurrentFileState.call(this, operation.path, traceContext, options.abortSignal));
     if ("reason" in currentState) {
       markUnsafe(unsafeByPath, {
