@@ -58,22 +58,30 @@ test("规则 43：主 composer 与编辑卡同一约定（提交后由业务层�
 test("规则 43：确认被取消 / 关闭只清暂存，不动编辑卡草稿", () => {
   const rowView = read("../src/v4/ConversationRowView.tsx");
 
-  // 纯对话确认的 dismiss/cancel 分支。
+  // 暂存清理收敛在代次守卫的 clearAttemptStaging：失效尝试不得清新尝试暂存，
+  // 两条确认分支都必须经它清理。锚点改为跟踪式确认调用与清暂存 helper 本体。
+  const stagingBlock = rowView.slice(
+    rowView.indexOf("const clearAttemptStaging = () => {"),
+    rowView.indexOf("setPendingSubmit({ text: nextText });"),
+  );
+  assert.match(stagingBlock, /setPendingFileRewind\(null\);/);
+  assert.match(stagingBlock, /setPendingSubmit\(null\);/);
+  assert.ok(!stagingBlock.includes("setDraft("), "清暂存不得复位草稿");
+
+  // 纯对话确认的 dismiss/cancel 分支（延时：先验代次，再经 helper 清暂存）。
   const confirmBlock = rowView.slice(
-    rowView.indexOf("const confirmed = await requestConfirmation("),
+    rowView.indexOf("const confirmed = await tracked.result;"),
     rowView.indexOf('return "preserve";'),
   );
-  assert.match(confirmBlock, /setPendingFileRewind\(null\);/);
-  assert.match(confirmBlock, /setPendingSubmit\(null\);/);
+  assert.match(confirmBlock, /clearAttemptStaging\(\);/);
   assert.ok(!confirmBlock.includes("setDraft("), "取消确认不得复位草稿");
 
   // 带 Checkbox 的确认分支。
   const choiceBlock = rowView.slice(
-    rowView.indexOf("const choice = await requestChoice("),
+    rowView.indexOf("const choice = await tracked.result;"),
     rowView.indexOf("return resolveUndoWorkspaceMode(restoreChecked);"),
   );
-  assert.match(choiceBlock, /setPendingFileRewind\(null\);/);
-  assert.match(choiceBlock, /setPendingSubmit\(null\);/);
+  assert.match(choiceBlock, /clearAttemptStaging\(\);/);
   assert.ok(!choiceBlock.includes("setDraft("), "取消确认不得复位草稿");
 });
 

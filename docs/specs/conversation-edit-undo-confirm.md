@@ -20,11 +20,13 @@
 6. 键盘手势继承通用框：`Enter` 确认（Checkbox 聚焦时保留焦点语义，不劫持）、`Esc` / 点遮罩关闭。`Undo & Send` 确认按钮 `autoFocus`，按钮带 `esc` / `⏎` 提示。
 7. `Checkbox → workspaceMode` 映射由纯函数 `resolveUndoWorkspaceMode(restoreChecked: boolean): "rewind" | "preserve"` 承载（`conversationEditFileRewindDialog.ts`），便于单测。
 8. **草稿在确认在途期间不丢**（2026-10-19 增补）：编辑提交是延迟提交——弹窗确认前编辑卡保持打开，编辑器内容一字不动。提交入口按「延迟/拒绝」语义返回（`ChatPromptEditor.onSubmit` 返回 `false`），Lexical 不自行 reset 编辑器；编辑器只在提交成功时清空，而成功路径会 `setEditing(false)` 卸载编辑卡。取消 / 点遮罩 / 按 Esc 关闭时只清确认相关的暂存（`pendingSubmit` / `pendingFileRewind` / `fileRewindPreview`），**不动编辑卡里的文本与附件**：用户改完的字要能留在框里再发。确认在途期间禁掉第二次提交（`pendingSubmit` 非空即禁用发送键与 Enter），避免同一份草稿走两条写入路径。
+9. **等待反馈与尝试代际**（2026-12-10 增补）：点击 ↑ / Enter 后必须立即展示本次提交尝试的等待状态；预览尚未返回时发送键显示加载指示，不得只表现为 disabled。每次提交形成唯一 `attemptId`，同一尝试的预览、确认与提交状态以该代次为准；再次提交只能发生在当前尝试已经失效之后。显式取消、编辑关闭、切换编辑目标或组件卸载先使当前尝试失效，再清理该尝试的暂存。失效尝试的预览与确认结果只能结算，不得弹窗、提交、打开冲突框或清理新尝试；其 `catch` / `finally` 同样不得改变新尝试状态。当前尝试的预览仍在途时允许显式取消编辑卡；已进入通用确认时只允许关闭本次尝试拥有的确认句柄，不得通过全局结算关闭其他业务弹窗。取消策略只改变异步结果是否仍可生效，不中止已发出的 CLI 计算，也不改变按钮在进入 `handleSubmitEdit` 后既有的 submitting / Esc 语义。
+10. **提交后阶段仍归 CLI 执行裁决**（2026-12-10 增补）：进入 `handleSubmitEdit` 后恢复既有 `submitting` 语义；命令结果仍可能 blocked / rejected，并由既有行内错误或冲突兜底呈现。attemptId 只保证 UI 发起与结果配对，不替代命令层版本、目标和文件状态复检。
 
 ## 状态所有权
 
 - 确认框的打开 / 结算状态唯一 owner 是 `useConfirmDialogStore`（全局单例）。行组件不再持有 `undoConfirmOpen` 本地开关。
-- `pendingSubmit`（待提交文本）、`pendingFileRewind` / `fileRewindPreview`（冲突路径用）仍归行组件所有；通用框关闭后由行组件负责清理。
+- `pendingSubmit`（待提交文本）、`pendingFileRewind` / `fileRewindPreview`（冲突路径用）仍归行组件所有；它们与预览加载态同属一次提交尝试，通用框关闭后由行组件按当前代次清理。通用确认 store 仍只拥有弹窗句柄与结算，不拥有会话或编辑业务状态；实现定向关闭时不得扩展为业务状态所有权。
 - 编辑器内容（草稿正文）归编辑卡自身的 Lexical 实例所有；确认链路不得通过 reset 编辑器来「表达未提交」——「未提交」由 `pendingSubmit` 表达，「已提交」由编辑卡卸载表达。
 - `ConversationProjectionStore` / 提交后 `blocked` 兜底链路不动。
 
@@ -32,25 +34,26 @@
 
 ```text
 编辑卡 ↑ / Enter 提交（编辑器内容保持不变）
-  → setPendingSubmit({text})
-  → previewFileRewind? 无 → 通用纯对话确认 → confirm? handleSubmitEdit(text, preserve) : 清理暂存（草稿仍在）
-  → previewFileRewind? 有 → await preview
+  → 分配 attemptId，置 pendingSubmit 与发送键等待反馈
+  → previewFileRewind? 无 → 通用纯对话确认 → confirm? handleSubmitEdit(text, preserve) : 清理当前尝试（草稿仍在）
+  → previewFileRewind? 有 → await preview（取消/关闭先失效尝试；迟到结果不再弹窗）
       → conversationOnly → 通用纯对话确认（同上）
-      → withFiles → 通用 Checkbox 确认 → confirm? handleSubmitEdit(text, checked?rewind:preserve) : 清理暂存（草稿仍在）
+      → withFiles → 通用 Checkbox 确认 → confirm? handleSubmitEdit(text, checked?rewind:preserve) : 清理当前尝试（草稿仍在）
       → conflict → 原冲突弹窗（pendingFileRewind/conflictPreview 置位，setConflictOpen(true)）
-      → preview 失败 → 通用纯对话确认（同上）
+      → 当前尝试的 preview 失败 → 通用纯对话确认（同上）
 提交后 blocked（preview 已变化）→ 原冲突兜底路径不变
 ```
 
 ## 失败语义
 
-- 通用框单例被占用（已有 pending 请求）：`requestChoice` 直接 resolve `dismiss`，按规则 3 的 dismiss 处理——清理暂存、不提交，不抛错。
-- 组件在等待确认期间被卸载 / 编辑卡被动关闭：确认结果返回后若 `onEdit` 已不可用则不提交；取消路径只做状态清理。
+- 通用框单例被占用（已有 pending 请求）：`requestChoice` 直接 resolve `dismiss`，按规则 3 的 dismiss 处理——仅清理当前尝试的暂存、不提交，不抛错；不得把新尝试的回滚式清理扩大到旧尝试已经拥有的确认框，后来的请求不能借 dismiss 误关既有弹窗。
+- 组件在等待预览或确认期间被卸载 / 编辑卡显式取消、被动关闭或目标切换：先使当前 attempt 失效。迟到的预览、确认、冲突与异常结果均不得弹窗、自动提交或清理新尝试；编辑卡已经关闭时不得为了结算旧尝试重新打开其局部冲突弹窗。当前尝试拥有的通用确认若仍显示，只按其请求句柄定向关闭并结算为 dismiss；不得调用全局 settle 误关其他业务弹窗。
+- 预览请求仍在途不属于上述确认结果：本地尝试失效只丢弃其返回结果，不宣称 CLI 计算已经取消；服务端既有 CAS 与提交复检仍是最终裁决。
 
 ## 负面边界
 
 - `ConversationFileRewindDialog` 冲突三选（unsafe / ignored、`external_modified` 覆盖）不碰。
-- `ConfirmDialog.tsx` / `confirmDialogStore.ts` 一行不改：不加默认勾选、不加第三按钮、不加自定义内容插槽。
+- 不为本项给通用确认框加默认勾选、第三按钮或自定义内容插槽；store 仅允许新增按请求句柄定向关闭既有弹窗的最小能力，不改变其单例、焦点与结算语义。
 - `preview` 获取链路、`resolveEditFileRewindDialogDecision`、提交后 `blocked` 兜底不动；`PermissionDialog` / `ElicitationDialog` 等其他弹窗不动。
 - 不再展示逐文件清单（路径 + 操作数）；文件数量只进描述与 Checkbox 文案。
 
@@ -67,4 +70,5 @@
 3. 冲突文件：行为不变，仍弹原冲突弹窗。
 4. `preview` 失败：降级为纯对话确认，不阻塞编辑。
 5. **草稿保留**：编辑卡内改完文字 → 提交 → 弹窗点遮罩 / `Esc` / 取消关闭 → 编辑卡仍打开，文字与附件原样保留，发送键可再次点击；确认提交后编辑卡关闭、消息按新内容重发。
-6. `pnpm typecheck`、`pnpm lint` 通过；`packages/ui` 相关单测通过。
+6. **等待与代际**：预览被挂起时发送键的首个渲染帧显示加载指示且不可再次提交；显式取消、关闭、切换目标或卸载后，迟到预览/确认不弹窗、不提交、不清理新尝试，同 tick 的 Enter＋点击只形成一次尝试；通用确认的定向关闭不能影响共享同一 store 的其他业务弹窗。
+7. `pnpm typecheck`、`pnpm lint` 通过；`packages/ui` 相关单测与独立 Chromium fixture 通过。

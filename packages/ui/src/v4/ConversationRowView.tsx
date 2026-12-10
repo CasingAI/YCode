@@ -91,7 +91,7 @@ import {
   resolveEditFileRewindDialogDecision,
   resolveUndoWorkspaceMode,
 } from "@/v4/conversationEditFileRewindDialog.js";
-import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
+import { useConfirmDialogStore, type ConfirmDialogHandle } from "@/store/confirmDialogStore.js";
 import { AssistantPreviewCards } from "@/AssistantPreviewCards.js";
 import { AssistantCodeCommentCards } from "@/AssistantCodeCommentCards.js";
 import { useAssistantCodeCommentFeatureEnabled } from "@/AssistantCodeCommentFeatureProvider.js";
@@ -1119,8 +1119,11 @@ const UserInputRowView = memo(function UserInputRowView({
   const { intl } = useZCodeIntl();
   // 撤销确认走全局通用确认框（specs/conversation-edit-undo-confirm.md）：打开/结算
   // 状态归 ConfirmDialogStore 单例，行组件只在 await 结果后决定提交或清理。
-  const requestConfirmation = useConfirmDialogStore((state) => state.requestConfirmation);
-  const requestChoice = useConfirmDialogStore((state) => state.requestChoice);
+  const requestConfirmationTracked = useConfirmDialogStore(
+    (state) => state.requestConfirmationTracked,
+  );
+  const requestChoiceTracked = useConfirmDialogStore((state) => state.requestChoiceTracked);
+  const dismissConfirmRequest = useConfirmDialogStore((state) => state.dismissRequest);
   // 引擎尾注折叠：正文只到 epilogueStart，
   // 之后的引擎文本折进气泡底部的披露。提示词上下文解析也只看正文——尾注里没有用户引用。
   const { body: bodyText, epilogue } = splitUserInputEpilogue(row.text, row.epilogueStart);
@@ -1284,6 +1287,39 @@ const UserInputRowView = memo(function UserInputRowView({
   // 变量本身只保留 setter 供写入与复位。
   const [, setFileRewindPreview] = useState<V4ConversationFileRewindPreviewResult | null>(null);
   const [fileRewindPreviewLoading, setFileRewindPreviewLoading] = useState(false);
+  // 一次提交尝试的代次（docs/specs/conversation-edit-undo-confirm.md 规则 9）：preview 与
+  // 确认的每个 await 返回后都校验本代次仍有效且编辑卡仍打开，失效尝试的迟到结果不得
+  // 弹窗、提交或清理新尝试的暂存。失效只丢弃 UI 结果，不代表服务端计算已取消。
+  const submitAttemptCounterRef = useRef(0);
+  const activeSubmitAttemptRef = useRef(0);
+  const submitAttemptInFlightRef = useRef(false);
+  const submitConfirmHandleRef = useRef<ConfirmDialogHandle | null>(null);
+  // 冲突弹窗归属的尝试代次（提交前 preview 冲突与提交后 blocked 兜底共用）：
+  // executeConflictSubmit 只接受代次仍有效的那一单，弹窗期间在途标志保持阻挡重入。
+  const conflictSubmitAttemptRef = useRef(0);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const isCurrentSubmitAttempt = useCallback((attemptId: number) => {
+    return (
+      attemptId !== 0 && activeSubmitAttemptRef.current === attemptId && editingRef.current
+    );
+  }, []);
+  // 使当前尝试失效并定向关闭它自己那一单确认：句柄不匹配时 store 侧 no-op，
+  // 不会误关其他来源正在进行的确认弹窗。
+  const invalidateSubmitAttempt = useCallback(() => {
+    activeSubmitAttemptRef.current = 0;
+    conflictSubmitAttemptRef.current = 0;
+    submitAttemptInFlightRef.current = false;
+    const handle = submitConfirmHandleRef.current;
+    submitConfirmHandleRef.current = null;
+    if (handle !== null) {
+      dismissConfirmRequest(handle);
+    }
+    setPendingSubmit(null);
+    setPendingFileRewind(null);
+    setFileRewindPreviewLoading(false);
+    setConflictOpen(false);
+  }, [dismissConfirmRequest]);
   // 中间轮判定：投影在 actions 上给出的截断轮数（row 自包含，UI 不数轮）。
   const editTruncateTurns = row.actions?.editTruncateTurns ?? 0;
   const inputApiRef = useRef<LexicalChatInputHandle | null>(null);
@@ -1345,6 +1381,9 @@ const UserInputRowView = memo(function UserInputRowView({
 
   useEffect(() => {
     if (!editing) {
+      // 规则 9：编辑卡关闭即令在途提交尝试失效（含定向关闭本尝试的确认框），
+      // 迟到的预览/确认结果此后不得弹窗、提交或触碰新尝试的暂存。
+      invalidateSubmitAttempt();
       // 规则 39：被动关闭（失焦/被顶掉）不清文本草稿，其余卡片状态照常复位；
       // 显式取消/提交成功（discard）仍全量复位。
       if (closeReasonRef.current === "auto") {
@@ -1377,14 +1416,23 @@ const UserInputRowView = memo(function UserInputRowView({
       return;
     }
     focusEditor();
-  }, [editing, parsedPrompt, row.attachments]);
+  }, [editing, invalidateSubmitAttempt, parsedPrompt, row.attachments]);
 
   useEffect(() => {
     if (!onEdit) {
+      invalidateSubmitAttempt();
       setEditing(false);
       setSubmitting(false);
     }
-  }, [onEdit]);
+  }, [invalidateSubmitAttempt, onEdit]);
+
+  // 组件卸载时同样使本次尝试失效：此时 editing=false 的复位 effect 不会再运行，
+  // 已发出的预览迟到 resolve 不得在卸载后弹窗或提交。
+  useEffect(() => {
+    return () => {
+      invalidateSubmitAttempt();
+    };
+  }, [invalidateSubmitAttempt]);
 
   // 编辑卡开合通知宿主（specs/message-history-edit.md 规则 13）：宿主据此对其后
   // 时间线行做弱化预览并裁决单卡互斥。close 携带 rowId 交宿主做所有权校验。
@@ -1494,6 +1542,9 @@ const UserInputRowView = memo(function UserInputRowView({
   ]);
 
   const handleCancelEdit = useCallback(() => {
+    // 规则 9：显式取消先使在途提交尝试失效并定向关闭本尝试的确认框，
+    // 迟到的预览/确认结果不得再弹窗或提交。
+    invalidateSubmitAttempt();
     // 规则 39：显式取消是丢弃语义——清停靠草稿并复位卡片状态。
     closeReasonRef.current = "discard";
     setDraft(parsedShareContext.visibleContent);
@@ -1505,6 +1556,7 @@ const UserInputRowView = memo(function UserInputRowView({
     setEditModelGroupIntent(row.admissionModelGroupIntent);
     setEditing(false);
   }, [
+    invalidateSubmitAttempt,
     parsedPrompt,
     parsedShareContext,
     row.admissionMode,
@@ -1560,6 +1612,11 @@ const UserInputRowView = memo(function UserInputRowView({
           result.result?.type === "editUserQuery" &&
           result.result.disposition === "blocked"
         ) {
+          // 规则 9：blocked 兜底同样服从代次——编辑卡已关/已切换时迟到的 CLI 结果
+          // 不得再打开冲突弹窗（在途标志被提交中守卫拦住时此分支也不会进入）。
+          if (!editingRef.current) {
+            return;
+          }
           if (result.result.preview) {
             // 竞态兜底（specs/message-history-edit.md 规则 26）：提交时 preview 已变化
             // 被 CLI blocked。用返回的 preview 直接驱动冲突弹窗（含覆盖判定），
@@ -1576,6 +1633,13 @@ const UserInputRowView = memo(function UserInputRowView({
                       decision.variant === "conflict" ? decision.allowOverwrite : false,
                   },
             );
+            // blocked 兜底是新的待决尝试：分配新代次并保持在途阻挡重入，
+            // executeConflictSubmit 凭此代次执行、onOpenChange 关闭凭此代次收尾。
+            submitAttemptCounterRef.current += 1;
+            const blockedAttemptId = submitAttemptCounterRef.current;
+            activeSubmitAttemptRef.current = blockedAttemptId;
+            conflictSubmitAttemptRef.current = blockedAttemptId;
+            submitAttemptInFlightRef.current = true;
             setConflictPreview(blockedPreview);
             setConflictOpen(true);
             return;
@@ -1649,6 +1713,29 @@ const UserInputRowView = memo(function UserInputRowView({
   // （提交后 blocked 兜底保留）。键盘手势继承通用框：Enter 确认 / Esc 关闭。
   const requestSubmitEdit = useCallback(
     async (nextText: string) => {
+      // 规则 9 同步重入保护：同一 tick 内 Enter + 点击双发只接受第一单，
+      // 上一尝试未失效（仍在预览/确认/冲突中）时第二单直接拒绝。
+      if (submitAttemptInFlightRef.current) {
+        return;
+      }
+      submitAttemptCounterRef.current += 1;
+      const attemptId = submitAttemptCounterRef.current;
+      activeSubmitAttemptRef.current = attemptId;
+      submitAttemptInFlightRef.current = true;
+      const finishAttempt = () => {
+        if (activeSubmitAttemptRef.current === attemptId) {
+          activeSubmitAttemptRef.current = 0;
+          submitAttemptInFlightRef.current = false;
+          submitConfirmHandleRef.current = null;
+        }
+      };
+      const clearAttemptStaging = () => {
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
+        setPendingFileRewind(null);
+        setPendingSubmit(null);
+      };
       setPendingSubmit({ text: nextText });
       // 末轮没有截断轮数，description 改述重发后果（丢弃当前回复重新生成）；
       // 中间轮保持「将删除 N 轮」口径。
@@ -1659,8 +1746,11 @@ const UserInputRowView = memo(function UserInputRowView({
       const requestUndoConfirmation = async (
         fileCount?: number,
       ): Promise<"preserve" | "rewind" | null> => {
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return null;
+        }
         if (fileCount === undefined) {
-          const confirmed = await requestConfirmation({
+          const tracked = requestConfirmationTracked({
             testId: TID_V4_EDIT_UNDO_CONFIRM_DIALOG,
             title: intl.formatMessage({ id: "chat.edit.undoConfirm.title" }),
             description: intl.formatMessage({ id: descriptionId }, { count: editTruncateTurns }),
@@ -1669,10 +1759,18 @@ const UserInputRowView = memo(function UserInputRowView({
             }),
             confirmVariant: "destructive",
           });
+          submitConfirmHandleRef.current = tracked.handle;
+          const confirmed = await tracked.result;
+          if (submitConfirmHandleRef.current === tracked.handle) {
+            submitConfirmHandleRef.current = null;
+          }
+          // 规则 9：尝试已失效时迟到结果只结算、不清理不提交。
+          if (!isCurrentSubmitAttempt(attemptId)) {
+            return null;
+          }
           // 取消/关闭一律清理暂存，不提交。
           if (!confirmed) {
-            setPendingFileRewind(null);
-            setPendingSubmit(null);
+            clearAttemptStaging();
             return null;
           }
           return "preserve";
@@ -1680,7 +1778,7 @@ const UserInputRowView = memo(function UserInputRowView({
         // 有可恢复文件：描述只提示数量（不再列清单），是否恢复收敛为 Checkbox
         // 副选项。confirm/dismiss 三态经 requestChoice 区分；取消一律清理不提交。
         let restoreChecked = false;
-        const choice = await requestChoice({
+        const tracked = requestChoiceTracked({
           testId: TID_V4_EDIT_UNDO_CONFIRM_DIALOG,
           title: intl.formatMessage({ id: "chat.edit.undoConfirm.title" }),
           description: `${intl.formatMessage({ id: descriptionId }, { count: editTruncateTurns })}\n${intl.formatMessage({ id: "chat.edit.undoConfirm.descriptionWithFiles" }, { count: fileCount })}`,
@@ -1698,14 +1796,26 @@ const UserInputRowView = memo(function UserInputRowView({
             },
           },
         });
+        submitConfirmHandleRef.current = tracked.handle;
+        const choice = await tracked.result;
+        if (submitConfirmHandleRef.current === tracked.handle) {
+          submitConfirmHandleRef.current = null;
+        }
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return null;
+        }
         if (choice !== "confirm") {
-          setPendingFileRewind(null);
-          setPendingSubmit(null);
+          clearAttemptStaging();
           return null;
         }
         return resolveUndoWorkspaceMode(restoreChecked);
       };
       const submitUndoConfirmed = (workspaceMode: "preserve" | "rewind") => {
+        // 规则 9：正式提交前再验代次，失效尝试不得进入 handleSubmitEdit。
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
+        finishAttempt();
         setConflictOpen(false);
         setPendingFileRewind(null);
         setPendingSubmit(null);
@@ -1730,16 +1840,29 @@ const UserInputRowView = memo(function UserInputRowView({
       // 降级纯对话确认。
       if (!previewTarget) {
         const workspaceMode = await requestUndoConfirmation();
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
         if (workspaceMode) submitUndoConfirmed(workspaceMode);
+        else finishAttempt();
         return;
       }
       setFileRewindPreviewLoading(true);
       try {
         const preview = await previewTarget;
+        // 规则 9：预览在途期间卡片关闭/切换/取消后，迟到结果只结算，
+        // 不得置位冲突状态或进入确认/提交。
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
         const decision = resolveEditFileRewindDialogDecision(preview);
         if (decision.variant === "conversationOnly") {
           const workspaceMode = await requestUndoConfirmation();
+          if (!isCurrentSubmitAttempt(attemptId)) {
+            return;
+          }
           if (workspaceMode) submitUndoConfirmed(workspaceMode);
+          else finishAttempt();
           return;
         }
         setFileRewindPreview(preview);
@@ -1748,19 +1871,35 @@ const UserInputRowView = memo(function UserInputRowView({
           allowOverwrite: decision.variant === "conflict" ? decision.allowOverwrite : false,
         });
         if (decision.variant === "conflict") {
+          conflictSubmitAttemptRef.current = attemptId;
           setConflictPreview(preview);
           setConflictOpen(true);
           return;
         }
         const workspaceMode = await requestUndoConfirmation(decision.preview.safeFiles.length);
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
         if (workspaceMode) submitUndoConfirmed(workspaceMode);
+        else finishAttempt();
       } catch {
+        // 规则 9：已失效尝试的预览异常不得降级弹窗，只结算不生效。
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
         // preview 失败不阻塞编辑：降级为纯对话确认，文件冲突由提交后
         // blocked 兜底（handleSubmitEdit 的 conflict 分支）接管。
         const workspaceMode = await requestUndoConfirmation();
+        if (!isCurrentSubmitAttempt(attemptId)) {
+          return;
+        }
         if (workspaceMode) submitUndoConfirmed(workspaceMode);
+        else finishAttempt();
       } finally {
-        setFileRewindPreviewLoading(false);
+        // 旧尝试的 finally 不得关掉新尝试的预览加载态（规则 9）。
+        if (isCurrentSubmitAttempt(attemptId)) {
+          setFileRewindPreviewLoading(false);
+        }
       }
     },
     [
@@ -1771,8 +1910,9 @@ const UserInputRowView = memo(function UserInputRowView({
       editTruncateTurns,
       handleSubmitEdit,
       intl,
-      requestChoice,
-      requestConfirmation,
+      isCurrentSubmitAttempt,
+      requestChoiceTracked,
+      requestConfirmationTracked,
       row.entityId,
       row.rowId,
     ],
@@ -1782,6 +1922,14 @@ const UserInputRowView = memo(function UserInputRowView({
   // 用当前草稿文本。
   const executeConflictSubmit = useCallback(
     (workspaceMode: "preserve" | "rewind", fileRewindConflict?: "overwrite") => {
+      // 规则 9：只有归属代次仍有效的冲突弹窗才能执行；失效弹窗的动作只结算不提交。
+      const attemptId = conflictSubmitAttemptRef.current;
+      if (!isCurrentSubmitAttempt(attemptId)) {
+        return;
+      }
+      conflictSubmitAttemptRef.current = 0;
+      activeSubmitAttemptRef.current = 0;
+      submitAttemptInFlightRef.current = false;
       setConflictOpen(false);
       setPendingFileRewind(null);
       setPendingSubmit(null);
@@ -1793,7 +1941,15 @@ const UserInputRowView = memo(function UserInputRowView({
         ...(fileRewindConflict ? { fileRewindConflict } : {}),
       });
     },
-    [draft, editMode, editModelGroupIntent, editModelSelection, handleSubmitEdit, pendingSubmit],
+    [
+      draft,
+      editMode,
+      editModelGroupIntent,
+      editModelSelection,
+      handleSubmitEdit,
+      isCurrentSubmitAttempt,
+      pendingSubmit,
+    ],
   );
 
   if (editing) {
@@ -1813,6 +1969,9 @@ const UserInputRowView = memo(function UserInputRowView({
           // 规则 39：开卡时定格的 initialValue——停靠恢复的半编辑草稿或原文。
           initialValue={editInitialValue}
           submitting={submitting}
+          // 规则 9：预览/确认在途时发送键显示等待指示（独立于 submitting，
+          // 不禁用取消键、不阻断 Esc），点击到加载态同帧可见。
+          submitPending={fileRewindPreviewLoading || pendingSubmit !== null}
           // 新增附件未就绪（上传中/失败）时禁用发送，与主 composer attachmentsReady 同口径。
           // pendingSubmit 非空 = 撤销确认在途：禁掉第二次提交，避免同一份草稿走两条写入路径
           //（确认框是全局单例，第二次请求会被 store 直接判为 dismiss，反手清掉待提交暂存）。
@@ -2042,11 +2201,17 @@ const UserInputRowView = memo(function UserInputRowView({
           open={conflictOpen}
           onOpenChange={(open) => {
             setConflictOpen(open);
-            // 规则 43：关闭冲突弹窗 = 本次提交被放弃，待提交暂存一并清掉。
-            // 漏清会让 pendingSubmit 一直挂着，发送键（被 pendingSubmit 禁用）再也不可用。
+            // 规则 43/9：关闭冲突弹窗 = 本次提交被放弃——只收尾归属本弹窗的尝试，
+            // 不清新尝试的暂存；漏清会让 pendingSubmit 一直挂着，发送键再也不可用。
             if (!open) {
-              setPendingFileRewind(null);
-              setPendingSubmit(null);
+              const attemptId = conflictSubmitAttemptRef.current;
+              if (isCurrentSubmitAttempt(attemptId)) {
+                activeSubmitAttemptRef.current = 0;
+                conflictSubmitAttemptRef.current = 0;
+                submitAttemptInFlightRef.current = false;
+                setPendingFileRewind(null);
+                setPendingSubmit(null);
+              }
             }
           }}
           preview={conflictPreview}

@@ -49,6 +49,7 @@ export function ChatPromptEditor({
   disabled = false,
   disabledReason,
   submitting = false,
+  submitPending = false,
   submitDisabled = false,
   allowSubmitWhenEmpty = false,
   enterSubmits = true,
@@ -105,6 +106,11 @@ export function ChatPromptEditor({
   disabled?: boolean;
   disabledReason?: string;
   submitting?: boolean;
+  /**
+   * 提交在途但尚未真正提交的等待展示（如行内重发的预览/确认阶段）：只把发送键
+   * 图标换成 Spinner，不等同于 submitting——不禁用取消键、不阻断 Esc。
+   */
+  submitPending?: boolean;
   submitDisabled?: boolean;
   allowSubmitWhenEmpty?: boolean;
   enterSubmits?: boolean;
@@ -497,9 +503,14 @@ export function ChatPromptEditor({
                   disabled={submitDisabled}
                   data-testid={submitTestId ?? TID_CHAT_SEND_BUTTON}
                   aria-label={submitLabel}
+                  aria-busy={submitting || submitPending || undefined}
                   className="gap-1 rounded-lg bg-brand text-ui-base text-foreground-inverse hover:bg-brand/80"
                 >
-                  {submitting ? <Spinner className="size-4" /> : <ArrowUpIcon className="size-4" />}
+                  {submitting || submitPending ? (
+                    <Spinner className="size-4" />
+                  ) : (
+                    <ArrowUpIcon className="size-4" />
+                  )}
                   <span className="sr-only">{submitLabel}</span>
                 </Button>
               </ControlHintTooltip>
