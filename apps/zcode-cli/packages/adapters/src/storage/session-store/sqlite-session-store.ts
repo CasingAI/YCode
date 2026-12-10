@@ -953,7 +953,15 @@ export class SqliteSessionStore
   }
 
   async listSessions(input: ListSessionsInput = {}): Promise<SessionInfo[]> {
-    return sessionRepository.listSessions(this.db, input);
+    // 会话列表枚举（含全量扫描）登记经只读旁路执行，避免同步查询占住主连接
+    // 事件循环；内存库没有旁路时回落主连接。getSession 点读不迁移：它在
+    // 快照装配热路径上，逐次起工作线程的成本大于同步点查收益。
+    // 见 docs/specs/database-execution-governance.md（首批独立读）。
+    if (!canOpenHistoryReadLane(this.dbPath)) {
+      return sessionRepository.listSessions(this.db, input);
+    }
+    const result = await this.runIsolatedHistoryJob({ kind: "listSessions", input });
+    return result.kind === "listSessions" ? result.output : [];
   }
 
   async setSessionLastTurnPlanCard(input: {
@@ -1029,7 +1037,13 @@ export class SqliteSessionStore
   async historyTextMessages(
     input: { sessionIDs: SessionId[] },
   ): Promise<Record<string, MessageWithParts[]>> {
-    return messageRepository.historyTextMessages(this.db, input);
+    // 跨会话正文批量读登记经只读旁路：全量取文本片段的同步扫描此前直接
+    // 压在主连接上；内存库回落主连接。见 docs/specs/database-execution-governance.md（首批独立读）。
+    if (!canOpenHistoryReadLane(this.dbPath)) {
+      return messageRepository.historyTextMessages(this.db, input);
+    }
+    const result = await this.runIsolatedHistoryJob({ kind: "historyTextMessages", input });
+    return result.kind === "historyTextMessages" ? result.output : {};
   }
 
   async runIsolatedHistoryJob(

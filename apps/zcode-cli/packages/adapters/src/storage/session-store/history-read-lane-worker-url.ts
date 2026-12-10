@@ -12,13 +12,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** 必须与 cli/scripts/history-read-lane-worker-bundle.mjs 的文件名一致。 */
 export const HISTORY_READ_LANE_WORKER_BUNDLE_NAME = "history-read-lane-worker.cjs";
-/** adapters tsc 出盘的 sibling 文件名。 */
-export const HISTORY_READ_LANE_WORKER_SOURCE_NAME = "history-read-lane-worker.js";
+/** adapters tsc 出盘的引导入口 sibling 文件名（自注册 tsx 后动态导入真实 worker）。 */
+export const HISTORY_READ_LANE_WORKER_SOURCE_NAME = "history-read-lane-worker-launcher.js";
 /** 必须与 SEA asset 名一致。 */
 export const HISTORY_READ_LANE_WORKER_SEA_ASSET_NAME = "history-read-lane-worker";
 
 const TEST_WORKER_RELATIVE_FROM_SOURCE =
-  "../../../dist/storage/session-store/history-read-lane-worker.js";
+  "../../../dist/storage/session-store/history-read-lane-worker-launcher.js";
 
 export interface HistoryReadLaneWorkerUrlInput {
   metaUrl?: string;
@@ -32,7 +32,7 @@ export function resolveHistoryReadLaneWorkerUrl(
 ): URL {
   const metaUrl =
     typeof input.metaUrl === "string" && input.metaUrl.length > 0 ? input.metaUrl : undefined;
-  // 源文件测试：tsx 无法把 worker 的 .js 说明符映射到 .ts，改拉编译产物。
+  // 源文件测试：工作线程不继承父进程加载器，改拉编译产物引导入口（其内部自注册 tsx 后动态导入真实 worker）。
   if (metaUrl?.endsWith(".ts")) {
     return new URL(TEST_WORKER_RELATIVE_FROM_SOURCE, metaUrl);
   }

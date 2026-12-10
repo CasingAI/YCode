@@ -60,8 +60,8 @@ export function createOpenCodeUsageService(
   const consoleClient = createOpenCodeConsoleClient(dependencies);
   const caches = createOpenCodeUsageCaches();
   const routes: UsageRouteDeps = { consoleClient, logger, now };
-  const inflightRefresh = new Map<string, Promise<void>>();
-  const inflightZenRefresh = new Map<string, Promise<void>>();
+  const inflightRefresh = new Map<string, Promise<OpenCodeUsageSnapshot>>();
+  const inflightZenRefresh = new Map<string, Promise<OpenCodeZenBalanceSnapshot>>();
 
   const goKeyDigests = new Map<string, string>();
   const goKeyRevisions = new Map<string, number>();
@@ -278,32 +278,75 @@ export function createOpenCodeUsageService(
     });
   }
 
-  function triggerBackgroundRefresh(providerId: string, apiKey: string, revision: number): void {
-    if (inflightRefresh.has(providerId)) return;
-    const task = (async () => {
+  function refreshKey(providerId: string, revision: number): string {
+    return `${providerId}#${revision}`;
+  }
+
+  /**
+   * 同身份在途合并：前台首次/手动刷新与后台刷新共用同一上游请求。
+   * 任务结束即删除；任务内异常收敛为 unavailable 空快照，
+   * 后台刷新保持静默，失败可由下一次调用重试。
+   */
+  function startOrJoinGoRefresh(
+    providerId: string,
+    apiKey: string,
+    revision: number,
+  ): Promise<OpenCodeUsageSnapshot> {
+    const key = refreshKey(providerId, revision);
+    const existing = inflightRefresh.get(key);
+    if (existing) return existing;
+    let task!: Promise<OpenCodeUsageSnapshot>;
+    task = (async () => {
       try {
-        await fetchSnapshot(providerId, apiKey, revision);
+        return await fetchSnapshot(providerId, apiKey, revision);
       } catch {
-        // Background failure leaves last-good cached for the next request.
+        return {
+          ...emptySnapshot(providerId, now()),
+          error: "unavailable" as const,
+          errorMessage: "Go usage request failed",
+          credentialRevision: revision,
+        };
       } finally {
-        inflightRefresh.delete(providerId);
+        if (inflightRefresh.get(key) === task) inflightRefresh.delete(key);
       }
     })();
-    inflightRefresh.set(providerId, task);
+    inflightRefresh.set(key, task);
+    return task;
+  }
+
+  function startOrJoinZenRefresh(
+    providerId: string,
+    apiKey: string,
+    revision: number,
+  ): Promise<OpenCodeZenBalanceSnapshot> {
+    const key = refreshKey(providerId, revision);
+    const existing = inflightZenRefresh.get(key);
+    if (existing) return existing;
+    let task!: Promise<OpenCodeZenBalanceSnapshot>;
+    task = (async () => {
+      try {
+        return await fetchZenSnapshot(providerId, apiKey, revision);
+      } catch {
+        return {
+          ...emptyZenSnapshot(providerId, now()),
+          error: "unavailable" as const,
+          errorMessage: "Zen balance request failed",
+          credentialRevision: revision,
+        };
+      } finally {
+        if (inflightZenRefresh.get(key) === task) inflightZenRefresh.delete(key);
+      }
+    })();
+    inflightZenRefresh.set(key, task);
+    return task;
+  }
+
+  function triggerBackgroundRefresh(providerId: string, apiKey: string, revision: number): void {
+    void startOrJoinGoRefresh(providerId, apiKey, revision);
   }
 
   function triggerZenBackgroundRefresh(providerId: string, apiKey: string, revision: number): void {
-    if (inflightZenRefresh.has(providerId)) return;
-    const task = (async () => {
-      try {
-        await fetchZenSnapshot(providerId, apiKey, revision);
-      } catch {
-        // Background failure leaves last-good cached for the next request.
-      } finally {
-        inflightZenRefresh.delete(providerId);
-      }
-    })();
-    inflightZenRefresh.set(providerId, task);
+    void startOrJoinZenRefresh(providerId, apiKey, revision);
   }
 
   return {
@@ -333,7 +376,7 @@ export function createOpenCodeUsageService(
           return cached.snapshot;
         }
       }
-      return fetchSnapshot(providerId, key.apiKey, key.revision);
+      return startOrJoinGoRefresh(providerId, key.apiKey, key.revision);
     },
 
     async getZenBalance({ providerId, refresh }): Promise<OpenCodeZenBalanceSnapshot> {
@@ -362,7 +405,7 @@ export function createOpenCodeUsageService(
           return cached.snapshot;
         }
       }
-      return fetchZenSnapshot(providerId, key.apiKey, key.revision);
+      return startOrJoinZenRefresh(providerId, key.apiKey, key.revision);
     },
   };
 }

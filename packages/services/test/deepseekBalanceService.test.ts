@@ -40,6 +40,26 @@ function createHarness(initialApiKey: string | null = "sk-test") {
   const fetchCalls: string[] = [];
   /** 记录请求头（断言走的是 provider 自身的 API Key，且不进日志/快照）。 */
   const authHeaders: Array<string | undefined> = [];
+  let gate: Promise<void> | null = null;
+  let releaseGate: () => void = () => undefined;
+  const fetchWaiters: Array<() => void> = [];
+  function holdFetch() {
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+  }
+  function releaseFetch() {
+    releaseGate();
+    gate = null;
+  }
+  async function waitForFetchCalls(count: number) {
+    while (fetchCalls.length < count) {
+      await new Promise<void>((resolve) => fetchWaiters.push(resolve));
+    }
+  }
+  function notifyFetchWaiters() {
+    for (const resolve of fetchWaiters.splice(0)) resolve();
+  }
   const fetchImpl = (async (url: unknown, init?: { headers?: Record<string, string> }) => {
     const parsed = new URL(String(url));
     const headers = init?.headers ?? {};
@@ -47,9 +67,12 @@ function createHarness(initialApiKey: string | null = "sk-test") {
     if (failNext) {
       failNext = false;
       fetchCalls.push(`${parsed.pathname}:network-error`);
+      notifyFetchWaiters();
       throw new Error("network down");
     }
     fetchCalls.push(`${parsed.pathname}:${response.status}`);
+    notifyFetchWaiters();
+    if (gate) await gate;
     return {
       status: response.status,
       text: async () => response.body,
@@ -78,6 +101,9 @@ function createHarness(initialApiKey: string | null = "sk-test") {
     advance(ms: number) {
       currentTime += ms;
     },
+    holdFetch,
+    releaseFetch,
+    waitForFetchCalls,
     async flushAsync() {
       for (let i = 0; i < 10; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -287,6 +313,51 @@ describe("createDeepSeekBalanceService", () => {
     });
     assert.equal(cleared.error, "not-configured");
     assert.deepEqual(cleared.balances, []);
+  });
+
+  it("换非空 Key 后不显示旧账号余额，新账号查询失败也不继承旧 last-good", async () => {
+    const harness = createHarness("sk-account-a");
+    const successA = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(successA.balances[0]?.totalBalance, 110);
+    assert.equal(harness.fetchCalls.length, 1);
+    assert.equal(harness.authHeaders[0], "Bearer sk-account-a");
+
+    // TTL 内换非空 Key：必须重新查询 B，不得直接返回 A 的缓存。
+    harness.setApiKey("sk-account-b");
+    harness.setResponse({ status: 500, body: "boom" });
+    const failedB = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(failedB.error, "unavailable");
+    assert.deepEqual(failedB.balances, [], "新账号失败快照绝不得带旧账号 last-good");
+    assert.equal(harness.fetchCalls.length, 2);
+    assert.equal(harness.authHeaders[1], "Bearer sk-account-b");
+
+    // B 成功后返回 B 的值并缓存；此后同身份读取不再打上游。
+    harness.setResponse({
+      status: 200,
+      body: balanceBody({ infos: [{ currency: "CNY", total_balance: "42.00" }] }),
+    });
+    const successB = await harness.service.getSnapshot({ providerId: "p1", refresh: true });
+    assert.equal(successB.error, null);
+    assert.equal(successB.balances[0]?.totalBalance, 42);
+    const cachedB = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(cachedB.balances[0]?.totalBalance, 42);
+    assert.equal(harness.fetchCalls.length, 3);
+  });
+
+  it("同身份并发刷新（前台首次与手动）只发一次上游请求", async () => {
+    const harness = createHarness();
+    harness.holdFetch();
+    const first = harness.service.getSnapshot({ providerId: "p1" });
+    await harness.waitForFetchCalls(1);
+    const second = harness.service.getSnapshot({ providerId: "p1", refresh: true });
+    // 等第二次调用完成凭据身份解析并加入同一在途任务，再释放闸门；
+    // 提前释放会在身份解析完成前放行第一次请求，使第二次调用错过合并窗口。
+    await harness.flushAsync();
+    assert.equal(harness.fetchCalls.length, 1, "闸门释放前不应发出第二次上游请求");
+    harness.releaseFetch();
+    const [snapshotA, snapshotB] = await Promise.all([first, second]);
+    assert.equal(harness.fetchCalls.length, 1, "同身份并发不得重复打上游");
+    assert.deepEqual(snapshotB, snapshotA);
   });
 
   it("快照与错误消息都不含 API Key", async () => {

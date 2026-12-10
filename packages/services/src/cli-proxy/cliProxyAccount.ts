@@ -547,8 +547,68 @@ export interface CliProxyQuotaAccountBinding {
   credentialName: string;
 }
 
+/**
+ * 额度读取的同身份在途合并（docs/specs/plugin-cli-proxy-binary.md「刷新协调」）：
+ * 同账号绑定或同渠道的并发调用只打一次管理面 credentials；不同账号、不同渠道
+ * 互不合并。合并键含布局根目录、端口、缓存键与绑定凭据名，避免不同布局/端口串话；
+ * 渠道聚合与单账号是两套语义，不跨合并也不互相回填缓存。
+ */
+const cliProxyQuotaInflight = new Map<string, Promise<CliProxyQuotaSnapshot>>();
+
+function cliProxyQuotaInflightKey(
+  layout: CliProxyLayout,
+  context: CliProxyAccountContext,
+  cacheKey: string,
+  account: CliProxyQuotaAccountBinding | undefined,
+): string {
+  return [
+    layout.root,
+    String(context.port),
+    cacheKey,
+    account ? `account:${account.credentialName}` : "channel",
+  ].join("\u0000");
+}
+
 /** 额度读取：credentials 全量条目里找该账号（或渠道）的凭据，解析 quota.signals。 */
-export async function fetchCliProxyQuota(
+export function fetchCliProxyQuota(
+  context: CliProxyAccountContext,
+  providerId: string,
+  channel: CliProxyLoginChannel,
+  account?: CliProxyQuotaAccountBinding,
+): Promise<CliProxyQuotaSnapshot> {
+  const layout = context.layout ?? resolveCliProxyLayout();
+  const key = cliProxyQuotaInflightKey(layout, context, account?.accountKey ?? channel, account);
+  const existing = cliProxyQuotaInflight.get(key);
+  if (existing) return existing;
+  let task!: Promise<CliProxyQuotaSnapshot>;
+  task = (async () => {
+    try {
+      return await fetchCliProxyQuotaOnce(context, providerId, channel, account);
+    } catch (error) {
+      // fetchCliProxyQuotaOnce 内部已把管理面失败收敛为回落缓存；走到这里只剩
+      // 缓存读写等意外异常，收敛为 unavailable 空快照保证合并调用方拿到快照。
+      logger.warn("cli-proxy quota fetch failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        providerId,
+        fetchedAt: Date.now(),
+        observedAt: null,
+        accounts: [],
+        windows: [],
+        planType: null,
+        error: "unavailable" as const,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (cliProxyQuotaInflight.get(key) === task) cliProxyQuotaInflight.delete(key);
+    }
+  })();
+  cliProxyQuotaInflight.set(key, task);
+  return task;
+}
+
+async function fetchCliProxyQuotaOnce(
   context: CliProxyAccountContext,
   providerId: string,
   channel: CliProxyLoginChannel,

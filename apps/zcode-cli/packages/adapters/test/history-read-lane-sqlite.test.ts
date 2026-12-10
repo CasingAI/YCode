@@ -312,3 +312,74 @@ test("SqliteSessionStore 旁路：Search 走文本片段下推，推理片段不
     );
   });
 });
+
+test("SqliteSessionStore 直连：listSessions/historyTextMessages 经旁路与直读等价", async () => {
+  await withFileStore(async (store) => {
+    const firstId = createSessionId("hist_direct_first");
+    const secondId = createSessionId("hist_direct_second");
+    await store.createSession(sessionInput(firstId, "直连一号"));
+    await store.createSession(sessionInput(secondId, "直连二号"));
+    await seedTurn(store, firstId, "直连旁路正文一");
+    await seedTurn(store, secondId, "直连旁路正文二");
+
+    // 直连 listSessions 内部走只读旁路作业，结果必须与显式旁路作业完全一致。
+    const directList = await store.listSessions({ directory: "/workspace/demo" });
+    const bypassList = await store.runIsolatedHistoryJob({
+      kind: "listSessions",
+      input: { directory: "/workspace/demo" },
+    });
+    assert.equal(bypassList.kind, "listSessions");
+    assert.deepEqual(
+      directList.map((session) => session.id).sort(),
+      [firstId, secondId].sort(),
+    );
+    assert.deepEqual(directList, bypassList.output);
+
+    // 时间窗与上限参数透传到旁路后语义不变：窗外为空、上限生效。
+    assert.deepEqual(await store.listSessions({ updatedSince: NOW + 60_000 }), []);
+    assert.equal((await store.listSessions({ limit: 1 })).length, 1);
+    assert.equal(
+      (await store.listSessions({ directory: "/workspace/demo", includeArchived: true })).length,
+      2,
+    );
+
+    // 直连 historyTextMessages 按会话分组返回种子正文，未知会话静默缺席。
+    const texts = await store.historyTextMessages({
+      sessionIDs: [firstId, secondId, createSessionId("hist_direct_missing")],
+    });
+    const textOf = (sessionID: SessionId): string =>
+      (texts[sessionID] ?? [])
+        .flatMap((message) => message.parts)
+        .filter((part) => part.type === "text")
+        .map((part) => (part as { text?: string }).text ?? "")
+        .join("");
+    assert.equal(textOf(firstId), "直连旁路正文一");
+    assert.equal(textOf(secondId), "直连旁路正文二");
+    assert.equal(texts[createSessionId("hist_direct_missing")], undefined);
+  });
+});
+
+test("SqliteSessionStore 直连：内存库回落主连接仍可用", async () => {
+  const store = createSqliteSessionStore({ dbPath: ":memory:" });
+  try {
+    const sessionId = createSessionId("hist_direct_mem");
+    await store.createSession(sessionInput(sessionId, "直连内存"));
+    await seedTurn(store, sessionId, "内存回落正文");
+    const listed = await store.listSessions({});
+    assert.deepEqual(
+      listed.map((session) => session.id),
+      [sessionId],
+    );
+    const texts = await store.historyTextMessages({ sessionIDs: [sessionId] });
+    assert.ok(
+      (texts[sessionId] ?? []).some((message) =>
+        message.parts.some(
+          (part) => part.type === "text" && (part as { text?: string }).text === "内存回落正文",
+        ),
+      ),
+      "内存库 historyTextMessages 必须走主连接回落并返回正文",
+    );
+  } finally {
+    store.close();
+  }
+});

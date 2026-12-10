@@ -51,14 +51,36 @@ function createHarness() {
   let apiKey: string | null = "go_api_key";
   let goResponse: StubResponse = { status: 200, body: goUsageBody() };
   let zenResponse: StubResponse = { status: 200, body: zenBalanceBody() };
+  let gate: Promise<void> | null = null;
+  let releaseGate: () => void = () => undefined;
+  const fetchWaiters: Array<() => void> = [];
+  function holdFetch() {
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+  }
+  function releaseFetch() {
+    releaseGate();
+    gate = null;
+  }
+  async function waitForFetchCalls(count: number) {
+    while (fetchCalls.length < count) {
+      await new Promise<void>((resolve) => fetchWaiters.push(resolve));
+    }
+  }
+  function notifyFetchWaiters() {
+    for (const resolve of fetchWaiters.splice(0)) resolve();
+  }
   const fetchImpl = (async (url: unknown, init?: { headers?: Record<string, string> }) => {
     const parsed = new URL(String(url));
     const headers = init?.headers ?? {};
     const next = parsed.pathname === GO_PATH ? goResponse : zenResponse;
     fetchCalls.push(`${parsed.pathname}:${next.status}`);
+    notifyFetchWaiters();
     authorizationHeaders.push(headers.Authorization);
     cookieHeaders.push(headers.Cookie);
     orgIdHeaders.push(headers["x-org-id"]);
+    if (gate) await gate;
     return {
       status: next.status,
       text: async () => next.body,
@@ -102,6 +124,9 @@ function createHarness() {
     advance(ms: number) {
       currentTime += ms;
     },
+    holdFetch,
+    releaseFetch,
+    waitForFetchCalls,
     async flushAsync() {
       for (let i = 0; i < 10; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -323,6 +348,38 @@ describe("createOpenCodeUsageService", () => {
     assert.equal(failed.windows.length, 3);
     assert.equal(failed.windows[0]?.usagePercent, 10);
     assert.equal(failed.fetchedAt, good.fetchedAt);
+  });
+
+  it("Go 同身份并发刷新（前台首次与手动）只发一次上游请求", async () => {
+    const harness = createHarness();
+    harness.holdFetch();
+    const first = harness.service.getSnapshot({ providerId: "p1" });
+    await harness.waitForFetchCalls(1);
+    const second = harness.service.getSnapshot({ providerId: "p1", refresh: true });
+    // 等第二次调用完成凭据身份解析并加入同一在途任务，再释放闸门；
+    // 提前释放会在身份解析完成前放行第一次请求，使第二次调用错过合并窗口。
+    await harness.flushAsync();
+    assert.equal(harness.fetchCalls.length, 1, "闸门释放前不应发出第二次上游请求");
+    harness.releaseFetch();
+    const [snapshotA, snapshotB] = await Promise.all([first, second]);
+    assert.equal(harness.fetchCalls.length, 1, "Go 同身份并发不得重复打上游");
+    assert.deepEqual(snapshotB, snapshotA);
+  });
+
+  it("Zen 同身份并发刷新（前台首次与手动）只发一次上游请求", async () => {
+    const harness = createHarness();
+    harness.holdFetch();
+    const first = harness.service.getZenBalance({ providerId: "p1" });
+    await harness.waitForFetchCalls(1);
+    const second = harness.service.getZenBalance({ providerId: "p1", refresh: true });
+    // 等第二次调用完成凭据身份解析并加入同一在途任务，再释放闸门；
+    // 提前释放会在身份解析完成前放行第一次请求，使第二次调用错过合并窗口。
+    await harness.flushAsync();
+    assert.equal(harness.fetchCalls.length, 1, "闸门释放前不应发出第二次上游请求");
+    harness.releaseFetch();
+    const [snapshotA, snapshotB] = await Promise.all([first, second]);
+    assert.equal(harness.fetchCalls.length, 1, "Zen 同身份并发不得重复打上游");
+    assert.deepEqual(snapshotB, snapshotA);
   });
 
   it("stale 后台刷新并发去重：多次调用只触发一次后台 GET", async () => {

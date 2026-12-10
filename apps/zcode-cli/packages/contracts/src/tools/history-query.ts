@@ -313,6 +313,20 @@ export async function runIsolatedHistoryQuery(
       }),
     };
   }
+  if (job.kind === "listSessions") {
+    throwIfHistoryQueryAborted(options.signal);
+    return { kind: "listSessions", output: await store.listSessions(job.input) };
+  }
+  if (job.kind === "historyTextMessages") {
+    if (!store.historyTextMessages) {
+      throw new Error("historyTextMessages is not available on this store");
+    }
+    throwIfHistoryQueryAborted(options.signal);
+    return {
+      kind: "historyTextMessages",
+      output: await store.historyTextMessages(job.input),
+    };
+  }
   return {
     kind: "search",
     output: await runHistorySearchQuery(store, job.input, options),

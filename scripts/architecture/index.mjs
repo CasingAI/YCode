@@ -1,3 +1,4 @@
+import { databaseOpenViolations } from "./database-open.mjs";
 import { gitFileNames } from "./git-file-names.mjs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -277,6 +278,8 @@ export async function checkArchitecture({ cwd = process.cwd(), changedFiles = nu
       );
     }
   }
+
+  violations.push(...(await databaseOpenViolations({ cwd, files, modulesByFile, violation })));
 
   if (policy.global.forbidCycles) violations.push(...cycleViolations(edges, policy, modulesByFile));
   const baseline = await readBaseline(cwd);

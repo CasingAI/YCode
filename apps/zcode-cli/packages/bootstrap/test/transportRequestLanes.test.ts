@@ -8,7 +8,8 @@ import { ZCodeProtocolNdjsonConnection } from "../src/zcode-protocol/transport.j
 // transport 请求通道护栏（docs/specs/long-conversation-performance.md §请求通道与扫描调度）：
 // - 默认串行通道保持 FIFO；stop/cancel 控制旁路不变；
 // - 仅 v4/conversation/sessionStorageUsage 走受限只读通道：慢扫描不阻塞发送/退订，
-//   但必须等前序普通请求真正开始（不越过初始化）。
+//   但必须等前序普通请求真正开始（不越过初始化）；
+// - 仅 v4/commands/query 走命令对账旁路：大会话快照挂起时无关会话的对账先完成。
 
 type Deferred = { promise: Promise<void>; resolve: () => void };
 
@@ -214,6 +215,34 @@ test("两个并发 sessionStorageUsage 互不阻塞（通道内允许并发）",
   assert.deepEqual(harness.received, [
     V4_METHODS.conversationSessionStorageUsage,
     V4_METHODS.conversationSessionStorageUsage,
+  ]);
+
+  await closeHarness(harness);
+});
+
+test("大会话快照挂起时 commandsQuery 先完成（命令对账旁路）", async () => {
+  const harness = createHarness();
+  // rowsRange 模拟占用串行通道的大会话装配请求，挂起其 handler。
+  harness.gates.set(V4_METHODS.conversationRowsRange, createDeferred());
+  void writeLine(harness, request(1, V4_METHODS.conversationRowsRange));
+  await settleMacrotasks();
+  assert.deepEqual(harness.received, [V4_METHODS.conversationRowsRange]);
+
+  // 命令对账走旁路：前序普通请求已真正开始（满足同口径等待），但不必等其完成，
+  // 在快照屏障解除前进入 handler 并完成。会话级顺序由网关 ready 屏障承担。
+  void writeLine(harness, request(2, V4_METHODS.commandsQuery));
+  await settleMacrotasks();
+  assert.deepEqual(harness.received, [
+    V4_METHODS.conversationRowsRange,
+    V4_METHODS.commandsQuery,
+  ]);
+  assert.deepEqual(harness.finished, [V4_METHODS.commandsQuery]);
+
+  harness.gates.get(V4_METHODS.conversationRowsRange)!.resolve();
+  await settleMacrotasks();
+  assert.deepEqual(harness.finished, [
+    V4_METHODS.commandsQuery,
+    V4_METHODS.conversationRowsRange,
   ]);
 
   await closeHarness(harness);

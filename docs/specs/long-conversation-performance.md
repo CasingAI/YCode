@@ -37,8 +37,10 @@
 
 ## 请求通道与扫描调度
 
-- transport 按请求类别分通道执行：**串行通道**（默认，保持既有 FIFO 与顺序语义）、**控制旁路**（既有 stop/cancel 特例，不变）、**受限只读通道**（仅 `v4/conversation/sessionStorageUsage`）。只读通道必须等前序请求真正开始执行后才可并行（不越过初始化），不得越过 server 授权与 residency operation lease，也不承载任何会改变状态的方法；`unsubscribe`、`rowsRange`、`subscribe`、`dismissStorageWarning`、cleanup 一律留在原通道。
+- transport 按请求类别分通道执行：**串行通道**（默认，保持既有 FIFO 与顺序语义）、**控制旁路**（既有 stop/cancel 特例，不变）、**受限只读通道**（仅 `v4/conversation/sessionStorageUsage`）、**命令对账旁路**（仅 `v4/commands/query`：在 transport 层旁路出串行链，顺序约束由网关的按会话 ready 屏障与 `CommandInbox` 接纳事实承担）。只读通道必须等前序请求真正开始执行后才可并行（不越过初始化），不得越过 server 授权与 residency operation lease，也不承载任何会改变状态的方法；`unsubscribe`、`rowsRange`、`subscribe`、`dismissStorageWarning`、cleanup 一律留在原通道。
 - 只读通道的存在理由是存储扫描属于长耗时 IO，不应阻塞发送与退订；它不是通用并行化。新增通道成员必须先在本 spec 记录类别、理由与风险。
+- `v4/commands/query` **不直接加入只读存储通道**：它依赖目标会话 ready 屏障与 `CommandInbox` 的接纳事实（in-flight/live/settled 与持久化查找顺序），属于业务对账而非纯存储读取。它的验收标准是分会话隔离：已 ready 的独立会话对账不得因不相关会话的耗时快照装配而等到装配结束；同一会话必须等对应屏障，不得把已接受命令误报为不存在（`unknown`）。慢快照不得再以「整条串行链」形式拖住无关会话的对账——装配移出全局串行占用的方式见下条。
+- `session/read` 仍留在串行通道准入：它会修改 `record.deliveryKind` 并受 residency/会话驻留约束，不能整体搬进只读通道。允许把已证明不访问可变运行时状态的耗时装配段（持久材料已固定、水位已捕获之后）移到受限执行路径；后续有顺序依赖的请求只在对应会话上等待，装配完成或取消后释放。有顺序依赖的段不能安全固定材料时保留原顺序，先缩小该段工作量再验证，不以读到旧数据换速度。V4 主链路沿用 `rowsRange` 与整轮取窗语义，不新建第二套分页协议。数据库入口登记、独立只读分流与回退规则见 `database-execution-governance.md`。
 - 存储扫描在 Host 内按会话合并：同一会话的并发查询共享同一个在途 promise，settle 即释放，不做长寿命结果缓存；全 Host 同时至多运行一个实际目录扫描，其余会话的查询排队合并，避免 IO 洪峰。
 - 扫描 30 秒预算覆盖**准备（会话与后代解析）、排队等待与实际遍历**全程；超时后当前遍历在最近一次文件系统调用返回后停止，不返回部分统计当完整结果。预算不用于掩盖同步阻塞：扫描实现必须是有界异步工作 + 每次调用后检查取消信号，保证事件循环可响应。
 - 自动扫描与详情扫描共用同一请求入口：详情点击加入在途扫描；没有在途时发起新扫描。扫描期间新到达的终态事件合并为一次补扫，不被共享 promise 吞掉。
@@ -82,6 +84,7 @@
 8. 构造大会话与附件 fixture：计数证明同次快照目标派生只消费一份事件材料；事件序号、活动分支与 usage 输出和参考路径逐字段一致，冷恢复 read-once 不回归。
 9. 独立基准以相同数据、相同机器和固定 Node 24.14.0 交替运行基线与改进版，报告 `session/read`、任务索引回源以及“点击编辑 → 确认框”三段端到端 P50/P95、样本量、响应字节、最长事件循环阻塞和峰值内存；单测只断言调用次数、并发上限与输出等价，不写脆弱的绝对耗时阈值。
 10. `pnpm typecheck`、`pnpm --dir apps/zcode-cli typecheck`、`pnpm lint`、`pnpm fmt:check`、`pnpm architecture:check --changed` 通过；改动涉及的 bootstrap/adapters/shared/services/UI 测试真实执行并报告结果。
+11. 用可控屏障暂停一个大会话的快照装配：已 ready 的无关会话 `v4/commands/query` 对账在屏障解除前完成；同一会话的对账等到其屏障通过，不误报 `unknown`。额度上游被卡住时其他来源额度与会话交互照常完成（验收口径见 `database-execution-governance.md`）。
 
 ## 关联 spec
 

@@ -283,8 +283,11 @@ test("额度缓存：成功观测后写 quota-snapshot.json（0600）", async ()
     assert.deepEqual(raw.channels.codex.accounts, ["user@example.com"]);
     assert.equal(raw.channels.codex.planType, "pro");
     assert.equal(raw.channels.codex.windows.length, 1);
-    const mode = (await stat(join(root, "quota-snapshot.json"))).mode & 0o777;
-    assert.equal(mode, 0o600);
+    // Windows 的 mode 不是 POSIX 权限位（438≠0o600），0600 仅在非 Windows 断言。
+    if (process.platform !== "win32") {
+      const mode = (await stat(join(root, "quota-snapshot.json"))).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -538,6 +541,45 @@ test("额度按账号：只取绑定凭据，不与同渠道其它账号合并",
     assert.deepEqual(snapshot.accounts, ["a@example.com"]);
     assert.equal(snapshot.observedAt, "2026-11-18T08:00:00.000Z");
     assert.equal(snapshot.windows.length, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("额度同身份并发：同账号与同渠道各只打一次管理面，不同身份互不合并", async () => {
+  const { root, layout } = await setupLayout();
+  try {
+    let calls = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchImpl = (async () => {
+      calls += 1;
+      await gate;
+      return jsonResponse({ files: [] });
+    }) as typeof fetch;
+    const account = {
+      accountKey: "codex:77bf18ea",
+      credentialName: "codex-77bf18ea-a@example.com.json",
+    };
+    const context = { layout, port: 18317, fetchImpl };
+    const firstAccount = fetchCliProxyQuota(context, "p-account", "codex", account);
+    const secondAccount = fetchCliProxyQuota(context, "p-account", "codex", account);
+    const firstChannel = fetchCliProxyQuota(context, "p-channel", "codex");
+    const secondChannel = fetchCliProxyQuota(context, "p-channel", "codex");
+    // 两次合并需等身份键登记完成后再释放闸门；提前释放会让第二次调用错过合并窗口。
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assert.equal(calls, 2, "同账号与同渠道应各只发一次管理面请求");
+    release();
+    const [snapshotAccountA, snapshotAccountB, snapshotChannelA, snapshotChannelB] =
+      await Promise.all([firstAccount, secondAccount, firstChannel, secondChannel]);
+    assert.equal(snapshotAccountA.error, "not-logged-in");
+    assert.deepEqual(snapshotAccountB, snapshotAccountA);
+    assert.deepEqual(snapshotChannelB, snapshotChannelA);
+    assert.equal(calls, 2);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { IsolatedHistoryJob, IsolatedHistoryJobResult } from "@zcode/contracts";
+import {
+  createMessageId,
+  createPartId,
+  createProjectId,
+  createSessionId,
+  type IsolatedHistoryJob,
+  type IsolatedHistoryJobResult,
+  type MessageWithParts,
+  type SessionInfo,
+} from "@zcode/contracts";
 import {
   HistoryReadLane,
   canOpenHistoryReadLane,
@@ -23,6 +32,44 @@ const listResult: IsolatedHistoryJobResult = {
     offset: 0,
     truncated: false,
   },
+};
+
+const directSession: SessionInfo = {
+  id: createSessionId("lane_direct"),
+  projectID: createProjectId(),
+  taskType: "interactive",
+  slug: "lane-test",
+  directory: "/workspace/demo",
+  title: "契约夹具会话",
+  version: "0.0.0-test",
+  time: { created: 1, updated: 1 },
+};
+const directMessageId = createMessageId();
+const directText: MessageWithParts = {
+  info: {
+    id: directMessageId,
+    sessionID: directSession.id,
+    role: "user",
+    time: { created: 1 },
+    agent: "test",
+  },
+  parts: [
+    {
+      id: createPartId(),
+      sessionID: directSession.id,
+      messageID: directMessageId,
+      type: "text",
+      text: "契约正文",
+    },
+  ],
+};
+const directListSessionsJob: IsolatedHistoryJob = {
+  kind: "listSessions",
+  input: { directory: "/workspace/demo", limit: 5 },
+};
+const directHistoryTextJob: IsolatedHistoryJob = {
+  kind: "historyTextMessages",
+  input: { sessionIDs: [directSession.id] },
 };
 
 function delay(ms: number): Promise<void> {
@@ -48,10 +95,11 @@ test("historyReadLaneWorkerUrl：CJS banner 定位优先于 import.meta.url", ()
 });
 
 test("resolveHistoryReadLaneWorkerUrl：CJS 单文件产物不读空的 import.meta.url", () => {
-  const bundled = `/tmp/glm/${HISTORY_READ_LANE_WORKER_BUNDLE_NAME}`;
   const url = resolveHistoryReadLaneWorkerUrl({
     argv1: "/tmp/glm/zcode.cjs",
-    bundledExists: (absolutePath) => absolutePath === bundled,
+    // Windows 下 join 产出反斜杠路径，归一化后再比对，避免分隔符差异误判缺失。
+    bundledExists: (absolutePath) =>
+      absolutePath.replace(/\\/g, "/").endsWith(`/tmp/glm/${HISTORY_READ_LANE_WORKER_BUNDLE_NAME}`),
   });
   assert.equal(url.pathname.endsWith(`/${HISTORY_READ_LANE_WORKER_BUNDLE_NAME}`), true);
 });
@@ -63,11 +111,11 @@ test("resolveHistoryReadLaneWorkerUrl：metaUrl 缺失时不得对 undefined 调
   );
 });
 
-test("resolveHistoryReadLaneWorkerUrl：源文件测试仍拉 adapters dist sibling", () => {
+test("resolveHistoryReadLaneWorkerUrl：源文件测试改拉 adapters dist 引导入口", () => {
   const url = resolveHistoryReadLaneWorkerUrl({
     metaUrl: "file:///repo/apps/zcode-cli/packages/adapters/src/storage/session-store/history-read-lane-worker-url.ts",
   });
-  assert.match(url.href, /\/dist\/storage\/session-store\/history-read-lane-worker\.js$/);
+  assert.match(url.href, /\/dist\/storage\/session-store\/history-read-lane-worker-launcher\.js$/);
 });
 
 test("canOpenHistoryReadLane：文件路径可用，内存库不可用", () => {
@@ -168,4 +216,44 @@ test("HistoryReadLane：dispose 拒绝排队作业", async () => {
   lane.dispose();
   await assert.rejects(running, isAbortError);
   await assert.rejects(queued, isAbortError);
+});
+
+test("HistoryReadLane：直连 listSessions/historyTextMessages 作业原样往返且串行", async () => {
+  const seen: IsolatedHistoryJob[] = [];
+  let current = 0;
+  const lane = createHistoryReadLane({
+    dbPath: "/tmp/unused.db",
+    executeJob: async (job) => {
+      seen.push(job);
+      current += 1;
+      assert.equal(current, 1, "直连作业同样必须串行执行");
+      await delay(10);
+      current -= 1;
+      if (job.kind === "listSessions") {
+        return { kind: "listSessions", output: [directSession] };
+      }
+      if (job.kind === "historyTextMessages") {
+        return {
+          kind: "historyTextMessages",
+          output: { [directSession.id]: [directText] },
+        };
+      }
+      return listResult;
+    },
+  });
+  try {
+    const [listed, texts] = await Promise.all([
+      lane.enqueue(directListSessionsJob),
+      lane.enqueue(directHistoryTextJob),
+    ]);
+    assert.equal(lane.stats.maxObservedActive, 1);
+    assert.deepEqual(seen, [directListSessionsJob, directHistoryTextJob]);
+    assert.deepEqual(listed, { kind: "listSessions", output: [directSession] });
+    assert.deepEqual(texts, {
+      kind: "historyTextMessages",
+      output: { [directSession.id]: [directText] },
+    });
+  } finally {
+    lane.dispose();
+  }
 });

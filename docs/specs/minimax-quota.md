@@ -72,6 +72,13 @@ minimax-token-plan provider 配置里的 access.apiKey（provider 域既有事�
   语义与 DeepSeek 余额服务一致。
 - 请求只在 host 进程发出，renderer 不直连 api.minimaxi.com。
 
+## 凭据身份与刷新协调
+
+- Host 侧按 `providerId` 维护当前订阅 Key 的凭据摘要与身份 revision（不保存 Key 明文副本；摘要只用于比较身份是否变化，与 OpenCode 服务同口径）。观察到 Key 变化（包括非空 Key 换成另一个非空 Key）或移除时，立即清空该 provider 的缓存与 last-good，revision 递增；旧 Key 的晚到响应不得回写缓存、不得附到新 Key 的结果上。无席位（2062 类）与 401/403 的错误归类不变。
+- 同一有效身份（providerId + revision）的首次查询、手动刷新与后台刷新共享同一个在途请求，只向上游发一次；不同 provider、不同 revision 各自独立，互不等待。
+- 60s TTL 内命中缓存直接返回；过期且同身份有展示值时先返回旧值（含其 `fetchedAt`）并转后台刷新。新身份无缓存时等待本次取数结果，失败按错误类别返回，不回退到旧身份的值。
+- 诊断只区分阶段：配置读取、服务内等待、直连 HTTP；不记录 Key 与响应体。
+
 ## 展示语义
 
 1. 额度卡片与其它用量/余额卡片在同一插槽内互斥出现（minimax-token-plan 只出现本卡）。
@@ -133,7 +140,7 @@ minimax-token-plan provider 配置里的 access.apiKey（provider 域既有事�
 - 其余失败 → `unavailable`：可手动刷新，不展示 0%。
 - renderer → host 的 RPC 调用本身失败（传输异常）：同样按 `unavailable` 提示，
   不静默留空白卡片；旧额度按 last-good 保留。
-- 所有失败路径都不得清除已展示额度（last-good），错误提示与旧值并存。
+- 同一凭据身份内的失败路径不得清除已展示额度（last-good），错误提示与旧值并存；Key 已更换或移除时旧值必须清除（见「凭据身份与刷新协调」）。
 
 ## 不变量
 
@@ -143,6 +150,7 @@ minimax-token-plan provider 配置里的 access.apiKey（provider 域既有事�
 3. 不改动官方 Coding Plan entitlement 链路、OpenCode 用量链路、DeepSeek 余额链路的任何行为。
 4. `IMiniMaxQuotaService` 不依赖 UI 或 provider Registry；只按 providerId 读 key。
 5. renderer 展示投影不得持久化，不保存任何凭据或表单状态。
+6. 缓存与 last-good 必须按凭据身份隔离：换非空订阅 Key 后不得继续展示旧账号额度，新身份失败不得继承旧缓存；同身份并发刷新只发一次上游请求，前台与后台共用在途任务。
 
 ## 迁移边界
 
@@ -169,6 +177,8 @@ minimax-token-plan provider 配置里的 access.apiKey（provider 域既有事�
 10. 卡片挂载时还没有 API Key（先建 provider、再填 Key）：卡片显示「请先填写订阅 Key」，
     不是空白卡片；填入并保存 Key 后 1s 内自动重查并显示额度，无需切页面、无需等满 60s。
 11. 查询在途：卡片内显示「正在查询」，顶部刷新按钮同步处于 Loading 态；结束后两者恢复。
+12. 60s 内把非空订阅 Key 换成另一个非空 Key：立即按新 Key 查询，不得返回旧账号额度；新 Key 查询失败时不附旧账号 last-good。
+13. 同身份并发调用（首次/手动/后台重叠）：上游只请求一次；另一 provider 的慢查询不阻塞本 provider。
 
 ## 验证
 

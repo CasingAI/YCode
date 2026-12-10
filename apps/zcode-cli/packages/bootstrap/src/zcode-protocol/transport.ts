@@ -25,8 +25,11 @@ const PROTOCOL_EOF_DRAIN_MS = 100;
 // 请求通道归类（docs/specs/long-conversation-performance.md §请求通道与扫描调度）：
 // serial 是默认 FIFO 串行链；control 是既有 stop/cancel 旁路；
 // read-only-storage 仅收纳 sessionStorageUsage——存储占用扫描是长耗时只读 IO，
-// 占住串行链时会把发送/退订挡住数秒到数十秒，因此与普通请求解耦。
-type RequestLane = "serial" | "control" | "read-only-storage";
+// 占住串行链时会把发送/退订挡住数秒到数十秒，因此与普通请求解耦；
+// command-query 仅收纳 v4/commands/query——传输层旁路出串行链使无关会话的
+// 对账不再被某个大会话的快照装配全局卡住，会话级顺序由网关的按会话 ready
+// 屏障与 CommandInbox 接纳事实保证（不是纯存储读，不进只读存储通道）。
+type RequestLane = "serial" | "control" | "read-only-storage" | "command-query";
 
 // 慢请求摘要阈值：超过后用 warn 记录阶段组成（生产可见），其余只走 debug。
 const SLOW_REQUEST_LOG_THRESHOLD_MS = 1000;
@@ -250,6 +253,19 @@ export class ZCodeProtocolNdjsonConnection {
         });
       return;
     }
+    if (this.shouldUseCommandQueryLane(message)) {
+      // 命令对账在传输层旁路出串行链：网关按参数逐会话等各自的 ready 屏障、
+      // CommandInbox 按命令键取 gate，已在网关内完成会话级隔离；无关会话的
+      // 慢装配（大会话快照）不再经全局串行链传导到对账。仍等前序普通请求
+      // 真正开始（与只读存储通道同口径），因为对账要读目标会话的接纳事实；
+      // 不承载任何改变状态的方法，clock 校准探测不可达网关查询路径。
+      void this.lastQueuedMessageStarted
+        .then(() => this.runMessageOnLane(message, "command-query", queuedAt))
+        .catch((error: unknown) => {
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+      return;
+    }
     let markStarted!: () => void;
     const started = new Promise<void>((resolve) => {
       markStarted = resolve;
@@ -294,6 +310,17 @@ export class ZCodeProtocolNdjsonConnection {
       "id" in message &&
       "method" in message &&
       message.method === V4_METHODS.conversationSessionStorageUsage
+    );
+  }
+
+  /**
+   * 命令对账旁路的唯一成员。语义边界在网关（按会话 ready + CommandInbox
+   * gate），transport 只负责不让它排在无关会话的慢装配后面；新增成员必须
+   * 先更新 long-conversation-performance.md 的通道契约。
+   */
+  private shouldUseCommandQueryLane(message: ZCodeProtocolMessage): boolean {
+    return (
+      "id" in message && "method" in message && message.method === V4_METHODS.commandsQuery
     );
   }
 

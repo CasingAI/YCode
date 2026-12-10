@@ -22,7 +22,7 @@ Provider Registry / Provider Settings View
 
 - API Key 只在 Host 侧读取并用于请求，不复制到独立的用量凭据存储，不返回 Renderer，不进入日志或快照。
 - Go 与 Zen 分别维护自己的 API Key 摘要、身份 revision、last-good 与 60 秒快照缓存。观察到 API Key 变化或移除时，立即清空该 provider 的旧缓存；旧 Key 的晚到响应不能回写，也不能让 UI 继续展示另一个账号的余额/额度。
-- 过期且已有成功值时使用 stale-while-revalidate：先显示旧值并后台刷新；同一 provider 的后台请求去重。
+- 过期且已有成功值时使用 stale-while-revalidate：先显示旧值并后台刷新。同一有效身份（providerId + 凭据 revision）的首次查询、手动刷新与后台刷新**共用同一个在途请求**，只向上游发出一次；前台无缓存调用不得绕过已有在途任务另发请求。不同 provider、不同 revision 各自独立，互不等待。
 - 首次用量查询时清理旧版本保存的 `opencode-usage:<providerId>` Cookie 记录。新代码不读取、不保存、不发送 Cookie，也不提供 Workspace 列表、Cookie hint 或旧凭据修改/清除接口。
 - Renderer 的展示投影仅用于子树重挂载时保持首帧连续性，不持久化。投影按 Service 实例与 providerId 隔离，并按 credential revision 防止换 Key 后残留旧账号数据。
 
@@ -50,4 +50,5 @@ Provider Registry / Provider Settings View
 4. 更换/删除 API Key 后，缓存与 UI 投影不能继续显示旧账号额度；旧请求不能覆盖新结果。
 5. 401/403、5xx、非法 JSON 和缺失余额字段都有明确错误语义；真实余额为零时仍显示零，而不是 unavailable。
 6. 旧版 Cookie 凭据在迁移后被清理，且代码、UI、RPC 契约不再提供 Cookie/Workspace 配置能力。
-7. 服务测试、UI 投影测试、全仓类型检查、架构检查、Lint 与格式检查通过。
+7. Go 与 Zen 同身份并发调用（首次/手动/后台重叠）只向上游请求一次；Go 在途时 Zen 与其他供应商额度照常返回。换非空 Key 后新身份失败不继承旧账号 last-good，晚到响应不回写。
+8. 服务测试、UI 投影测试、全仓类型检查、架构检查、Lint 与格式检查通过。

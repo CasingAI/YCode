@@ -22,6 +22,26 @@ function createHarness(initialApiKey: string | null = "sk-test") {
   let failNext = false;
   const fetchCalls: string[] = [];
   const authHeaders: Array<string | undefined> = [];
+  let gate: Promise<void> | null = null;
+  let releaseGate: () => void = () => undefined;
+  const fetchWaiters: Array<() => void> = [];
+  function holdFetch() {
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+  }
+  function releaseFetch() {
+    releaseGate();
+    gate = null;
+  }
+  async function waitForFetchCalls(count: number) {
+    while (fetchCalls.length < count) {
+      await new Promise<void>((resolve) => fetchWaiters.push(resolve));
+    }
+  }
+  function notifyFetchWaiters() {
+    for (const resolve of fetchWaiters.splice(0)) resolve();
+  }
   const fetchImpl = (async (url: unknown, init?: { headers?: Record<string, string> }) => {
     const parsed = new URL(String(url));
     const headers = init?.headers ?? {};
@@ -29,9 +49,12 @@ function createHarness(initialApiKey: string | null = "sk-test") {
     if (failNext) {
       failNext = false;
       fetchCalls.push(`${parsed.pathname}:network-error`);
+      notifyFetchWaiters();
       throw new Error("network down");
     }
     fetchCalls.push(`${parsed.pathname}:${response.status}`);
+    notifyFetchWaiters();
+    if (gate) await gate;
     return {
       status: response.status,
       text: async () => response.body,
@@ -60,6 +83,9 @@ function createHarness(initialApiKey: string | null = "sk-test") {
     advance(ms: number) {
       currentTime += ms;
     },
+    holdFetch,
+    releaseFetch,
+    waitForFetchCalls,
     async flushAsync() {
       for (let i = 0; i < 10; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -172,6 +198,47 @@ describe("createOpenRouterBalanceService", () => {
     await harness.flushAsync();
     const refreshed = await harness.service.getSnapshot({ providerId: "p1" });
     assert.equal(refreshed.remaining, 50.5);
+  });
+
+  it("换非空 Key 后不显示旧账号额度，新账号查询失败也不继承旧 last-good", async () => {
+    const harness = createHarness("sk-account-a");
+    const successA = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(successA.remaining, 74.75);
+    assert.equal(harness.fetchCalls.length, 1);
+    assert.equal(harness.authHeaders[0], "Bearer sk-account-a");
+
+    harness.setApiKey("sk-account-b");
+    harness.setResponse({ status: 500, body: "boom" });
+    const failedB = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(failedB.error, "unavailable");
+    assert.equal(failedB.remaining, null, "新账号失败快照绝不得带旧账号 last-good");
+    assert.equal(failedB.totalCredits, null);
+    assert.equal(harness.fetchCalls.length, 2);
+    assert.equal(harness.authHeaders[1], "Bearer sk-account-b");
+
+    harness.setResponse({ status: 200, body: creditsBody(200, 50) });
+    const successB = await harness.service.getSnapshot({ providerId: "p1", refresh: true });
+    assert.equal(successB.error, null);
+    assert.equal(successB.remaining, 150);
+    const cachedB = await harness.service.getSnapshot({ providerId: "p1" });
+    assert.equal(cachedB.remaining, 150);
+    assert.equal(harness.fetchCalls.length, 3);
+  });
+
+  it("同身份并发刷新（前台首次与手动）只发一次上游请求", async () => {
+    const harness = createHarness();
+    harness.holdFetch();
+    const first = harness.service.getSnapshot({ providerId: "p1" });
+    await harness.waitForFetchCalls(1);
+    const second = harness.service.getSnapshot({ providerId: "p1", refresh: true });
+    // 等第二次调用完成凭据身份解析并加入同一在途任务，再释放闸门；
+    // 提前释放会在身份解析完成前放行第一次请求，使第二次调用错过合并窗口。
+    await harness.flushAsync();
+    assert.equal(harness.fetchCalls.length, 1, "闸门释放前不应发出第二次上游请求");
+    harness.releaseFetch();
+    const [snapshotA, snapshotB] = await Promise.all([first, second]);
+    assert.equal(harness.fetchCalls.length, 1, "同身份并发不得重复打上游");
+    assert.deepEqual(snapshotB, snapshotA);
   });
 
   it("快照与错误消息都不含 API Key", async () => {

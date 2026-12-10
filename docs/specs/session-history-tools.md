@@ -74,7 +74,7 @@ Tool handler (HistoryList/Read/Search)
 - 输出 double-channel：结构化 Output schema（contracts 严格校验）+ `formatModelContent`（模型可见文本，与 MCP server 版式一致）；`formatModelContent` 仍在 handler，不进旁路。
 - 工作线程入口必须真能被桌面/远端进程打开，不是只把「找不到」换成另一句报错：
   - 禁止在 CJS 单文件产物里对 `import.meta.url` 调字符串方法（esbuild 打成 `zcode.cjs` 后 `import.meta` 是空对象，会变成 `undefined.endsWith`，三件套全部 `failed`）。
-  - adapters 的 tsc / 源码测试：sibling `history-read-lane-worker.js`（源文件测试改拉编译产物）。
+  - adapters 的 tsc / 源码测试：引导入口 sibling `history-read-lane-worker-launcher.js`，由它自注册 TypeScript 转换器（tsx）后再动态导入真正的 `history-read-lane-worker.js`；源码测试改拉这份编译产物。原因：工作线程不继承父进程的加载器参数，透传 `--import tsx` 在 Node 24 下无法把 `@zcode/shared/node` 的源码 `.js` 说明符映射到 `.ts` 文件（已对照验证），自注册引导是唯一能恢复映射的入口形态；生产环境无 tsx 时注册失败即忽略，行为不变。
   - 桌面、远端、独立 CLI：构建把工作线程打成 `zcode.cjs` 同级的 `history-read-lane-worker.cjs`，并暂存进 `bundled-agents/<platform>/glm`；运行时用入口文件自己的目录定位这份文件（与引擎 wasm 同一套 CJS 定位），不读 `import.meta.url`。
   - SEA：同一份打进 asset，首次使用时物化到临时目录再拉起线程。
   - 不把 repository 再内联进 `eval: true` 源字符串。
@@ -86,7 +86,7 @@ Tool handler (HistoryList/Read/Search)
   - `sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>`；SQLite adapter 实现为单条 group-by 查询，无 schema migration。其他宿主/测试替身可不实现，`HistoryList` 降级为省略 `messageCount` 字段。
   - `historyTextMessages?(input: { sessionIDs: SessionId[] }): Promise<Record<string, MessageWithParts[]>>`：跨会话搜索专用批量读。只返回带文本片段的 user/assistant 消息，片段只含 text 类型；消息与片段排序规则与 `messages()` 相同（段号坐标系不变），只保留至少有一个文本片段的消息。SQLite adapter 实现为每 500 会话一批、片段查询走 `part_history_text_idx` 覆盖索引；其他宿主可不实现，`HistorySearch` 回落逐会话 `messages()`。
   - `listSessions` 输入新增可选 `updatedSince?: number`：SQL 级 `time_updated >= ?` 过滤；`HistoryList`/`HistorySearch` 传时间窗起点，JS 侧保留等值断言，不单独依赖 SQL 结果。
-  - `runIsolatedHistoryJob?(job, { signal })`：一次提交 List / Read / Search 作业和取消信号，返回与三件套 Output 同形的结构化结果。SQLite 文件库实现为只读旁路；未实现则 handler 走内存循环（核心单测、假 store 不改行为）。`:memory:` 或没有文件路径的 store 不走旁路（第二条连接读不到同一份内存库），查询仍在该 store 自己的读方法上完成。
+  - `runIsolatedHistoryJob?(job, { signal })`：一次提交 List / Read / Search 作业和取消信号，返回与三件套 Output 同形的结构化结果。SQLite 文件库实现为只读旁路；未实现则 handler 走内存循环（核心单测、假 store 不改行为）。`:memory:` 或没有文件路径的 store 不走旁路（第二条连接读不到同一份内存库），查询仍在该 store 自己的读方法上完成。会话存储的直连 `listSessions` 列表读与 `historyTextMessages` 跨会话正文批量读（非工具场景：会话列表、存储占用扫描的会话枚举、助手历史搜索装配等）同样登记经只读旁路执行（作业种类分别为 `listSessions` / `historyTextMessages`，输入为 `ListSessionsInput` / `{ sessionIDs }`，输出为 `SessionInfo[]` / `Record<string, MessageWithParts[]>`）；`:memory:` 库回落主连接。`getSession` 点读不迁移：它在快照装配热路径上，逐次起工作线程的成本大于同步点查收益。
 - handler：`packages/core/src/tool/handlers/history-list.ts` / `history-read.ts` / `history-search.ts`，注册进 `handlers/index.ts` 的 `builtInTools`。有旁路方法就把整次作业交出去；没有则保持现有端口读 + 纯函数装配。
 - 权限：`session.history.read`，`patternSources/alwaysAllowPatternSources = ["toolName"]`、`denyPriority = "beforeAsk"`（只读免审批档位）。
 - 扫描上限（命名常量）：`HistoryList` 内部取最近 5000 个会话再过滤（默认排除已归档，`includeArchived=true` 才纳入）；`HistorySearch` 候选会话不设 cap（`listSessions` 不传 limit，全量按 `time_updated desc` 取回再按 `days` 过滤，同样默认排除已归档）。

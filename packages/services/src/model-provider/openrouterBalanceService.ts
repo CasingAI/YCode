@@ -2,6 +2,11 @@ import type { OpenRouterBalanceErrorKind, OpenRouterBalanceSnapshot } from "@zco
 import { ServiceChannels } from "@zcode/shared";
 import { createServiceDescriptor } from "../descriptors.js";
 import { createServiceLogger } from "../logger/serviceLogger.js";
+import {
+  createCredentialIdentityState,
+  resolveCredentialIdentity,
+  type CredentialIdentityState,
+} from "./credentialIdentity.js";
 
 /**
  * OpenRouter 账户余额查询服务。
@@ -103,7 +108,9 @@ export function createOpenRouterBalanceService(
   const snapshotCache = new Map<string, SnapshotCacheEntry>();
   /** 最近一次成功快照：失败时补进错误快照，保证界面不退回空白。 */
   const lastGood = new Map<string, OpenRouterBalanceSnapshot>();
-  const inflightRefresh = new Map<string, Promise<void>>();
+  const inflightRefresh = new Map<string, Promise<OpenRouterBalanceSnapshot>>();
+  /** 凭据身份（摘要 + revision）：换非空 Key 时清缓存与 last-good（docs/specs/openrouter-balance.md）。 */
+  const identityState: CredentialIdentityState = createCredentialIdentityState();
 
   function cacheSnapshot(providerId: string, snapshot: OpenRouterBalanceSnapshot): void {
     snapshotCache.set(providerId, {
@@ -233,8 +240,24 @@ export function createOpenRouterBalanceService(
   }
 
   /** 拉取并解析余额，写入节流缓存；失败不覆盖 last-good，错误由返回值承载。 */
-  async function fetchSnapshot(providerId: string): Promise<OpenRouterBalanceSnapshot> {
-    const apiKey = (await dependencies.resolveApiKey(providerId))?.trim() ?? "";
+  async function fetchSnapshot(
+    providerId: string,
+    apiKey: string,
+    revision: number,
+  ): Promise<OpenRouterBalanceSnapshot> {
+    // 取数期间凭据已换人：晚到结果不得回写缓存或附旧 last-good，按 unavailable 空快照返回。
+    const finish = (snapshot: OpenRouterBalanceSnapshot): OpenRouterBalanceSnapshot =>
+      identityState.revisions.get(providerId) !== revision
+        ? {
+            providerId,
+            fetchedAt: now(),
+            totalCredits: null,
+            totalUsage: null,
+            remaining: null,
+            error: "unavailable",
+            errorMessage: "balance request was superseded by a credential change",
+          }
+        : finishWithSnapshot(providerId, snapshot);
     if (!apiKey) {
       // 没有可用 API Key：展示值不再可信，连同 last-good 一起清掉。
       forget(providerId);
@@ -252,7 +275,7 @@ export function createOpenRouterBalanceService(
     }
 
     const outcome = await fetchBalance(providerId, apiKey);
-    if (outcome.kind === "snapshot") return finishWithSnapshot(providerId, outcome.snapshot);
+    if (outcome.kind === "snapshot") return finish(outcome.snapshot);
 
     logger.warn(undefined, "余额查询失败", {
       providerId,
@@ -260,7 +283,7 @@ export function createOpenRouterBalanceService(
       status: outcome.status,
       message: outcome.message,
     });
-    return finishWithSnapshot(providerId, {
+    return finish({
       providerId,
       fetchedAt: now(),
       totalCredits: null,
@@ -272,26 +295,75 @@ export function createOpenRouterBalanceService(
     });
   }
 
+  function inflightKey(providerId: string, revision: number): string {
+    return `${providerId}#${revision}`;
+  }
+
+  /**
+   * 同身份在途合并：前台首次/手动刷新与后台刷新共用同一上游请求。
+   * 任务结束即从在途表删除（unavailable 结果不长期合并，下次调用可重试；
+   * 成功快照靠 TTL 缓存去重）。意外异常收敛为 unavailable 空快照，
+   * 保证共用任务的调用方拿到快照而非 rejection，后台刷新保持静默。
+   */
+  function startOrJoinRefresh(
+    providerId: string,
+    apiKey: string,
+    revision: number,
+  ): Promise<OpenRouterBalanceSnapshot> {
+    const key = inflightKey(providerId, revision);
+    const existing = inflightRefresh.get(key);
+    if (existing) return existing;
+    let task!: Promise<OpenRouterBalanceSnapshot>;
+    task = (async (): Promise<OpenRouterBalanceSnapshot> => {
+      try {
+        return await fetchSnapshot(providerId, apiKey, revision);
+      } catch {
+        return {
+          providerId,
+          fetchedAt: now(),
+          totalCredits: null,
+          totalUsage: null,
+          remaining: null,
+          error: "unavailable",
+          errorMessage: "balance request failed",
+        };
+      } finally {
+        if (inflightRefresh.get(key) === task) inflightRefresh.delete(key);
+      }
+    })();
+    inflightRefresh.set(key, task);
+    return task;
+  }
+
   /**
    * 后台刷新（stale-while-revalidate 的 refresh 半边）：去重防并发重复请求，
    * 完成后更新节流缓存，下一次 getSnapshot 即可拿到新值。
    */
-  function triggerBackgroundRefresh(providerId: string): void {
-    if (inflightRefresh.has(providerId)) return;
-    const task = (async () => {
-      try {
-        await fetchSnapshot(providerId);
-      } catch {
-        // 后台刷新失败静默：节流缓存保留 last-good，由下一次调用重试。
-      } finally {
-        inflightRefresh.delete(providerId);
-      }
-    })();
-    inflightRefresh.set(providerId, task);
+  function triggerBackgroundRefresh(providerId: string, apiKey: string, revision: number): void {
+    void startOrJoinRefresh(providerId, apiKey, revision);
   }
 
   return {
     async getSnapshot({ providerId, refresh }): Promise<OpenRouterBalanceSnapshot> {
+      // 先解析凭据身份：换非空 Key 时清缓存与 last-good，TTL 内的旧账号缓存不得直接返回。
+      const identity = await resolveCredentialIdentity(
+        providerId,
+        dependencies.resolveApiKey,
+        identityState,
+        () => forget(providerId),
+      );
+      if (!identity) {
+        // 并发读取中被更新读取取代：本次作废，不回写缓存、不附旧 last-good。
+        return {
+          providerId,
+          fetchedAt: now(),
+          totalCredits: null,
+          totalUsage: null,
+          remaining: null,
+          error: "unavailable",
+          errorMessage: "balance request was superseded by a credential change",
+        };
+      }
       const cached = snapshotCache.get(providerId);
       if (!refresh && cached) {
         if (now() - cached.fetchedAt < SNAPSHOT_TTL_MS) {
@@ -300,11 +372,11 @@ export function createOpenRouterBalanceService(
         if (cached.hasValues) {
           // 过期但有展示值（含「失败 + 旧值」形态）立即返回，刷新转后台：
           // 界面永远先出数字，不给用户看空白。
-          triggerBackgroundRefresh(providerId);
+          triggerBackgroundRefresh(providerId, identity.apiKey, identity.revision);
           return cached.snapshot;
         }
       }
-      return fetchSnapshot(providerId);
+      return startOrJoinRefresh(providerId, identity.apiKey, identity.revision);
     },
   };
 }
