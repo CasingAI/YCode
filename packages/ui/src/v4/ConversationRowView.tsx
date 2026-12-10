@@ -1300,9 +1300,7 @@ const UserInputRowView = memo(function UserInputRowView({
   const editingRef = useRef(editing);
   editingRef.current = editing;
   const isCurrentSubmitAttempt = useCallback((attemptId: number) => {
-    return (
-      attemptId !== 0 && activeSubmitAttemptRef.current === attemptId && editingRef.current
-    );
+    return attemptId !== 0 && activeSubmitAttemptRef.current === attemptId && editingRef.current;
   }, []);
   // 使当前尝试失效并定向关闭它自己那一单确认：句柄不匹配时 store 侧 no-op，
   // 不会误关其他来源正在进行的确认弹窗。
@@ -2753,6 +2751,19 @@ const MARKER_PLAN_ICON = (
   />
 );
 
+// 校验器自身故障只对已知固定原因给出本地化说明；未知供应商异常可能携带响应正文、
+// 地址或凭据，统一收敛为通用文案，不把原始异常渲染进会话。
+const GOAL_VERIFICATION_FAILURE_DETAILS: ReadonlyArray<readonly [needle: string, id: string]> = [
+  [
+    "The completion verifier did not return a valid result with a reason.",
+    "chat.goalVerification.failureDetailNoValidResult",
+  ],
+  [
+    "The completion verifier attempted to call tools instead of returning a result.",
+    "chat.goalVerification.failureDetailToolCall",
+  ],
+];
+
 /**
  * 系统标记分隔线壳：两侧细横线 + 居中「图标 + 文案」pill，视觉对齐旧版
  * ChatMessage synthetic-timeline dividers（fork / compaction / goal 同款）。
@@ -2766,6 +2777,7 @@ function MarkerDividerRow({
   markerSourceCommandId,
   icon,
   label,
+  detail,
   running = false,
   onClick,
 }: {
@@ -2777,6 +2789,8 @@ function MarkerDividerRow({
   markerSourceCommandId?: string;
   icon: React.ReactNode;
   label: React.ReactNode;
+  /** 行内可见的第二行说明（校验失败原因）；窄屏随容器换行。 */
+  detail?: React.ReactNode;
   running?: boolean;
   /** 传入即整行可点（fork→跳父会话）；不传为静态分隔线。 */
   onClick?: () => void;
@@ -2786,17 +2800,33 @@ function MarkerDividerRow({
     // 水平边距归轮 <section>（px-4 @md:px-6），分隔线顶满容器宽度，不再自加 px-4。
     // 见 docs/specs/conversation-timeline-marker-divider-padding.md。
     "flex w-full items-center gap-3 py-2 text-ui-base text-[var(--color-foreground-subtle)]";
+  const labelContent = (
+    <>
+      {running ? null : icon}
+      <span
+        className={`min-w-0 break-words${running ? " animated-gradient-text font-medium" : ""}${clickable ? " underline-offset-4 group-hover/marker:underline" : ""}`}
+      >
+        {label}
+      </span>
+    </>
+  );
   const inner = (
     <>
       <div aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
-      <span className="inline-flex min-w-0 shrink items-center justify-center gap-1.5 text-center leading-5">
-        {running ? null : icon}
-        <span
-          className={`min-w-0 break-words${running ? " animated-gradient-text font-medium" : ""}${clickable ? " underline-offset-4 group-hover/marker:underline" : ""}`}
-        >
-          {label}
+      {detail ? (
+        <span className="inline-flex min-w-0 shrink flex-col items-center justify-center gap-1 text-center leading-5">
+          <span className="inline-flex min-w-0 items-center justify-center gap-1.5">
+            {labelContent}
+          </span>
+          <span className="max-w-md break-words text-ui-sm text-[var(--color-foreground-subtlest)]">
+            {detail}
+          </span>
         </span>
-      </span>
+      ) : (
+        <span className="inline-flex min-w-0 shrink items-center justify-center gap-1.5 text-center leading-5">
+          {labelContent}
+        </span>
+      )}
       <div aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
     </>
   );
@@ -2876,6 +2906,7 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
   const view = useMemo((): {
     icon: React.ReactNode;
     label: React.ReactNode;
+    detail?: React.ReactNode;
     running: boolean;
   } | null => {
     switch (marker.type) {
@@ -2949,13 +2980,30 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
       }
       case "goalVerify": {
         const running = marker.outcome === "running";
-        // pass→完成；notSatisfied/failed→未完成（沿用旧版 failed_closed 归「未完成」的处理）。
+        // 投影把用户中断编码为 failed + detail="cancelled"，它不是校验故障。
+        const cancelled = marker.outcome === "failed" && marker.detail === "cancelled";
+        // 未通过结论按 Core 的实际续跑事实分三支：有下一步→任务继续；确认无下一步→
+        // 未自动继续；旧主机帧缺字段→中性文案，不替 Core 猜。
         const statusId =
           marker.outcome === "running"
             ? "chat.goalVerification.checking"
             : marker.outcome === "pass"
               ? "chat.goalVerification.complete"
-              : "chat.goalVerification.incomplete";
+              : cancelled
+                ? "chat.goalVerification.cancelled"
+                : marker.outcome === "failed"
+                  ? "chat.goalVerification.failed"
+                  : marker.hasNextAction === true
+                    ? "chat.goalVerification.incomplete"
+                    : marker.hasNextAction === false
+                      ? "chat.goalVerification.incompleteStopped"
+                      : "chat.goalVerification.incompleteUnknown";
+        const failureDetailId =
+          marker.outcome === "failed" && !cancelled
+            ? (GOAL_VERIFICATION_FAILURE_DETAILS.find(([needle]) =>
+                marker.detail?.includes(needle),
+              )?.[1] ?? "chat.goalVerification.failureDetailGeneric")
+            : undefined;
         return {
           icon: MARKER_GOAL_ICON,
           running,
@@ -2972,6 +3020,7 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
               {intl.formatMessage({ id: statusId })}
             </>
           ),
+          ...(failureDetailId ? { detail: intl.formatMessage({ id: failureDetailId }) } : {}),
         };
       }
       case "replyWithdrawn":
@@ -3028,6 +3077,7 @@ const TimelineMarkerRowView = memo(function TimelineMarkerRowView({
       markerSourceCommandId={row.sourceCommandId}
       icon={view.icon}
       label={view.label}
+      detail={view.detail}
       running={view.running}
       onClick={handleClick}
     />

@@ -6518,6 +6518,10 @@ export class ProductProjection {
         : payload.verification?.reason
           ? { detail: payload.verification.reason }
           : {}),
+      // 只有有效未通过结论才携带续跑事实；通过和过程故障没有"下一步"语义。
+      ...(outcome === "notSatisfied"
+        ? { hasNextAction: Boolean(payload.verification?.nextAction?.trim()) }
+        : {}),
     };
     if (markerRow?.kind === "timelineMarker") {
       anchorRowId = markerRow.rowId;

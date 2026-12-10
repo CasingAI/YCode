@@ -20,7 +20,7 @@ sessions-index 摘要的 phase 在这两处短暂处于终态。任务通知编�
    - 上一帧已经是 `completedSuccess`、本帧仍为 `completedSuccess`，且 goal 从迭代态转入 `paused`：只有目标状态变化，没有新的成功事实，不补发完成通知。
    - 上一帧为 `running`、本帧为 `completedSuccess`：这是新的成功边沿。即使 goal 同时变为 `paused`，也不能据此静默。运行中切 plan/readonly 后正常完成，无论暂停与成功分帧还是合帧，完成通知行为一致。
    - goal 已经处于 `paused` 时用户新提交一轮并正常完成，仍按真完成通知。
-4. **失败通知一律不静默。** `phase=error`（含 verifier `failed_closed` → goal `failed`）即使 goal 仍 active 也正常发 failed 通知——任务挂了用户必须知道。
+4. **失败通知一律不静默。** `phase=error`（含 verifier `failed_closed` → goal `failed`）即使 goal 仍 active 也正常发 failed 通知——任务挂了用户必须知道。失败原因只在对应迭代的校验行内展示；这不改变通知的 phase 边沿，也不新增第二处错误横幅。
 5. **`goalStatus` 缺席（undefined）保持现状。** 普通会话、旧 CLI / 旧 sessions-index frame 没有该字段，通知行为不变。
 6. **同相去重只对"上一帧真的通知过完成"生效。** verifier 通过产生的 `(completedSuccess, verified)` 帧与上一帧（被静默的迭代中间态）phase 相同，若沿用"phase 相同即跳过"的旧去重，真完成将永远不会通知。因此：上一帧处于静默集合（active/verifying/notSatisfied）视为未通知，本帧 `(…, verified)` 正常补发。上一帧本身已通知过完成（如普通会话重复的终态帧）则照旧去重，不刷屏。`completedInterrupted` 不产出通知，不参与完成去重。
 7. **通知与执行结果各有唯一职责。** 迭代间成功 turn 落 `completedSuccess` 是投影层的既有语义，本 spec 不改它，也不让 goal 暂停伪造中断。通知规则收敛在 `collectTerminalTaskNotificationPayloads`（Desktop 与 Web 共用输出）；Core 另按 `stop-success-terminal-arbitration.md` 修复停止与成功的裁决。

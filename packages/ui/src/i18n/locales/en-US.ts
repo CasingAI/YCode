@@ -2412,7 +2412,8 @@ const enUS: Record<string, string> = {
   "settings.embeddedBrowserProxyDescription":
     "Only applies to proxy tabs created by the AI: it can opt in per tab when opening a new tab. Takes effect immediately, independent of the global switch. Leave empty to prevent the AI from creating proxy tabs.",
   "settings.embeddedBrowserProxyPlaceholder": "e.g. http://127.0.0.1:7890",
-  "settings.embeddedBrowserProxySavedHint": "Embedded browser proxy saved. It takes effect immediately.",
+  "settings.embeddedBrowserProxySavedHint":
+    "Embedded browser proxy saved. It takes effect immediately.",
   "settings.httpProxyCaCertPath": "Custom certificate",
   "settings.httpProxyCaCertPathDescription":
     "Optional. Set a PEM root certificate path to inject it as NODE_EXTRA_CA_CERTS for models, MCP, and command tools, and to trust it in renderer certificate verification. Restart the app to take effect.",
@@ -4935,7 +4936,15 @@ const enUS: Record<string, string> = {
   "chat.contextCompaction.retry": "Retry",
   "chat.goalVerification.checking": "Verifying goal",
   "chat.goalVerification.incomplete": "Goal incomplete, continuing",
+  "chat.goalVerification.incompleteStopped": "Goal incomplete, not continuing",
+  "chat.goalVerification.incompleteUnknown": "Goal incomplete",
   "chat.goalVerification.complete": "Goal complete, ending task",
+  "chat.goalVerification.failed": "Goal verification failed, automatic continuation stopped",
+  "chat.goalVerification.failureDetailNoValidResult":
+    "The verifier did not return a valid result with a reason",
+  "chat.goalVerification.failureDetailToolCall":
+    "The verifier tried to call tools instead of returning a result",
+  "chat.goalVerification.failureDetailGeneric": "The verification request did not complete",
   "chat.goalVerification.cancelled": "Goal verification interrupted",
   "chat.goalVerification.openSummary": "Expand summary",
   "chat.goalBanner.label": "Goal",
@@ -6424,7 +6433,8 @@ const enUS: Record<string, string> = {
   "resourceManager.stopAllPending": "Stopping…",
   "resourceManager.stopAccepted": "Stopped {count} executions; exits show up in the next sample",
   "resourceManager.stopStale": "Targets already exited or are no longer stoppable",
-  "resourceManager.stopPartial": "Stopped {accepted}, {stale} already exited, {failed} did not finish",
+  "resourceManager.stopPartial":
+    "Stopped {accepted}, {stale} already exited, {failed} did not finish",
   "resourceManager.stopUnsupported": "The current agent does not support stopping this execution",
   "resourceManager.stopUnavailable": "Agent runtime is unavailable",
   "resourceManager.stopFailed": "Failed to stop: {error}",

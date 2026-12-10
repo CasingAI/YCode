@@ -436,6 +436,9 @@ export const timelineMarkerPayloadSchema = z.union([
     iteration: z.number(),
     outcome: z.enum(["running", "pass", "notSatisfied", "failed"]),
     detail: z.string().optional(),
+    // 仅有效未通过结论写入：由 Core 的 verification.nextAction 派生，
+    // 告诉界面本轮是否真的会自动继续。旧主机帧缺省时界面显示中性文案。
+    hasNextAction: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("retryNotice"),
