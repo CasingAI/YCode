@@ -20,14 +20,18 @@
 | 请求排队       | CLI transport     | 请求帧到达 → 进入执行通道开始                                      |
 | 授权与驻留等待 | protocol server   | handler 开始前的 sessionResidentPool 等待                          |
 | 恢复读取       | resume 协调器     | store.messages 读取、分支合成、artifact 摘要、usage/subagent seeds |
+| 会话快照装配   | protocol server   | 活动分支投影、`buildSessionSnapshot` 内的投影获取、消息映射、图片内联、设置映射与命令发现 |
+| 响应编码       | CLI transport     | 普通 NDJSON 响应的 JSON 序列化；与 v4 topic 的 wire 分片编码是两条不同路径，不得混称或互换归因 |
 | 投影物化       | ProductProjection | merge、hydration replay、派生物化                                  |
 | 编码           | wire codec        | 取窗、字节计量、分片编码                                           |
 | 传输           | transport         | 帧写出与网络/stdio                                                 |
 | 渲染           | renderer          | 建帧、React commit、布局、首屏内容 commit                          |
 
 - 计时使用各进程自己的单调时钟，分别计段；跨进程关联靠请求/帧标识，**不得直接相减未对齐的跨进程时钟**。
-- CLI transport 的 `request_lane` 阶段计时必须拆出 `queueMs`（请求帧到达 → handler 开始）与 `handlingMs`（handler 执行耗时），二者之和即 `durationMs`；只记总耗时不满足本节归属要求。慢请求（≥ 1000ms）的 warn 记录必须带阶段组成，可区分「排队等前序」与「handler 执行慢」。
-- 主链路（`v4/conversation/subscribe` 与 `v4/command`）的 Host → CLI 请求必须携带协议 trace（`traceId` 32 位 hex / `spanId` 16 位 hex，Host 生成）；CLI 的 `request_lane` 日志与 Host 的 `subscribe completed` / `command slow` 日志按同一 `traceId` 互查。关联字段有界：不含输入正文、工具输出、凭据与内部服务地址。
+- CLI transport 的 `request_lane` 阶段计时必须拆出 `queueMs`（请求帧到达 → handler 开始）与 `handlingMs`（handler 执行耗时），二者之和即 `durationMs`；只记总耗时不满足本节归属要求。慢请求（≥ 1000ms）的 warn 记录必须带阶段组成，可区分「排队等前序」与「handler 执行慢」。handler 返回到响应完成 JSON 编码与写出 admission 不得隐含在 handling 中：慢请求必须另记响应编码耗时、响应字节数与写后 admission 事实；`Writable.write()` 同步接受只证明进入本进程写队列，不证明对端已经收到或完成解析。
+- `session/read` 等慢快照除现有阶段时长外，必须记录活动分支投影耗时、消息与 part 数、图片 artifact 读取次数与总字节、设置映射及命令发现耗时，以及请求来源和运行实例标识。`Promise.all` 并行阶段允许时间重叠，子阶段不得简单相加冒充总耗时；等待型阶段还要记录事件循环延迟证据，以区分本请求同步工作、异步等待与前序同步任务阻塞回调。
+- 主链路（`v4/conversation/subscribe` 与 `v4/command`）以及 `session/read`、`fileRewindPreview` 等需要跨 Host/CLI 对账的请求必须携带协议 trace（`traceId` 32 位 hex / `spanId` 16 位 hex，Host 生成）；CLI 的 `request_lane` 日志与 Host 的 `subscribe completed` / `command slow` 日志按同一 `traceId` 互查。关联字段有界：不含输入正文、工具输出、凭据与内部服务地址。
+- 同一会话冷热路径的快照慢日志必须能区分：冷构建一次后，后续暖快照的投影装配已经恢复正常。此时若普通请求仍长时间占用串行车道，必须继续归因到响应编码、宿主解析或事件循环阻塞等后续阶段，不得仅凭总时长把 wire 分片编码写成已确认根因；legacy NDJSON 的 `session/read` 不经过 v4 topic 分片发布链路。诊断结论必须区分已确认、强吻合待验证与仅时间邻近三种证据强度。
 - 诊断日志分级：高频逐事件明细走 `debug`（生产不落盘）；生产只保留有界聚合或慢请求摘要（超过阈值的请求记录阶段组成）。日志不含输入正文、工具输出、凭据与内部服务地址。
 - renderer 侧诊断能把用户动作、请求接受、首个权威 frame、首屏内容 commit、输入可响应关联成时间线；现有 rendererPerformanceDiagnostics 是它的数据源之一。renderer 侧发送分段（点击 → 下发 → ACK → 投影回流）由既有 localTtft 观测承载，与 Host/CLI 分段靠 commandId 关联，不重复建测量。
 
@@ -47,6 +51,7 @@
 - 材料交接有一次性、代次绑定的作用域：成功 hydrate、分支更改（revert/rewind）、消息持久变更（补投、compact 修复）、会话关闭/deactivate、失败、Host dispose 时消费或失效；无 TTL、无永久缓存，不保留第二份百 MB 历史。
 - 没有真实持久变更时 resume→首次 subscribe 只读一次；恢复补投、compact timeline 修复等明确改变持久数据时允许一次必要重读并记录原因（日志事件，非性能数字）。
 - raw seq 缺口回填是**轻量通道**：只读持久 raw events（保留原始 seq/id），不得为补 seq 触发完整冷物化（transcript、artifact、usage、subagent 全量合并），也不得把冷合成 1..N 当 raw seq。
+- 同一次 legacy 快照装配内，协议序号、rewind 事件与 context usage 派生应复用同一份事件材料快照，避免为同一目标重复全量读取和复制事件数组。复用只限本次装配作用域，不形成跨请求历史缓存；runtime 自身投影的既有读取不计入也不被承诺消除。事件顺序、delta 合并结果和协议序号必须与逐次读取路径逐字段一致；不得把 raw seq 直接冒充协议序号。
 - 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
 
 ## 产物定位与历史读取
@@ -73,7 +78,9 @@
 5. 取窗加入无关历史前缀后，新增行的序列化调用次数不增加；四方向输出与参考实现随机差分一致。
 6. wire 黄金向量（多字节 UTF-8、Base64 余数、VQL 跨位、接近上限、坏 CRC、缺片/重片/乱序）在新旧实现间逐字节一致；分片编码中位数改善 ≥ 40%。
 7. 计划卡在确认/阻止/失败场景下都有可见结果；一次在途动作只形成一次提交。
-8. `pnpm typecheck`、`pnpm --dir apps/zcode-cli typecheck`、`pnpm lint`、`pnpm fmt:check`、`pnpm architecture:check --changed` 通过；改动涉及的 bootstrap/adapters/shared/services/UI 测试真实执行并报告结果。
+8. 构造大会话与附件 fixture：计数证明同次快照目标派生只消费一份事件材料；事件序号、活动分支与 usage 输出和参考路径逐字段一致，冷恢复 read-once 不回归。
+9. 独立基准以相同数据、相同机器和固定 Node 24.14.0 交替运行基线与改进版，报告 `session/read`、任务索引回源以及“点击编辑 → 确认框”三段端到端 P50/P95、样本量、响应字节、最长事件循环阻塞和峰值内存；单测只断言调用次数、并发上限与输出等价，不写脆弱的绝对耗时阈值。
+10. `pnpm typecheck`、`pnpm --dir apps/zcode-cli typecheck`、`pnpm lint`、`pnpm fmt:check`、`pnpm architecture:check --changed` 通过；改动涉及的 bootstrap/adapters/shared/services/UI 测试真实执行并报告结果。
 
 ## 关联 spec
 

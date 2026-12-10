@@ -9,5 +9,6 @@ export {
   mapSessionSettings,
   resolveSessionContextUsage,
   shouldExposeSessionEventToProtocol,
+  type SessionSnapshotBuildDiagnostics,
 } from "./session-mapper.js";
 export { buildWorkspaceRef, resolveWorkspaceRefFromId } from "./workspace.js";

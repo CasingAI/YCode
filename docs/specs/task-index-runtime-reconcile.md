@@ -33,7 +33,7 @@
 ### Fork 显式补行
 
 - `sendConversationCommandV4` 收到 `forkAssistant` ACK（status = accepted/duplicate 且 `result.type === "forkAssistant"`）后，通过构造选项 `onForkAssistantCommitted` 通知装配层；回调缺省（纯 CLI / 旧装配）时零行为变化。
-- 装配层（`node.ts`）把回调接到 syncer 新公开入口 `resyncSessionRow`：`readSession(existing-only)` 回源完整 snapshot 写行 + 广播（复用 `session.became-visible` 同一条 resync 链路，`moveGroupedTaskToTop: true`）。子会话刚 Fork 完必然 live，readSession 不会拉起新 runtime。
+- 装配层（`node.ts`）把回调接到 syncer 新公开入口 `resyncSessionRow`：经任务索引轻量回源（`existing-only` 纯观察）写行 + 广播（复用 `session.became-visible` 同一条 resync 链路，`moveGroupedTaskToTop: true`）。子会话刚 Fork 完必然 live，轻量回源不会拉起新 runtime。
 - 该补行与后续 sessions-index `became-visible` 的 resync 幂等重叠：syncTaskMeta 全量覆盖，最后到达者胜，无双重广播语义问题。
 
 ## 状态所有者与事件顺序
@@ -60,7 +60,7 @@ sequenceDiagram
     H->>CLI: forkAssistant 命令
     CLI-->>H: ACK accepted（fork 落库已完成）
     H->>H: onForkAssistantCommitted（装配层注入）
-    H->>R: resyncSessionRow → readSession → syncTaskMetaAtGroupedTop
+    H->>R: resyncSessionRow → 任务索引轻量回源(existing-only) → syncTaskMetaAtGroupedTop
     H->>UI: task_created（grouped 顶层）
 ```
 
@@ -74,8 +74,17 @@ sequenceDiagram
 
 1. `seedTaskMetaIfMissing`：首插返回 `created: true`，重复调用返回 `created: false` 且基线字段不覆盖已有人工状态；已删除行 `created: false` 且不复活。
 2. 周期对账：live workspace 收到 fresh snapshot 后，sqlite 缺行被补齐并广播 `task_created`；已有行不重复广播；dormant state 不发起订阅。
-3. Fork 显式补行：`forkAssistant` ACK 成功触发 `onForkAssistantCommitted`；`resyncSessionRow` 经 `readSession(existing-only)` 写行并广播；ACK 失败/其他命令不触发。
+3. Fork 显式补行：`forkAssistant` ACK 成功触发 `onForkAssistantCommitted`；`resyncSessionRow` 经任务索引轻量回源（`existing-only`）写行并广播；ACK 失败/其他命令不触发。
 4. 既有语义回归：首帧种子仍静默；runtime-unavailable 后对账 tick 跳过。
+5. 轻量回源计数与等价：图片 artifact 读取次数、slash 目录扫描次数、完整展示快照构建次数均为 0；同一 fixture 下落库 meta、搜索文本与最近错误与旧完整快照路径逐字段等价；多触发只形成一次在途读取，期间新触发完成补读，runtime 换代/dispose 后旧结果不落库。
+
+## 任务索引回源轻量化（2026-12-10 增补）
+
+- Host 观察者不得再为补行或正文索引读取完整展示快照。任务索引回源走专用只读契约，只取索引语义所需的会话身份与时间、状态、标题回退材料、模型选择、思考档位、目标、完整错误归因和有界可见正文材料；不内联图片 artifact，不生成展示用 data URL，不发现 slash commands，不枚举模型候选目录。
+- 正文与标题裁决复用现有可见消息、标题与状态推导规则；搜索文本保持现有可见性过滤、assistant 最后一段正文选择、顺序及 200,000 字符上限。`target` 缺席与显式 `null` 的覆盖语义、错误 `detail` / `attribution`、模型覆盖口径保持不变。专用契约不得改变 legacy `session/read` 的对外返回形状。
+- 回源仍是纯观察：保留 `runtimePolicy: "existing-only"`，不得 resume、materialize 或制造第二个生命周期 writer；请求仍经既有 Host 路由、CLI 授权与 residency lease，不新增绕过准入的并行通道。
+- syncer 按 workspace identity + session + runtime 代际合并同会话在途回源：在途期间的新触发只标记 dirty，当前读取完成且代际未变时补读一次；不使用去抖延时或结果 TTL。syncer dispose 或 runtime 换代时丢弃未落库的旧代际结果，不让旧结果覆盖新结果。Fork 补行、分组置顶、未读提示与终态提醒的既有语义保持不变。
+- 专用读取仍可能读取持久历史来生成完整搜索材料；本项只消除展示装配、图片内联和目录发现等非索引工作，不宣称消除全部数据库读取成本。
 
 ## 非目标
 

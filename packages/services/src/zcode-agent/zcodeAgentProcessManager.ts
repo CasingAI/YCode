@@ -29,7 +29,10 @@ import {
   findZCodeAgentRuntimeBinary,
   findZCodeAgentRuntimeNodeBundle,
 } from "../runtime-tools/providerRuntimeResolver.js";
-import { readCliVersionSidecarForBundle } from "../runtime-tools/cliVersionSidecar.js";
+import {
+  readAgentBundleStagedMetaForBundle,
+  readCliVersionSidecarForBundle,
+} from "../runtime-tools/cliVersionSidecar.js";
 import { isEffectiveDevelopmentNodeEnv } from "#src/runtime-tools/nodeEnv.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import { ZCodeProtocolClient } from "./zcodeProtocolClient.js";
@@ -1223,12 +1226,33 @@ export class ZCodeAgentProcessManager {
         );
       }
       this.reportRuntimeReady(managed);
+      // 产物来源只记日志（docs/specs/long-conversation-performance.md）：期望版本为
+      // 构建注入值，实际入口取首个 JS bundle 参数，meta 缺失时记 unknown——
+      // 绝不因诊断字段缺失拒绝启动、不改绑定优先级与签名校验链。
+      const entryForProvenance = effectiveCommand.storagePreparationEntry ?? effectiveCommand.args?.[0];
+      const entryProvenance =
+        entryForProvenance && entryForProvenance.endsWith(".cjs")
+          ? {
+              sidecarVersion: readCliVersionSidecarForBundle(entryForProvenance) ?? "unknown",
+              ...readAgentBundleStagedMetaForBundle(entryForProvenance),
+            }
+          : {
+              sidecarVersion: "unknown",
+              buildCommitId: "unknown",
+              dirty: "unknown",
+              entrySha256: "unknown",
+              stagedAt: "unknown",
+            };
       log("ZCode agent process started", {
         workspaceKey,
         command: effectiveCommand.command,
         cwd: spawnPreflight.cwd,
         pid: child.pid,
         durationMs: Date.now() - startStartedAt,
+        expectedCliVersion: ZCODE_EXPECTED_CLI_VERSION || "unknown",
+        entryKind:
+          entryForProvenance && entryForProvenance.endsWith(".cjs") ? "node-bundle" : "other",
+        ...entryProvenance,
       });
     });
     child.once("error", (error) => {

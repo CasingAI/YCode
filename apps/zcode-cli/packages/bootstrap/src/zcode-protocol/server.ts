@@ -445,6 +445,9 @@ export class ZCodeProtocolAgentServer {
     // request id 可在前一请求完成后复用；新请求不能继承未消费的旧 outbox。
     this.postResponseOutbox.delete(request.id);
     let releaseResidencyOperation: (() => void) | undefined;
+    // residency 等待单独计时（docs/specs/long-conversation-performance.md）：
+    // 空闲获取近 0，在途 deactivation 时才非零——与 handler 分开归因。
+    const residencyStartedAt = performance.now();
     try {
       // subscribe hydration、workspace 配置与 resume 都可能跨 await。若只看
       // session 当前状态，sampler 会在 handler 持有旧 record 时把它关闭。进程级 lease
@@ -452,6 +455,17 @@ export class ZCodeProtocolAgentServer {
       releaseResidencyOperation = await this.context.sessionResidentPool?.acquireOperation(
         collectResidencySessionIds(request.params),
       );
+      const residencyWaitMs = performance.now() - residencyStartedAt;
+      if (residencyWaitMs >= 50) {
+        this.logger?.warn("ZCode Protocol residency wait", {
+          durationMs: Math.round(residencyWaitMs * 100) / 100,
+          event: "zcode_protocol.residency_wait",
+          method: request.method,
+          module: "bootstrap.zcode_protocol",
+          residencyWaitMs: Math.round(residencyWaitMs * 100) / 100,
+          status: "completed",
+        });
+      }
       const result = await this.dispatchRequest(request);
       return this.ok(request.id, result);
     } catch (error) {

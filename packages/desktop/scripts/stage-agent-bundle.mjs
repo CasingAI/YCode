@@ -9,7 +9,9 @@
 // bundled-agents/，没有 cli/dist/。于是 dev 一直跑着上一次打包时留下的那份 ——
 // 实测陈旧 3 天，任何 agent CLI 侧改动在 dev 里静默不生效，排查时会把「改动没生效」
 // 误判成「代码没起作用」。两边共用这一份，dev 与打包不可能再各自漂移。
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   CLI_VERSION_SIDECAR_NAME,
@@ -31,6 +33,39 @@ export function resolveAgentBundlePaths({ repoRoot, platformKey }) {
     stagedMetaPath: resolve(glmDir, ".node-bundle-meta.json"),
     stagedVersionSidecarPath: resolve(glmDir, CLI_VERSION_SIDECAR_NAME),
   };
+}
+
+/**
+ * 本次暂存的构建来源（docs/specs/long-conversation-performance.md 产物来源记录）：
+ * revision 取当前检出 HEAD 短哈希，dirty 标记工作区是否有未提交改动，入口摘要为
+ * 源 bundle 内容 sha256 前缀。此刻的暂存动作即构建动作的落盘点，字段与本次复制的
+ * bundle 同源；旧产物走同一次暂存时同样现算，不沿用任何历史 meta 内容。
+ * git 不可用时 revision/dirty 记 "unknown"，只影响诊断字段、不阻断暂存。
+ */
+function resolveStagedBuildProvenance({ repoRoot, cliBundlePath }) {
+  let buildCommitId = "unknown";
+  let dirty = "unknown";
+  try {
+    buildCommitId =
+      execSync("git rev-parse --short=8 HEAD", {
+        cwd: repoRoot,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString()
+        .trim() || "unknown";
+    const status = execSync("git status --porcelain=v1 -z", {
+      cwd: repoRoot,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).toString();
+    dirty = status.length > 0 ? "true" : "false";
+  } catch {
+    // 保持 unknown：缺诊断字段不拒绝暂存。
+  }
+  const entrySha256 = createHash("sha256")
+    .update(readFileSync(cliBundlePath))
+    .digest("hex")
+    .slice(0, 16);
+  return { buildCommitId, dirty, entrySha256 };
 }
 
 /**
@@ -85,15 +120,20 @@ export function stageAgentBundle({ repoRoot, platformKey, log = console.log }) {
     throw new Error(`[stage:agent-bundle] 沙盒 QuickJS Worker 缺失：${sandboxWorkerSource}`);
   }
   copyFileSync(sandboxWorkerSource, resolve(glmDir, SANDBOX_WORKER_BUNDLE_NAME));
+  const provenance = resolveStagedBuildProvenance({ repoRoot, cliBundlePath });
   const meta = {
     runtime: "electron-node",
     entry: "zcode.cjs",
     platform: platformKey,
     source: AGENT_BUNDLE_SOURCE_RELATIVE,
     cliVersion,
+    ...provenance,
+    stagedAt: new Date().toISOString(),
   };
   writeFileSync(stagedMetaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
   stageOfficialPlugins({ repoRoot, glmDir, log });
-  log(`[stage:agent-bundle] staged ${stagedBundlePath} cliVersion=${cliVersion}`);
+  log(
+    `[stage:agent-bundle] staged ${stagedBundlePath} cliVersion=${cliVersion} commit=${provenance.buildCommitId} dirty=${provenance.dirty}`,
+  );
   return { stagedBundlePath, stagedMetaPath, stagedVersionSidecarPath, cliVersion };
 }

@@ -57,6 +57,26 @@ import {
 
 const SNAPSHOT_INLINE_IMAGE_DATA_URL_MAX_BYTES = 20 * 1024 * 1024;
 
+/**
+ * buildSessionSnapshot 的内部分段计时（docs/specs/long-conversation-performance.md）：
+ * 仅供上层慢快照日志归因，记录各同步/异步子阶段墙钟与 artifact 计数。
+ * 子阶段互有重叠（消息映射含图片内联），不得简单相加冒充总耗时。
+ */
+export interface SessionSnapshotBuildDiagnostics {
+  /** runtime.getProjection() 耗时（ms）。 */
+  projectionMs: number;
+  /** 消息映射（含其中图片内联等待）耗时（ms）。 */
+  mapMessagesMs: number;
+  /** 设置映射耗时（ms）。 */
+  settingsMs: number;
+  /** slash 命令发现耗时（ms）。 */
+  slashCommandsMs: number;
+  /** 实际发起 readToolResultArtifact 读取的图片数。 */
+  artifactReadCount: number;
+  /** 以上 artifact 内容总字节数（UTF-8 字节）。 */
+  artifactReadBytes: number;
+}
+
 export async function buildSessionSnapshot(input: {
   app: ZCodeApp;
   deliveryKind?: ZCodeDeliveryKind;
@@ -74,8 +94,15 @@ export async function buildSessionSnapshot(input: {
   target?: SessionGoal | null;
   todos?: TodoItem[];
   workspace: ZCodeWorkspaceRef;
+  /** 只读观测槽：命中时把内部分段计时写回，供慢快照日志归因（不改变快照内容）。 */
+  diagnostics?: SessionSnapshotBuildDiagnostics;
 }): Promise<ZCodeSessionStateSnapshot> {
+  const diagnostics = input.diagnostics;
+  const projectionStartedAt = performance.now();
   const runtimeProjection = await input.app.runtime.getProjection();
+  if (diagnostics) {
+    diagnostics.projectionMs = performance.now() - projectionStartedAt;
+  }
   const activeTurn = input.app.runtime.getActiveTurnInfo();
   const persistedGoalProjection = mergePersistedGoalVerificationEvents(
     runtimeProjection,
@@ -97,7 +124,27 @@ export async function buildSessionSnapshot(input: {
     input.session,
     input.messages,
   );
-  const messages = await mapSnapshotMessages(input.app, input.messages);
+  const mapMessagesStartedAt = performance.now();
+  const messages = await mapSnapshotMessages(input.app, input.messages, diagnostics);
+  if (diagnostics) {
+    diagnostics.mapMessagesMs = performance.now() - mapMessagesStartedAt;
+  }
+  const settingsStartedAt = performance.now();
+  const settings = await mapSessionSettings(input.app, {
+    currentModelContextWindow: projection.contextWindow,
+    modelAvailability: input.modelAvailability,
+  });
+  if (diagnostics) {
+    diagnostics.settingsMs = performance.now() - settingsStartedAt;
+  }
+  const slashCommandsStartedAt = performance.now();
+  const slashCommands = await listProtocolSlashCommands({
+    ...input.slashCommandOptions,
+    workingDirectory: input.workspace.workspacePath,
+  });
+  if (diagnostics) {
+    diagnostics.slashCommandsMs = performance.now() - slashCommandsStartedAt;
+  }
   return {
     messages,
     projection: mapSessionProjection(projection),
@@ -122,14 +169,8 @@ export async function buildSessionSnapshot(input: {
       session: input.session,
       workspace: input.workspace,
     }),
-    settings: await mapSessionSettings(input.app, {
-      currentModelContextWindow: projection.contextWindow,
-      modelAvailability: input.modelAvailability,
-    }),
-    slashCommands: await listProtocolSlashCommands({
-      ...input.slashCommandOptions,
-      workingDirectory: input.workspace.workspacePath,
-    }),
+    settings,
+    slashCommands,
     goalStats: buildGoalStats(projection, input.messages),
     todos: input.todos?.map(mapTodoItem) ?? [],
     todoGroups: buildTodoGroups(input.messages, input.todos ?? [], projection),
@@ -139,12 +180,15 @@ export async function buildSessionSnapshot(input: {
 async function mapSnapshotMessages(
   app: Pick<ZCodeApp, "readToolResultArtifact">,
   messages: readonly MessageWithParts[],
+  diagnostics?: SessionSnapshotBuildDiagnostics,
 ) {
   const mapped = messages.map(mapMessageWithParts);
   return await Promise.all(
     mapped.map(async (message) => ({
       ...message,
-      parts: await Promise.all(message.parts.map((part) => hydrateSnapshotFilePartUrl(app, part))),
+      parts: await Promise.all(
+        message.parts.map((part) => hydrateSnapshotFilePartUrl(app, part, diagnostics)),
+      ),
     })),
   );
 }
@@ -152,6 +196,7 @@ async function mapSnapshotMessages(
 async function hydrateSnapshotFilePartUrl(
   app: Pick<ZCodeApp, "readToolResultArtifact">,
   part: ReturnType<typeof mapMessageWithParts>["parts"][number],
+  diagnostics?: SessionSnapshotBuildDiagnostics,
 ) {
   // 历史图片附件可能保留 zcode-artifact://，新附件使用 ycode-artifact://；UI/手机端不能直接渲染原始 URI。
   // snapshot 出协议前在 agent 侧回填 data URL，避免把本地 artifact 目录读法泄漏给前端。
@@ -165,6 +210,11 @@ async function hydrateSnapshotFilePartUrl(
 
   try {
     const artifact = await app.readToolResultArtifact(artifactUri);
+    // 仅在实际发起读取后计数：artifact 内容字节按 UTF-8 计，与上线 data URL 长度可对账。
+    if (diagnostics) {
+      diagnostics.artifactReadCount += 1;
+      diagnostics.artifactReadBytes += Buffer.byteLength(artifact.content, "utf8");
+    }
     const dataUrl = dataUrlFromSnapshotArtifact(artifact.content, artifact.contentType, part.mime);
     if (!dataUrl || Buffer.byteLength(dataUrl, "utf8") > SNAPSHOT_INLINE_IMAGE_DATA_URL_MAX_BYTES) {
       return part;

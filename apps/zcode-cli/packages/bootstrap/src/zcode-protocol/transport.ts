@@ -31,6 +31,12 @@ type RequestLane = "serial" | "control" | "read-only-storage";
 // 慢请求摘要阈值：超过后用 warn 记录阶段组成（生产可见），其余只走 debug。
 const SLOW_REQUEST_LOG_THRESHOLD_MS = 1000;
 
+// 事件循环延迟采样（docs/specs/long-conversation-performance.md 阶段计时）：
+// 100ms 粗采样只在慢请求（≥1s）收尾时取走区间最大值附进车道摘要；
+// 快请求不取不记，采样尖刺不会随机挂到普通请求上；无慢请求时长测值随下次慢请求取走。
+const EVENT_LOOP_DELAY_SAMPLE_MS = 100;
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+
 interface ZCodeProtocolNdjsonConnectionOptions {
   signal?: AbortSignal;
   clearPostResponseMessages?: () => void;
@@ -52,13 +58,26 @@ export class ZCodeProtocolNdjsonConnection {
   private buffer = "";
   private processing: Promise<void> = Promise.resolve();
   private lastQueuedMessageStarted: Promise<void> = Promise.resolve();
-  private readonly closedPromise: Promise<void>;
+  private closedPromise: Promise<void>;
   private resolveClosed!: () => void;
   private rejectClosed!: (error: Error) => void;
   private terminal = false;
   private transportCloseNotified = false;
   private draining = false;
   private drainTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * 当前请求的响应编码分段（docs/specs/long-conversation-performance.md 阶段计时）：
+   * handleMessage 内由 send() 原子写入、handleMessage 结束后 reportLaneTiming 读取。
+   * 普通 NDJSON 响应的 JSON 序列化就在 send() 的同步 write 前完成，与 v4 topic
+   * wire 分片是两条不同路径，计时不得混称互换归因。serial 车道串行执行下
+   * 该槽位至多承载一单；control/只读通道若并行交错到同一槽位，
+   * 读出的仍是最近一次 send 的编码证据，字段语义不变。
+   */
+  private lastSendTiming: { encodeMs: number; responseBytes: number; writeMs: number } | null =
+    null;
+  private eventLoopDelayMaxMs: number | null = null;
+  private eventLoopDelayTimer: ReturnType<typeof setInterval> | undefined;
+  private eventLoopDelayExpectedAt = 0;
 
   constructor(private readonly options: ZCodeProtocolNdjsonConnectionOptions) {
     this.closedPromise = new Promise((resolve, reject) => {
@@ -75,6 +94,24 @@ export class ZCodeProtocolNdjsonConnection {
     this.options.output.on("error", this.onError);
     this.options.signal?.addEventListener("abort", this.onAbort, { once: true });
     if (this.options.signal?.aborted) this.onAbort();
+    // 事件循环延迟采样随连接启停：interval 唤醒晚于预期即记为该区间内的
+    // 最大延迟（近似值，与慢请求日志同源）；连接关闭时停止，避免长驻进程累积计时器。
+    this.eventLoopDelayExpectedAt = Date.now() + EVENT_LOOP_DELAY_SAMPLE_MS;
+    this.eventLoopDelayTimer = setInterval(() => {
+      const now = Date.now();
+      const delayMs = now - this.eventLoopDelayExpectedAt;
+      this.eventLoopDelayExpectedAt = now + EVENT_LOOP_DELAY_SAMPLE_MS;
+      if (delayMs > 0 && (this.eventLoopDelayMaxMs === null || delayMs > this.eventLoopDelayMaxMs)) {
+        this.eventLoopDelayMaxMs = delayMs;
+      }
+    }, EVENT_LOOP_DELAY_SAMPLE_MS);
+    this.eventLoopDelayTimer.unref?.();
+  }
+
+  private takeEventLoopDelayMaxMs(): number | null {
+    const value = this.eventLoopDelayMaxMs;
+    this.eventLoopDelayMaxMs = null;
+    return value;
   }
 
   waitForClose(): Promise<void> {
@@ -84,7 +121,18 @@ export class ZCodeProtocolNdjsonConnection {
   send(message: ZCodeProtocolOutgoingMessage): void {
     if (this.terminal) return;
     try {
-      this.options.output.write(`${JSON.stringify(message)}\n`);
+      const encodeStartedAt = performance.now();
+      const line = `${JSON.stringify(message)}\n`;
+      const encodeMs = performance.now() - encodeStartedAt;
+      const writeStartedAt = performance.now();
+      this.options.output.write(line);
+      const writeMs = performance.now() - writeStartedAt;
+      // 最近一次 send 的编码与写出 admission 证据（仅供紧随其后的车道计时读取）。
+      this.lastSendTiming = {
+        encodeMs: Math.round(encodeMs * 100) / 100,
+        responseBytes: Buffer.byteLength(line, "utf8"),
+        writeMs: Math.round(writeMs * 100) / 100,
+      };
     } catch (error) {
       this.onError(error instanceof Error ? error : new Error(String(error)));
     }
@@ -156,6 +204,8 @@ export class ZCodeProtocolNdjsonConnection {
 
   private detachInput(): void {
     if (this.drainTimer) clearTimeout(this.drainTimer);
+    if (this.eventLoopDelayTimer) clearInterval(this.eventLoopDelayTimer);
+    this.eventLoopDelayTimer = undefined;
     this.options.input.off("data", this.onData);
     this.options.input.off("end", this.onClose);
     this.options.input.off("close", this.onClose);
@@ -277,14 +327,23 @@ export class ZCodeProtocolNdjsonConnection {
   ): void {
     const method = "method" in message ? message.method : "unknown";
     const totalMs = finishedAt - queuedAt;
+    // 响应编码分段（encodeMs/responseBytes/writeMs）只附在确有响应写出的请求上：
+    // 无响应或 handler 抛错时 lastSendTiming 可能属于上一单，附上会误导归因。
+    const sendTiming = "id" in message && "method" in message ? this.lastSendTiming : null;
+    // 事件循环延迟只附在慢请求上（>= 阈值才取走累积值），
+    // 避免普通请求偶发带上数毫秒采样尖刺、淹没真正的长阻塞证据。
+    const eventLoopDelayMaxMs =
+      totalMs >= SLOW_REQUEST_LOG_THRESHOLD_MS ? this.takeEventLoopDelayMaxMs() : null;
     const context = {
-      durationMs: Math.round(totalMs * 100) / 100,
-      queueMs: Math.round((handlingStartedAt - queuedAt) * 100) / 100,
-      handlingMs: Math.round((finishedAt - handlingStartedAt) * 100) / 100,
+      durationMs: round2(totalMs),
+      queueMs: round2(handlingStartedAt - queuedAt),
+      handlingMs: round2(finishedAt - handlingStartedAt),
       event: "zcode_protocol.request_lane",
       lane,
       method,
       module: "bootstrap.zcode_protocol",
+      ...(sendTiming ? sendTiming : {}),
+      ...(eventLoopDelayMaxMs !== null ? { eventLoopDelayMaxMs: round2(eventLoopDelayMaxMs) } : {}),
       ...(("trace" in message && message.trace?.traceId)
         ? { traceId: message.trace.traceId as TraceId }
         : {}),

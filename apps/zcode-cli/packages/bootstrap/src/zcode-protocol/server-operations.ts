@@ -97,6 +97,7 @@ import {
   mapSessionInfo,
   resolveSessionContextUsage,
   shouldExposeSessionEventToProtocol,
+  type SessionSnapshotBuildDiagnostics,
 } from "./mapper.js";
 import { optionalModelSelectionFromString } from "./model-mapper.js";
 import {
@@ -3607,6 +3608,13 @@ interface SnapshotPhaseDurationsMs {
   buildSnapshot: number;
 }
 
+/**
+ * 本进程运行实例标识（docs/specs/long-conversation-performance.md 请求来源要求）：
+ * 进程级单例随机 UUID，使同一会话的冷/暖慢日志能区分是否同一 CLI 进程实例。
+ * 仅用于诊断归因，不含机器/路径信息。
+ */
+const SNAPSHOT_RUN_INSTANCE_ID = crypto.randomUUID();
+
 interface SnapshotWithDiagnostics {
   snapshot: Awaited<ReturnType<typeof buildSessionSnapshot>>;
   phaseDurationsMs: SnapshotPhaseDurationsMs;
@@ -3685,11 +3693,23 @@ async function snapshotWithDiagnostics(
       readSessionContextUsageBreakdownEvents(record),
     ),
   ]);
+  const activeBranchStartedAt = Date.now();
   const messages = projectActiveSessionMessages(persistedMessages, session, rewindEvents);
+  const activeBranchProjectionMs = Date.now() - activeBranchStartedAt;
+  const partCount = messages.reduce((sum, message) => sum + message.parts.length, 0);
   const buildStartedAt = Date.now();
+  const buildDiagnostics: SessionSnapshotBuildDiagnostics = {
+    projectionMs: 0,
+    mapMessagesMs: 0,
+    settingsMs: 0,
+    slashCommandsMs: 0,
+    artifactReadCount: 0,
+    artifactReadBytes: 0,
+  };
   const builtSnapshot = await buildSessionSnapshot({
     app: record.app,
     deliveryKind: record.deliveryKind,
+    diagnostics: buildDiagnostics,
     eventSeq,
     fallbackCreatedAt: record.createdAt,
     fallbackUpdatedAt: record.updatedAt,
@@ -3716,12 +3736,26 @@ async function snapshotWithDiagnostics(
   if (totalDurationMs >= SLOW_SNAPSHOT_LOG_THRESHOLD_MS) {
     // SSH 场景下慢点集中在 session snapshot，但旧日志只有总耗时。
     // 超过阈值时记录各子阶段，便于区分 sqlite 等待、消息读取和 projection 构建。
+    // 子阶段允许时间重叠（并行读取、消息映射含图片内联），仅作归因不得简单相加；
+    // runInstanceId 区分冷/暖是否同一进程，eventLoopDelayMaxMs 由 transport 侧在
+    // 同一轮慢请求上补记（此处只给装配侧证据，跨进程对账用 traceId）。
     context.logger?.warn("ZCode Protocol session snapshot slow", {
+      activeBranchProjectionMs,
+      artifactReadBytes: buildDiagnostics.artifactReadBytes,
+      artifactReadCount: buildDiagnostics.artifactReadCount,
+      buildSubPhasesMs: {
+        mapMessages: Math.round(buildDiagnostics.mapMessagesMs * 100) / 100,
+        projection: Math.round(buildDiagnostics.projectionMs * 100) / 100,
+        settings: Math.round(buildDiagnostics.settingsMs * 100) / 100,
+        slashCommands: Math.round(buildDiagnostics.slashCommandsMs * 100) / 100,
+      },
       durationMs: totalDurationMs,
       event: "zcode_protocol.session_snapshot.slow",
       messageCount: messages.length,
       module: "bootstrap.zcode_protocol",
+      partCount,
       phaseDurationsMs,
+      runInstanceId: SNAPSHOT_RUN_INSTANCE_ID,
       sessionId: record.app.sessionId,
       status: "completed",
       workspaceKey: record.workspace.workspaceKey,
