@@ -1008,6 +1008,17 @@ export const zcodeActiveToolCallSchema = z
   .strict();
 export type ZCodeActiveToolCall = z.infer<typeof zcodeActiveToolCallSchema>;
 
+export const zcodeSessionLastErrorSchema = z
+  .object({
+    type: nonEmptyString,
+    code: nonEmptyString.optional(),
+    message: nonEmptyString,
+    detail: z.string().optional(),
+    attribution: errorAttributionSchema.optional(),
+  })
+  .strict();
+export type ZCodeSessionLastError = z.infer<typeof zcodeSessionLastErrorSchema>;
+
 export const zcodeSessionProjectionSchema = z
   .object({
     sessionId: nonEmptyString,
@@ -1022,16 +1033,7 @@ export const zcodeSessionProjectionSchema = z
     activeToolCalls: z.array(zcodeActiveToolCallSchema),
     backgroundJobs: z.array(jsonObjectSchema),
     target: zcodeSessionGoalSchema.nullable().optional(),
-    lastError: z
-      .object({
-        type: nonEmptyString,
-        code: nonEmptyString.optional(),
-        message: nonEmptyString,
-        detail: z.string().optional(),
-        attribution: errorAttributionSchema.optional(),
-      })
-      .strict()
-      .optional(),
+    lastError: zcodeSessionLastErrorSchema.optional(),
   })
   .strict();
 export type ZCodeSessionProjection = z.infer<typeof zcodeSessionProjectionSchema>;
@@ -1728,6 +1730,55 @@ export const zcodeSessionReadParamsSchema = z
   })
   .strict();
 export type ZCodeSessionReadParams = z.infer<typeof zcodeSessionReadParamsSchema>;
+
+export const zcodeSessionIndexSnapshotParamsSchema = z
+  .object({
+    sessionId: nonEmptyString,
+  })
+  .strict();
+export type ZCodeSessionIndexSnapshotParams = z.infer<typeof zcodeSessionIndexSnapshotParamsSchema>;
+
+/**
+ * 任务索引回源专用只读契约（docs/specs/task-index-runtime-reconcile.md）：
+ * 只带索引落库与搜索所需的会话语义材料，不内联图片 artifact、不枚举模型目录、
+ * 不发现 slash commands。target 字段缺席与显式 null 的三态语义必须与完整快照一致。
+ */
+export const zcodeSessionIndexSnapshotResultSchema = z
+  .object({
+    session: zcodeSessionInfoSchema,
+    messages: z.array(zcodeMessageWithPartsSchema),
+    settings: z
+      .object({
+        model: z
+          .object({
+            current: modelSelectionSchema.optional(),
+          })
+          .strict(),
+        thoughtLevel: z
+          .object({
+            current: nonEmptyString.optional(),
+          })
+          .strict(),
+      })
+      .strict(),
+    projection: z
+      .object({
+        status: zcodeSessionStatusSchema,
+        pendingPermissions: z.array(zcodePendingPermissionSchema),
+        activeToolCalls: z.array(zcodeActiveToolCallSchema),
+        target: zcodeSessionGoalSchema.nullable().optional(),
+        lastError: zcodeSessionLastErrorSchema.optional(),
+      })
+      .strict(),
+    runtime: z
+      .object({
+        activeTurnId: nonEmptyString.optional(),
+        activeTurnKind: z.enum(["regular", "compact", "rewind"]).optional(),
+      })
+      .strict(),
+  })
+  .strict();
+export type ZCodeSessionIndexSnapshotResult = z.infer<typeof zcodeSessionIndexSnapshotResultSchema>;
 
 export const zcodeSessionMessagesParamsSchema = z
   .object({
@@ -3703,6 +3754,7 @@ export const zcodeProtocolMethods = {
   sessionSubagents: "session/subagents",
   sessionRequestRuntimePreferences: "session/requestRuntimePreferences",
   sessionRead: "session/read",
+  sessionIndexSnapshot: "session/indexSnapshot",
   sessionMessages: "session/messages",
   sessionEvents: "session/events",
   sessionDebug: "session/debug",

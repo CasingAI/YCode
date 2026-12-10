@@ -39,6 +39,7 @@ import {
   readEvents,
   readMessages,
   readSession,
+  readSessionIndexSnapshot,
   resumeSession,
   sendPrompt,
   setMode,
@@ -612,6 +613,8 @@ export class ZCodeProtocolAgentServer {
         return await listSessionSubagents(this.context, request.params);
       case zcodeProtocolMethods.sessionRead:
         return await readSession(this.context, request.params);
+      case zcodeProtocolMethods.sessionIndexSnapshot:
+        return await readSessionIndexSnapshot(this.context, request.params);
       case zcodeProtocolMethods.sessionMessages:
         return await readMessages(this.context, request.params);
       case zcodeProtocolMethods.sessionEvents:

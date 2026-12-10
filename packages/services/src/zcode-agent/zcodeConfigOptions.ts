@@ -43,6 +43,16 @@ function resolveTaskMetaModelSelectionFromSnapshot(
   return resolveLatestMessageModelSelection(snapshot.messages) ?? snapshot.settings.model.current;
 }
 
+/** 轻量回源结果的模型选择：与完整快照路径相同的“最近消息优先”覆盖口径。 */
+export function formatTaskMetaModelSelectionFromIndexSnapshot(snapshot: {
+  messages: readonly ZCodeMessageWithParts[];
+  settingsModelCurrent?: ModelSelection;
+}): string {
+  return formatModelPickerValue(
+    resolveLatestMessageModelSelection(snapshot.messages) ?? snapshot.settingsModelCurrent,
+  );
+}
+
 export function formatTaskMetaModelSelectionFromSnapshot(
   snapshot: Pick<ZCodeSessionStateSnapshot, "messages" | "settings">,
 ): string {

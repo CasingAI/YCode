@@ -7,6 +7,7 @@ import { Emitter } from "@zcode/rpc";
 import {
   resolveWorkspaceKey,
   type SessionSummary,
+  type ZCodeSessionIndexSnapshotResult,
   type ZCodeSessionStateSnapshot,
   type ZCodeWorkspaceEvent,
 } from "@zcode/shared";
@@ -56,6 +57,99 @@ function buildSnapshot(sessionId: string, title: string): ZCodeSessionStateSnaps
   } as unknown as ZCodeSessionStateSnapshot;
 }
 
+/** 轻量等价夹具：与 buildSnapshot 同形语义，但消息带模型、正文与错误归因，供逐字段对账。 */
+function buildIndexSnapshot(
+  sessionId: string,
+  title: string,
+  options: {
+    target?: ZCodeSessionIndexSnapshotResult["projection"]["target"];
+    lastError?: ZCodeSessionIndexSnapshotResult["projection"]["lastError"];
+  } = {},
+): ZCodeSessionIndexSnapshotResult {
+  const indexSnapshot = {
+    session: {
+      sessionId,
+      title,
+      sessionKind: "primary",
+      workspace: { workspacePath: WORKSPACE_PATH },
+      createdAt: 1_000,
+      updatedAt: 2_000,
+      mode: "build",
+      status: "completed",
+    },
+    runtime: { activeTurnId: undefined, activeTurnKind: undefined },
+    settings: {
+      thoughtLevel: { current: "high" },
+      model: { current: { providerId: "test-provider", modelId: "settings-model" } },
+    },
+    projection: {
+      status: "completed",
+      pendingPermissions: [],
+      activeToolCalls: [],
+      ...(Object.prototype.hasOwnProperty.call(options, "target")
+        ? { target: options.target }
+        : {}),
+      ...(options.lastError !== undefined ? { lastError: options.lastError } : {}),
+    },
+    messages: [
+      {
+        info: {
+          role: "user",
+          messageId: "msg-user-1",
+          sessionId,
+          time: { created: 1_000 },
+        },
+        parts: [
+          {
+            type: "text",
+            messageId: "msg-user-1",
+            partId: "part-user-1",
+            sessionId,
+            text: "第一条用户正文",
+          },
+        ],
+      },
+      {
+        info: {
+          role: "assistant",
+          messageId: "msg-assistant-1",
+          sessionId,
+          parentMessageId: "msg-user-1",
+          model: { providerId: "test-provider", modelId: "actual-model" },
+          time: { created: 1_100, completed: 1_900 },
+          finish: "stop",
+        },
+        parts: [
+          {
+            type: "text",
+            messageId: "msg-assistant-1",
+            partId: "part-reasoning-hide",
+            sessionId,
+            text: "中间正文不应进入搜索（只取最后一段）",
+          },
+          {
+            type: "text",
+            messageId: "msg-assistant-1",
+            partId: "part-assistant-last",
+            sessionId,
+            text: "最后回复正文",
+          },
+          {
+            type: "tool",
+            messageId: "msg-assistant-1",
+            partId: "part-tool-1",
+            sessionId,
+            tool: "grep",
+            callId: "call-1",
+            state: { status: "completed" },
+          },
+        ],
+      },
+    ],
+  };
+  return indexSnapshot as unknown as ZCodeSessionIndexSnapshotResult;
+}
+
 interface Harness {
   syncer: ReturnType<typeof createZCodeTaskIndexSyncer>;
   repo: TaskIndexRepo;
@@ -65,6 +159,13 @@ interface Harness {
   fireIndexSnapshot: (sessions: SessionSummary[], failSeedFor?: Set<string>) => Promise<void>;
   fireRuntimeAvailable: (generation: number) => void;
   readSnapshots: Map<string, ZCodeSessionStateSnapshot>;
+  indexSnapshots: Map<string, ZCodeSessionIndexSnapshotResult>;
+  /** 轻量读取调用计数：合并在途与等价断言的计数证据。 */
+  indexReadCount: { value: number };
+  /** 合并在途测试用：返回后门，控制在途读取何时放行。值为放行函数，空闲为 undefined。 */
+  indexReadGate: { current: (() => void) | undefined };
+  /** 捕获 syncer 写入 repo 的 searchableText 入参，供等价断言（getTaskMeta 不透出该字段）。 */
+  capturedSearchableTexts: Map<string, string>;
 }
 
 async function withHarness(
@@ -88,6 +189,10 @@ async function withHarness(
   const indexSubscribeCount = { value: 0 };
   const lastIndexSubscriptionId = { value: "" };
   const readSnapshots = new Map<string, ZCodeSessionStateSnapshot>();
+  const indexSnapshots = new Map<string, ZCodeSessionIndexSnapshotResult>();
+  const indexReadCount = { value: 0 };
+  const indexReadGate: { current: (() => void) | undefined } = { current: undefined };
+  const capturedSearchableTexts = new Map<string, string>();
   // 模拟「种子曾静默失败」：指定会话的首次种子抛错，之后透传真 repo。
   let failSeedNext = new Set<string>();
 
@@ -101,8 +206,16 @@ async function withHarness(
       return realSeed(meta);
     },
     applyAgentPatch: repo.applyAgentPatch.bind(repo),
-    syncTaskMeta: repo.syncTaskMeta.bind(repo),
-    syncTaskMetaAtGroupedTop: repo.syncTaskMetaAtGroupedTop.bind(repo),
+    syncTaskMeta: async (input: Parameters<TaskIndexRepo["syncTaskMeta"]>[0]) => {
+      capturedSearchableTexts.set(input.meta.taskId, input.searchableText ?? "");
+      return repo.syncTaskMeta(input);
+    },
+    syncTaskMetaAtGroupedTop: async (
+      input: Parameters<TaskIndexRepo["syncTaskMetaAtGroupedTop"]>[0],
+    ) => {
+      capturedSearchableTexts.set(input.meta.taskId, input.searchableText ?? "");
+      return repo.syncTaskMetaAtGroupedTop(input);
+    },
     updateTaskState: repo.updateTaskState.bind(repo),
     getTaskMeta: repo.getTaskMeta.bind(repo),
     listTaskMetas: repo.listTaskMetas.bind(repo),
@@ -149,6 +262,22 @@ async function withHarness(
     onAgentRuntimeRestarted: restartedEmitter.event,
     readSession: async (params: { sessionId: string }) => {
       const snapshot = readSnapshots.get(params.sessionId);
+      if (!snapshot) throw new Error("session not found");
+      return snapshot;
+    },
+    readSessionIndexSnapshot: async (params: { sessionId: string }) => {
+      indexReadCount.value += 1;
+      if (indexReadGate.current) {
+        await new Promise<void>((resolve) => {
+          const release = indexReadGate.current;
+          indexReadGate.current = () => {
+            indexReadGate.current = undefined;
+            resolve();
+          };
+          void release;
+        });
+      }
+      const snapshot = indexSnapshots.get(params.sessionId);
       if (!snapshot) throw new Error("session not found");
       return snapshot;
     },
@@ -216,6 +345,10 @@ async function withHarness(
         });
       },
       readSnapshots,
+      indexSnapshots,
+      indexReadCount,
+      indexReadGate,
+      capturedSearchableTexts,
     });
   } finally {
     workspaceSubscription.dispose();
@@ -260,8 +393,8 @@ test("seedTaskMetaIfMissing 区分新插入与已存在", async () => {
 });
 
 test("Fork 补行：resyncSessionRow 回源写行并广播 task_created", async () => {
-  await withHarness(async ({ syncer, repo, events, readSnapshots }) => {
-    readSnapshots.set("sess-fork-child", buildSnapshot("sess-fork-child", "Fork of 父会话"));
+  await withHarness(async ({ syncer, repo, events, indexSnapshots }) => {
+    indexSnapshots.set("sess-fork-child", buildIndexSnapshot("sess-fork-child", "Fork of 父会话"));
     await syncer.resyncSessionRow(
       { workspacePath: WORKSPACE_PATH, sessionId: "sess-fork-child" },
       "fork.committed",
@@ -280,6 +413,104 @@ test("Fork 补行：resyncSessionRow 回源写行并广播 task_created", async 
         event.taskId === "sess-fork-child",
     );
     assert.ok(created, "Fork 补行必须广播 task_created");
+  });
+});
+
+// 验收 5：轻量回源与旧完整快照路径逐字段等价（meta / 搜索文本 / lastError / target 三态）。
+test("轻量回源等价：meta、搜索文本、lastError 与完整快照路径一致", async () => {
+  await withHarness(async ({ syncer, repo, indexSnapshots, capturedSearchableTexts }) => {
+    const lastError = {
+      type: "provider_error",
+      code: "rate_limited",
+      message: "限流",
+      detail: "upstream 429",
+      attribution: { source: "provider" },
+    };
+    indexSnapshots.set("sess-equiv", buildIndexSnapshot("sess-equiv", "等价会话", { lastError }));
+    // 旧完整快照路径：syncSnapshotAndBroadcast 直接吃快照，落同一会话行做对照基准。
+    const fullSnapshot = {
+      ...indexSnapshots.get("sess-equiv")!,
+      protocol: { name: "zcode", version: 1 },
+      settings: {
+        thoughtLevel: { enabled: true, available: [], current: "high" },
+        model: {
+          available: [],
+          current: { providerId: "test-provider", modelId: "settings-model" },
+        },
+        mode: { current: "build" },
+      },
+      projection: {
+        sessionId: "sess-equiv",
+        mode: "build",
+        turnCount: 1,
+        totalTokenCount: 0,
+        contextUsed: 0,
+        contextWindow: 0,
+        backgroundJobs: [],
+        status: "completed",
+        pendingPermissions: [],
+        activeToolCalls: [],
+        lastError,
+        // target 键缺席：不得覆盖旧索引（缺席≠null）。
+      },
+    } as unknown as ZCodeSessionStateSnapshot;
+    await syncer.syncSnapshotAndBroadcast(fullSnapshot, { broadcastReason: "task_status_changed" });
+    const fullMeta = await repo.getTaskMeta({
+      workspacePath: WORKSPACE_PATH,
+      taskId: "sess-equiv",
+    });
+    const fullSearch = capturedSearchableTexts.get("sess-equiv") ?? "";
+
+    // 删除行后走轻量回源，重写同一行再与基准逐字段比对。
+    indexSnapshots.set("sess-equiv", buildIndexSnapshot("sess-equiv", "等价会话", { lastError }));
+    await syncer.resyncSessionRow(
+      { workspacePath: WORKSPACE_PATH, sessionId: "sess-equiv" },
+      "test.equiv",
+    );
+    const lightMeta = await repo.getTaskMeta({
+      workspacePath: WORKSPACE_PATH,
+      taskId: "sess-equiv",
+    });
+    assert.ok(fullMeta && lightMeta, "两条路径都必须写出行");
+    assert.equal(lightMeta?.title, fullMeta?.title);
+    assert.equal(lightMeta?.status, fullMeta?.status);
+    assert.equal(lightMeta?.model, fullMeta?.model, "最近消息模型优先口径必须一致");
+    assert.equal(lightMeta?.thoughtLevel, fullMeta?.thoughtLevel);
+    assert.deepEqual(lightMeta?.lastError, fullMeta?.lastError);
+    assert.equal(
+      capturedSearchableTexts.get("sess-equiv"),
+      fullSearch,
+      "搜索文本（可见性过滤+assistant 最后一段+上限）必须逐字一致",
+    );
+    assert.ok(fullSearch.includes("第一条用户正文"));
+    assert.ok(fullSearch.includes("最后回复正文"));
+    assert.ok(!fullSearch.includes("中间正文不应进入搜索"));
+  });
+});
+
+test("轻量回源合并：触发多次只发起一次在途读取，dirty 补读一次", async () => {
+  await withHarness(async ({ syncer, repo, indexSnapshots, indexReadCount, indexReadGate }) => {
+    indexSnapshots.set("sess-merge", buildIndexSnapshot("sess-merge", "合并会话"));
+    // 放行门：首读挂起期间连续触发，只标记 dirty，不应新增实际读取。
+    indexReadGate.current = () => {};
+    const first = syncer.resyncSessionRow(
+      { workspacePath: WORKSPACE_PATH, sessionId: "sess-merge" },
+      "test.first",
+    );
+    const second = syncer.resyncSessionRow(
+      { workspacePath: WORKSPACE_PATH, sessionId: "sess-merge" },
+      "test.second",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(indexReadCount.value, 1, "在途期间的第二次触发不得发起第二次实际读取");
+    // 放行首读；dirty 应触发恰好一次补读。
+    indexReadGate.current?.();
+    await Promise.all([first, second]);
+    assert.equal(indexReadCount.value, 2, "完成且代际未变时 dirty 必须补读一次且仅一次");
+    assert.ok(
+      await repo.getTaskMeta({ workspacePath: WORKSPACE_PATH, taskId: "sess-merge" }),
+      "合并回源必须落行",
+    );
   });
 });
 

@@ -10,10 +10,12 @@ import {
   resolveZCodeVisibleSessionTitle,
   ZCODE_AGENT_PROVIDER_NOT_READY_CODE,
   ZCODE_AGENT_PROVIDER,
+  type ZCodeSessionIndexSnapshotResult,
   type ZCodeTaskGoal,
   type ZCodeTaskMode,
   type ZCodeTaskMeta,
   type ZCodeMessagePart,
+  type ZCodeMessageWithParts,
   type ZCodeSessionMode,
   type ZCodeSessionStateSnapshot,
   type ZCodeWorkspaceEvent,
@@ -45,7 +47,10 @@ import type {
   ZCodeAgentWorkspaceTarget,
 } from "./zcodeAgent.js";
 import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "./zcodeAgent.js";
-import { formatTaskMetaModelSelectionFromSnapshot } from "./zcodeConfigOptions.js";
+import {
+  formatTaskMetaModelSelectionFromIndexSnapshot,
+  formatTaskMetaModelSelectionFromSnapshot,
+} from "./zcodeConfigOptions.js";
 
 const logger = createServiceLogger("zcode-task-index-syncer");
 
@@ -145,8 +150,8 @@ export interface ZCodeTaskIndexSyncer {
    */
   syncTaskModel(target: ZCodeAgentSessionTarget, model: string): Promise<ZCodeTaskMeta | null>;
   /**
-   * 显式回源写行：readSession(existing-only) 取完整 snapshot 写 tasks-index 并广播，
-   * 不依赖 sessions-index 帧。forkAssistant ACK 成功后由装配层调用，保证子会话列表行
+   * 显式回源写行：经轻量回源（existing-only）写 tasks-index 并广播，不依赖
+   * sessions-index 帧。forkAssistant ACK 成功后由装配层调用，保证子会话列表行
    * 当场出现；只读现有 runtime，不拉起 CLI。
    */
   resyncSessionRow(
@@ -340,7 +345,7 @@ export function createZCodeTaskIndexSyncer(
   // session/event + state.updated）整体迁到 v4 帧——sessions-index topic 提供
   // status(phase)/title/lastActivity 的 workspace 级 conflated 最新态，
   // workspace-config topic 提供配置目录热更新；正文搜索索引在 phase 终态迁移时
-  // 回源完整 snapshot 收敛（v4 命令路径不再有 op 驱动的 snapshot 同步兜底）。
+  // 回源轻量索引材料收敛（v4 命令路径不再有 op 驱动的 snapshot 同步兜底）。
   const workspaceIngests = new Map<string, WorkspaceIngestState>();
   // 之前 workspaceEmitters 私有在 adapter 里，syncer 写完 sqlite 没有广播渠道，
   // UI 永远收不到 workspace_task_list_changed。把 emitter 上提到 syncer，adapter 改为转发，
@@ -349,6 +354,24 @@ export function createZCodeTaskIndexSyncer(
   const terminalEventEmitter = new Emitter<ZCodeTaskIndexTerminalEvent>();
   const readyEventEmitter = new Emitter<ZCodeTaskIndexReadyEvent>();
   let disposed = false;
+  // 轻量回源在途合并（docs/specs/task-index-runtime-reconcile.md）：键为
+  // workspace identity + session + runtime generation。同一键已有实际读取在途时，
+  // 新触发只更新待补读选项（dirty），当前读取完成且代际未变时补读一次；
+  // 不使用去抖延时，也不做结果 TTL 缓存（不设跨读取的完成态缓存）。
+  interface PendingResync {
+    target: ZCodeAgentSessionTarget;
+    generation: number | null;
+    dirtyOptions:
+      | {
+          moveGroupedTaskToTop?: boolean;
+          unreadSignal?: ZCodeWorkspaceTaskListChanged["unreadSignal"];
+          terminalActivityAt?: number;
+          reason: string;
+        }
+      | undefined;
+    promise: Promise<void> | undefined;
+  }
+  const pendingResyncs = new Map<string, PendingResync>();
 
   const indexTopicFor = (state: WorkspaceIngestState) =>
     sessionsIndexTopic(resolveWorkspaceKey(state.target));
@@ -536,7 +559,26 @@ export function createZCodeTaskIndexSyncer(
     });
   }
 
-  async function resyncTaskIndexRowFromAgent(
+  function resyncGenerationFor(target: ZCodeAgentSessionTarget): number | null {
+    // hasRuntimeLifecycle 时生成来源是 availableRuntimeGenerationByWorkspaceKey；
+    // 旧夹具无 lifecycle 时生成的回源没有 workspace ingest state，记 null 只做本地键，
+    // 不能用 null 冒充“未知 runtime”而丢弃 dispose 后的旧结果：
+    // dispose 走全局清 pendingResyncs + disposed 守卫，不依赖该键。
+    // 注：可用代际 Map 在本闭包后部才声明（1655 一带），函数借用闭包变量即可，
+    // 调用点都在创建之后。
+    const workspaceKey = resolveWorkspaceKey(target);
+    const state = workspaceIngests.get(workspaceKey);
+    if (state) {
+      return state.runtimeGeneration;
+    }
+    return availableRuntimeGenerationByWorkspaceKey.get(workspaceKey) ?? null;
+  }
+
+  function resyncKeyFor(target: ZCodeAgentSessionTarget): string {
+    return `${resolveWorkspaceKey(target)}\u0000${target.sessionId}\u0000${String(resyncGenerationFor(target))}`;
+  }
+
+  async function runResyncOnce(
     target: ZCodeAgentSessionTarget,
     reason: string,
     options?: {
@@ -548,14 +590,17 @@ export function createZCodeTaskIndexSyncer(
     try {
       // task-index 是被动观察者，只能读取现有 runtime。调用 resumeSession
       // 会在用户下一轮 prompt 已被 Core 接受后重新 materialize/resume 同一 session，
-      // 形成第二个生命周期 writer；readSession(existing-only) 保留完整 snapshot
-      // 的索引能力，同时不会拉起或修改 runtime。
-      const snapshot = await agentService.readSession({
-        ...target,
-        runtimePolicy: "existing-only",
-      });
+      // 形成第二个生命周期 writer；轻量回源固定 existing-only 保留索引能力，
+      // 同时不拉起或修改 runtime（docs/specs/task-index-runtime-reconcile.md）。
+      const generationAtRead = resyncGenerationFor(target);
+      const snapshot = await agentService.readSessionIndexSnapshot(target);
+      // 代际守卫：读取期间若 syncer 已 dispose 或 runtime 已换代，结果偏旧且可能
+      // 覆盖新代际刚写入的同行——与订阅代际同一规则，旧结果不落库。
+      if (disposed || resyncGenerationFor(target) !== generationAtRead) {
+        return;
+      }
       // 回源收敛是状态/正文同步，不涉及 pin/archive/unread 归属（task_status_changed）。
-      await syncSnapshotAndBroadcast(snapshot, {
+      await syncIndexSnapshotAndBroadcast(snapshot, {
         ...(options?.unreadSignal ? { unreadSignal: options.unreadSignal } : {}),
         ...(options?.terminalActivityAt !== undefined
           ? { terminalActivityAt: options.terminalActivityAt }
@@ -570,6 +615,139 @@ export function createZCodeTaskIndexSyncer(
         error,
       );
     }
+  }
+
+  function resyncTaskIndexRowFromAgent(
+    target: ZCodeAgentSessionTarget,
+    reason: string,
+    options?: {
+      moveGroupedTaskToTop?: boolean;
+      unreadSignal?: ZCodeWorkspaceTaskListChanged["unreadSignal"];
+      terminalActivityAt?: number;
+    },
+  ): Promise<void> {
+    if (disposed) {
+      return Promise.resolve();
+    }
+    const key = resyncKeyFor(target);
+    const existing = pendingResyncs.get(key);
+    if (existing) {
+      // 在途期间的新触发只合并选项（dirty），不发起第二次实际读取；
+      // 当前读取完成后若代际不变、未 dispose 且 dirty 非空，立刻补读一次携带最新选项。
+      // moveGroupedTaskToTop 取或（置顶语义只能被补强不能被吞掉）；
+      // unreadSignal/terminalActivityAt 取最新触发的整组（旧值配新值会造出错误的提醒组合）。
+      existing.dirtyOptions = {
+        reason,
+        moveGroupedTaskToTop:
+          existing.dirtyOptions?.moveGroupedTaskToTop === true ||
+          options?.moveGroupedTaskToTop === true,
+        ...(options?.unreadSignal ? { unreadSignal: options.unreadSignal } : {}),
+        ...(options?.terminalActivityAt !== undefined
+          ? { terminalActivityAt: options.terminalActivityAt }
+          : {}),
+      };
+      return existing.promise ?? Promise.resolve();
+    }
+    const pending: PendingResync = {
+      target,
+      generation: resyncGenerationFor(target),
+      dirtyOptions: undefined,
+      promise: undefined,
+    };
+    pendingResyncs.set(key, pending);
+    pending.promise = (async () => {
+      try {
+        let currentReason = reason;
+        let currentOptions = options;
+        for (;;) {
+          await runResyncOnce(target, currentReason, currentOptions);
+          // dispose 后全局已清 pendingResyncs：已落库的旧结果不再补读；
+          // 本轮读取本身的落库由 runResyncOnce 内的代际守卫前置判定阻止（见下）。
+          if (disposed) {
+            return;
+          }
+          const live = pendingResyncs.get(key);
+          if (!live || live !== pending) {
+            return;
+          }
+          if (!pending.dirtyOptions) {
+            return;
+          }
+          // 代际已变（available Map 或 ingest state 推进）时旧链作废：
+          // 新代际的读会以新键单独发起，不能用旧结果补读覆盖。
+          if (resyncGenerationFor(target) !== pending.generation) {
+            return;
+          }
+          const dirty = pending.dirtyOptions;
+          pending.dirtyOptions = undefined;
+          currentReason = dirty.reason;
+          currentOptions = dirty;
+        }
+      } finally {
+        if (pendingResyncs.get(key) === pending) {
+          pendingResyncs.delete(key);
+        }
+      }
+    })();
+    return pending.promise;
+  }
+
+  // 轻量结果落库与广播：与 syncSnapshotAndBroadcast 逐条同构，meta/searchableText/
+  // 可见内容闸门改由轻量材料喂入，不伪造完整快照（docs/specs/task-index-runtime-reconcile.md）。
+  async function syncIndexSnapshotAndBroadcast(
+    snapshot: ZCodeSessionIndexSnapshotResult,
+    options: {
+      moveGroupedTaskToTop?: boolean;
+      unreadSignal?: ZCodeWorkspaceTaskListChanged["unreadSignal"];
+      terminalActivityAt?: number;
+      broadcastReason: ZCodeWorkspaceTaskListChanged["reason"];
+    },
+  ): Promise<ZCodeTaskMeta> {
+    const meta = buildMetaFromIndexSnapshot(snapshot);
+    // 旧 child 标签页的显式 resume 只读详情不能重新写成主任务（与完整快照路径同口径）。
+    if (snapshot.session.sessionKind === "subagent_child") return meta;
+    const searchableText = buildSearchableTextFromMessages(
+      snapshot.messages,
+      snapshot.projection.target,
+    );
+    const { meta: persisted, initializedGroupedOrder } = options?.moveGroupedTaskToTop
+      ? await taskIndexRepo.syncTaskMetaAtGroupedTop({ meta, searchableText })
+      : {
+          meta: await taskIndexRepo.syncTaskMeta({ meta, searchableText }),
+          initializedGroupedOrder: false,
+        };
+    if (!hasUserVisibleContentInIndexSnapshot(snapshot)) {
+      if (initializedGroupedOrder) {
+        emitWorkspaceTaskListChanged(
+          {
+            workspacePath: persisted.workspacePath,
+            workspaceIdentity: persisted.workspaceIdentity,
+            taskId: persisted.taskId,
+          },
+          undefined,
+          "task_created",
+        );
+      }
+      return persisted;
+    }
+    emitWorkspaceTaskListChanged(
+      {
+        workspacePath: persisted.workspacePath,
+        workspaceIdentity: persisted.workspaceIdentity,
+        taskId: persisted.taskId,
+      },
+      persisted,
+      initializedGroupedOrder ? "task_created" : options.broadcastReason,
+      options.unreadSignal
+        ? {
+            unreadSignal: options.unreadSignal,
+            ...(options.terminalActivityAt !== undefined
+              ? { terminalActivityAt: options.terminalActivityAt }
+              : {}),
+          }
+        : undefined,
+    );
+    return persisted;
   }
 
   function sessionTargetFrom(
@@ -653,9 +831,9 @@ export function createZCodeTaskIndexSyncer(
               : undefined,
           );
         }
-        // 终态读取完整 snapshot：v4 命令路径（createSession/sendText 走 v4/command）
+        // 终态回源轻量索引材料：v4 命令路径（createSession/sendText 走 v4/command）
         // 不经过 zcodeSessionService 的 op 驱动 snapshot 同步，行缺失/正文搜索/lastError
-        // 全靠这里收敛；readSession(existing-only) 只读现有 runtime，不重新恢复 session。
+        // 全靠这里收敛；轻量回源固定 existing-only 只读现有 runtime，不重新恢复 session。
         void resyncTaskIndexRowFromAgent(target, failed ? "phase.error" : "phase.completed", {
           moveGroupedTaskToTop: options?.moveGroupedTaskToTop,
           // patch 已广播时不能让随后的 snapshot 回源再次制造完成提醒；
@@ -677,7 +855,7 @@ export function createZCodeTaskIndexSyncer(
       });
   }
 
-  /** 标题变化 → sqlite title patch；行缺失回源完整 snapshot（对齐旧 first_input 语义）。 */
+  /** 标题变化 → sqlite title patch；行缺失回源轻量索引材料（对齐旧 first_input 语义）。 */
   function applyTitleChange(target: ZCodeAgentSessionTarget, title: string): void {
     const updatedAt = Date.now();
     void taskIndexRepo
@@ -694,7 +872,7 @@ export function createZCodeTaskIndexSyncer(
           emitWorkspaceTaskListChanged(broadcastTargetFrom(target), meta, "task_title_changed");
         } else {
           // draft session 不预写占位行；首个标题（旧 first_input）先于任何
-          // snapshot upsert 到达时按完整 snapshot 回源，避免依赖空 session 占位行。
+          // snapshot upsert 到达时按轻量索引材料回源，避免依赖空 session 占位行。
           // v4 createSession 不经过 zcodeSessionService.createSession；首个标题到达且
           // task index 尚无行，说明这是新会话首次落库。回源时必须同时写 grouped 顶层最小
           // sort_order，否则缺序节点会被客户端补到列表末尾。
@@ -799,7 +977,7 @@ export function createZCodeTaskIndexSyncer(
     // 纯 V4 UI 不经过 zcodeSessionService.initializeWorkspace；若把首帧
     // 当成“已有 sqlite 存量”的静默基线，远端新库就会永远是 0 行。这里只做原子
     // insert-if-missing，不广播、不回放历史终态，也不覆盖已有产品壳状态；后续打开/
-    // 收口时再由完整 snapshot 补 model、正文搜索等权威字段。
+    // 收口时再由轻量回源补 model、正文搜索等权威字段。
     // 防灾保护：历史会话可能很多，不能一次创建等量 Promise 挤占 host 事件循环。
     // 固定小批次写入；失败只汇总一条生产日志，避免逐会话错误再次制造日志风暴。
     let failedCount = 0;
@@ -1895,7 +2073,7 @@ export function createZCodeTaskIndexSyncer(
     syncTaskModel,
 
     /**
-     * 显式回源写行：readSession(existing-only) 取完整 snapshot 收敛 tasks-index 行
+     * 显式回源写行：经轻量回源（existing-only）收敛 tasks-index 行
      * 并广播。给 forkAssistant ACK 后的装配层回调使用——Fork 落库成功不再依赖
      * sessions-index 观察通道（该通道可能已静默失活）出现子会话列表行。只读现有
      * runtime，不会拉起 CLI；失败仅 warn，不影响 ACK 语义。
@@ -1956,8 +2134,110 @@ export function createZCodeTaskIndexSyncer(
       runtimeLifecycleDisposable?.dispose();
       runtimeRestartedDisposable?.dispose();
       availableRuntimeGenerationByWorkspaceKey.clear();
+      // dispose 后丢弃全部在途回源的补读资格；已发起读取的结果由 runResyncOnce 的
+      // disposed 守卫阻止落库，pendingResyncs 清空使旧链的 finally 清理无副作用。
+      pendingResyncs.clear();
     },
   };
+}
+
+function buildMetaFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): ZCodeTaskMeta {
+  const meta: ZCodeTaskMeta = {
+    taskId: snapshot.session.sessionId,
+    traceId: snapshot.session.traceId ?? generateTraceId(snapshot.session.sessionId),
+    title: deriveTitleFromIndexSnapshot(snapshot),
+    workspacePath: snapshot.session.workspace.workspacePath,
+    workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
+    createdAt: snapshot.session.createdAt,
+    updatedAt: snapshot.session.updatedAt,
+    mode: fromZCodeMode(snapshot.session.mode),
+    // 与完整快照路径相同的“最近消息优先于 settings.current”口径；
+    // 回源路径没有 modelOverride（显式切模型走 syncTaskModel 独立入口）。
+    model: formatTaskMetaModelSelectionFromIndexSnapshot({
+      messages: snapshot.messages,
+      settingsModelCurrent: snapshot.settings.model.current,
+    }),
+    thoughtLevel: snapshot.settings.thoughtLevel.current,
+    provider: ZCODE_AGENT_PROVIDER,
+    status: deriveZCodeTaskStatusFromSessionSnapshot(snapshot),
+    lastError: snapshot.projection.lastError
+      ? {
+          code: snapshot.projection.lastError.code ?? snapshot.projection.lastError.type,
+          ...(snapshot.projection.lastError.detail
+            ? { detail: snapshot.projection.lastError.detail }
+            : {}),
+          // 与完整快照路径共享同一份 lastError 归因映射，不另起一份近似逻辑。
+          ...(snapshot.projection.lastError.attribution
+            ? { attribution: snapshot.projection.lastError.attribution }
+            : {}),
+          message: snapshot.projection.lastError.message,
+        }
+      : undefined,
+  };
+  if (Object.prototype.hasOwnProperty.call(snapshot.projection, "target")) {
+    // target 字段缺席表示本次未提供 goal 信息，不能覆盖旧索引；
+    // null 才表示 DB 明确没有 goal，需要清空（与完整快照路径一致）。
+    meta.target = snapshot.projection.target
+      ? fromZCodeGoal(snapshot.projection.target)
+      : snapshot.projection.target;
+  }
+  return meta;
+}
+
+function deriveTitleFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): string {
+  return resolveZCodeVisibleSessionTitle({
+    title: snapshot.session.title,
+    messages: snapshot.messages,
+    target: snapshot.projection.target,
+  });
+}
+
+function hasUserVisibleContentInIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): boolean {
+  const title = snapshot.session.title?.trim() ?? "";
+  if (title && !isZCodeGoalContinuationReminderText(title)) {
+    return true;
+  }
+  if (snapshot.projection.target?.objective.trim()) {
+    return true;
+  }
+  return snapshot.messages.some((message) => {
+    if (message.info.role !== "user") return false;
+    if (isZCodeModelOnlySyntheticUserMessage(message)) return false;
+    return message.parts.some((part) => part.type === "text" && part.text.trim().length > 0);
+  });
+}
+
+function buildSearchableTextFromMessages(
+  messages: readonly ZCodeMessageWithParts[],
+  target: ZCodeSessionIndexSnapshotResult["projection"]["target"],
+): string {
+  const parts: string[] = [];
+  let total = 0;
+  // 与完整快照路径同一口径：可见性过滤、assistant 只取最后一段正文、顺序与上限不变。
+  for (const message of getZCodeUserVisibleMessages(messages, { target })) {
+    const textParts = message.parts.filter(
+      (part): part is Extract<ZCodeMessagePart, { type: "text" }> => part.type === "text",
+    );
+    if (textParts.length === 0) {
+      continue;
+    }
+    const chosen = message.info.role === "assistant" ? textParts.slice(-1) : textParts;
+    for (const part of chosen) {
+      const content = part.text.trim();
+      if (!content) {
+        continue;
+      }
+      parts.push(content);
+      total += content.length;
+      if (total >= TASK_SEARCH_TEXT_MAX_CHARS) {
+        break;
+      }
+    }
+    if (total >= TASK_SEARCH_TEXT_MAX_CHARS) {
+      break;
+    }
+  }
+  return parts.join("\n").slice(0, TASK_SEARCH_TEXT_MAX_CHARS);
 }
 
 function buildMetaFromSnapshot(

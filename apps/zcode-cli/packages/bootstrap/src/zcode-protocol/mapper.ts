@@ -1,6 +1,7 @@
 export { mapMessageWithParts } from "./message-mapper.js";
 export { formatProtocolModelSelection } from "./model-mapper.js";
 export {
+  buildSessionIndexSnapshot,
   buildSessionSnapshot,
   mapSessionEvent,
   mapSessionEventForProtocol,

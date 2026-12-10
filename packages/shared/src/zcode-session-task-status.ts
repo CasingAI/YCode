@@ -1,13 +1,18 @@
 // ── 旧协议兼容面（过渡期）──────────────────────────────
 // 剩余 1 个导出：deriveZCodeTaskStatusFromSessionSnapshot。
 // 消费者：zcodeTaskServiceAdapter/zcodeTaskIndexSyncer/zcodeSessionProjection（旧投影栈）。
-import type { ZCodeSessionStateSnapshot } from "./zcode-protocol/index.js";
+import type {
+  ZCodeSessionIndexSnapshotResult,
+  ZCodeSessionStateSnapshot,
+} from "./zcode-protocol/index.js";
 import { getZCodeUserVisibleMessages } from "./zcode-session-visible-content.js";
 import type { ZCodeTaskMeta } from "./zcode-task-types-core.js";
 type ZCodeTaskStatus = ZCodeTaskMeta["status"];
 
+type SessionStatusCarrier = ZCodeSessionStateSnapshot | ZCodeSessionIndexSnapshotResult;
+
 function statusFromZCodeSession(
-  status: ZCodeSessionStateSnapshot["session"]["status"],
+  status: SessionStatusCarrier["session"]["status"],
 ): ZCodeTaskStatus {
   if (status === "running" || status === "waiting" || status === "paused") {
     return "running";
@@ -17,7 +22,7 @@ function statusFromZCodeSession(
   return undefined;
 }
 
-function hasBlockingActiveSnapshotRuntime(snapshot: ZCodeSessionStateSnapshot): boolean {
+function hasBlockingActiveSnapshotRuntime(snapshot: SessionStatusCarrier): boolean {
   if (snapshot.runtime.activeTurnId || snapshot.runtime.activeTurnKind) {
     return true;
   }
@@ -31,7 +36,7 @@ function hasBlockingActiveSnapshotRuntime(snapshot: ZCodeSessionStateSnapshot): 
   );
 }
 
-function hasActiveSnapshotRuntime(snapshot: ZCodeSessionStateSnapshot): boolean {
+function hasActiveSnapshotRuntime(snapshot: SessionStatusCarrier): boolean {
   return hasBlockingActiveSnapshotRuntime(snapshot);
 }
 
@@ -40,7 +45,7 @@ function isToolCallContinuationFinish(finish: string | undefined): boolean {
   return normalized === "tool-calls";
 }
 
-function hasCompletedVisibleAssistantTurn(snapshot: ZCodeSessionStateSnapshot): boolean {
+function hasCompletedVisibleAssistantTurn(snapshot: SessionStatusCarrier): boolean {
   const visibleMessages = getZCodeUserVisibleMessages(snapshot.messages, {
     target: snapshot.projection.target,
   });
@@ -55,7 +60,7 @@ function hasCompletedVisibleAssistantTurn(snapshot: ZCodeSessionStateSnapshot): 
 }
 
 export function deriveZCodeTaskStatusFromSessionSnapshot(
-  snapshot: ZCodeSessionStateSnapshot,
+  snapshot: SessionStatusCarrier,
 ): ZCodeTaskStatus {
   if (snapshot.projection.lastError) {
     return "error";

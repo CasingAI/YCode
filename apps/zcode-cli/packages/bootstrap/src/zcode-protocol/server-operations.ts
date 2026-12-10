@@ -58,6 +58,7 @@ import {
   zcodeSessionEventsParamsSchema,
   zcodeSessionForkParamsSchema,
   zcodeSessionGoalParamsSchema,
+  zcodeSessionIndexSnapshotParamsSchema,
   zcodeSessionListParamsSchema,
   zcodeSessionMessagesParamsSchema,
   zcodeSessionReadParamsSchema,
@@ -90,6 +91,7 @@ import {
   type ZCodeStateUpdatedNotification,
 } from "@zcode/shared";
 import {
+  buildSessionIndexSnapshot,
   buildSessionSnapshot,
   buildWorkspaceRef,
   formatProtocolModelSelection,
@@ -1935,6 +1937,41 @@ export async function readSession(context: ZCodeProtocolAgentServerContext, rawP
   return await snapshot(context, record, undefined, {
     messageLimit: params.messageLimit,
     modelAvailability: "current",
+  });
+}
+
+/**
+ * 任务索引回源专用窄读（docs/specs/task-index-runtime-reconcile.md）：
+ * 只取索引语义材料，不经完整展示快照装配。取数顺序与 readSessionContextUsage 对齐：
+ * 先固定持久事实（消息、会话、rewind 事件、目标），再读取 runtime 投影，
+ * 避免把投影提前到并行阶段而制造新的跨水位组合。
+ */
+export async function readSessionIndexSnapshot(
+  context: ZCodeProtocolAgentServerContext,
+  rawParams: unknown,
+) {
+  const params = parseParams(zcodeSessionIndexSnapshotParamsSchema, rawParams);
+  const record = requireSession(context, params.sessionId, {
+    operation: "session_index_snapshot",
+  });
+  const [persistedMessages, session, rewindEvents, persistedTarget] = await Promise.all([
+    readSessionMessages(context, record),
+    getPersistedSession(context, record.app.sessionId),
+    readSessionRewindEvents(record),
+    readSnapshotTarget(context, record),
+  ]);
+  const projection = await record.app.runtime.getProjection();
+  const messages = projectActiveSessionMessages(persistedMessages, session, rewindEvents);
+  return buildSessionIndexSnapshot({
+    app: record.app,
+    fallbackCreatedAt: record.createdAt,
+    fallbackUpdatedAt: record.updatedAt,
+    lastError: record.restoreWarning,
+    messages,
+    projection,
+    session,
+    target: persistedTarget,
+    workspace: record.workspace,
   });
 }
 

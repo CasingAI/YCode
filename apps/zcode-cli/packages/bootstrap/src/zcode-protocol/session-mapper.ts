@@ -15,6 +15,7 @@ import {
   type ZCodeSessionGoalVerification,
   type ZCodeSessionGoalVerificationTimeline,
   type ZCodeSessionGoalStats,
+  type ZCodeSessionIndexSnapshotResult,
   type ZCodeSessionInfo,
   type ZCodeSessionKind,
   type ZCodeSessionProjection,
@@ -1578,4 +1579,78 @@ function mapSessionEventType(type: SessionEvent["type"]): ZCodeSessionEvent["typ
     default:
       return "session.updated";
   }
+}
+
+/**
+ * 任务索引回源的轻量装配（docs/specs/task-index-runtime-reconcile.md）：
+ * 只组装索引落库与搜索所需的会话语义材料，复刻完整快照的投影覆盖、目标标题回退、
+ * 状态、思考档位校验与消息映射（含 tool 可见性过滤），但不内联图片 artifact、
+ * 不枚举模型候选目录、不发现 slash commands。校验后的 goal 验证事件合并只影响
+ * 验证时间线，不改 target 本身；轻量路径同样不读该材料。
+ */
+export function buildSessionIndexSnapshot(input: {
+  app: ZCodeApp;
+  fallbackCreatedAt?: number;
+  fallbackUpdatedAt?: number;
+  lastError?: SessionProjection["lastError"];
+  messages: readonly MessageWithParts[];
+  projection: SessionProjection;
+  session?: SessionInfo | null;
+  target?: SessionGoal | null;
+  workspace: ZCodeWorkspaceRef;
+}): ZCodeSessionIndexSnapshotResult {
+  // 与 buildSessionSnapshot 相同的覆盖顺序：DB target 与 restoreWarning 优先于投影，
+  // 未提供时保留投影原值；target 缺席与显式 null 的三态语义原样保留在结果键上。
+  const projectionWithoutTitleFallback =
+    input.target === undefined && input.lastError === undefined
+      ? input.projection
+      : {
+          ...input.projection,
+          ...(input.target === undefined ? {} : { target: input.target }),
+          ...(input.lastError === undefined ? {} : { lastError: input.lastError }),
+        };
+  const projection = withGoalSummaryTitleFallback(
+    projectionWithoutTitleFallback,
+    input.session,
+    [...input.messages],
+  );
+  const activeTurn = input.app.runtime.getActiveTurnInfo();
+  // 与 mapSessionSettings 相同的合法性校验：setModel 后 runtime 可能短暂保留
+  // 不在当前可选列表里的 thoughtLevel，轻量档位也不能带出该脏值。
+  const thoughtLevels = input.app.listThoughtLevels();
+  const rawCurrentThoughtLevel = input.app.getThoughtLevel();
+  const currentThoughtLevel =
+    rawCurrentThoughtLevel && thoughtLevels.includes(rawCurrentThoughtLevel)
+      ? rawCurrentThoughtLevel
+      : undefined;
+  return {
+    messages: input.messages.map(mapMessageWithParts),
+    projection: {
+      activeToolCalls: projection.activeToolCalls.map(mapActiveToolCall),
+      lastError: projection.lastError,
+      pendingPermissions: projection.pendingPermissions.map(mapPendingPermission),
+      status: projection.status,
+      target: mapSessionGoal(projection.target),
+    },
+    runtime: {
+      activeTurnId: activeTurn?.turnId ? String(activeTurn.turnId) : undefined,
+      activeTurnKind: activeTurn?.kind,
+    },
+    session: mapSessionInfo({
+      app: input.app,
+      fallbackCreatedAt: input.fallbackCreatedAt,
+      fallbackUpdatedAt: input.fallbackUpdatedAt,
+      projection,
+      session: input.session,
+      workspace: input.workspace,
+    }),
+    settings: {
+      model: {
+        current: input.app.runtime.getSessionModelSelection(),
+      },
+      thoughtLevel: {
+        current: currentThoughtLevel,
+      },
+    },
+  };
 }

@@ -58,6 +58,7 @@ import type {
   ZCodeUserInputRequestParams,
   ZCodeUserInputResponse,
   ZCodeSessionEvent,
+  ZCodeSessionIndexSnapshotResult,
   ZCodeSessionInfo,
   ZCodeSessionMode,
   ZCodeSessionPersistence,
@@ -256,6 +257,9 @@ export interface ZCodeAgentReadSessionParams extends ZCodeAgentSessionTarget {
   /** 被动索引/观察者只能读取现有 runtime，禁止为了读快照拉起 session。 */
   runtimePolicy?: ZCodeAgentRuntimePolicy;
 }
+
+/** 任务索引回源专用窄读：固定 existing-only 纯观察语义，不给调用方拉起 runtime 的口子。 */
+export interface ZCodeAgentReadSessionIndexSnapshotParams extends ZCodeAgentSessionTarget {}
 
 export interface ZCodeAgentReadSessionMessagesParams extends ZCodeAgentSessionTarget {
   afterMessageId?: string;
@@ -676,6 +680,9 @@ export interface IZCodeAgentService {
   getAppUsageStats(params: ZCodeAgentAppUsageParams): Promise<AppUsageSnapshot>;
   getTaskTokenUsage(params: ZCodeAgentTaskTokenUsageParams): Promise<ZCodeTaskTokenUsageResult>;
   readSession(params: ZCodeAgentReadSessionParams): Promise<ZCodeSessionStateSnapshot>;
+  readSessionIndexSnapshot(
+    params: ZCodeAgentReadSessionIndexSnapshotParams,
+  ): Promise<ZCodeSessionIndexSnapshotResult>;
   readSessionMessages(
     params: ZCodeAgentReadSessionMessagesParams,
   ): Promise<ZCodeMessageWithParts[]>;

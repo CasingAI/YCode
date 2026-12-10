@@ -97,6 +97,7 @@ import {
   zcodeSessionSendResultSchema,
   zcodeSessionRequestRuntimePreferencesParamsSchema,
   zcodeSessionRuntimePreferencesResultSchema,
+  zcodeSessionIndexSnapshotResultSchema,
   zcodeSessionStateSnapshotSchema,
   zcodeSessionSubscribeResultSchema,
   zcodeStateUpdatedNotificationSchema,
@@ -171,6 +172,7 @@ import type {
   ZCodeAgentListSessionSubagentsParams,
   ZCodeAgentReadWorkspacePresentationParams,
   ZCodeAgentReadSessionEventsParams,
+  ZCodeAgentReadSessionIndexSnapshotParams,
   ZCodeAgentReadSessionMessagesParams,
   ZCodeAgentReadSessionParams,
   ZCodeAgentRemovePluginMarketplaceParams,
@@ -3836,6 +3838,26 @@ export function createZCodeAgentService(
       );
       rememberSessionTrace(params, snapshot);
       return snapshot;
+    },
+
+    async readSessionIndexSnapshot(params: ZCodeAgentReadSessionIndexSnapshotParams) {
+      // 任务索引观察者固定 existing-only：只读现有 runtime，不同步 provider 配置，
+      // 不因索引回源拉起或恢复 session（docs/specs/task-index-runtime-reconcile.md）。
+      const client = await getReadOnlyClient(params, "existing-only");
+      const result = await client.request(
+        zcodeProtocolMethods.sessionIndexSnapshot,
+        {
+          sessionId: params.sessionId,
+        },
+        zcodeSessionIndexSnapshotResultSchema,
+      );
+      // 与完整快照路径共用同一份 trace 记忆：轻量结果的 session.traceId 写入
+      // 同一 Map，后续 readSession 的 trace 复用不因走了轻量回源而回退。
+      const traceId = result.session.traceId as TraceId | undefined;
+      if (traceId) {
+        sessionTraceIdBySessionKey.set(sessionEventKey(params), traceId);
+      }
+      return result;
     },
 
     async readSessionMessages(params: ZCodeAgentReadSessionMessagesParams) {
