@@ -684,6 +684,13 @@ function mapProtocolSessionEvent(
   );
 }
 
+/**
+ * 同次快照装配内复用同一份事件材料（docs/specs/long-conversation-performance.md）：
+ * 协议序号分配、rewind 事件与 context usage 派生只消费这一份 getEvents 结果，
+ * 不再为同一目标重复全量读取与数组拷贝；复用只限本次装配作用域，不形成跨请求缓存。
+ * 输出与逐次读取路径逐字段一致：事件顺序、delta 合并与协议序号分配逻辑不变，
+ * raw seq 不直接冒充协议序号。
+ */
 async function readProtocolSessionEvents(
   context: ZCodeProtocolAgentServerContext,
   record: ZCodeProtocolSessionRecord,
@@ -691,6 +698,16 @@ async function readProtocolSessionEvents(
   options: { afterSeq?: number; limit?: number } = {},
 ): Promise<ZCodeSessionEvent[]> {
   const events = await record.eventStore.getEvents(record.app.sessionId as SessionId);
+  return projectProtocolSessionEvents(context, record, deliveryKind, events, options);
+}
+
+async function projectProtocolSessionEvents(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+  deliveryKind: ZCodeDeliveryKind | undefined,
+  events: readonly SessionEvent[],
+  options: { afterSeq?: number; limit?: number } = {},
+): Promise<ZCodeSessionEvent[]> {
   const visibleEvents: ZCodeSessionEvent[] = [];
   const toolInputTransmissions: ZCodeProtocolToolInputTransmissionState = {
     streamedToolCallIdsWithInput: new Set(),
@@ -771,6 +788,30 @@ async function getProtocolEventSeq(
 ): Promise<number> {
   await readProtocolSessionEvents(context, record, deliveryKind);
   return getProtocolEventSequenceState(record, deliveryKind).lastSeq;
+}
+
+/**
+ * 基于共享事件材料分配协议序号并返回 lastSeq：与 getProtocolEventSeq 同语义，
+ * 只是遍历输入换成同次装配已取的事件数组，计数上不再产生第二次 getEvents。
+ */
+async function deriveProtocolEventSeqFromEvents(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+  deliveryKind: ZCodeDeliveryKind | undefined,
+  events: readonly SessionEvent[],
+): Promise<number> {
+  await projectProtocolSessionEvents(context, record, deliveryKind, events);
+  return getProtocolEventSequenceState(record, deliveryKind).lastSeq;
+}
+
+function deriveRewindEventsFromEvents(events: readonly SessionEvent[]): SessionEvent[] {
+  return events.filter((event) => event.type === SessionEventType.RewindTriggered);
+}
+
+function deriveContextUsageBreakdownEventsFromEvents(
+  events: readonly SessionEvent[],
+): SessionEvent[] {
+  return events.filter((event) => event.type === SessionEventType.ModelComplete);
 }
 
 function logProtocolSessionEventSent(
@@ -3701,6 +3742,17 @@ async function snapshotWithDiagnostics(
       phaseDurationsMs[phase] = Date.now() - phaseStartedAt;
     }
   };
+  // 同次装配内三路派生共用一份事件材料：只发起一次 getEvents，并行阶段 await 同一个
+  // promise；各自仍从同一数组过滤/分配序号，输出与逐次读取路径逐字段一致。
+  const sharedEventsPromise = record.eventStore.getEvents(record.app.sessionId as SessionId);
+  const deriveEventSeq = async (): Promise<number> => {
+    const events = await sharedEventsPromise;
+    return deriveProtocolEventSeqFromEvents(context, record, record.deliveryKind, events);
+  };
+  const deriveRewindEvents = async (): Promise<SessionEvent[]> =>
+    deriveRewindEventsFromEvents(await sharedEventsPromise);
+  const deriveContextUsageBreakdownEvents = async (): Promise<SessionEvent[]> =>
+    deriveContextUsageBreakdownEventsFromEvents(await sharedEventsPromise);
   const [
     eventSeq,
     persistedMessages,
@@ -3711,24 +3763,20 @@ async function snapshotWithDiagnostics(
     persistedGoalVerificationEvents,
     persistedContextUsageBreakdownEvents,
   ] = await Promise.all([
-    measureSnapshotPhase("eventSeq", () =>
-      getProtocolEventSeq(context, record, record.deliveryKind),
-    ),
+    measureSnapshotPhase("eventSeq", deriveEventSeq),
     measureSnapshotPhase("persistedMessages", () => readSessionMessages(context, record)),
     knownSession === undefined
       ? measureSnapshotPhase("persistedSession", () =>
           getPersistedSession(context, record.app.sessionId),
         )
       : knownSession,
-    measureSnapshotPhase("rewindEvents", () => readSessionRewindEvents(record)),
+    measureSnapshotPhase("rewindEvents", deriveRewindEvents),
     measureSnapshotPhase("target", () => readSnapshotTarget(context, record)),
     measureSnapshotPhase("todos", () => readSnapshotTodos(context, record)),
     measureSnapshotPhase("goalVerificationEvents", () =>
       readSessionTargetCompletionVerificationEvents(context, record),
     ),
-    measureSnapshotPhase("contextUsageBreakdownEvents", () =>
-      readSessionContextUsageBreakdownEvents(record),
-    ),
+    measureSnapshotPhase("contextUsageBreakdownEvents", deriveContextUsageBreakdownEvents),
   ]);
   const activeBranchStartedAt = Date.now();
   const messages = projectActiveSessionMessages(persistedMessages, session, rewindEvents);
