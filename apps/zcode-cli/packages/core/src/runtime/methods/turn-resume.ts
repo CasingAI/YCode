@@ -104,6 +104,61 @@ function failedTurnOf(message: MessageWithParts): ResolvedFailedTurn | undefined
 }
 
 /**
+ * 存储层失败轮定位（清单 #21）：入口一按用户消息 id 点读后正序分块找紧随其后的
+ * 首条失败 assistant；入口二按 runtime turnId 分块顺序扫描 `anchor.turnId`。
+ * 与纯函数 `resolveFailedTurn` 逐项等价（保留其作差分预言机），但只解码命中的行。
+ * 缺窄查能力时显式报错，禁止回落整包读。
+ */
+export async function resolveFailedTurnFromStore(
+  store: NonNullable<AgentRuntimeInternal["sessionStore"]>,
+  sessionId: AgentRuntimeInternal["sessionId"],
+  failedTurnId: string,
+): Promise<ResolvedFailedTurn | undefined> {
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "Resume failed turn requires bounded message reads (orderedMessageIds/messagesPage); refusing unbounded store.messages() read",
+    );
+  }
+  const orderedIds = (await store.orderedMessageIds({ sessionID: sessionId })) as MessageId[];
+  const pageSize = 32;
+  const readRange = async (fromIndex: number, toIndexExclusive: number) => {
+    const slice = orderedIds.slice(fromIndex, toIndexExclusive);
+    if (slice.length === 0) return [] as MessageWithParts[];
+    return store.messagesPage!({
+      sessionID: sessionId,
+      messageIds: slice,
+      limit: slice.length,
+    });
+  };
+
+  const userIndex = orderedIds.indexOf(failedTurnId as MessageId);
+  if (userIndex >= 0) {
+    for (let offset = userIndex + 1; offset < orderedIds.length; offset += pageSize) {
+      const page = await readRange(offset, Math.min(offset + pageSize, orderedIds.length));
+      const afterUser = page.find(
+        (message) => message.info.role === "assistant" && message.info.error,
+      );
+      if (afterUser) return failedTurnOf(afterUser);
+      if (page.length === 0) break;
+    }
+    return undefined;
+  }
+
+  for (let offset = 0; offset < orderedIds.length; offset += pageSize) {
+    const page = await readRange(offset, Math.min(offset + pageSize, orderedIds.length));
+    const byAnchor = page.find(
+      (message) =>
+        message.info.role === "assistant" &&
+        Boolean(message.info.error) &&
+        message.info.anchor?.turnId === failedTurnId,
+    );
+    if (byAnchor) return failedTurnOf(byAnchor);
+    if (page.length === 0) break;
+  }
+  return undefined;
+}
+
+/**
  * 起跑信号：`TurnResumed` 落库后 resolve，让调用方不必等到整轮结束才拿到 ack。
  * 与 prompt 链路的 `sendInput` → `admission` + `completion` 同一形状。
  */
@@ -175,10 +230,7 @@ export async function resumeFailedTurnCommand(
         { context: { failedTurnId, reason: "no_session_store" }, recoverable: false },
       );
     }
-    const resolved = resolveFailedTurn(
-      await store.messages({ sessionID: this.sessionId }),
-      failedTurnId,
-    );
+    const resolved = await resolveFailedTurnFromStore(store, this.sessionId, failedTurnId);
     if (!resolved) {
       // 不静默：UI 需要知道「继续」这次没生效（chat.error.continueFailed）。
       throw createCoreError(

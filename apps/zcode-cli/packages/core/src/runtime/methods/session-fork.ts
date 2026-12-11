@@ -51,6 +51,13 @@ import {
   removeSessionPlanFilesForFork,
   slugify,
 } from "../helpers/index.js";
+import {
+  activeBranchIdsFromOrdered,
+  branchOptionsFromRevert,
+  readMessagesByIdsBounded,
+  requireBoundedMessageReader,
+  type BoundedMessageReader,
+} from "../helpers/bounded-message-reads.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { buildSyntheticUserNoticePartMetadata } from "./synthetic-notice-metadata.js";
 import type {
@@ -1182,9 +1189,25 @@ export async function createSelectionSideConversation(
   }
   const parentSession = await this.sessionStore.getSession(this.sessionId);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
-  const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
-  const activeMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const history = selectionSideChatHistoryMessages(activeMessages, this.activeTurn?.turnId);
+  // 超大会话治理（清单 #18）：id 集定活动分支后只分块读目标前缀，
+  // 不再整包读父会话再切片（有序 id 集本身不解码正文）。
+  const reader = requireBoundedMessageReader(
+    this.sessionStore,
+    this.sessionId,
+    "Selection side chat",
+  );
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
+  );
+  const history = await readSelectionSideChatHistoryBounded(
+    reader,
+    branchIds,
+    this.activeTurn?.turnId,
+  );
   const targetMessageId = history.at(-1)?.info.id ?? createMessageId();
   return await commitAtomicConversationFork(this, {
     modelSelection: options.modelSelection,
@@ -1199,22 +1222,50 @@ export async function createSelectionSideConversation(
   });
 }
 
-function selectionSideChatHistoryMessages(
-  activeMessages: readonly MessageWithParts[],
+/**
+ * 副屏分块读：先正序分块读分支 id 集的已读消息，用 info.anchor 定截断点，
+ * 再按截断 id 子集喂给提交。无 activeTurn 直接读全分支；有 activeTurn 时
+ * 截断点只依赖已读页的 anchor，截断后丢弃其余已读页（解码峰值仍为一页的
+ * 已读部分，不整包驻留父会话）。
+ */
+async function readSelectionSideChatHistoryBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
   activeTurnId?: TurnId,
-): MessageWithParts[] {
-  if (!activeTurnId) return [...activeMessages];
-  const activeUserIndex = activeMessages.findIndex(
-    (message) =>
-      message.info.role === "user" &&
-      message.info.anchor?.turnId === activeTurnId &&
-      message.info.anchor.origin === "realUser",
-  );
-  if (activeUserIndex >= 0) return activeMessages.slice(0, activeUserIndex + 1);
-  const activeTurnStart = activeMessages.findIndex(
-    (message) => message.info.anchor?.turnId === activeTurnId,
-  );
-  return activeTurnStart >= 0 ? activeMessages.slice(0, activeTurnStart) : [...activeMessages];
+): Promise<MessageWithParts[]> {
+  if (!activeTurnId) return readMessagesByIdsBounded(reader, branchIds);
+  const read: MessageWithParts[] = [];
+  let keepUntilIndex = -1;
+  let activeTurnStartIndex = -1;
+  const pageSize = 32;
+  for (let offset = 0; offset < branchIds.length; offset += pageSize) {
+    const slice = branchIds.slice(offset, offset + pageSize);
+    const page = await reader.messagesPage({
+      sessionID: reader.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (const message of page) {
+      const globalIndex = read.length;
+      if (
+        keepUntilIndex < 0 &&
+        message.info.role === "user" &&
+        message.info.anchor?.turnId === activeTurnId &&
+        message.info.anchor.origin === "realUser"
+      ) {
+        keepUntilIndex = globalIndex;
+      }
+      if (activeTurnStartIndex < 0 && message.info.anchor?.turnId === activeTurnId) {
+        activeTurnStartIndex = globalIndex;
+      }
+      read.push(message);
+    }
+    if (page.length < slice.length) break;
+    if (keepUntilIndex >= 0) break;
+  }
+  if (keepUntilIndex >= 0) return read.slice(0, keepUntilIndex + 1);
+  if (activeTurnStartIndex >= 0) return read.slice(0, activeTurnStartIndex);
+  return readMessagesByIdsBounded(reader, branchIds);
 }
 
 export async function createForkedSession(
@@ -1288,16 +1339,19 @@ export async function forkConversationFromMessage(
     });
   }
 
-  const parentMessages = await this.sessionStore.messages({
+  // 超大会话治理（清单 #18）：先在 id 集上以分支选择定 fork 源与目标序位，
+  // 只分块读 fork 历史段；compact 父用户补回改为点读单行，不再整包读父会话。
+  // fork 会在编辑重发和压缩后发生，复制源必须是 UI transcript 语义（分支集
+  // 口径即 selectActiveConversationBranch，与整包 forkSource 同口径）。
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Fork");
+  const orderedIds = (await reader.orderedMessageIds({
     sessionID: this.sessionId,
-  });
-  // fork 会在编辑重发和压缩后发生，复制源必须是 UI transcript 语义。
-  // activeSessionMessages 是模型恢复语义，会按 compact boundary 截掉旧 worklog；
-  // fork child 需要保留 fork 点前可见历史，但仍要排除 rewind/edit 后的旧分支。
-  const forkSourceMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const targetIndex = forkSourceMessages.findIndex(
-    (message) => message.info.id === options.targetMessageId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
   );
+  const targetIndex = branchIds.indexOf(options.targetMessageId);
   if (targetIndex < 0) {
     throw stableForkError(
       `Fork target message not found in session store: ${options.targetMessageId}`,
@@ -1305,16 +1359,18 @@ export async function forkConversationFromMessage(
     );
   }
 
-  const legacyForkHistoryEndIndex = resolveForkHistoryEndIndex(
-    forkSourceMessages,
+  const legacyForkHistoryEndIndex = await resolveForkHistoryEndIndexBounded(
+    reader,
+    branchIds,
     targetIndex,
     true,
   );
   const forkHistoryMessages = options.beforeTarget
-    ? conversationHistoryBeforeInput(forkSourceMessages, options.targetMessageId)
-    : buildForkHistoryMessages(
-        parentMessages,
-        forkSourceMessages,
+    ? await readConversationHistoryBeforeInputBounded(reader, branchIds, options.targetMessageId)
+    : await buildForkHistoryMessagesBounded(
+        reader,
+        branchIds,
+        orderedIds,
         targetIndex,
         legacyForkHistoryEndIndex,
       );
@@ -1430,9 +1486,17 @@ export async function forkStableConversationAtMessage(
   }
   const parentSession = await this.sessionStore.getSession(this.sessionId);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
-  const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
-  const activeMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const history = stableForkHistoryMessages(activeMessages, options.target);
+  // 超大会话治理（清单 #18）：segment 连续性先在 id 集上核验，命中后只分块读
+  // 目标前缀，不再整包读父会话；boundary 终态校验读 boundary 单行。
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Stable fork");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
+  );
+  const history = await readStableForkHistoryBounded(reader, branchIds, options.target);
   return await commitAtomicConversationFork(this, {
     modelSelection: options.modelSelection,
     forkedSessionId: options.forkedSessionId,
@@ -1457,11 +1521,20 @@ export async function forkConversationBeforeMessage(
   }
   const parentSession = await this.sessionStore.getSession(this.sessionId);
   if (!parentSession) throw stableForkError(`Session not found: ${this.sessionId}`);
-  const parentMessages = await this.sessionStore.messages({
+  // 超大会话治理（清单 #18）：id 集定序位后只分块读目标 user 之前的前缀。
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Fork");
+  const orderedIds = (await reader.orderedMessageIds({
     sessionID: this.sessionId,
-  });
-  const activeMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const prefix = conversationHistoryBeforeInput(activeMessages, options.targetMessageId);
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
+  );
+  const prefix = await readConversationHistoryBeforeInputBounded(
+    reader,
+    branchIds,
+    options.targetMessageId,
+  );
   return await commitAtomicConversationFork(this, {
     commandFact: options.commandFact,
     modelSelection: options.modelSelection,
@@ -1476,34 +1549,114 @@ export async function forkConversationBeforeMessage(
   });
 }
 
-function conversationHistoryBeforeInput(
-  activeMessages: readonly MessageWithParts[],
+/**
+ * 分块读端点展开（清单 #18）：expandAssistantTurn 只依赖目标行 parentID 与
+ * 后继同 parent assistant 行；按需正序续读尾页，不整包读。
+ */
+async function resolveForkHistoryEndIndexBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
+  targetIndex: number,
+  expandAssistantTurn: boolean,
+): Promise<number> {
+  if (!expandAssistantTurn) return targetIndex + 1;
+  const targetPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: branchIds.slice(targetIndex, targetIndex + 1),
+    limit: 1,
+  });
+  const target = targetPage[0];
+  if (!target || target.info.role !== "assistant") return targetIndex + 1;
+  const parentId = target.info.parentID;
+  let endIndex = targetIndex + 1;
+  const pageSize = 32;
+  for (let offset = targetIndex + 1; offset < branchIds.length; offset += pageSize) {
+    const slice = branchIds.slice(offset, offset + pageSize);
+    const page = await reader.messagesPage({
+      sessionID: reader.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (const [pageOffset, message] of page.entries()) {
+      if (message.info.role !== "assistant" || message.info.parentID !== parentId) {
+        return offset + pageOffset;
+      }
+      endIndex = offset + pageOffset + 1;
+    }
+    if (page.length < slice.length) break;
+  }
+  return endIndex;
+}
+
+/**
+ * before-input 分块读（清单 #18）：序位在 id 集上定，目标行点读验 role，
+ * 前缀只分块读目标之前段；错误口径与整包版逐字一致。
+ */
+async function readConversationHistoryBeforeInputBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
   targetMessageId: MessageId,
-): MessageWithParts[] {
-  const targetIndex = activeMessages.findIndex((message) => message.info.id === targetMessageId);
+): Promise<MessageWithParts[]> {
+  const targetIndex = branchIds.indexOf(targetMessageId);
   if (targetIndex < 0) {
     throw stableForkError(`Fork target input not found: ${targetMessageId}`, {
       targetMessageId,
     });
   }
-  const target = activeMessages[targetIndex];
+  const targetPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: branchIds.slice(targetIndex, targetIndex + 1),
+    limit: 1,
+  });
+  const target = targetPage[0];
   if (target?.info.role !== "user") {
     throw stableForkError("Fork-before-input target is not a user message", {
       targetMessageId,
     });
   }
-  return activeMessages.slice(0, targetIndex);
+  return readMessagesByIdsBounded(reader, branchIds.slice(0, targetIndex));
 }
 
 /**
- * stable resolver 已给出目标 product turn 的唯一 segment。core 保留 segment 起点前
- * 的 active transcript 前缀，并要求 ordered ids 在 active branch 中严格连续；不再按
- * parentID 或“同一 assistant turn”向 boundary 后扩张。
+ * fork 历史分块组装（清单 #18）：目标前缀分块读；compact 父用户补回改为
+ * 点读单行并按旧口径验 real visible user，缺失即不补回（与整包版一致）。
  */
-function stableForkHistoryMessages(
-  activeMessages: readonly MessageWithParts[],
+async function buildForkHistoryMessagesBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
+  orderedIds: readonly MessageId[],
+  targetIndex: number,
+  endIndex: number,
+): Promise<MessageWithParts[]> {
+  const prefixIds = branchIds.slice(0, endIndex);
+  const forkHistoryMessages = await readMessagesByIdsBounded(reader, prefixIds);
+  const target = forkHistoryMessages[targetIndex];
+  if (target?.info.role !== "assistant") return forkHistoryMessages;
+  const parentMessageId = target.info.parentID;
+  if (!parentMessageId || prefixIds.includes(parentMessageId)) return forkHistoryMessages;
+  if (!forkHistoryMessages.some(isActiveCompactionBoundaryMessage)) return forkHistoryMessages;
+  if (!orderedIds.includes(parentMessageId)) return forkHistoryMessages;
+  const parentPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: [parentMessageId],
+    limit: 1,
+  });
+  const parentUserMessage = parentPage[0];
+  if (!parentUserMessage || !isRealVisibleUserMessage(parentUserMessage)) {
+    return forkHistoryMessages;
+  }
+  return [parentUserMessage, ...forkHistoryMessages];
+}
+
+/**
+ * stable fork 分块读（清单 #18）：segment 连续性与 branch 长度校验全在 id 集；
+ * 命中后只分块读目标前缀，boundary 终态验单行。错误口径与整包版一致。
+ */
+async function readStableForkHistoryBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
   target: StableConversationForkTarget,
-): MessageWithParts[] {
+): Promise<MessageWithParts[]> {
   if (
     target.orderedMessageIds.length === 0 ||
     target.orderedMessageIds.at(-1) !== target.boundaryMessageId
@@ -1515,35 +1668,37 @@ function stableForkHistoryMessages(
   if (new Set(target.orderedMessageIds).size !== target.orderedMessageIds.length) {
     throw stableForkError("Stable fork target contains duplicate message ids");
   }
-
-  const indexById = new Map(
-    activeMessages.map((message, index) => [String(message.info.id), index]),
-  );
-  const segmentStartIndex = indexById.get(target.orderedMessageIds[0]!);
-  if (segmentStartIndex === undefined) {
+  const segmentStartIndex = branchIds.indexOf(target.orderedMessageIds[0]! as MessageId);
+  if (segmentStartIndex < 0) {
     throw stableForkError("Stable fork target is not an active transcript segment", {
       messageId: target.orderedMessageIds[0],
     });
   }
   for (const [offset, messageId] of target.orderedMessageIds.entries()) {
-    const actual = activeMessages[segmentStartIndex + offset];
-    if (String(actual?.info.id) !== messageId) {
+    if (String(branchIds[segmentStartIndex + offset]) !== messageId) {
       throw stableForkError("Stable fork target is not a contiguous active transcript segment", {
         messageId,
       });
     }
   }
-  const selectedSegment = activeMessages.slice(
-    segmentStartIndex,
-    segmentStartIndex + target.orderedMessageIds.length,
-  );
-  const boundary = selectedSegment.at(-1);
+  const boundaryPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: branchIds.slice(
+      segmentStartIndex + target.orderedMessageIds.length - 1,
+      segmentStartIndex + target.orderedMessageIds.length,
+    ),
+    limit: 1,
+  });
+  const boundary = boundaryPage[0];
   if (boundary?.info.role !== "assistant" || boundary.info.error) {
     throw stableForkError("Stable fork boundary is not a completed assistant message", {
       boundaryMessageId: target.boundaryMessageId,
     });
   }
-  return [...activeMessages.slice(0, segmentStartIndex), ...selectedSegment];
+  return readMessagesByIdsBounded(
+    reader,
+    branchIds.slice(0, segmentStartIndex + target.orderedMessageIds.length),
+  );
 }
 
 export async function copyGoalStateForFork(

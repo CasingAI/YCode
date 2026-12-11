@@ -7,26 +7,24 @@ import {
   createPartId,
   parseWorkspaceCheckpointArtifact,
 } from "../deps.js";
-import type {
-  MessageId,
-  SessionId,
-  TraceContext,
-  WorkspaceCheckpointArtifact,
-} from "../deps.js";
+import type { MessageId, SessionId, TraceContext, WorkspaceCheckpointArtifact } from "../deps.js";
 import {
   selectCheckpointsForMessages,
   formatWorkspaceForkAtMessageNoticeBody,
   throwIfTurnAborted,
 } from "../helpers/index.js";
 import {
-  buildForkHistoryMessages,
   copyGoalStateForFork,
   createForkedSession,
   forkConversationFromMessage,
-  forkSourceMessagesForSession,
-  resolveForkHistoryEndIndex,
 } from "./session-fork.js";
 import type { WorkspaceRewindRestoredFile, WorkspaceForkResult } from "../types.js";
+import {
+  activeBranchIdsFromOrdered,
+  branchOptionsFromRevert,
+  readMessagesByIdsBounded,
+  requireBoundedMessageReader,
+} from "../helpers/bounded-message-reads.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 
 export async function restoreWorkspaceCheckpointFiles(
@@ -108,11 +106,17 @@ export async function forkWorkspaceAtMessage(
     });
   }
 
-  const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
-  const forkSourceMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const targetIndex = forkSourceMessages.findIndex(
-    (message) => message.info.id === options.targetMessageId,
+  // 超大会话治理（清单 #19）：id 集定分支与目标序位，端点展开只续读尾页，
+  // 历史前缀分块读；checkpoint 分界在 id 集上判，不整包读父会话。
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Fork");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
   );
+  const targetIndex = branchIds.indexOf(options.targetMessageId);
   if (targetIndex < 0) {
     throw createCoreError(
       CoreErrorType.InvalidStateTransition,
@@ -126,22 +130,22 @@ export async function forkWorkspaceAtMessage(
     );
   }
 
-  const forkHistoryEndIndex = resolveForkHistoryEndIndex(forkSourceMessages, targetIndex, true);
+  const forkHistoryEndIndex = await resolveForkHistoryEndBoundedLocal(
+    reader,
+    branchIds,
+    targetIndex,
+  );
   const sessionEvents = await this.eventStore.getEvents(this.sessionId);
   // fork 点之后的 checkpoint 才需要撤销。目标回合自身的 checkpoint 属于已复制的历史，
   // 必须保留其产物；一个 checkpoint 可能同时挂在 assistant / tool 消息上，凡是命中
   // 历史前缀的都按"fork 点之前"处理，避免跨界 turn 被误回退。
-  const historyMessageIds = forkSourceMessages
-    .slice(0, forkHistoryEndIndex)
-    .map((message) => message.info.id);
+  const historyMessageIds = branchIds.slice(0, forkHistoryEndIndex);
   const historyCheckpointIds = new Set(
     selectCheckpointsForMessages(sessionEvents, historyMessageIds).map(
       (checkpoint) => checkpoint.checkpointId,
     ),
   );
-  const laterMessageIds = forkSourceMessages
-    .slice(forkHistoryEndIndex)
-    .map((message) => message.info.id);
+  const laterMessageIds = branchIds.slice(forkHistoryEndIndex);
   const laterCheckpoints = selectCheckpointsForMessages(sessionEvents, laterMessageIds).filter(
     (checkpoint) => !historyCheckpointIds.has(checkpoint.checkpointId),
   );
@@ -200,9 +204,10 @@ export async function forkWorkspaceAtMessage(
     forkedSessionId: options.forkedSessionId,
     parentSession,
   });
-  const forkHistoryMessages = buildForkHistoryMessages(
-    parentMessages,
-    forkSourceMessages,
+  const forkHistoryMessages = await readWorkspaceForkHistoryBounded(
+    reader,
+    branchIds,
+    orderedIds,
     targetIndex,
     forkHistoryEndIndex,
   );
@@ -294,4 +299,83 @@ export async function forkWorkspaceAtMessage(
     restoredFiles,
     response: `Forked session ${forkedSessionId} from message ${options.targetMessageId}: copied ${copiedMessageCount} messages and restored ${restoredFiles.length} file${restoredFiles.length === 1 ? "" : "s"} to the fork point.`,
   };
+}
+
+/** 分块读端点展开（清单 #19）：只依赖目标行 parentID 与后继同 parent 行。 */
+async function resolveForkHistoryEndBoundedLocal(
+  reader: ReturnType<typeof requireBoundedMessageReader>,
+  branchIds: readonly MessageId[],
+  targetIndex: number,
+): Promise<number> {
+  const targetPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: branchIds.slice(targetIndex, targetIndex + 1),
+    limit: 1,
+  });
+  const target = targetPage[0];
+  if (!target || target.info.role !== "assistant") return targetIndex + 1;
+  const parentId = target.info.parentID;
+  let endIndex = targetIndex + 1;
+  const pageSize = 32;
+  for (let offset = targetIndex + 1; offset < branchIds.length; offset += pageSize) {
+    const slice = branchIds.slice(offset, offset + pageSize);
+    const page = await reader.messagesPage({
+      sessionID: reader.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (const [pageOffset, message] of page.entries()) {
+      if (message.info.role !== "assistant" || message.info.parentID !== parentId) {
+        return offset + pageOffset;
+      }
+      endIndex = offset + pageOffset + 1;
+    }
+    if (page.length < slice.length) break;
+  }
+  return endIndex;
+}
+
+/** fork 历史分块组装（清单 #19）：与 session-fork 同口径，compact 补回点读。 */
+async function readWorkspaceForkHistoryBounded(
+  reader: ReturnType<typeof requireBoundedMessageReader>,
+  branchIds: readonly MessageId[],
+  orderedIds: readonly MessageId[],
+  targetIndex: number,
+  endIndex: number,
+) {
+  const prefixIds = branchIds.slice(0, endIndex);
+  const forkHistoryMessages = await readMessagesByIdsBounded(reader, prefixIds);
+  const target = forkHistoryMessages[targetIndex];
+  if (target?.info.role !== "assistant") return forkHistoryMessages;
+  const parentMessageId = target.info.parentID;
+  if (!parentMessageId || prefixIds.includes(parentMessageId)) return forkHistoryMessages;
+  const hasActiveCompactionBoundary = forkHistoryMessages.some((message) =>
+    message.parts.some(
+      (part) =>
+        part.type === "compaction" && (Boolean(part.compactBoundary) || !part.timelineStatus),
+    ),
+  );
+  if (!hasActiveCompactionBoundary) return forkHistoryMessages;
+  if (!orderedIds.includes(parentMessageId)) return forkHistoryMessages;
+  const parentPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: [parentMessageId],
+    limit: 1,
+  });
+  const parentUserMessage = parentPage[0];
+  if (
+    !parentUserMessage ||
+    parentUserMessage.info.role !== "user" ||
+    parentUserMessage.info.synthetic === true ||
+    parentUserMessage.info.visibility === "model-only" ||
+    parentUserMessage.info.source ||
+    parentUserMessage.info.summary ||
+    parentUserMessage.parts.some(
+      (part) =>
+        part.type === "compaction" && (Boolean(part.compactBoundary) || !part.timelineStatus),
+    )
+  ) {
+    return forkHistoryMessages;
+  }
+  return [parentUserMessage, ...forkHistoryMessages];
 }

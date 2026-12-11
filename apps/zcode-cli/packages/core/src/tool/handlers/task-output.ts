@@ -67,9 +67,13 @@ const taskOutputHandler: ToolHandler = async (input, context) => {
     // 不等待也要报真实耗时：模型据此判断「再等一次值不值」。
     const startedAt = Date.now();
     if (isTaskActive(initialTask.status)) {
-      return taskOutputResult("not_ready", await projectTask(initialTask, context, projectionOptions), {
-        waited_ms: Date.now() - startedAt,
-      });
+      return taskOutputResult(
+        "not_ready",
+        await projectTask(initialTask, context, projectionOptions),
+        {
+          waited_ms: Date.now() - startedAt,
+        },
+      );
     }
     const projectedTask = await projectTask(initialTask, context, projectionOptions);
     // notified 是完成结果已成功交付的 claim；投影前写入会在读取失败或
@@ -90,7 +94,11 @@ const taskOutputHandler: ToolHandler = async (input, context) => {
     return taskOutputResult("timeout", null, waited_ms);
   }
   if (isTaskActive(task.status)) {
-    return taskOutputResult("timeout", await projectTask(task, context, projectionOptions), waited_ms);
+    return taskOutputResult(
+      "timeout",
+      await projectTask(task, context, projectionOptions),
+      waited_ms,
+    );
   }
   const projectedTask = await projectTask(task, context, projectionOptions);
   throwIfAborted(context.abortSignal);
@@ -196,17 +204,16 @@ async function loadDurableAgentTaskSnapshot(
   if (child.taskType !== "subagent_child") return undefined;
   if (String(child.id) !== binding.childSessionId) return undefined;
 
-  const messages = await sessionStore.messages({ sessionID: child.id });
-  const lastAssistantText = findLastAssistantText(messages);
+  // 超大会话治理（清单 #13）：最近 assistant 文本自尾向前分块找首条（与旧整包
+  // 倒序扫描等价），tool part 计数逐页累加；缺窄查能力时退回整包（旧替身兼容），
+  // 生产 store 已实现 messagesPage/orderedMessageIds，不走此回退。
+  const { lastAssistantText, totalToolUseCount } = await readDurableChildTranscriptFacts(
+    sessionStore,
+    child.id,
+  );
   const totalDurationMs = Math.max(0, child.time.updated - child.time.created);
   // 与 SendMessage 冷恢复同源：任务名取 child title，避免 profile 类型说明进入标题。
   const recoveredDescription = resolveRecoveredAgentDescription(child, binding.agentId);
-  // 从 transcript 数真实 tool part，不用 0 兜底：投影里出现"0 次工具调用"会被读成
-  // 这个 Agent 什么都没做，而实际可能做过几十次。
-  const totalToolUseCount = messages.reduce(
-    (count, message) => count + message.parts.filter((part) => part.type === "tool").length,
-    0,
-  );
 
   return {
     taskId: binding.agentId,
@@ -242,6 +249,51 @@ async function loadDurableAgentTaskSnapshot(
         }
       : {}),
   };
+}
+
+const DURABLE_TRANSCRIPT_PAGE_SIZE = 32;
+
+async function readDurableChildTranscriptFacts(
+  sessionStore: NonNullable<ToolExecutionContext["sessionStore"]>,
+  sessionID: Parameters<
+    NonNullable<ToolExecutionContext["sessionStore"]>["messages"]
+  >[0]["sessionID"],
+): Promise<{ lastAssistantText: string | undefined; totalToolUseCount: number }> {
+  if (!sessionStore.messagesPage || !sessionStore.orderedMessageIds) {
+    const messages = await sessionStore.messages({ sessionID });
+    return {
+      lastAssistantText: findLastAssistantText(messages),
+      totalToolUseCount: countToolParts(messages),
+    };
+  }
+  const orderedIds = await sessionStore.orderedMessageIds({ sessionID });
+  let totalToolUseCount = 0;
+  let lastAssistantText: string | undefined;
+  for (let end = orderedIds.length; end > 0; end -= DURABLE_TRANSCRIPT_PAGE_SIZE) {
+    const start = Math.max(0, end - DURABLE_TRANSCRIPT_PAGE_SIZE);
+    const slice = orderedIds.slice(start, end);
+    const page = await sessionStore.messagesPage.bind(sessionStore)({
+      sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    totalToolUseCount += countToolParts(page);
+    if (lastAssistantText === undefined) {
+      lastAssistantText = findLastAssistantText(page);
+    }
+    if (page.length < slice.length) break;
+  }
+  return { lastAssistantText, totalToolUseCount };
+}
+
+function countToolParts(messages: readonly MessageWithParts[]): number {
+  let count = 0;
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === "tool") count += 1;
+    }
+  }
+  return count;
 }
 
 function findLastAssistantText(messages: readonly MessageWithParts[]): string | undefined {

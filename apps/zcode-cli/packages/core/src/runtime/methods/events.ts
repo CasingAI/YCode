@@ -24,6 +24,10 @@ import type {
   UserInputAutoResolutionUpdatedPayload,
 } from "../deps.js";
 import { titleFromInput, slugify, projectIdFromDirectory } from "../helpers/index.js";
+import {
+  BOUNDED_READ_PAGE_SIZE,
+  requireBoundedMessageReader,
+} from "../helpers/bounded-message-reads.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { buildPersistedConversationInputIntent } from "./input-intent-persistence.js";
 import { recordToolUsageFromEvent } from "./usage-observability.js";
@@ -572,7 +576,10 @@ export async function persistTimelineActivityForTurnComplete(
   event: SessionEvent,
   traceContext: TraceContext,
 ): Promise<number | undefined> {
-  if (!this.sessionStore?.setSessionTimelineActivityAt || event.type !== SessionEventType.TurnComplete) {
+  if (
+    !this.sessionStore?.setSessionTimelineActivityAt ||
+    event.type !== SessionEventType.TurnComplete
+  ) {
     return;
   }
   const payload = event.payload as TurnCompletePayload;
@@ -608,8 +615,7 @@ export async function persistTimelineActivityForTurnComplete(
       return;
     }
 
-    const messages = await this.sessionStore.messages({ sessionID: this.sessionId });
-    const boundary = await latestCompletedAssistantForTurn(this, messages, startedPayload);
+    const boundary = await latestCompletedAssistantForTurn(this, startedPayload);
     if (!boundary) return;
     timelineActivityAt = boundary.time.completed ?? timelineActivityAt;
   } catch (error) {
@@ -648,21 +654,37 @@ export async function persistTimelineActivityForTurnComplete(
 
 async function latestCompletedAssistantForTurn(
   runtime: AgentRuntimeInternal,
-  messages: Awaited<ReturnType<NonNullable<AgentRuntimeInternal["sessionStore"]>["messages"]>>,
   startedPayload: TurnStartedPayload,
 ) {
-  const startIndex = messages.findLastIndex(
-    (message) => message.info.id === startedPayload.messageId,
+  // 超大会话治理（清单 #17）：只读 startedPayload.messageId 之后的消息尾段，
+  // 自尾向前分块找首个已完成 assistant，与旧整包 findLastIndex+slice 逐项等价。
+  // 子代理/后台内部回合的来源不能冒充主对话最终交付；普通主回复没有该来源约束。
+  if (runtime.config.taskType === "subagent_child") return undefined;
+  const reader = requireBoundedMessageReader(
+    runtime.sessionStore,
+    runtime.sessionId,
+    "Timeline activity",
   );
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: runtime.sessionId,
+  })) as MessageId[];
+  const startIndex = orderedIds.lastIndexOf(String(startedPayload.messageId) as MessageId);
   if (startIndex < 0) return undefined;
-  const candidates = messages.slice(startIndex + 1);
-  for (let index = candidates.length - 1; index >= 0; index -= 1) {
-    const message = candidates[index]!;
-    if (message.info.role !== "assistant" || message.info.error) continue;
-    if (message.info.time.completed === undefined) continue;
-    // 子代理/后台内部回合的来源不能冒充主对话最终交付；普通主回复没有该来源约束。
-    if (runtime.config.taskType === "subagent_child") return undefined;
-    return message.info;
+  for (let end = orderedIds.length; end > startIndex + 1; end -= BOUNDED_READ_PAGE_SIZE) {
+    const start = Math.max(startIndex + 1, end - BOUNDED_READ_PAGE_SIZE);
+    const slice = orderedIds.slice(start, end);
+    const page = await reader.messagesPage({
+      sessionID: runtime.sessionId,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (let index = page.length - 1; index >= 0; index -= 1) {
+      const message = page[index]!;
+      if (message.info.role !== "assistant" || message.info.error) continue;
+      if (message.info.time.completed === undefined) continue;
+      return message.info;
+    }
+    if (page.length < slice.length) break;
   }
   return undefined;
 }
@@ -691,15 +713,33 @@ async function readExistingTimelineTiming(
   this: AgentRuntimeInternal,
   input: { partID: PartId; sessionID: SessionId },
 ): Promise<{ messageCreated?: number; partStarted?: number } | undefined> {
-  const messages = await this.sessionStore?.messages({ sessionID: input.sessionID });
-  if (!messages) return undefined;
-  for (const message of messages) {
-    const part = message.parts.find((candidate) => candidate.id === input.partID);
-    if (part?.type !== "timeline") continue;
-    return {
-      messageCreated: message.info.time.created,
-      partStarted: part.time?.start,
-    };
+  if (!this.sessionStore?.messagesPage || !this.sessionStore.orderedMessageIds) {
+    return undefined;
+  }
+  const reader = requireBoundedMessageReader(this.sessionStore, input.sessionID, "Timeline timing");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: input.sessionID,
+  })) as MessageId[];
+  // 超大会话治理（清单 #17）：按 partId 自尾向前分块定位 timeline part，
+  // 与旧整包正序首命中逐项等价（同一 partId 只落一只消息）。
+  for (let end = orderedIds.length; end > 0; end -= BOUNDED_READ_PAGE_SIZE) {
+    const start = Math.max(0, end - BOUNDED_READ_PAGE_SIZE);
+    const slice = orderedIds.slice(start, end);
+    const page = await reader.messagesPage({
+      sessionID: input.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (let index = page.length - 1; index >= 0; index -= 1) {
+      const message = page[index]!;
+      const part = message.parts.find((candidate) => candidate.id === input.partID);
+      if (part?.type !== "timeline") continue;
+      return {
+        messageCreated: message.info.time.created,
+        partStarted: part.time?.start,
+      };
+    }
+    if (page.length < slice.length) break;
   }
   return undefined;
 }

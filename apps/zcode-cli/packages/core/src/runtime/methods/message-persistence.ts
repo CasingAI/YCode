@@ -421,7 +421,54 @@ function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):
   return { envInfo: { ...envInfo } };
 }
 
+/**
+ * 增量投影（入口清单 #17）：缓存「已折叠投影 + 已折叠序号」，每轮只折叠
+ * `getEventsAfter(cachedSeq)` 的尾部新事件，不再每轮至少两次全量折叠。
+ * 等价口径：`EventReducer.apply` 是纯函数（只读 payload、不回写），逐个增量
+ * `apply` 与 `reduce(getEvents())` 全量折叠结果一致。安全边界：
+ * - 增量序号必须连续（cachedSeq+1 起逐个命中）；出现缺口（瞬态淘汰在缓存
+ *   建立后删掉了尚未折叠的段）即整段回退全量重折叠并刷新缓存；
+ * - 已折叠的 `StreamingToolLedgerUpdated` 台账事实随缓存保留——源事件被
+ *   淘汰不回退投影（该类型无终态清理，与全量折叠在「事件仍在 store」时的
+ *   结果一致；淘汰后全量折叠会丢台账，增量缓存不丢，这是刻意保留的正确
+ *   语义，见 session-event-retention.ts 注释）。
+ * 首帧（无缓存）与旧 `reduce([])` 的 `id: "unknown"` 语义保持一致。
+ */
 export async function rebuildProjection(this: AgentRuntimeInternal): Promise<SessionProjection> {
+  const cached = this.cachedProjection;
+  if (cached) {
+    const tail = await this.eventStore.getEventsAfter(this.sessionId, cached.foldedSequenceNumber);
+    let expected = cached.foldedSequenceNumber + 1;
+    let continuous = true;
+    for (const event of tail) {
+      if (event.sequenceNumber !== expected) {
+        continuous = false;
+        break;
+      }
+      expected += 1;
+    }
+    if (continuous) {
+      let projection = cached.projection;
+      for (const event of tail) {
+        projection = this.eventReducer.apply(projection, event);
+      }
+      // 与全量折叠对齐 updatedAt：尾部无新事件时等价于最后一折事件时间戳。
+      this.cachedProjection = {
+        projection,
+        foldedSequenceNumber: cached.foldedSequenceNumber + tail.length,
+      };
+      return projection;
+    }
+    // 序号缺口（淘汰或并发 append 交错）：丢弃缓存整段重折叠。
+    this.cachedProjection = undefined;
+  }
+
   const events = await this.eventStore.getEvents(this.sessionId);
-  return this.eventReducer.reduce(events);
+  const projection = this.eventReducer.reduce(events);
+  const last = events.at(-1);
+  this.cachedProjection = {
+    projection,
+    foldedSequenceNumber: last?.sequenceNumber ?? 0,
+  };
+  return projection;
 }

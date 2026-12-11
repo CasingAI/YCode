@@ -508,17 +508,25 @@ export async function executeTurnCommand(
           // 找不到导入正文时注入一条仅模型可见的说明，用户正文照常持久化。
           let hydratedFromImport = false;
           if (contextId && this.sessionStore && !alreadyHydrated) {
-            const importedMessages = await this.sessionStore.messages({
-              sessionID: this.sessionId,
-            });
-            const contextMessage = importedMessages.find(
-              (message) =>
-                message.info.role === "user" &&
-                message.info.source === "shared_context" &&
-                message.info.metadata &&
-                typeof message.info.metadata === "object" &&
-                (message.info.metadata as Record<string, unknown>).contextId === contextId,
-            );
+            // 超大会话治理（清单 #20）：按 metadata.contextId 点查 id 后点读一条，
+            // 并复验 user/source 口径；缺窄查能力视为未命中走说明注入，禁止整包回退。
+            const contextMessageId = this.sessionStore.findMessageIdByMetadataValue
+              ? await this.sessionStore.findMessageIdByMetadataValue({
+                  sessionID: this.sessionId,
+                  key: "contextId",
+                  value: contextId,
+                })
+              : null;
+            const candidate = contextMessageId
+              ? await this.sessionStore.messageWithParts({
+                  sessionID: this.sessionId,
+                  messageID: contextMessageId as MessageId,
+                })
+              : null;
+            const contextMessage =
+              candidate?.info.role === "user" && candidate.info.source === "shared_context"
+                ? candidate
+                : undefined;
             const contextText = contextMessage?.parts
               .filter(
                 (part): part is Extract<MessagePart, { type: "text" }> => part.type === "text",

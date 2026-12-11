@@ -31,19 +31,19 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 9 | `core/src/runtime/methods/session-title.ts` `buildSessionTitleRegenerationMaterial` | 最新可见 user 锚点 + 向前回填 1200 字符文本 | 尾窗/范围页 | 尾部文本页（只读 text 片段，倒序分页直至预算满足） | 已完成：`messagesPage` 尾窗逐页回填至预算满足；缺能力回落全量，锚点/回填语义不变 |
 | 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 部分完成：显式 `messageLimit` 源端尾窗 + 快照派生窄查（`sessionSnapshotDerivedFacts`，ack 存储层排除）；缺省全量 wire、`resume` 激活材料与 events 序号分配登记残留（见长会话 spec「旧协议快照有界口径」） |
 | 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 已完成：协议删 `messages` 改 `indexFacts`（latestModel/hasUserVisibleContent/hasCompletedVisibleAssistantTurn/derivedTitleText/searchableText 均带上限）；Agent 侧按活动分支 id 集调 `sessionIndexFacts`，store 缺能力直接抛错拒绝无界回源；Host 标题/可见性/搜索/模型四处派生改走派生事实；仓储、bootstrap 轻读、Host 对账三层等价测试通过 |
-| 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 整个内存历史发给抽取模型 | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 待迁移 |
-| 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近输出（待逐行确认使用字段后定类） | 以实际使用为准 | 点读或尾窗文本页 | 待迁移 |
-| 14 | `core/src/runtime/helpers/compact-preservation.ts:21` | 压缩保留轮次材料 | 显式批处理（收窄） | 只读保留轮次范围 | 待迁移 |
-| 15 | `core/src/runtime/methods/rewind-message.ts:204/:462` | 分支前缀、锚点定位、被剪后缀 | ID 范围 | `orderedMessageIds` + 序位范围 | 待迁移 |
-| 16 | `core/src/runtime/methods/resume.ts:120/:182` | 冷恢复权威材料 | 显式批处理 | 代次有界读取器（见 `cold-resume-material-dedup.md`）订阅即唤起、唤起自最后一个有效 compact boundary 起分块读入（保留段例外回读），无有效压缩超预算走既有有界输入策略；补投后按升格 id 窄刷新、compact 修复只读 compaction part 子集 | 待迁移 |
-| 17 | `core/src/runtime/methods/events.ts:611/:694` | `rebuildProjection` 全量事件折叠与消息配对 | 显式批处理 | 已知 base 上增量折叠；异常恢复走检查点/事件页 | 待迁移 |
-| 18 | `core/src/runtime/methods/session-fork.ts:1185/:1291/:1433/:1460` | 分叉前缀拷贝与子会话种子 | 显式批处理 | SQL set-based 按 ID 范围复制，提交前不可见 | 待迁移 |
-| 19 | `core/src/runtime/methods/workspace-fork.ts:111` | 工作区 fork 的父会话材料 | 显式批处理 | 同 #18 | 待迁移 |
-| 20 | `core/src/runtime/methods/turn.ts:511` | 导入消息落库 | 显式批处理 | 分批写入，单批有界 | 待迁移 |
-| 21 | `core/src/runtime/methods/turn-resume.ts:179` | 失败轮定位与续跑材料 | ID 范围/点读（待逐行确认） | 按轮定位窄查询 | 待迁移 |
-| 22 | `core/src/runtime/methods/workspace-checkpoints.ts:211/:343` | checkpoint 对应消息定位与列表材料 | 以实际使用为准 | 事件窄读 + 点读 | 待迁移 |
+| 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 调度器评估用持久快照（按边界前缀截取后喂给游标/直写/正文判定） | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 已完成（快照侧）：从活动分支 id 前缀分块读并含边界行，与旧整包前缀逐项一致；调度器只看游标之后增量的游标语义不变。执行侧发送给抽取模型的运行时上下文仍是内存事实本身，本批不收窄，继续按 #12 登记在案 |
+| 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近 assistant 文本 + tool part 总数（持久终态快照） | 尾窗文本 + 分块计数 | 自尾向前分块找首条 assistant 文本、逐页累加 tool 计数 | 已完成：`messagesPage`/`orderedMessageIds` 分块扫描与旧整包倒序+累加逐项等价；缺窄查能力保留整包回退（旧替身兼容），生产 store 走分块路径 |
+| 14 | `core/src/runtime/helpers/compact-preservation.ts:21` | 压缩保留轮次材料（尾部分组后只读保留轮次范围） | 显式批处理（收窄） | 只读保留轮次范围 | 已完成：先在 id 集上定保留轮次范围，再分块读该范围；整包读与回落分支已消除，缺窄查能力 fail-closed |
+| 15 | `core/src/runtime/methods/rewind-message.ts:204/:462` | 分支前缀、锚点定位、被剪后缀、派生重建双集（timeline/provider） | ID 范围 | `orderedMessageIds` + 序位范围 | 已完成：计划走 id 集定位 + 点读目标行 + 分块水合 kept 前缀；派生重建按 timeline 集喂 readFileState、provider 集（含保留段克隆）水合历史，cache 走 `sessionSnapshotDerivedFacts` 窄链成员集，缺窄查能力 fail-closed |
+| 16 | `core/src/runtime/methods/resume.ts:120/:182` | 冷恢复权威材料 | 显式批处理 | 代次有界读取器（见 `cold-resume-material-dedup.md`）订阅即唤起、唤起自最后一个有效 compact boundary 起分块读入（保留段例外回读），无有效压缩超预算走既有有界输入策略；补投后按升格 id 窄刷新、compact 修复只读 compaction part 子集 | 已完成（Todo 9b，`8238172df`）：分块窄读替代整包传递，订阅即唤起并显式清理材料作用域；本行状态随 Todo 10 一并回写 |
+| 17 | `core/src/runtime/methods/events.ts:611/:694` | `rebuildProjection` 全量事件折叠与消息配对（时间线活动尾段、timing part 定位） | 显式批处理 | 已知 base 上增量折叠；异常恢复走检查点/事件页 | 已完成：`rebuildProjection` 改运行时增量折叠缓存（缓存基点保证已折叠序号连续、增量事件序号连续无缺口才增量折叠，缺口整段回退全量重折叠，与 `reduce(getEvents())` 逐事件等价）；时间线活动与 timing 两处改自尾向前分块扫描/定位，与旧整包逐项等价。瞬态事件注释已按实际 reducer 消费纠正（`StreamingToolLedgerUpdated` 台账无清理，增量缓存保留已折叠事实）。事件读的分页/类型过滤仍属 E2/E3 登记残留 |
+| 18 | `core/src/runtime/methods/session-fork.ts:1185/:1291/:1433/:1460` | 分叉前缀拷贝与子会话种子（selection 副屏、legacy fork、stable fork、fork-before-input 四入口） | 显式批处理 | SQL set-based 按 ID 范围复制，提交前不可见 | 已完成（core 侧组装峰值）：四入口改 id 集定位 + 分块读组装目标前缀，旧整包纯函数已删除（导出的 `forkSourceMessagesForSession`/`resolveForkHistoryEndIndex`/`buildForkHistoryMessages` 保留供外部调用方）。`commitForkBundle` 内部 clone 循环、`copySources` 通道与存储层 set-based 复制未动，仍为显式批处理登记项，不得在 Todo 10 假装一次完成存储层重构 |
+| 19 | `core/src/runtime/methods/workspace-fork.ts:111` | 工作区 fork 的父会话材料 | 显式批处理 | 同 #18 | 已完成（core 侧组装峰值）：改 id 集定位 + 分块读，与 #18 同口径；存储层复制仍为显式批处理登记项 |
+| 20 | `core/src/runtime/methods/turn.ts:511` | shared_context 导入回源读取（按 metadata.contextId 找一条 user 消息取正文） | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` 点读并复验 user/source | 已完成：点查 id 后点读一条并复验 `role==="user" && source==="shared_context"`，与旧整包 find 首命中等价（同一 contextId 只落一条导入消息）；缺窄查能力视为未命中走说明注入，禁止整包回退 |
+| 21 | `core/src/runtime/methods/turn-resume.ts:179` | 失败轮定位与续跑材料（失败轮序位、组装续跑消息） | ID 范围/点读 | 点读 + 分块正序扫描替代整包 | 已完成：存储层失败轮定位用点读 + 分块正序扫描，纯函数保留作预言机对照 |
+| 22 | `core/src/runtime/methods/workspace-checkpoints.ts:211/:343` | checkpoint 对应消息定位（fork 历史组装）与列表材料（消息预览） | ID 范围 + 分块预览 | id 集定位 + 分块读组装、逐页喂入预览 | 已完成（消息读）：fork 历史改 id 集定位 + 分块组装，预览改逐页喂入收集（与旧整包逐字一致）。同文件事件 `getEvents`（102/159 行）按类型/序位窄读仍属 E3 登记残留 |
 | 23 | `bootstrap/src/session-transcript.ts:49` | 会话转录导出/展示材料 | 显式批处理 | 流式逐行/逐页输出 | 待迁移 |
-| 24 | `bootstrap/src/zcode-protocol-v4/cold-event-merge.ts:74` | 冷恢复分支合成 | 尾窗/范围页 + 显式批处理 | 消费代次有界读取器；`?? store.messages` 兜底删除，缺代次材料显式报错 | 待迁移 |
+| 24 | `bootstrap/src/zcode-protocol-v4/cold-event-merge.ts:74` | 冷恢复分支合成 | 尾窗/范围页 + 显式批处理 | 消费代次有界读取器；`?? store.messages` 兜底删除，缺代次材料显式报错 | 已完成（Todo 9b，`8238172df`）：`loadPersistedEvents` 内经有界读取器组装活动分支消息传入已改签名的物化函数，`?? store.messages` 兜底已删除；本行状态随 Todo 10 一并回写 |
 | 25 | `bootstrap/src/app/dynamic-workflow-import.ts:362` | 工作流导入源会话转录 | 显式批处理 | 分页读取 | 待迁移 |
 | 26 | `bootstrap/src/zcode-protocol-v4/persistent-command-facts.ts:25` | 命令对账持久事实 | 点读（待逐行确认） | 按命令 ID 窄查 | 待迁移 |
 | 27 | `bootstrap/src/app/script-workflow-utils.ts:151` | 脚本工作流 seed 材料 | 以实际使用为准 | 范围页或点读 | 待迁移 |
@@ -51,7 +51,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 29 | `bootstrap/src/zcode-protocol/server-operations.ts:3678` 附近快照装配 | 快照消息材料 | 尾窗/范围页 | `messageLimit` 下推源端 | 已完成：显式 `messageLimit` 时尾窗与派生均下推存储层（与 #10 同批）；缺省全量登记残留，须等协议快照增加 `history` 元数据契约后再收敛 |
 | 30 | `bootstrap/src/app/subagent-observation.ts:41/:55/:101` | 子代理观察的父/子会话材料 | 以实际使用为准 | 点读/尾窗/范围页逐项定类 | 待迁移 |
 | 31 | `bootstrap/src/app/workflow-actor-transcript.ts:85/:88` | 目标/源会话存在性与 seed | 点读/范围页 | 按 ID 点查与范围页 | 待迁移 |
-| 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:2220`（冷恢复材料/usage/seeds）+ `:1223/:1246/:1265/:1459/:1508`（定位型读取） | 冷恢复、usage、seeds 走代次材料；定位型读取（stable fork 目标、行→user 消息、turn prompt 定位）归 #15/Todo 10 的序位/点读迁移，桥侧只影响 adapter 形状，不在此重复认领 | 尾窗/范围页 + 显式批处理 | 2220 消费代次有界读取器、usage 改走 `sessionSnapshotDerivedFacts` 窄链；定位行改点读/序位窄查（见 #15） | 待迁移（2220 属 Todo 9；定位行属 Todo 10） |
+| 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:2220`（冷恢复材料/usage/seeds）+ `:1223/:1246/:1265/:1459/:1508`（定位型读取） | 冷恢复、usage、seeds 走代次材料；定位型读取（stable fork 目标、行→user 消息、turn prompt 定位）归 #15/Todo 10 的序位/点读迁移，桥侧只影响 adapter 形状，不在此重复认领 | 尾窗/范围页 + 显式批处理 | 2220 消费代次有界读取器、usage 改走 `sessionSnapshotDerivedFacts` 窄链；定位行改点读/序位窄查（见 #15） | 2220 部分已完成（Todo 9b，`8238172df`）；定位行（行号已漂移）仍为待迁移，归后续批次，桥侧不重复认领 |
 | 33 | `adapters/.../history-read-lane-store.ts:12`、`sqlite-session-store.ts:1038` | 端口实现本身 | 基础设施 | 保留实现；生产调用方禁止直调无界入口（由架构守门约束） | 守门对象 |
 
 ## 事件 `getEvents()` 调用点登记
@@ -59,7 +59,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | # | 调用点组 | 实际使用 | 分类 | 目标能力 | 状态 |
 |---|---|---|---|---|---|
 | E1 | `server-operations.ts:701/:2037/:3777/:4053/:4072/:1851` 旧协议 events、快照装配、索引回源 | 按 afterSeq/limit 分页、rewind 事件、usage 派生 | 范围页 | `getEventsAfter` + 源端 limit；同次装配共享一份事件材料（既有契约保留） | 待迁移 |
-| E2 | `core/src/runtime/methods/events.ts:583`、`resume.ts:231`、`turn-resume` 相关 | 投影重建/恢复 | 显式批处理 | 增量折叠 + 检查点 | 待迁移 |
+| E2 | `core/src/runtime/methods/events.ts:583`、`resume.ts:231`、`turn-resume` 相关 | 投影重建/恢复 | 显式批处理 | 增量折叠 + 检查点 | 部分完成：`rebuildProjection` 已改增量折叠缓存（见 #17）；事件存储的分页/类型过滤端口与检查点恢复仍为待迁移，不得在 Todo 10 假装已收窄 |
 | E3 | `rewind.ts:247`、`rewind-message.ts:131/:162`、`file-rewind.ts:435`、`workspace-checkpoints.ts:102/:159`、`workspace-fork.ts:130`、`workspace-checkpoint-persistence.ts:127/:198` | 按类型/时点定位少量事件 | 窄查 | 按类型或序位窄读（新增仓储能力时登记） | 待迁移 |
 | E4 | `message-persistence.ts:425`、`success-terminal-admission.ts:77`、`permission-full-access.ts:106` | 终态/权限判定只需少量事件 | 窄查 | 按类型取最近/存在性窄查 | 待迁移 |
 | E5 | `subagent.ts:87`、`v4-bridge.ts:329/:431/:1521`、`subagent-observation.ts:42/:56/:102` | 子代理事件与冷合并材料 | 范围页/显式批处理 | 按子会话序位分页；冷合并走代次材料 | 待迁移（`subagent.ts:87` 的 `readChildSessionEvents` 回调须改为分页契约，禁止整包传递） |
@@ -79,10 +79,10 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 
 | 操作 | 所有者 | 批次与取消 | 状态 |
 |---|---|---|---|
-| 会话分叉拷贝（session/workspace fork） | runtime fork 所有者 | 按 ID 范围 SQL set-based 复制，单事务提交前不可见 | 待迁移，仅登记文件可调用范围入口 |
+| 会话分叉拷贝（session/workspace fork） | runtime fork 所有者 | 按 ID 范围 SQL set-based 复制，单事务提交前不可见 | 部分完成（core 侧）：四入口与 workspace fork 已改 id 集定位 + 分块读组装目标前缀（见 #18/#19）；`commitForkBundle` 内部 clone 循环与存储层 set-based 复制仍待迁移，仅登记文件可调用范围入口 |
 | 旧数据修复 / 完整导入 | runtime/store 所有者 | 分批读写，可取消，失败不留半会话 | 待迁移 |
 | 全会话分享 / 导出 | 分享服务所有者 | 逐页投影、背压写文件/上传（部分分享已下推筛选，见 `conversationShareService` 既有实现） | 部分完成 |
-| 冷恢复物化（activation/resume） | resume 协调器（`ColdSessionResumeCoordinator`） | 代次单飞 + 有界读取器；订阅即唤起，模型上下文自最后一个有效 compact boundary 起分块读入（保留段例外回读） | 待迁移 |
+| 冷恢复物化（activation/resume） | resume 协调器（`ColdSessionResumeCoordinator`） | 代次单飞 + 有界读取器；订阅即唤起，模型上下文自最后一个有效 compact boundary 起分块读入（保留段例外回读） | 已完成（Todo 9b，`8238172df`）：代次材料不再跨层整包传递，分块窄读 + dispose 显式清理；本行状态随 Todo 10 一并回写 |
 
 ## 守门规则
 

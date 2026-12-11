@@ -1,4 +1,5 @@
-import { selectActiveConversationBranch, type TraceContext } from "../deps.js";
+import { type TraceContext } from "../deps.js";
+import type { MessageId } from "../deps.js";
 import {
   buildMemoryExtractionPrompt,
   createMemoryExtractionScheduler,
@@ -15,6 +16,12 @@ import {
   type ProjectMemoryAgentContext,
 } from "./project-memory-agent.js";
 import { resolveEnabledProjectMemoryRoot } from "./project-memory.js";
+import {
+  activeBranchIdsFromOrdered,
+  branchOptionsFromRevert,
+  readMessagesByIdsBounded,
+  requireBoundedMessageReader,
+} from "./bounded-message-reads.js";
 
 const EXTRACTION_MAX_TURNS = 5;
 const EXTRACTION_DRAIN_TIMEOUT_MS = 60_000;
@@ -50,29 +57,39 @@ export function scheduleProjectMemoryExtraction(
   });
   const snapshotBoundaryMessageId = runtime.latestConversationMessageId;
   if (!snapshotBoundaryMessageId) return;
-  const durableMessages = runtime.sessionStore.messages({ sessionID: runtime.sessionId });
-  const session = runtime.sessionStore.getSession(runtime.sessionId);
-  const snapshot = Promise.all([durableMessages, session]).then(
-    ([messages, scheduledSession]): ProjectMemoryExtractionSnapshot => {
-      const activeMessages = selectActiveConversationBranch(messages, {
-        branchCutAfterMessageId: scheduledSession?.revert?.branchCutAfterMessageID,
-        rewindCreatedMessageId: scheduledSession?.revert?.createdMessageID,
-        rewindKeptMessageIds: scheduledSession?.revert?.keptMessageIDs,
-        rewindTargetMessageId: scheduledSession?.revert?.targetMessageID,
-      });
-      const boundaryIndex = activeMessages.findIndex(
-        (message) => message.info.id === snapshotBoundaryMessageId,
-      );
-      if (boundaryIndex < 0) {
-        throw new Error("Extraction boundary is missing from the scheduled active branch");
-      }
-      return {
-        ...snapshotBase,
-        boundaryMessageId: snapshotBoundaryMessageId,
-        durableMessages: activeMessages.slice(0, boundaryIndex + 1),
-      };
-    },
+  // 超大会话治理（清单 #12）：调度器只看游标之后增量（skip 推进、success/no-op
+  // 推进、error 不推进的游标语义不变）；快照仍须含游标行本身——下游
+  // countMessagesAfterCursor/messagesAfterFoundCursor 在游标缺席时分别回退全长
+  // 与未定义，故从活动分支 id 前缀分块读并含边界行，与旧整包前缀逐项一致。
+  const reader = requireBoundedMessageReader(
+    runtime.sessionStore,
+    runtime.sessionId,
+    "Project memory extraction",
   );
+  const sessionPromise = runtime.sessionStore.getSession(runtime.sessionId);
+  const snapshot = (async (): Promise<ProjectMemoryExtractionSnapshot> => {
+    const scheduledSession = await sessionPromise;
+    const orderedIds = (await reader.orderedMessageIds({
+      sessionID: runtime.sessionId,
+    })) as MessageId[];
+    const branchIds = activeBranchIdsFromOrdered(
+      orderedIds,
+      branchOptionsFromRevert(scheduledSession?.revert),
+    );
+    const boundaryIndex = branchIds.indexOf(snapshotBoundaryMessageId);
+    if (boundaryIndex < 0) {
+      throw new Error("Extraction boundary is missing from the scheduled active branch");
+    }
+    const durableMessages = await readMessagesByIdsBounded(
+      reader,
+      branchIds.slice(0, boundaryIndex + 1),
+    );
+    return {
+      ...snapshotBase,
+      boundaryMessageId: snapshotBoundaryMessageId,
+      durableMessages,
+    };
+  })();
 
   runtime.memoryExtractionScheduler ??= createMemoryExtractionScheduler((extraction) =>
     executeProjectMemoryExtraction(runtime, extraction),

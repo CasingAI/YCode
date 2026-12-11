@@ -4,7 +4,10 @@ import { SessionEventType } from "./session.events.js";
 /**
  * 与消息流同频的瞬态事件。
  * 它们仍经 event store 分配 seq 并交给 live sink，但 turn 结束并被下一 turn 取代后即可从内存淘汰：
- * 已完成 turn 的文本由持久化消息重新合成，reducer / rewind / fork / checkpoint 不消费这些类型。
+ * 已完成 turn 的文本由持久化消息重新合成，rewind / fork / checkpoint 不消费这些类型。
+ * 注意 `StreamingToolLedgerUpdated` 是例外：reducer 消费它并累积到投影的
+ * `streamingToolLedger`，且当前无任何终态处理器清理该台账；因此增量投影缓存
+ * 必须把已折叠的台账事件当作已提交事实保留，不能因源事件被淘汰而回退或丢弃。
  */
 export const TRANSIENT_SESSION_EVENT_TYPES: ReadonlySet<SessionEventType> = new Set([
   SessionEventType.ModelStreaming,

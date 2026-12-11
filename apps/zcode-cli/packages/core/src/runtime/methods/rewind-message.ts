@@ -3,13 +3,13 @@ import {
   RewindScope,
   RewindStrategy,
   SessionEventType,
-  activeSessionMessages,
   createMessageId,
   evaluateRewindTarget,
-  hydrateMessageHistoryFromSession,
-  hydrateReadFileStateFromSession,
+  hydrateReadFileStateMessages,
+  hydrateSessionHistoryMessages,
+  invalidateRuntimeTokenUsage,
+  isCompactPreservableSessionMessage,
   parseWorkspaceCheckpointArtifact,
-  selectActiveConversationBranch,
   traceContextToLogContext,
 } from "../deps.js";
 import type {
@@ -22,12 +22,9 @@ import type {
   WorkspaceCheckpointArtifact,
 } from "../deps.js";
 import {
-  activeSuffixMessageIdsForRewind,
-  buildMessageRewindEvaluationItems,
   createTurnCancelledError,
   formatUnavailableRewindResponse,
   formatWorkspaceRewindNoticeBody,
-  getLatestActiveSessionMessageId,
   isTurnCancellationError,
   selectCheckpointForMessage,
   selectCheckpointsForMessages,
@@ -39,8 +36,15 @@ import type {
   WorkspaceRewindResult,
 } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import {
+  activeBranchIdsFromOrdered,
+  branchOptionsFromRevert,
+  feedMessagesByIdsBounded,
+  readMessagesByIdsBounded,
+  requireBoundedMessageReader,
+  type BoundedMessageReader,
+} from "../helpers/bounded-message-reads.js";
 import { rebuildContextPrefix } from "./context-refresh.js";
-import { sessionCacheHitAggregateFromMessages } from "./turn-model-step-usage.js";
 
 export async function rewindToMessage(
   this: AgentRuntimeInternal,
@@ -160,8 +164,12 @@ async function rewindWorkspaceCascadeToMessage(
   },
 ): Promise<WorkspaceRewindResult> {
   const sessionEvents = await this.eventStore.getEvents(this.sessionId);
-  const activeMessages = await readActiveMessagesForWorkspaceRewind.call(this);
-  const suffixMessageIds = activeSuffixMessageIdsForRewind(activeMessages, options.targetMessageId);
+  // 超大会话治理（清单 #15）：workspace 级 cascade 只需活动后缀 id 集定
+  // checkpoint 集合，不读整包消息（评估条目由 compactionParts 窄读构造）。
+  const suffixMessageIds = await readActiveSuffixIdsForWorkspaceRewind.call(
+    this,
+    options.targetMessageId,
+  );
   const checkpoints = selectCheckpointsForMessages(
     sessionEvents,
     suffixMessageIds.length > 0 ? suffixMessageIds : [options.targetMessageId],
@@ -195,20 +203,66 @@ async function rewindWorkspaceCascadeToMessage(
   });
 }
 
-async function readActiveMessagesForWorkspaceRewind(
+/**
+ * workspace 级活动后缀 id 集（清单 #15）：id 列定活动分支，目标之后即后缀；
+ * 目标缺席返回空（调用方回退单目标集合选 checkpoint，与旧整包口径一致）。
+ * 无 store 时返回空，与旧 `readActiveMessagesForWorkspaceRewind` 的 [] 同口径。
+ */
+async function readActiveSuffixIdsForWorkspaceRewind(
   this: AgentRuntimeInternal,
-): Promise<MessageWithParts[]> {
+  targetMessageId: MessageId,
+): Promise<MessageId[]> {
   if (!this.sessionStore) return [];
 
   const session = await this.sessionStore.getSession(this.sessionId);
-  const persistedMessages = await this.sessionStore.messages({
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Rewind");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(session?.revert),
+  );
+  const targetIndex = branchIds.indexOf(targetMessageId);
+  return targetIndex < 0 ? [] : branchIds.slice(targetIndex);
+}
+
+/**
+ * 评估条目窄读（清单 #15）：条目只含 id + 首个带 compactBoundary 的 compaction
+ * part——后者恰由 `store.compactionParts()` 子集提供，按分支序逐条对齐构造，
+ * 不解码整消息。无 store 时返回空（旧整包口径 []）。
+ */
+async function readRewindEvaluationItemsBounded(
+  this: AgentRuntimeInternal,
+): Promise<Array<{ id: MessageId; compactBoundary?: unknown }>> {
+  if (!this.sessionStore) return [];
+
+  const session = await this.sessionStore.getSession(this.sessionId);
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Rewind");
+  if (!this.sessionStore.compactionParts) {
+    throw new Error(
+      "Rewind evaluation requires bounded compaction part reads (compactionParts); refusing unbounded store.messages() read",
+    );
+  }
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(session?.revert),
+  );
+  const compactionParts = await this.sessionStore.compactionParts({
     sessionID: this.sessionId,
   });
-  return activeSessionMessages(persistedMessages, {
-    branchCutAfterMessageId: session?.revert?.branchCutAfterMessageID,
-    rewindCreatedMessageId: session?.revert?.createdMessageID,
-    rewindKeptMessageIds: session?.revert?.keptMessageIDs,
-    rewindTargetMessageId: session?.revert?.targetMessageID,
+  const boundaryByMessageId = new Map<string, unknown>();
+  for (const part of compactionParts) {
+    if (part.compactBoundary && !boundaryByMessageId.has(part.messageID)) {
+      boundaryByMessageId.set(part.messageID, part.compactBoundary);
+    }
+  }
+  return branchIds.map((id) => {
+    const compactBoundary = boundaryByMessageId.get(id);
+    return compactBoundary === undefined ? { id } : { id, compactBoundary };
   });
 }
 
@@ -242,7 +296,7 @@ async function rewindWorkspaceToCheckpoints(
 
   const evaluation = evaluateRewindTarget({
     checkpointAvailable: true,
-    items: buildMessageRewindEvaluationItems(await readActiveMessagesForWorkspaceRewind.call(this)),
+    items: await readRewindEvaluationItemsBounded.call(this),
     scope: RewindScope.Workspace,
     targetMessageId: options.targetMessageId,
   });
@@ -388,10 +442,11 @@ type ConversationRewindPlan =
       evaluation: NonNullable<ConversationRewindResult["evaluation"]>;
       branchCutAfterMessageId: MessageId;
       branchGeneration: number;
-      keptMessages: MessageWithParts[];
+      /** 保留前缀 id 集（清单 #15）：apply 时分块水合，不再整包传递消息。 */
+      keptMessageIds: MessageId[];
       kind: "available";
-      persistedMessages: MessageWithParts[];
-      removedTurnIds: string[];
+      /** 目标起至分支末尾的 id 集：后台取消只需 anchor.turnId 集合，分块收集。 */
+      removedMessageIds: MessageId[];
       rewindId: string;
     }
   | {
@@ -459,41 +514,39 @@ async function buildConversationRewindPlan(
   }
 
   const session = await this.sessionStore.getSession(this.sessionId);
-  const persistedMessages = await this.sessionStore.messages({
-    sessionID: this.sessionId,
-  });
+  // 超大会话治理（清单 #15）：id 列定活动分支（append-only branch cut 口径，与整包
+  // selectActiveConversationBranch 同口径）；评估条目由 compaction 子集构造；
+  // assistant 锚点回溯分块反向读至首个可回滚 user prompt；目标行点读验 role。
   // rewind target 可以位于当前 compact boundary 之前。定位 edit target 时只能
   // 应用 append-only branch cut，compact scope 只用于 provider history，不能提前隐藏 target。
-  const activeMessages = selectActiveConversationBranch(persistedMessages, {
-    branchCutAfterMessageId: session?.revert?.branchCutAfterMessageID,
-    rewindCreatedMessageId: session?.revert?.createdMessageID,
-    rewindKeptMessageIds: session?.revert?.keptMessageIDs,
-    rewindTargetMessageId: session?.revert?.targetMessageID,
-  });
-  const requestedIndex = activeMessages.findIndex(
-    (message) => message.info.id === options.targetMessageId,
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Rewind");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(session?.revert),
   );
+  const requestedIndex = branchIds.indexOf(options.targetMessageId);
   // v4 editUserQuery/retryTurn 使用同一 turn 的 assistant messageId 作为 rewind 锚点，
   // 因为 user 行没有稳定的 messageId。将该锚点回溯到所属 turn 的 user prompt，
   // 让持久消息与运行时历史都从该 prompt 开始截断，避免编辑重跑或冷恢复时带回旧分支。
   let targetIndex = requestedIndex;
-  if (
-    options.remapAssistantAnchor === true &&
-    requestedIndex >= 0 &&
-    !isRewindableUserPrompt(activeMessages[requestedIndex]!)
-  ) {
-    targetIndex = -1;
-    for (let index = requestedIndex - 1; index >= 0; index -= 1) {
-      if (isRewindableUserPrompt(activeMessages[index]!)) {
-        targetIndex = index;
-        break;
-      }
+  if (options.remapAssistantAnchor === true && requestedIndex >= 0) {
+    const requestedPage = await reader.messagesPage({
+      sessionID: this.sessionId,
+      messageIds: branchIds.slice(requestedIndex, requestedIndex + 1),
+      limit: 1,
+    });
+    const requestedMessage = requestedPage[0];
+    if (requestedMessage && !isRewindableUserPrompt(requestedMessage)) {
+      targetIndex = await findRewindableUserPromptBeforeBounded(reader, branchIds, requestedIndex);
     }
   }
   const effectiveTargetMessageId =
-    targetIndex >= 0 ? activeMessages[targetIndex]!.info.id : options.targetMessageId;
+    targetIndex >= 0 ? branchIds[targetIndex]! : options.targetMessageId;
   const evaluation = evaluateRewindTarget({
-    items: buildMessageRewindEvaluationItems(activeMessages),
+    items: await readRewindEvaluationItemsBounded.call(this),
     scope: RewindScope.Conversation,
     targetMessageId: effectiveTargetMessageId,
   });
@@ -512,8 +565,13 @@ async function buildConversationRewindPlan(
     };
   }
 
-  const targetMessage = activeMessages[targetIndex]!;
-  if (!isRewindableUserPrompt(targetMessage)) {
+  const targetPage = await reader.messagesPage({
+    sessionID: this.sessionId,
+    messageIds: branchIds.slice(targetIndex, targetIndex + 1),
+    limit: 1,
+  });
+  const targetMessage = targetPage[0];
+  if (!targetMessage || !isRewindableUserPrompt(targetMessage)) {
     // 严格路径（remapAssistantAnchor 未开启）：非 user prompt 目标维持 precheck reject。
     return {
       evaluation,
@@ -525,16 +583,11 @@ async function buildConversationRewindPlan(
 
   return {
     evaluation,
-    branchCutAfterMessageId: persistedMessages.at(-1)!.info.id as MessageId,
+    branchCutAfterMessageId: orderedIds.at(-1)!,
     branchGeneration: (session?.revert?.branchGeneration ?? 0) + 1,
-    keptMessages: activeMessages.slice(0, targetIndex),
+    keptMessageIds: branchIds.slice(0, targetIndex),
     kind: "available",
-    persistedMessages,
-    removedTurnIds: activeMessages
-      .slice(targetIndex)
-      .flatMap((message) =>
-        message.info.anchor?.turnId ? [String(message.info.anchor.turnId)] : [],
-      ),
+    removedMessageIds: branchIds.slice(targetIndex),
     rewindId,
   };
 }
@@ -550,15 +603,10 @@ async function applyConversationRewindPlan(
   },
 ): Promise<ConversationRewindResult> {
   throwIfTurnAborted(options.abortSignal);
-  const {
-    branchCutAfterMessageId,
-    branchGeneration,
-    evaluation,
-    keptMessages,
-    persistedMessages,
-    removedTurnIds,
-    rewindId,
-  } = options.plan;
+  const { branchCutAfterMessageId, branchGeneration, evaluation, keptMessageIds, rewindId } =
+    options.plan;
+  // 后台取消只需被截断段的 anchor.turnId 集合：分块收集，不整包读。
+  const removedTurnIds = await collectTurnIdsBounded.call(this, options.plan.removedMessageIds);
   await cancelRemovedBranchBackgroundTasks.call(this, {
     removedTurnIds,
     traceContext: options.traceContext,
@@ -568,10 +616,10 @@ async function applyConversationRewindPlan(
     revert: {
       // 只保存 target/created 无法在连续编辑或重启后还原旧 rewind 前缀。
       // keptMessageIDs 保存的是本次 rewind 前 active branch 的保留前缀，避免旧分支重新浮出。
-      keptMessageIDs: keptMessages.map((message) => message.info.id as MessageId),
+      keptMessageIDs: keptMessageIds,
       branchCutAfterMessageID: branchCutAfterMessageId,
       branchGeneration,
-      messageID: keptMessages.at(-1)?.info.id ?? options.targetMessageId,
+      messageID: keptMessageIds.at(-1) ?? options.targetMessageId,
       kind: "conversation_rewind",
       scope: RewindScope.Conversation,
       targetMessageID: options.targetMessageId,
@@ -582,8 +630,7 @@ async function applyConversationRewindPlan(
 
   await rebuildConversationDerivedState.call(this, {
     branchCutAfterMessageId,
-    keptMessageIds: keptMessages.map((message) => message.info.id as MessageId),
-    persistedMessages,
+    keptMessageIds,
     targetMessageId: options.targetMessageId,
     traceContext: options.traceContext,
   });
@@ -608,7 +655,7 @@ async function applyConversationRewindPlan(
   this.logger?.info("Conversation rewind applied", {
     ...traceContextToLogContext(options.traceContext),
     event: "rewind.conversation.completed",
-    keptMessageCount: keptMessages.length,
+    keptMessageCount: keptMessageIds.length,
     branchGeneration,
     module: "core.runtime",
     status: "completed",
@@ -617,7 +664,7 @@ async function applyConversationRewindPlan(
 
   return {
     evaluation,
-    keptMessageCount: keptMessages.length,
+    keptMessageCount: keptMessageIds.length,
     response: `Rewound conversation to before message ${options.targetMessageId}.`,
     rewindId,
     strategy: evaluation.strategy,
@@ -672,51 +719,130 @@ async function finishUnavailableConversationRewind(
   };
 }
 
+/**
+ * 派生重建分块水合（清单 #15）：与 resume.ts 冷恢复同口径、与旧整包
+ * `activeSessionMessages` 双集语义逐项等价——
+ * timeline 集（kept 前缀自最后一个有效 compact boundary 起、无保留段）喂
+ * `hydrateReadFileStateMessages` 并统计 latest 锚点；provider 集（同切片
+ * 并在 anchor 后插入已过滤的保留段克隆）喂 `hydrateSessionHistoryMessages`
+ * 并统计 turnNumber（user 且非 summary，含保留段 user）；cache 聚合走窄链
+ * `sessionSnapshotDerivedFacts`，成员集为「过滤后保留段 id + 主段 id 并集」
+ * （旧口径以 provider 集 id 过滤 persistedMessages 原始 tokens，逐字段等价）。
+ * 显式保留段为空时不回读。缺窄查能力 fail-closed，禁止回落整包读。
+ */
 async function rebuildConversationDerivedState(
   this: AgentRuntimeInternal,
   options: {
     branchCutAfterMessageId: MessageId;
     keptMessageIds: MessageId[];
-    persistedMessages: MessageWithParts[];
     targetMessageId: MessageId;
     traceContext: TraceContext;
   },
 ): Promise<void> {
-  const branchOptions = {
-    branchCutAfterMessageId: options.branchCutAfterMessageId,
-    rewindKeptMessageIds: options.keptMessageIds,
-    rewindTargetMessageId: options.targetMessageId,
-  };
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Rewind");
+  if (!this.sessionStore?.compactionParts) {
+    throw new Error(
+      "Rewind derived rebuild requires bounded compaction part reads (compactionParts); refusing unbounded store.messages() read",
+    );
+  }
+  if (!this.sessionStore.sessionSnapshotDerivedFacts) {
+    throw new Error(
+      "Rewind derived rebuild requires bounded snapshot facts (sessionSnapshotDerivedFacts); refusing unbounded store.messages() read",
+    );
+  }
+  const keptMessageIds = options.keptMessageIds;
+  const keptIdSet = new Set<string>(keptMessageIds);
+  const compactionParts = await this.sessionStore.compactionParts({
+    sessionID: this.sessionId,
+  });
+  let effectiveBoundaryPart: (typeof compactionParts)[number] | undefined;
+  for (const part of compactionParts) {
+    if (!keptIdSet.has(part.messageID)) continue;
+    if (part.compactBoundary || !part.timelineStatus) effectiveBoundaryPart = part;
+  }
+  const effectiveBoundaryIndex = effectiveBoundaryPart
+    ? keptMessageIds.indexOf(effectiveBoundaryPart.messageID as MessageId)
+    : -1;
+
+  const preservedSegment = effectiveBoundaryPart?.compactBoundary?.preservedSegment;
+  let excludedPreservedIds: MessageId[] = [];
+  if (preservedSegment && effectiveBoundaryPart && effectiveBoundaryIndex >= 0) {
+    const headIndex = keptMessageIds.indexOf(preservedSegment.headMessageId);
+    const tailIndex = keptMessageIds.indexOf(preservedSegment.tailMessageId);
+    if (headIndex >= 0 && tailIndex >= headIndex && tailIndex < effectiveBoundaryIndex) {
+      excludedPreservedIds = keptMessageIds.slice(headIndex, tailIndex + 1);
+    }
+  }
+  const mainIds =
+    effectiveBoundaryIndex >= 0 ? keptMessageIds.slice(effectiveBoundaryIndex) : keptMessageIds;
+
+  let latestAssistant: MessageWithParts | undefined;
+  let latestTimeline: MessageWithParts | undefined;
+  let turnNumber = 0;
 
   // branch 重建，避免 compact/microcompact/read cache 或 provider usage 泄漏旧分支。
   this.messageHistory.reset();
-  await hydrateMessageHistoryFromSession({
-    artifactStore: this.artifactStore,
-    history: this.messageHistory,
-    messages: options.persistedMessages,
-    ...branchOptions,
+  this.readFileState.clear();
+
+  await feedMessagesByIdsBounded(reader, mainIds, async (page) => {
+    await hydrateReadFileStateMessages({
+      messages: page,
+      readFileState: this.readFileState,
+    });
+    for (const message of page) {
+      if (message.info.role === "assistant") latestAssistant = message;
+      if (message.info.role === "user" || message.info.role === "assistant") {
+        latestTimeline = message;
+      }
+    }
   });
-  await hydrateReadFileStateFromSession({
-    messages: options.persistedMessages,
-    readFileState: this.readFileState,
-    workingDirectory: this.workingDirectory,
-    workspaceRoot: this.workspaceRoot,
-    ...branchOptions,
-  });
+
   rebuildContextPrefix(this);
   this.injectTargetStateIntoMessageHistory(
     await this.readSessionTargetForContext(options.traceContext),
   );
 
-  const activeMessages = activeSessionMessages(options.persistedMessages, branchOptions);
-  const timelineActiveMessages = activeSessionMessages(options.persistedMessages, {
-    ...branchOptions,
-    includeCompactPreservedSegment: false,
-  });
-  const latestAssistant = [...timelineActiveMessages]
-    .reverse()
-    .find((message) => message.info.role === "assistant");
-  this.latestConversationMessageId = getLatestActiveSessionMessageId(timelineActiveMessages);
+  const anchorId = preservedSegment?.anchorMessageId;
+  const anchorIndexInMain = anchorId ? mainIds.indexOf(anchorId) : -1;
+  const insertAfterIndex = anchorIndexInMain >= 0 ? anchorIndexInMain : 0;
+  const headIds = mainIds.slice(0, insertAfterIndex + 1);
+  const tailIds = mainIds.slice(insertAfterIndex + 1);
+  const cacheMemberIds: MessageId[] = [...mainIds];
+
+  const feedProviderPage = async (page: MessageWithParts[]) => {
+    await hydrateSessionHistoryMessages({
+      artifactStore: this.artifactStore,
+      history: this.messageHistory,
+      messages: page,
+    });
+    for (const message of page) {
+      if (message.info.role === "user" && !message.info.summary) turnNumber += 1;
+    }
+  };
+  await feedMessagesByIdsBounded(reader, headIds, feedProviderPage);
+  if (excludedPreservedIds.length > 0) {
+    const preservedPage = await readMessagesByIdsBounded(reader, excludedPreservedIds);
+    const filtered = preservedPage.filter(isCompactPreservableSessionMessage).map((message) =>
+      message.info.role === "assistant"
+        ? {
+            ...message,
+            info: { ...message.info, tokens: invalidateRuntimeTokenUsage(message.info.tokens) },
+          }
+        : message,
+    );
+    for (const message of filtered) {
+      cacheMemberIds.push(message.info.id as MessageId);
+      if (message.info.role === "user" && !message.info.summary) turnNumber += 1;
+    }
+    await hydrateSessionHistoryMessages({
+      artifactStore: this.artifactStore,
+      history: this.messageHistory,
+      messages: filtered,
+    });
+  }
+  await feedMessagesByIdsBounded(reader, tailIds, feedProviderPage);
+
+  this.latestConversationMessageId = latestTimeline?.info.id;
   this.latestAssistantMessageId = latestAssistant?.info.id;
   this.latestAssistantTurnId = latestAssistant?.info.anchor?.turnId as TurnId | undefined;
   this.lastAssistantCompletedAtMs =
@@ -724,17 +850,68 @@ async function rebuildConversationDerivedState(
       ? latestAssistant.info.time.completed
       : undefined;
   this.messageHistory.setCacheMiss();
-  this.sessionCacheHitAggregate = sessionCacheHitAggregateFromMessages({
-    activeMessages,
-    persistedMessages: options.persistedMessages,
+  const derivedFacts = await this.sessionStore.sessionSnapshotDerivedFacts({
+    sessionID: this.sessionId,
+    activeMessageIds: cacheMemberIds,
   });
-  this.turnNumber = activeMessages.filter(
-    (message) => message.info.role === "user" && !message.info.summary,
-  ).length;
+  const cacheUsage = derivedFacts.cacheUsage;
+  this.sessionCacheHitAggregate = cacheUsage
+    ? {
+        requestCount: cacheUsage.hitRateRequestCount,
+        totalInputTokens: cacheUsage.totalInputTokens,
+        totalCacheReadTokens: cacheUsage.totalCacheReadTokens,
+        totalCacheWriteTokens: cacheUsage.totalCacheWriteTokens,
+      }
+    : {
+        requestCount: 0,
+        totalInputTokens: 0,
+        totalCacheReadTokens: 0,
+        totalCacheWriteTokens: 0,
+      };
+  this.turnNumber = turnNumber;
   this.currentTurnFileChanges = new Map();
   this.autoCompactConsecutiveFailures = 0;
 }
 
 function isRewindableUserPrompt(message: MessageWithParts): boolean {
   return message.info.role === "user" && !message.info.summary;
+}
+
+/** assistant 锚点回溯分块读：自 requestedIndex 向前逐页找首个可回滚 user prompt。 */
+async function findRewindableUserPromptBeforeBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
+  requestedIndex: number,
+): Promise<number> {
+  const pageSize = 32;
+  for (let offset = requestedIndex - 1; offset >= 0; offset -= pageSize) {
+    const start = Math.max(0, offset - pageSize + 1);
+    const slice = branchIds.slice(start, offset + 1);
+    const page = await reader.messagesPage({
+      sessionID: reader.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (let index = page.length - 1; index >= 0; index -= 1) {
+      if (isRewindableUserPrompt(page[index]!)) return start + index;
+    }
+    if (page.length < slice.length) break;
+  }
+  return -1;
+}
+
+/** 被截断段 turnId 集合分块收集：只读 anchor.turnId，不整包读后内存提取。 */
+async function collectTurnIdsBounded(
+  this: AgentRuntimeInternal,
+  removedMessageIds: readonly MessageId[],
+): Promise<string[]> {
+  if (removedMessageIds.length === 0) return [];
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Rewind");
+  const turnIds: string[] = [];
+  await feedMessagesByIdsBounded(reader, removedMessageIds, async (page) => {
+    for (const message of page) {
+      if (message.info.anchor?.turnId) turnIds.push(String(message.info.anchor.turnId));
+    }
+  });
+  return turnIds;
 }

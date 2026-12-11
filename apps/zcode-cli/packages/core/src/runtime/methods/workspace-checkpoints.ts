@@ -25,10 +25,8 @@ import {
   clonePartForFork,
 } from "../helpers/index.js";
 import {
-  buildForkHistoryMessages,
   copyGoalStateForFork,
   createForkedSession,
-  forkSourceMessagesForSession,
   resolveForkHistoryEndIndex,
 } from "./session-fork.js";
 import { forkWorkspaceAtMessage, restoreWorkspaceCheckpointFiles } from "./workspace-fork.js";
@@ -37,6 +35,12 @@ import type {
   WorkspaceForkResult,
   WorkspaceCheckpointSummary,
 } from "../types.js";
+import {
+  activeBranchIdsFromOrdered,
+  branchOptionsFromRevert,
+  readMessagesByIdsBounded,
+  requireBoundedMessageReader,
+} from "../helpers/bounded-message-reads.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 
 export async function restoreWorkspaceCheckpointArtifact(
@@ -208,14 +212,20 @@ export async function forkWorkspaceFromCheckpoint(
     { signal: options.abortSignal },
   );
   const artifact = parseWorkspaceCheckpointArtifact(JSON.parse(read.content));
-  const parentMessages = await this.sessionStore.messages({ sessionID: this.sessionId });
   // 编辑重发后 session store 会保留被 rewind 掉的旧分支。
   // fork 复制历史必须基于 active branch，否则子会话会重新带入旧 prompt 和被取消的 assistant。
-  const forkSourceMessages = forkSourceMessagesForSession(parentMessages, parentSession);
-  const targetMessageIdResolved = checkpoint.targetMessageId ?? checkpoint.messageId;
-  const targetIndex = forkSourceMessages.findIndex(
-    (message) => message.info.id === targetMessageIdResolved,
+  // 超大会话治理（清单 #19）：id 集定分支与目标序位，只分块读目标前缀；
+  // compact 父用户补回按 parentID 定目标行后点读，不整包读父会话。
+  const reader = requireBoundedMessageReader(this.sessionStore, this.sessionId, "Fork");
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
+  const branchIds = activeBranchIdsFromOrdered(
+    orderedIds,
+    branchOptionsFromRevert(parentSession.revert),
   );
+  const targetMessageIdResolved = checkpoint.targetMessageId ?? checkpoint.messageId;
+  const targetIndex = branchIds.indexOf(targetMessageIdResolved);
   if (targetIndex < 0) {
     throw createCoreError(
       CoreErrorType.InvalidStateTransition,
@@ -235,10 +245,15 @@ export async function forkWorkspaceFromCheckpoint(
     parentSession,
   });
 
-  const forkHistoryEndIndex = resolveForkHistoryEndIndex(forkSourceMessages, targetIndex, false);
-  const forkHistoryMessages = buildForkHistoryMessages(
-    parentMessages,
-    forkSourceMessages,
+  const forkHistoryEndIndex = resolveForkHistoryEndIndex(
+    branchIds.map((id) => ({ info: { id } })) as unknown as MessageWithParts[],
+    targetIndex,
+    false,
+  );
+  const forkHistoryMessages = await readCheckpointForkHistoryBounded(
+    reader,
+    branchIds,
+    orderedIds,
     targetIndex,
     forkHistoryEndIndex,
   );
@@ -335,22 +350,93 @@ export async function forkWorkspaceFromCheckpoint(
   };
 }
 
+/**
+ * checkpoint fork 历史分块组装（清单 #19）：与 session-fork 的
+ * `buildForkHistoryMessagesBounded` 同口径——目标前缀分块读，compact 父用户
+ * 补回点读单行并验 real visible user。expandAssistantTurn=false 时端点即
+ * targetIndex+1，补回判定只需目标行 parent 与前缀内 compact boundary。
+ */
+async function readCheckpointForkHistoryBounded(
+  reader: ReturnType<typeof requireBoundedMessageReader>,
+  branchIds: readonly MessageId[],
+  orderedIds: readonly MessageId[],
+  targetIndex: number,
+  endIndex: number,
+): Promise<MessageWithParts[]> {
+  const prefixIds = branchIds.slice(0, endIndex);
+  const forkHistoryMessages = await readMessagesByIdsBounded(reader, prefixIds);
+  const target = forkHistoryMessages[targetIndex];
+  if (target?.info.role !== "assistant") return forkHistoryMessages;
+  const parentMessageId = target.info.parentID;
+  if (!parentMessageId || prefixIds.includes(parentMessageId)) return forkHistoryMessages;
+  const hasActiveCompactionBoundary = forkHistoryMessages.some((message) =>
+    message.parts.some(
+      (part) =>
+        part.type === "compaction" && (Boolean(part.compactBoundary) || !part.timelineStatus),
+    ),
+  );
+  if (!hasActiveCompactionBoundary) return forkHistoryMessages;
+  if (!orderedIds.includes(parentMessageId)) return forkHistoryMessages;
+  const parentPage = await reader.messagesPage({
+    sessionID: reader.sessionID,
+    messageIds: [parentMessageId],
+    limit: 1,
+  });
+  const parentUserMessage = parentPage[0];
+  if (
+    !parentUserMessage ||
+    parentUserMessage.info.role !== "user" ||
+    parentUserMessage.info.synthetic === true ||
+    parentUserMessage.info.visibility === "model-only" ||
+    parentUserMessage.info.source ||
+    parentUserMessage.info.summary ||
+    parentUserMessage.parts.some(
+      (part) =>
+        part.type === "compaction" && (Boolean(part.compactBoundary) || !part.timelineStatus),
+    )
+  ) {
+    return forkHistoryMessages;
+  }
+  return [parentUserMessage, ...forkHistoryMessages];
+}
+
 export async function loadCheckpointMessagePreviews(
   this: AgentRuntimeInternal,
 ): Promise<Map<MessageId, string>> {
   if (!this.sessionStore) return new Map();
 
-  const messages = await this.sessionStore.messages({ sessionID: this.sessionId });
-  const messagesById = new Map(messages.map((message) => [message.info.id, message]));
+  // 超大会话治理（清单 #22）：预览只需要每条消息的首文本与 assistant 的
+  // parent 文本；按序分块喂入并维护 id→预览映射（assistant 的 parent 恒在
+  // 其前，页内/跨页均可命中），不再整包读后建全量 Map。口径与旧整包逐字一致：
+  // assistant 取 parent 的预览文本，其余自身文本；空文本不登记。
+  const reader = requireBoundedMessageReader(
+    this.sessionStore,
+    this.sessionId,
+    "Load checkpoint previews",
+  );
+  const orderedIds = (await reader.orderedMessageIds({
+    sessionID: this.sessionId,
+  })) as MessageId[];
   const previews = new Map<MessageId, string>();
-
-  for (const message of messages) {
-    const source =
-      message.info.role === "assistant" ? messagesById.get(message.info.parentID) : message;
-    const preview = source ? previewTextFromMessage(source) : undefined;
-    if (preview) {
-      previews.set(message.info.id, preview);
+  const previewById = new Map<MessageId, string>();
+  const pageSize = 32;
+  for (let offset = 0; offset < orderedIds.length; offset += pageSize) {
+    const slice = orderedIds.slice(offset, offset + pageSize);
+    const page = await reader.messagesPage({
+      sessionID: this.sessionId,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    for (const message of page) {
+      const ownPreview = previewTextFromMessage(message);
+      if (ownPreview) previewById.set(message.info.id, ownPreview);
+      const sourcePreview =
+        message.info.role === "assistant" ? previewById.get(message.info.parentID) : ownPreview;
+      if (sourcePreview) {
+        previews.set(message.info.id, sourcePreview);
+      }
     }
+    if (page.length < slice.length) break;
   }
 
   return previews;
