@@ -29,7 +29,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 7 | `core/src/runtime/methods/stable-fork-boundary.ts` | boundary/start 定位、有序 ID 区间、前缀 ID 集合 | ID 范围 | `orderedMessageIds` + 点读 boundary | 已完成：点读 exact segment + id 列定序切段，前缀判定前序位；缺窄读能力保留全量回落（旧 adapter/test double） |
 | 8 | `core/src/runtime/methods/session-title.ts` `hasEditedFirstVisibleUserQuery` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 已完成：改走存在性窄查，缺能力回落全量 |
 | 9 | `core/src/runtime/methods/session-title.ts` `buildSessionTitleRegenerationMaterial` | 最新可见 user 锚点 + 向前回填 1200 字符文本 | 尾窗/范围页 | 尾部文本页（只读 text 片段，倒序分页直至预算满足） | 已完成：`messagesPage` 尾窗逐页回填至预算满足；缺能力回落全量，锚点/回填语义不变 |
-| 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
+| 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 部分完成：显式 `messageLimit` 源端尾窗 + 快照派生窄查（`sessionSnapshotDerivedFacts`，ack 存储层排除）；缺省全量 wire、`resume` 激活材料与 events 序号分配登记残留（见长会话 spec「旧协议快照有界口径」） |
 | 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 已完成：协议删 `messages` 改 `indexFacts`（latestModel/hasUserVisibleContent/hasCompletedVisibleAssistantTurn/derivedTitleText/searchableText 均带上限）；Agent 侧按活动分支 id 集调 `sessionIndexFacts`，store 缺能力直接抛错拒绝无界回源；Host 标题/可见性/搜索/模型四处派生改走派生事实；仓储、bootstrap 轻读、Host 对账三层等价测试通过 |
 | 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 整个内存历史发给抽取模型 | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 待迁移 |
 | 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近输出（待逐行确认使用字段后定类） | 以实际使用为准 | 点读或尾窗文本页 | 待迁移 |
@@ -48,7 +48,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 26 | `bootstrap/src/zcode-protocol-v4/persistent-command-facts.ts:25` | 命令对账持久事实 | 点读（待逐行确认） | 按命令 ID 窄查 | 待迁移 |
 | 27 | `bootstrap/src/app/script-workflow-utils.ts:151` | 脚本工作流 seed 材料 | 以实际使用为准 | 范围页或点读 | 待迁移 |
 | 28 | `bootstrap/src/zcode-protocol/server-operations.ts:1033/:1849/:1867` | fork/子代理种子装配 | 显式批处理 | 按目标前缀范围读取 | 待迁移 |
-| 29 | `bootstrap/src/zcode-protocol/server-operations.ts:3678` 附近快照装配 | 快照消息材料 | 尾窗/范围页 | `messageLimit` 下推源端 | 待迁移 |
+| 29 | `bootstrap/src/zcode-protocol/server-operations.ts:3678` 附近快照装配 | 快照消息材料 | 尾窗/范围页 | `messageLimit` 下推源端 | 已完成：显式 `messageLimit` 时尾窗与派生均下推存储层（与 #10 同批）；缺省全量登记残留，须等协议快照增加 `history` 元数据契约后再收敛 |
 | 30 | `bootstrap/src/app/subagent-observation.ts:41/:55/:101` | 子代理观察的父/子会话材料 | 以实际使用为准 | 点读/尾窗/范围页逐项定类 | 待迁移 |
 | 31 | `bootstrap/src/app/workflow-actor-transcript.ts:85/:88` | 目标/源会话存在性与 seed | 点读/范围页 | 按 ID 点查与范围页 | 待迁移 |
 | 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:1223/:1246/:1265/:1459/:1508/:2220` | 冷恢复、usage、seeds、快照材料 | 尾窗/范围页 + 显式批处理 | 代次有界读取器统一供给 | 待迁移 |
@@ -68,7 +68,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 
 | 形态 | 位置 | 目标 |
 |---|---|---|
-| 协议快照内联 `messages` 数组 | `packages/shared/src/zcode-protocol/index.ts` 的 `zcodeSessionIndexSnapshotResultSchema`；legacy read/resume/subscribe/messages/events 及 fork/compact/goal/stop/setModel 的内联快照 | 索引快照删除 `messages` 改派生字段；其余动作只回确认与有界状态，长内容走既有有界通道；参数缺省也有界（源端裁剪） |
+| 协议快照内联 `messages` 数组 | `packages/shared/src/zcode-protocol/index.ts` 的 `zcodeSessionIndexSnapshotResultSchema`；legacy read/resume/subscribe/messages/events 及 fork/compact/goal/stop/setModel 的内联快照 | 索引快照删除 `messages` 改派生字段；其余动作只回确认与有界状态，长内容走既有有界通道；参数显式上限时源端裁剪，缺省全量登记残留（须先给协议快照加可选 `history` 元数据并同步 Host 投影契约） |
 | 全文件 `readFile` + `JSON.parse` | 分享导入索引/marker/`shared-conversation.json`、Claude JSONL（已流式化，见 `conversation-share-ui.md` 增补） | 保留已落地的字节守门；`shared-conversation.json` 等整读解析按体积上限与流式解析继续收窄 |
 | `rowsRange` 聚合后全量驻留 | V4 投影冷恢复与 Renderer 翻页 | 存储端分页 + Renderer 窗口驻留预算（已落地单会话 8 MiB 窗口预算；跨会话总预算与 `loadAllOlder` 水合继续收窄） |
 | 模型请求组装整历史 | 项目记忆抽取（#12）、冷恢复 hydrate | 按预算与游标增量组装，禁止整包复制进第二请求 |

@@ -55,6 +55,15 @@
 - 没有真实持久变更时 resume→首次 subscribe 不重复扫描同一历史；恢复补投、compact timeline 修复等明确改变持久数据时允许按受影响范围刷新并记录原因（日志事件，非性能数字）。
 - raw seq 缺口回填是**轻量通道**：只读持久 raw events（保留原始 seq/id），不得为补 seq 触发完整冷物化（transcript、artifact、usage、subagent 全量合并），也不得把冷合成 1..N 当 raw seq。
 - 同一次 legacy 快照装配内，协议序号、rewind 事件与 context usage 派生应复用同一份事件材料快照，避免为同一目标重复全量读取和复制事件数组。复用只限本次装配作用域，不形成跨请求历史缓存。runtime 自身投影（`rebuildProjection` 等）同样受无界入口清单约束：热路径按本轮变化量增量折叠，整包重建仅在显式批处理登记下执行。事件顺序、delta 合并结果和协议序号必须与逐次读取路径逐字段一致；不得把 raw seq 直接冒充协议序号。
+
+## 旧协议快照有界口径（显式上限源端裁剪）
+
+- 派生面与 wire 面分离：`buildSessionSnapshot` 的标题回退、context usage/cache、goal stats 与 todo groups 过去从全量 active 消息推导，wire 消息则在内存中按 `messageLimit` 切尾。调用方显式传入 `messageLimit` 时禁止「全量解码再切片」：服务端先按活动分支合成出有序 active id 集，再由存储层 `sessionSnapshotDerivedFacts` 在该集上窄查派生事实（首条 user、context usage 尾部候选、cache 累计、goal 轮次原始行、TodoWrite 行与被排除的 rewind ack id），wire 消息由 `messagesPage` 在「active 集排除 ack」后源端取尾窗，mapper 只消费派生事实与尾窗。ack 排除在存储层精确判定：assistant 的 `parentID` 命中 rewind 的 `createdMessageId`，且其 text 片段实际 join 后 trim 等于或以换行结尾 ack 文案，与 `isRewindCommandAckMessage` 逐分支一致；触发 ack 的 rewind 目标随窄查入参下推，不在 Host 侧另行猜测。
+- 缺省全量是本批登记残留，不在本批改默认语义：未传 `messageLimit` 的 legacy snapshot（resume/subscribe 含快照、fork/compact/goal/stop/setModel 等动作 ACK 快照）仍返回全量 wire 消息。原因：给协议快照加默认截断必须同时给 strict schema 增加可选 `history` 元数据（截断标记与总数口径）并同步 Host 的 `snapshotToZCode`/`limitTaskSnapshotMessages` 契约，否则 UI 无从知道已被裁剪；该契约变更单独一批处理，本批只下推显式上限。只读 settings 的 Host 调用点（draft 复用、当前模型查询、思考档位切换前读当前模型）必须显式传 `messageLimit: 1`，它们只读 `settings.model.current/thoughtLevel.current`，尾窗第一条足够。`getTaskConfigOptions` 走 `resumeSession`，其参数 schema 没有 `messageLimit`，本批登记残留、不强行加参。
+- `readSessionContextUsage` 无 `persistedMessages` 入参时在窄查能力齐备时走派生事实路径，并保留「先固定持久事实（窄查、会话、事件）再读 projection」的取数顺序；有入参时保持现状（入参是 V4 冷恢复代次材料，归「恢复读取去重」一节与清单 #16/Todo 9，本批不迁移）。`session/messages` 带 `limit` 时改走源端范围读（active 集排除 ack 后按 `afterMessageId` 取序位再尾窗）；无 `limit` 保留全量并登记残留。
+- 事件协议序号残留（清单 E1）本批不迁移：协议 seq 由 `mapProtocolSessionEvent` 从数组头部首次出现时分配，源端按 raw seq 裁剪会改变冷进程的序号分配起点；事件存储的 raw seq 不等于协议 seq。在序号分配状态可由水位确定性重建之前，events 与快照内的事件材料继续走既有全量读取路径并登记，不冒充已治理。
+- 能力缺席回落口径：旧 adapter/test double 缺 `sessionSnapshotDerivedFacts`/`messagesPage`/`orderedMessageIds` 任一能力时，显式上限路径回落既有全量路径（全量读活动分支投影后内存切尾），保证兼容面不破；这与任务索引回源「缺能力直接抛错」不同，因为索引回源已有专用窄协议且无旧调用方。回落只允许发生在能力缺席分支，能力齐备时全量读该会话即为实现错误。
+- 等价不变量：窄查派生事实（标题回退首条 user、context usage used/cache、四项 goal 桶原始行、TodoWrite 行）与全量 `messages()` 经同一组 mapper 纯函数推导逐字段一致；显式尾窗 wire 与旧「全量投影含 ack 过滤后切尾」逐条一致（含 ack 落在尾窗内时向前补位）。仓储只传原始 JSON 值（tokens/boundary/state 原样），取整与合法性二次判定仍在 mapper 的既有纯函数中完成。
 - 文件回退预览的 checkpoint artifact 读取与当前文件状态读取采用有界并发（上限 8）、单次计划内同 URI／同路径只读一次；结果按 checkpoint 与 operations 原顺序回填，unsafe／ignored 分类、冲突判定与 apply 复检语义不变；不按 revision 缓存预览结果，执行时文件状态复检保留。
 - 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
 

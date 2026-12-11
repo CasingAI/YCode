@@ -1810,9 +1810,11 @@ export function createZCodeTaskServiceAdapter(
       let snapshot: ZCodeSessionStateSnapshot | null = null;
       if (draftSessionId && !mcpServers) {
         try {
+          // 只读 settings.model/thoughtLevel，显式尾窗 1 条走源端窄读，避免整包快照。
           snapshot = await options.zcodeAgentService.readSession({
             ...target,
             sessionId: draftSessionId,
+            messageLimit: 1,
           });
           if (requestedSelection) {
             if (!sameModelSelection(snapshot.settings.model.current, requestedSelection)) {
@@ -2626,10 +2628,12 @@ export function createZCodeTaskServiceAdapter(
 
     async getTaskModelSelection(params): Promise<ModelSelection | null> {
       const target = getTaskTarget(params.taskId);
+      // 只读当前模型，显式尾窗 1 条走源端窄读，避免整包快照。
       const snapshot = await options.zcodeAgentService.readSession({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
         sessionId: params.taskId,
+        messageLimit: 1,
       });
       return snapshot.settings.model.current ?? null;
     },
@@ -2740,10 +2744,12 @@ export function createZCodeTaskServiceAdapter(
         // thought 字段承载；provider/model 取当前会话选型，与桌面 v4 工具条同一命令面）。
         // 同 provider 同 model 直切，不涉及 runtimeModel（provider 凭据）解析——这正是
         // setModel 尚不能迁移的原因（见下方 setModel 标注）。
+        // 只读当前模型以拼 switchModelConfig，显式尾窗 1 条走源端窄读。
         const current = await options.zcodeAgentService.readSession({
           workspacePath: target.workspacePath,
           workspaceIdentity: target.workspaceIdentity,
           sessionId: params.taskId,
+          messageLimit: 1,
         });
         const model = current.settings.model.current;
         // 未绑定会话可以查看，但单独切档位不能猜测 Provider/Model。

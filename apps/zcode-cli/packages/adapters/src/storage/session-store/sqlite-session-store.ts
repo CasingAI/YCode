@@ -12,6 +12,7 @@ import type {
   FileDiff,
   HistoryTextPageFacts,
   SessionIndexFacts,
+  SessionSnapshotDerivedFacts,
   ForkCommitBundle,
   ForkChildSessionMetadata,
   GoalStatus,
@@ -1061,6 +1062,12 @@ export class SqliteSessionStore
     input: Parameters<NonNullable<SessionStorePort["sessionIndexFacts"]>>[0],
   ): Promise<SessionIndexFacts> {
     return messageRepository.sessionIndexFacts(this.db, input);
+  }
+
+  async sessionSnapshotDerivedFacts(
+    input: Parameters<NonNullable<SessionStorePort["sessionSnapshotDerivedFacts"]>>[0],
+  ): Promise<SessionSnapshotDerivedFacts> {
+    return messageRepository.sessionSnapshotDerivedFacts(this.db, input);
   }
 
   async findUserMessageIdBySourceCommandId(

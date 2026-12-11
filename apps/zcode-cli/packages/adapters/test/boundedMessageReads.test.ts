@@ -21,6 +21,7 @@ import {
   saveMessage,
   savePart,
   sessionIndexFacts,
+  sessionSnapshotDerivedFacts,
 } from "../src/storage/session-store/repositories/messages.js";
 import { getConversationMessageProjectionPolicy } from "@zcode/shared";
 import {
@@ -642,6 +643,378 @@ test("historyTextPage：段序服从消息稳定序（sequence 乱序时段号�
     assert.deepEqual(actual, expected);
     assert.ok(actual.content.indexOf("创建时间在后但序位在先") < actual.content.indexOf("创建时间在先但序位在后"));
     assert.ok(actual.content.startsWith("[1] "));
+  } finally {
+    db.close();
+  }
+});
+
+// ── sessionSnapshotDerivedFacts 差分：仓储窄查与全量 messages() 手工推导逐字段一致 ──
+// 真源口径（bootstrap mapper 全量路径）：首条 user 按 created+id 排序、全部 parts
+// "\n" join（非 text 为空串）；context candidate 尾扫（user+summary 的首个带 boundary
+// 片段取 true??post，缺失继续扫；否则最近非 summary assistant tokens）；cache 正序
+// 累计三项非全零者并保留最近三值；goal 行每条 assistant 一行（tool 数 = 全部 tool 片段）；
+// TodoWrite 行只收 tool 名归一化命中者（来源/input 过滤在 mapper）；ack 判定 parentID
+// 命中且 text join("") trim 等于或以换行结尾 ack 文案。
+
+function todoToolState(todos: unknown, end: number): never {
+  return {
+    status: "completed",
+    input: { todos },
+    output: "",
+    time: { start: end - 10, end },
+  } as never;
+}
+
+test("sessionSnapshotDerivedFacts：与全量推导逐字段一致（首条/cache/尾候选/goal 行/TodoWrite/ack）", async () => {
+  const db = createDb();
+  try {
+    await createSession(db, "sess_derived");
+    // 首条 user：text + file + text 三段，join 应为 "第一段\n\n第二段"。
+    const firstUser = await saveUser(db, "sess_derived", { texts: ["第一段"] });
+    const firstUserCreated = BASE_TIME + seq;
+    await savePart(db, {
+      id: "part_first_user_file",
+      sessionID: "sess_derived" as SessionId,
+      messageID: firstUser,
+      type: "file",
+      mime: "image/png",
+      url: "ycode-artifact://images/x.png",
+    } as never);
+    await savePart(db, {
+      id: "part_first_user_text2",
+      sessionID: "sess_derived" as SessionId,
+      messageID: firstUser,
+      type: "text",
+      text: "第二段",
+    });
+    // 首轮 assistant：cache 命中请求，带 TodoWrite（主代理 + 子代理来源）与 bash。
+    const asst1Created = BASE_TIME + seq;
+    const asst1 = await saveAssistant(db, "sess_derived", {
+      texts: ["回答一"],
+      tokens: {
+        total: 150,
+        input: 100,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 40, write: 10 },
+      },
+      time: { created: asst1Created, completed: asst1Created + 500 },
+    });
+    await savePart(db, {
+      id: "part_todo_main",
+      sessionID: "sess_derived" as SessionId,
+      messageID: asst1,
+      type: "tool",
+      tool: "TodoWrite",
+      callID: "call_todo_1",
+      state: todoToolState(
+        [
+          { content: "步骤一", status: "completed", priority: "high" },
+          { content: "步骤二", status: "in_progress", priority: "medium" },
+        ],
+        asst1Created + 100,
+      ),
+    } as never);
+    await savePart(db, {
+      id: "part_todo_sub",
+      sessionID: "sess_derived" as SessionId,
+      messageID: asst1,
+      type: "tool",
+      tool: "TodoWrite",
+      callID: "call_todo_sub",
+      metadata: { source: "subagent" },
+      state: todoToolState(
+        [{ content: "子代理步骤", status: "pending", priority: "low" }],
+        asst1Created + 200,
+      ),
+    } as never);
+    await savePart(db, {
+      id: "part_bash_1",
+      sessionID: "sess_derived" as SessionId,
+      messageID: asst1,
+      type: "tool",
+      tool: "bash",
+      callID: "call_bash_1",
+      state: {
+        status: "completed",
+        input: {},
+        output: "ok",
+        time: { start: asst1Created, end: asst1Created },
+      },
+    } as never);
+    // 第二轮 assistant：三项全零（cache 跳过），无 total。
+    const asst2 = await saveAssistant(db, "sess_derived", {
+      texts: ["回答二"],
+      tokens: { input: 0, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+    });
+    assert.ok(asst2.length > 0);
+    // user+summary 压缩消息：boundary 两项齐备，true 优先（900），尾候选应命中它。
+    const summaryUser = await saveUser(db, "sess_derived", {
+      summary: { diffs: [] },
+      texts: ["摘要正文"],
+    });
+    await savePart(db, {
+      id: "part_compact_1",
+      sessionID: "sess_derived" as SessionId,
+      messageID: summaryUser,
+      type: "compaction",
+      auto: false,
+      compactBoundary: {
+        boundaryId: "boundary-1",
+        trigger: "manual",
+        preCompactTokenCount: 5000,
+        postCompactTokenCount: 800,
+        truePostCompactTokenCount: 900,
+        summarizedMessageCount: 2,
+        summaryMessageIds: [],
+        traceId: "trace-derived",
+      },
+    } as never);
+    // rewind ack：parentID 命中 created，text 精确等于 ack 文案；干扰项正文不命中。
+    const ackCreated = "msg_rewind_created";
+    const ackId = await saveAssistant(db, "sess_derived", {
+      parentID: ackCreated as never,
+      texts: ["Rewound conversation to before message " + firstUser + "."],
+    });
+    const noiseId = await saveAssistant(db, "sess_derived", {
+      parentID: ackCreated as never,
+      texts: ["普通回答，不是回执"],
+    });
+
+    const full = await messages(db, { sessionID: "sess_derived" as SessionId });
+    const facts = await sessionSnapshotDerivedFacts(db, {
+      sessionID: "sess_derived" as SessionId,
+      rewindAckTargets: [{ createdMessageId: ackCreated, targetMessageId: firstUser }],
+    });
+
+    // 首条 user 全文（file 片段占空串位 → 双换行）。
+    const firstFull = full.find((row) => String(row.info.id) === firstUser)!;
+    const expectedFirstText = firstFull.parts
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("\n");
+    assert.equal(expectedFirstText, "第一段\n\n第二段");
+    assert.deepEqual(facts.firstUserMessage, {
+      createdAt: firstUserCreated,
+      text: expectedFirstText,
+    });
+
+    // 尾候选命中 compaction boundary（true 优先于 post），且位于第二轮之后。
+    assert.deepEqual(facts.contextUsageCandidate, { kind: "compactionBoundary", tokens: 900 });
+
+    // cache 累计：仅首轮命中（第二轮三项全零跳过，ack/noise 默认全零跳过）。
+    assert.deepEqual(facts.cacheUsage, {
+      totalInputTokens: 100,
+      totalCacheReadTokens: 40,
+      totalCacheWriteTokens: 10,
+      hitRateRequestCount: 1,
+      latestInputTokens: 100,
+      latestCacheReadTokens: 40,
+      latestCacheWriteTokens: 10,
+    });
+
+    // goal 行：四条 assistant（含 ack/noise），稳定序，tokens/tool 数与全量一致。
+    const fullAssistants = full.filter((row) => row.info.role === "assistant");
+    assert.equal(fullAssistants.length, 4);
+    assert.deepEqual(
+      facts.goalAssistantRows.map((row) => String(row.messageId)),
+      fullAssistants.map((row) => String(row.info.id)),
+    );
+    const row1 = facts.goalAssistantRows.find((row) => String(row.messageId) === asst1)!;
+    assert.deepEqual(row1.tokens, {
+      total: 150,
+      input: 100,
+      output: 50,
+      reasoning: 0,
+      cache: { read: 40, write: 10 },
+    });
+    assert.equal(row1.toolCallCount, 3, "TodoWrite×2 + bash 共 3 个 tool 片段");
+    assert.equal(row1.createdAt, asst1Created);
+    assert.equal(row1.completedAt, asst1Created + 500);
+
+    // TodoWrite 行：两行（主代理 + 子代理来源），metadata 透传，state 原样。
+    assert.equal(facts.todoWriteRows.length, 2);
+    assert.equal(String(facts.todoWriteRows[0]!.messageId), asst1);
+    assert.equal(facts.todoWriteRows[0]!.tool, "TodoWrite");
+    assert.equal(facts.todoWriteRows[0]!.partMetadata, undefined);
+    assert.deepEqual(facts.todoWriteRows[1]!.partMetadata, { source: "subagent" });
+    const state0 = facts.todoWriteRows[0]!.state as { input: { todos: unknown[] } };
+    assert.equal(state0.input.todos.length, 2);
+
+    // ack 精确排除：仅 ackId 命中，noiseId 不命中。
+    assert.deepEqual(
+      facts.rewindAckMessageIds.map(String),
+      [ackId],
+    );
+    assert.ok(!facts.rewindAckMessageIds.map(String).includes(noiseId));
+
+    // activeMessageIds 子集：只在子集上归约（首条 user + 首轮 assistant）。
+    const subset = await sessionSnapshotDerivedFacts(db, {
+      sessionID: "sess_derived" as SessionId,
+      activeMessageIds: [firstUser, asst1],
+    });
+    assert.equal(subset.firstUserMessage?.text, expectedFirstText);
+    assert.deepEqual(subset.contextUsageCandidate, {
+      kind: "assistantTokens",
+      tokens: { total: 150, input: 100, output: 50, reasoning: 0, cache: { read: 40, write: 10 } },
+    });
+    assert.equal(subset.goalAssistantRows.length, 1);
+    assert.equal(subset.todoWriteRows.length, 2);
+    assert.deepEqual(subset.rewindAckMessageIds, []);
+
+    // 空集：activeMessageIds 限定到不存在 id → 空形状。
+    assert.deepEqual(
+      await sessionSnapshotDerivedFacts(db, {
+        sessionID: "sess_derived" as SessionId,
+        activeMessageIds: ["missing"],
+      }),
+      { goalAssistantRows: [], todoWriteRows: [], rewindAckMessageIds: [] },
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("sessionSnapshotDerivedFacts：尾候选回落（boundary 两项缺失继续扫、非整数 total 原值透传）", async () => {
+  const db = createDb();
+  try {
+    await createSession(db, "sess_derived_tail");
+    await saveUser(db, "sess_derived_tail", { texts: ["开始"] });
+    const asst = await saveAssistant(db, "sess_derived_tail", {
+      texts: ["回答"],
+      tokens: {
+        total: 123.5,
+        input: 100,
+        output: 23,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+    });
+    // 尾部 user+summary 的 boundary 两项计数皆缺失：全量路径继续向尾扫描，
+    // 应落到其前一条 assistant（非整数 total 原值 123.5 透传，不在此取整）。
+    const summaryUser = await saveUser(db, "sess_derived_tail", {
+      summary: { diffs: [] },
+      texts: ["摘要"],
+    });
+    await savePart(db, {
+      id: "part_compact_tail",
+      sessionID: "sess_derived_tail" as SessionId,
+      messageID: summaryUser,
+      type: "compaction",
+      auto: false,
+      compactBoundary: {
+        boundaryId: "boundary-tail",
+        trigger: "auto",
+        preCompactTokenCount: 3000,
+        summarizedMessageCount: 1,
+        summaryMessageIds: [],
+        traceId: "trace-derived-tail",
+      },
+    } as never);
+
+    const facts = await sessionSnapshotDerivedFacts(db, {
+      sessionID: "sess_derived_tail" as SessionId,
+    });
+    assert.deepEqual(facts.contextUsageCandidate, {
+      kind: "assistantTokens",
+      tokens: { total: 123.5, input: 100, output: 23, reasoning: 0, cache: { read: 0, write: 0 } },
+    });
+    assert.ok(facts.goalAssistantRows.some((row) => String(row.messageId) === asst));
+    // input=100 非全零 → cache 命中一条（latest 三值中 read/write 为 0）。
+    assert.equal(facts.cacheUsage?.hitRateRequestCount, 1);
+    assert.equal(facts.cacheUsage?.latestInputTokens, 100);
+  } finally {
+    db.close();
+  }
+});
+
+test("sessionSnapshotDerivedFacts：跳过不可用尾候选（非整数 boundary 不回落 post、不可用 assistant 继续扫、cache 非整数记零）", async () => {
+  const db = createDb();
+  try {
+    await createSession(db, "sess_derived_skip");
+    await saveUser(db, "sess_derived_skip", { texts: ["开始"] });
+    // 前一条可用 assistant：尾扫最终应命中它，cache 也只计它。
+    await saveAssistant(db, "sess_derived_skip", {
+      texts: ["可用回答"],
+      tokens: {
+        total: 200,
+        input: 100,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 10, write: 5 },
+      },
+    });
+    // 中间不可用 assistant：total/input 均非正整数（小数），tokens 不可用；
+    // cache 三项均为小数，按 nonNegativeInteger 口径记 0 后整条跳过。
+    await saveAssistant(db, "sess_derived_skip", {
+      texts: ["不可用回答"],
+      tokens: {
+        total: 123.5,
+        input: 100.5,
+        output: 23,
+        reasoning: 0,
+        cache: { read: 40.5, write: 10.5 },
+      } as never,
+    });
+    // 尾部边界不可用：true=800.5 非整数，按 true ?? post 选值后判缺失直接继续扫，
+    // 不回落 post=700（全量路径 positiveInteger(true ?? post) 同口径）。
+    const summaryUser = await saveUser(db, "sess_derived_skip", {
+      summary: { diffs: [] },
+      texts: ["摘要"],
+    });
+    await savePart(db, {
+      id: "part_compact_skip",
+      sessionID: "sess_derived_skip" as SessionId,
+      messageID: summaryUser,
+      type: "compaction",
+      auto: false,
+      compactBoundary: {
+        boundaryId: "boundary-skip",
+        trigger: "auto",
+        preCompactTokenCount: 3000,
+        postCompactTokenCount: 700,
+        truePostCompactTokenCount: 800.5,
+        summarizedMessageCount: 1,
+        summaryMessageIds: [],
+        traceId: "trace-derived-skip",
+      },
+    } as never);
+
+    const facts = await sessionSnapshotDerivedFacts(db, {
+      sessionID: "sess_derived_skip" as SessionId,
+    });
+    assert.deepEqual(facts.contextUsageCandidate, {
+      kind: "assistantTokens",
+      tokens: {
+        total: 200,
+        input: 100,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 10, write: 5 },
+      },
+    });
+    // cache 只计首条可用 assistant；中间小数行按 0 跳过，不更新 latest。
+    assert.deepEqual(facts.cacheUsage, {
+      totalInputTokens: 100,
+      totalCacheReadTokens: 10,
+      totalCacheWriteTokens: 5,
+      hitRateRequestCount: 1,
+      latestInputTokens: 100,
+      latestCacheReadTokens: 10,
+      latestCacheWriteTokens: 5,
+    });
+
+    // 全部候选不可用时缺席（不返回零水位候选），cache 同样缺席。
+    await createSession(db, "sess_derived_none");
+    await saveUser(db, "sess_derived_none", { texts: ["开始"] });
+    await saveAssistant(db, "sess_derived_none", {
+      texts: ["零回答"],
+      tokens: { input: 0, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+    });
+    const noneFacts = await sessionSnapshotDerivedFacts(db, {
+      sessionID: "sess_derived_none" as SessionId,
+    });
+    assert.equal(noneFacts.contextUsageCandidate, undefined);
+    assert.equal(noneFacts.cacheUsage, undefined);
   } finally {
     db.close();
   }

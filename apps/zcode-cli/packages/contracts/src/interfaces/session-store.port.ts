@@ -1339,6 +1339,71 @@ export interface SessionIndexFacts {
 }
 
 /**
+ * legacy 快照派生面的原始行（源端尾窗时替代全量 messages 推导，见
+ * docs/specs/long-conversation-performance.md「旧协议快照有界口径」）。
+ * 仓储只透传原始 JSON 值（tokens/boundary/state 原样），取整与合法性二次判定
+ * 由 bootstrap mapper 的既有纯函数完成，保证派生结果与全量路径逐字段一致。
+ * 时间口径与全量路径一致：消息 created/completed 取 info.time，updatedAt 由
+ * mapper 用 tool state.time 与 completed/created 兜底组合。
+ */
+export interface SessionSnapshotDerivedFacts {
+  /** 首条 user（按 info.time.created + id 排序，全部 parts 以 "\n" join、非 text 为空串）。 */
+  firstUserMessage?: { createdAt: number; text: string };
+  /**
+   * context usage 尾部候选：从尾向前第一个命中的 compaction boundary
+   * （truePostCompactTokenCount ?? postCompactTokenCount 原始值，mapper 再经
+   * positiveInteger 判定）或最近一条非 summary assistant 的 tokens 原始值。
+   * 两者都归约不到时缺席。
+   */
+  contextUsageCandidate?:
+    | { kind: "compactionBoundary"; tokens: number | null }
+    | { kind: "assistantTokens"; tokens: TokenUsageInfo };
+  /**
+   * cache 累计四元组 + 最近一条命中者的三值（输入序以稳定序迭代，与全量路径一致）。
+   * 无命中请求时缺席。
+   */
+  cacheUsage?: {
+    totalInputTokens: number;
+    totalCacheReadTokens: number;
+    totalCacheWriteTokens: number;
+    hitRateRequestCount: number;
+    latestInputTokens: number;
+    latestCacheReadTokens: number;
+    latestCacheWriteTokens: number;
+  };
+  /**
+   * 每条 assistant 的一行原始事实（稳定序），供 goal 轮次分桶与耗时/token 累加在
+   * mapper 侧复用原纯函数；tokens 为原始值（含缺失子字段时由 mapper 按全量语义兜底）。
+   */
+  goalAssistantRows: Array<{
+    messageId: MessageId;
+    createdAt: number;
+    completedAt?: number;
+    tokens: TokenUsageInfo;
+    toolCallCount: number;
+  }>;
+  /**
+   * 每条命中 TodoWrite 候选的 tool part 一行（稳定序内按 part 序列）：过滤
+   * （tool 名归一化、主代理来源、input 校验）仍在 mapper 复用现有纯函数，
+   * 此处只透传 part 的 tool/metadata/state 原始值与所属消息时间。
+   */
+  todoWriteRows: Array<{
+    messageId: MessageId;
+    createdAt: number;
+    completedAt?: number;
+    tool: string;
+    partMetadata?: Record<string, unknown>;
+    state: ToolState;
+  }>;
+  /**
+   * 存储层精确排除的 rewind 命令 ack 消息 id 集（在活动分支内按 parentID 命中
+   * rewind createdMessageId 且 text 实际 join 后 trim 等于或以换行结尾 ack 文案，
+   * 与 bootstrap isRewindCommandAckMessage 逐分支一致）。wire 尾窗据此排除后补位。
+   */
+  rewindAckMessageIds: MessageId[];
+}
+
+/**
  * HistoryRead 有界文本页窄读的返回：段号坐标、分页换算与旧全量
  * `buildTurns` + `renderTurnsPage` 路径逐字一致，但只计算本页所需段块，
  * 并附全文段数/字符数与会话工具调用总数（会话级事实，与 role 过滤无关）。
@@ -1452,6 +1517,17 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
     sessionID: SessionId;
     activeMessageIds?: readonly string[];
   }): Promise<SessionIndexFacts>;
+  /**
+   * legacy 快照派生窄读：在 `activeMessageIds`（缺省全会话）上归约标题回退、context
+   * usage/cache、goal 轮次与 TodoWrite 原始行，并按 `rewindAckTargets`（created→target）
+   * 在存储层精确判定被排除的 rewind ack 消息 id。不得全量解码 parts；字段口径与全量
+   * `messages()` 经 mapper 纯函数推导逐字段一致（见实现注释指向的真源）。
+   */
+  sessionSnapshotDerivedFacts?(input: {
+    sessionID: SessionId;
+    activeMessageIds?: readonly string[];
+    rewindAckTargets?: ReadonlyArray<{ createdMessageId: string; targetMessageId: string }>;
+  }): Promise<SessionSnapshotDerivedFacts>;
   /** 按 user 消息的 `anchor.sourceCommandId` 定序取第一条匹配的 id，无则 null。 */
   findUserMessageIdBySourceCommandId?(input: {
     sessionID: SessionId;

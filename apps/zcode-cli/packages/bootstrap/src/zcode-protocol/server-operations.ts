@@ -36,6 +36,7 @@ import {
   type SessionEvent,
   SessionEventType,
   type SessionIndexFacts,
+  type SessionSnapshotDerivedFacts,
   type SessionInputPromotedPayload,
   type SessionId,
   type SessionInfo,
@@ -2096,6 +2097,94 @@ function applyRewindBranchIds(
   return [...kept, ...allIds.slice(createdIndex)];
 }
 
+type SnapshotDerivedFactsChain = {
+  activeMessageIds: string[];
+  facts: SessionSnapshotDerivedFacts;
+};
+
+/**
+ * 显式上限路径的派生事实链：orderedMessageIds 定序 → 活动分支合成（只算 id 集）→
+ * 存储窄查派生（ack 目标由 rewind 事件 payload 收集后下推，存储层精确排除）。
+ * 任一窄查能力缺席即返回 undefined，调用方回落全量路径（旧 adapter/test double 兼容，
+ * 见 long-conversation-performance.md「旧协议快照有界口径」能力缺席回落口径）。
+ */
+async function readSnapshotDerivedFactsChain(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+  overrides: { session?: SessionInfo | null; rewindEvents?: readonly SessionEvent[] } = {},
+): Promise<SnapshotDerivedFactsChain | undefined> {
+  const store = context.deps.sessionStore;
+  if (!store?.sessionSnapshotDerivedFacts || !store.orderedMessageIds || !store.messagesPage) {
+    return undefined;
+  }
+  const sessionID = record.app.sessionId as SessionId;
+  const [session, rewindEvents] = await Promise.all([
+    overrides.session !== undefined
+      ? overrides.session
+      : getPersistedSession(context, record.app.sessionId),
+    overrides.rewindEvents ?? readSessionRewindEvents(record),
+  ]);
+  const allIds = await store.orderedMessageIds({ sessionID });
+  const activeMessageIds = activeBranchMessageIds(allIds, session, rewindEvents);
+  const rewindAckTargets = collectRewindAckTargets(session, rewindEvents);
+  const facts = await store.sessionSnapshotDerivedFacts({
+    sessionID,
+    activeMessageIds,
+    ...(rewindAckTargets.length > 0 ? { rewindAckTargets } : {}),
+  });
+  return { activeMessageIds, facts };
+}
+
+function collectRewindAckTargets(
+  session: SessionInfo | null | undefined,
+  rewindEvents: readonly SessionEvent[],
+): Array<{ createdMessageId: string; targetMessageId: string }> {
+  const targets: Array<{ createdMessageId: string; targetMessageId: string }> = [];
+  const sessionPayload = activeConversationRewindPayloadFromSession(session);
+  if (sessionPayload) {
+    targets.push({
+      createdMessageId: String(sessionPayload.createdMessageId),
+      targetMessageId: String(sessionPayload.targetMessageId),
+    });
+  }
+  for (const event of rewindEvents) {
+    const payload = parseActiveConversationRewindPayload(event);
+    if (!payload?.targetMessageId) continue;
+    targets.push({
+      createdMessageId: String(payload.createdMessageId),
+      targetMessageId: String(payload.targetMessageId),
+    });
+  }
+  return targets;
+}
+
+/**
+ * wire 源端尾窗：active 集先排除存储层判定的 ack id，再由 messagesPage 在源端取尾窗，
+ * 保证 ack 落在尾窗内时向前补位（与旧「全量投影含 ack 过滤后切尾」逐条一致）。
+ * `afterMessageId` 先取序位之后再尾窗，缺席锚点语义与旧全量切片一致（从头开始）。
+ */
+async function readTailWindowMessages(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+  chain: SnapshotDerivedFactsChain,
+  options: { afterMessageId?: string; limit: number },
+): Promise<MessageWithParts[]> {
+  const store = context.deps.sessionStore;
+  if (!store?.messagesPage) return [];
+  const ackSet = new Set(chain.facts.rewindAckMessageIds.map(String));
+  const wireIds =
+    ackSet.size > 0
+      ? chain.activeMessageIds.filter((id) => !ackSet.has(id))
+      : chain.activeMessageIds;
+  return store.messagesPage({
+    sessionID: record.app.sessionId as SessionId,
+    messageIds: wireIds,
+    ...(options.afterMessageId ? { afterMessageId: options.afterMessageId } : {}),
+    limit: options.limit,
+    tail: true,
+  });
+}
+
 /**
  * V4 冷恢复 usage 的窄读取：复用 legacy snapshot 的 meter 计算，但不映射完整协议快照。
  */
@@ -2106,8 +2195,12 @@ export async function readSessionContextUsage(
 ) {
   const record = context.sessions.get(sessionId);
   if (!record) return undefined;
+  const narrow = persistedMessages === undefined
+    ? await readSnapshotDerivedFactsChain(context, record)
+    : undefined;
   const [resolvedPersistedMessages, session, events] = await Promise.all([
-    persistedMessages ?? readSessionMessages(context, record),
+    persistedMessages ??
+      (narrow ? [] : readSessionMessages(context, record)),
     getPersistedSession(context, sessionId),
     record.eventStore.getEvents(sessionId as SessionId),
   ]);
@@ -2115,6 +2208,13 @@ export async function readSessionContextUsage(
   // projection。运行中首订阅若恰逢 ModelComplete/rewind，不能因窄读把 projection
   // 提前到并行阶段而制造新的跨水位组合。
   const projection = await record.app.runtime.getProjection();
+  if (narrow) {
+    return resolveSessionContextUsage({
+      derivedFacts: narrow.facts,
+      persistedContextUsageBreakdownEvents: events,
+      projection,
+    });
+  }
   const messages = projectActiveSessionMessages(
     resolvedPersistedMessages,
     session,
@@ -2130,6 +2230,16 @@ export async function readSessionContextUsage(
 export async function readMessages(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionMessagesParamsSchema, rawParams);
   const record = requireSession(context, params.sessionId);
+  if (params.limit) {
+    const narrow = await readSnapshotDerivedFactsChain(context, record);
+    if (narrow) {
+      const messages = await readTailWindowMessages(context, record, narrow, {
+        afterMessageId: params.afterMessageId,
+        limit: params.limit,
+      });
+      return { messages };
+    }
+  }
   const allMessages = await readActiveSessionMessages(context, record);
   const afterMessageIndex = params.afterMessageId
     ? allMessages.findIndex((message) => String(message.info.id) === params.afterMessageId)
@@ -3858,6 +3968,21 @@ async function snapshotWithDiagnostics(
     deriveRewindEventsFromEvents(await sharedEventsPromise);
   const deriveContextUsageBreakdownEvents = async (): Promise<SessionEvent[]> =>
     deriveContextUsageBreakdownEventsFromEvents(await sharedEventsPromise);
+  const explicitLimit = options.messageLimit;
+  const wantsNarrow = explicitLimit !== undefined && explicitLimit > 0;
+  // 窄查命中时 persistedMessages 置空、链结果在此捕获供装配后取尾窗；能力缺席回落全量。
+  let narrowChainForSnapshot: SnapshotDerivedFactsChain | undefined;
+  const readMessagesPhase = async (): Promise<MessageWithParts[]> => {
+    if (!wantsNarrow) return readSessionMessages(context, record);
+    const rews = await deriveRewindEvents();
+    const chain = await readSnapshotDerivedFactsChain(context, record, {
+      ...(knownSession !== undefined ? { session: knownSession } : {}),
+      rewindEvents: rews,
+    });
+    if (!chain) return readSessionMessages(context, record);
+    narrowChainForSnapshot = chain;
+    return [];
+  };
   const [
     eventSeq,
     persistedMessages,
@@ -3869,7 +3994,7 @@ async function snapshotWithDiagnostics(
     persistedContextUsageBreakdownEvents,
   ] = await Promise.all([
     measureSnapshotPhase("eventSeq", deriveEventSeq),
-    measureSnapshotPhase("persistedMessages", () => readSessionMessages(context, record)),
+    measureSnapshotPhase("persistedMessages", readMessagesPhase),
     knownSession === undefined
       ? measureSnapshotPhase("persistedSession", () =>
           getPersistedSession(context, record.app.sessionId),
@@ -3884,9 +4009,20 @@ async function snapshotWithDiagnostics(
     measureSnapshotPhase("contextUsageBreakdownEvents", deriveContextUsageBreakdownEvents),
   ]);
   const activeBranchStartedAt = Date.now();
-  const messages = projectActiveSessionMessages(persistedMessages, session, rewindEvents);
+  const messages = narrowChainForSnapshot
+    ? []
+    : projectActiveSessionMessages(persistedMessages, session, rewindEvents);
   const activeBranchProjectionMs = Date.now() - activeBranchStartedAt;
   const partCount = messages.reduce((sum, message) => sum + message.parts.length, 0);
+  // 显式上限且窄查命中时，派生面走窄查、wire 面走源端尾窗；能力缺席回落全量投影切片。
+  const narrowChain = narrowChainForSnapshot;
+  const wireMessages = narrowChain
+    ? await readTailWindowMessages(context, record, narrowChain, { limit: explicitLimit! })
+    : limitMessages(messages, explicitLimit);
+  const slowLogMessageCount = narrowChain ? wireMessages.length : messages.length;
+  const slowLogPartCount = narrowChain
+    ? wireMessages.reduce((sum, message) => sum + message.parts.length, 0)
+    : partCount;
   const buildStartedAt = Date.now();
   const buildDiagnostics: SessionSnapshotBuildDiagnostics = {
     projectionMs: 0,
@@ -3899,13 +4035,14 @@ async function snapshotWithDiagnostics(
   const builtSnapshot = await buildSessionSnapshot({
     app: record.app,
     deliveryKind: record.deliveryKind,
+    ...(narrowChain ? { derivedFacts: narrowChain.facts } : {}),
     diagnostics: buildDiagnostics,
     eventSeq,
     fallbackCreatedAt: record.createdAt,
     fallbackUpdatedAt: record.updatedAt,
     fallbackTimelineActivityAt: record.timelineActivityAt,
     lastError: record.restoreWarning,
-    messages: limitMessages(messages, options.messageLimit),
+    messages: wireMessages,
     modelAvailability: options.modelAvailability,
     persistedContextUsageBreakdownEvents,
     persistedGoalVerificationEvents,
@@ -3942,9 +4079,9 @@ async function snapshotWithDiagnostics(
       },
       durationMs: totalDurationMs,
       event: "zcode_protocol.session_snapshot.slow",
-      messageCount: messages.length,
+      messageCount: slowLogMessageCount,
       module: "bootstrap.zcode_protocol",
-      partCount,
+      partCount: slowLogPartCount,
       phaseDurationsMs,
       runInstanceId: SNAPSHOT_RUN_INSTANCE_ID,
       sessionId: record.app.sessionId,

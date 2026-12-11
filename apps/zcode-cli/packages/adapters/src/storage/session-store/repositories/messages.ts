@@ -8,7 +8,10 @@ import type {
   PartId,
   SessionId,
   SessionIndexFacts,
+  SessionSnapshotDerivedFacts,
   SessionStorePort,
+  TokenUsageInfo,
+  ToolState,
 } from "@zcode/contracts";
 import { HISTORY_DEFAULT_MAX_CHARS } from "@zcode/contracts";
 import { parseModelSelectionValue } from "@zcode/contracts/model";
@@ -955,6 +958,312 @@ export async function findMessageIdByMetadataValue(
     )
     .all(input.sessionID, input.value) as unknown as Array<{ id: string }>;
   return rows[0]?.id ?? null;
+}
+
+// ── legacy 快照派生窄读（入口清单 #10/#29；见 long-conversation-performance.md
+// "旧协议快照有界口径"）──
+// 派生面与 wire 面分离时，mapper 的标题回退、context usage/cache、goal stats 与
+// todo groups 不再需要全量消息数组：本函数只透传原始值归约行，取整/合法性二次判定
+// 仍由 mapper 纯函数完成，与全量路径逐字段一致。只取 message(data + time_created)
+// 与 text/tool/compaction 片段 data（json_extract 过滤），不全量解码 parts；
+// token/boundary/state 原样透传，禁止在此处取整或改写透传值（全量路径会把非整数
+// token 喂给 positiveInteger/nonNegativeInteger 判缺失，窄查必须保留原值；
+// 仅尾部候选的停止扫描须镜像 mapper 可用性：boundary 正整数、assistant tokens
+// 按 contextUsedFromTokens 可用才命中，否则继续向尾扫描，cache 累计同镜像
+// nonNegativeInteger，否则窄查会把不可用候选当作水位终点）。
+// ack 排除在此精确判定：parentID 命中 createdMessageId、text 片段实际 join 后
+// trim 等于或以换行结尾 ack 文案——与 bootstrap isRewindCommandAckMessage 逐分支一致。
+
+type SnapshotDerivedMessageRow = {
+  id: string;
+  time_created: number;
+  data: string;
+};
+
+type SnapshotDerivedPartRow = {
+  message_id: string;
+  data: string;
+};
+
+function parseLightRecord(data: string): Record<string, unknown> | undefined {
+  try {
+    return asRecord(JSON.parse(data) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotPositiveInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function snapshotNonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+// 镜像 mapper contextUsedFromTokens 的可用性（决定尾扫是否停在此条）：
+// total 正整数可用，否则 input 正整数可用（output 只影响 used 数值，不影响可用性）。
+function snapshotTokenUsageAvailable(tokens: TokenUsageInfo): boolean {
+  if (snapshotPositiveInteger(tokens.total) !== undefined) return true;
+  return snapshotPositiveInteger(tokens.input) !== undefined;
+}
+
+function rawTokensOf(info: Record<string, unknown>): TokenUsageInfo {
+  const tokens = asRecord(info.tokens) ?? {};
+  const cache = asRecord(tokens.cache) ?? {};
+  return {
+    ...(typeof tokens.total === "number" ? { total: tokens.total } : {}),
+    input: (tokens.input ?? 0) as number,
+    output: (tokens.output ?? 0) as number,
+    reasoning: (tokens.reasoning ?? 0) as number,
+    cache: {
+      read: (cache.read ?? 0) as number,
+      write: (cache.write ?? 0) as number,
+    },
+  } as TokenUsageInfo;
+}
+
+export async function sessionSnapshotDerivedFacts(
+  db: DatabaseSync,
+  input: {
+    sessionID: SessionId;
+    activeMessageIds?: readonly string[];
+    rewindAckTargets?: ReadonlyArray<{ createdMessageId: string; targetMessageId: string }>;
+  },
+): Promise<SessionSnapshotDerivedFacts> {
+  const keys = readOrderedKeys(db, input.sessionID);
+  let orderedKeys = keys;
+  if (input.activeMessageIds !== undefined) {
+    const allowed = new Set(input.activeMessageIds);
+    orderedKeys = keys.filter((key) => allowed.has(key.id));
+  }
+  const empty: SessionSnapshotDerivedFacts = {
+    goalAssistantRows: [],
+    todoWriteRows: [],
+    rewindAckMessageIds: [],
+  };
+  if (orderedKeys.length === 0) {
+    return empty;
+  }
+  const ids = orderedKeys.map((key) => key.id);
+  const messageRows = db
+    .prepare(
+      `select id, time_created, data from message
+      where session_id = ? and id in (${ids.map(() => "?").join(", ")})
+      order by ${MESSAGE_ORDER}`,
+    )
+    .all(input.sessionID, ...ids) as unknown as SnapshotDerivedMessageRow[];
+  const orderedMessageRows: Array<{ id: string; time_created: number; info: Record<string, unknown> }> = [];
+  const rowById = new Map(messageRows.map((row) => [row.id, row] as const));
+  for (const key of orderedKeys) {
+    const row = rowById.get(key.id);
+    if (!row) continue;
+    const info = parseLightRecord(row.data) ?? {};
+    orderedMessageRows.push({ id: row.id, time_created: row.time_created, info });
+  }
+  // 片段只取 text/tool/compaction 三类（派生实际消费面），按 part 稳定序归约；
+  // 不按活动集拼 SQL 占位符（active 集可能数万，超 SQLite 变量上限）——以 session
+  // 为界全量取三类片段后在 JS 侧按活动集过滤，片段总量远小于消息+全片段。
+  const partRows = db
+    .prepare(
+      `select message_id, data from part
+      where session_id = ? and json_extract(data, '$.type') in ('text', 'tool', 'compaction')
+      order by ${PART_ORDER}`,
+    )
+    .all(input.sessionID) as unknown as SnapshotDerivedPartRow[];
+  const activeSet = input.activeMessageIds !== undefined ? new Set(input.activeMessageIds) : null;
+  const textByMessage = new Map<string, Record<string, unknown>[]>();
+  const compactionByMessage = new Map<string, Record<string, unknown>[]>();
+  const toolByMessage = new Map<string, Record<string, unknown>[]>();
+  for (const row of partRows) {
+    if (activeSet && !activeSet.has(row.message_id)) continue;
+    const part = parseLightRecord(row.data);
+    if (!part) continue;
+    const bucket =
+      part.type === "text"
+        ? textByMessage
+        : part.type === "tool"
+          ? toolByMessage
+          : compactionByMessage;
+    const list = bucket.get(row.message_id) ?? [];
+    list.push(part);
+    bucket.set(row.message_id, list);
+  }
+
+  // ① 首条 user：按 info.time.created + id 排序（与 mapper compareMessagesByCreatedTime
+  // 一致），全部片段以 "\n" join、非 text 为空串（与 readMessageText 一致）。
+  // 三类片段已按稳定序收齐；其余类型片段在 join 中为空串，形态等价。
+  let firstUserMessage: SessionSnapshotDerivedFacts["firstUserMessage"];
+  const sortedByCreated = [...orderedMessageRows].sort((a, b) => {
+    const aCreated = lightCreatedAt(a.info) ?? a.time_created;
+    const bCreated = lightCreatedAt(b.info) ?? b.time_created;
+    if (aCreated !== bCreated) return aCreated - bCreated;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  for (const row of sortedByCreated) {
+    if (row.info.role !== "user") continue;
+    // 全片段 "\n" join 的非 text 占位不可由三类子集重建长度：必须回读该消息全片段。
+    const fullParts = db
+      .prepare(
+        `select data from part where session_id = ? and message_id = ?
+        order by ${PART_ORDER}`,
+      )
+      .all(input.sessionID, row.id) as unknown as Array<{ data: string }>;
+    const text = fullParts
+      .map((partRow) => {
+        const part = parseLightRecord(partRow.data);
+        return part?.type === "text" && typeof part.text === "string" ? part.text : "";
+      })
+      .join("\n");
+    firstUserMessage = {
+      createdAt: lightCreatedAt(row.info) ?? row.time_created,
+      text,
+    };
+    break;
+  }
+
+  // ② context usage 尾部候选 + ③ cache 累计：与 contextUsageFromPersistedMessages /
+  // contextCacheUsageFromMessages 同迭代序（稳定序正序累计、尾部候选从尾向前）。
+  let contextUsageCandidate: SessionSnapshotDerivedFacts["contextUsageCandidate"];
+  let cacheUsage: SessionSnapshotDerivedFacts["cacheUsage"];
+  {
+    let inputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let requestCount = 0;
+    let latestInputTokens = 0;
+    let latestCacheReadTokens = 0;
+    let latestCacheWriteTokens = 0;
+    for (const row of orderedMessageRows) {
+      if (row.info.role !== "assistant" || row.info.summary) continue;
+      const tokens = asRecord(row.info.tokens) ?? {};
+      const cache = asRecord(tokens.cache) ?? {};
+      // 与 contextCacheUsageFromMessages 同口径：非负整数才计入，非整数/负数记 0。
+      const input = snapshotNonNegativeInteger(tokens.input) ?? 0;
+      const read = snapshotNonNegativeInteger(cache.read) ?? 0;
+      const write = snapshotNonNegativeInteger(cache.write) ?? 0;
+      if (input <= 0 && read <= 0 && write <= 0) continue;
+      requestCount += 1;
+      inputTokens += input;
+      cacheReadTokens += read;
+      cacheWriteTokens += write;
+      latestInputTokens = input;
+      latestCacheReadTokens = read;
+      latestCacheWriteTokens = write;
+    }
+    if (requestCount > 0) {
+      cacheUsage = {
+        totalInputTokens: inputTokens,
+        totalCacheReadTokens: cacheReadTokens,
+        totalCacheWriteTokens: cacheWriteTokens,
+        hitRateRequestCount: requestCount,
+        latestInputTokens,
+        latestCacheReadTokens,
+        latestCacheWriteTokens,
+      };
+    }
+    for (let index = orderedMessageRows.length - 1; index >= 0; index -= 1) {
+      const row = orderedMessageRows[index]!;
+      if (row.info.role === "user" && row.info.summary) {
+        const compactPart = (compactionByMessage.get(row.id) ?? []).find(
+          (part) => part.compactBoundary,
+        );
+        if (compactPart) {
+          const boundary = asRecord(compactPart.compactBoundary) ?? {};
+          // 与全量路径同口径：true ?? post 先按空值合并选值（0/非整数present 时
+          // 不回落 post），再经 positiveInteger 判定；不可用时继续向尾扫描，
+          // 不能在此停住，否则会把压缩前水位误当终点并越过其后的可用候选。
+          const rawTokens =
+            boundary.truePostCompactTokenCount ?? boundary.postCompactTokenCount;
+          const tokens = typeof rawTokens === "number" ? rawTokens : null;
+          if (tokens !== null && snapshotPositiveInteger(tokens) !== undefined) {
+            contextUsageCandidate = { kind: "compactionBoundary", tokens };
+            break;
+          }
+          continue;
+        }
+      }
+      if (row.info.role !== "assistant" || row.info.summary) continue;
+      const assistantTokens = rawTokensOf(row.info);
+      // 与 contextUsedFromTokens 同口径：tokens 不可用时继续向尾扫描找前一条可用
+      // assistant（旧实现无条件 break，会在尾部零-token assistant 处误停）。
+      if (!snapshotTokenUsageAvailable(assistantTokens)) continue;
+      contextUsageCandidate = {
+        kind: "assistantTokens",
+        tokens: assistantTokens,
+      };
+      break;
+    }
+  }
+
+  // ④ goal 轮次原始行：每条 assistant 一行，tokens/toolCallCount 原样透传，
+  // 分桶与 tokenTotal 仍在 mapper 复用原纯函数（timeline 在 projection 侧）。
+  const goalAssistantRows: SessionSnapshotDerivedFacts["goalAssistantRows"] = [];
+  for (const row of orderedMessageRows) {
+    if (row.info.role !== "assistant") continue;
+    const time = asRecord(row.info.time) ?? {};
+    goalAssistantRows.push({
+      messageId: row.id as MessageId,
+      createdAt: (typeof time.created === "number" ? time.created : row.time_created) as number,
+      ...(typeof time.completed === "number" ? { completedAt: time.completed } : {}),
+      tokens: rawTokensOf(row.info),
+      toolCallCount: (toolByMessage.get(row.id) ?? []).length,
+    });
+  }
+
+  // ⑤ TodoWrite 候选行：tool 名归一化命中才进表（与 mapper isTodoWriteToolName 一致），
+  // 主代理来源与 input 校验仍在 mapper 复用 isMainAgentToolProjectionSource/readTodosFromToolInput。
+  const todoWriteRows: SessionSnapshotDerivedFacts["todoWriteRows"] = [];
+  for (const row of orderedMessageRows) {
+    if (row.info.role !== "assistant") continue;
+    const time = asRecord(row.info.time) ?? {};
+    const createdAt = (typeof time.created === "number" ? time.created : row.time_created) as number;
+    for (const part of toolByMessage.get(row.id) ?? []) {
+      const tool = typeof part.tool === "string" ? part.tool : "";
+      if (tool.toLowerCase().replace(/[_\s-]/g, "") !== "todowrite") continue;
+      const partMetadata = asRecord(part.metadata);
+      todoWriteRows.push({
+        messageId: row.id as MessageId,
+        createdAt,
+        ...(typeof time.completed === "number" ? { completedAt: time.completed } : {}),
+        tool,
+        ...(partMetadata ? { partMetadata } : {}),
+        state: part.state as ToolState,
+      });
+    }
+  }
+
+  // ⑥ rewind ack 精确判定（仅 rewindAckTargets 非空时计算 text 侧）。
+  const rewindAckMessageIds: MessageId[] = [];
+  const targetByCreated = new Map<string, string>();
+  for (const target of input.rewindAckTargets ?? []) {
+    targetByCreated.set(target.createdMessageId, target.targetMessageId);
+  }
+  if (targetByCreated.size > 0) {
+    for (const row of orderedMessageRows) {
+      if (row.info.role !== "assistant") continue;
+      const parentID = typeof row.info.parentID === "string" ? row.info.parentID : "";
+      const targetMessageId = targetByCreated.get(parentID);
+      if (!targetMessageId) continue;
+      const text = (textByMessage.get(row.id) ?? [])
+        .map((part) => (typeof part.text === "string" ? part.text : ""))
+        .join("")
+        .trim();
+      const ackText = `Rewound conversation to before message ${targetMessageId}.`;
+      if (text === ackText || text.endsWith(`\n${ackText}`)) {
+        rewindAckMessageIds.push(row.id as MessageId);
+      }
+    }
+  }
+
+  return {
+    ...(firstUserMessage ? { firstUserMessage } : {}),
+    ...(contextUsageCandidate ? { contextUsageCandidate } : {}),
+    ...(cacheUsage ? { cacheUsage } : {}),
+    goalAssistantRows,
+    todoWriteRows,
+    rewindAckMessageIds,
+  };
 }
 
 /**

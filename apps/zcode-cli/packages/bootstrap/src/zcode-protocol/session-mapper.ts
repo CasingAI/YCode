@@ -40,6 +40,7 @@ import {
   type SessionEvent,
   type SessionGoal,
   type SessionIndexFacts,
+  type SessionSnapshotDerivedFacts,
   type SessionInfo,
   type SessionProjection,
   type TodoItem,
@@ -93,6 +94,12 @@ export async function buildSessionSnapshot(input: {
   persistedContextUsageBreakdownEvents?: SessionEvent[];
   session?: SessionInfo | null;
   stateRevision: number;
+  /**
+   * 存储层派生窄查（显式上限源端尾窗时）：标题回退、context usage/cache、goal stats 与
+   * todo groups 从窄查原始行复用既有纯函数派生，不再对全量 messages 推导。
+   * 缺席时保持全量路径（与派生面消费 input.messages 逐字一致）。
+   */
+  derivedFacts?: SessionSnapshotDerivedFacts;
   slashCommandOptions?: ListProtocolSlashCommandsOptions;
   target?: SessionGoal | null;
   todos?: TodoItem[];
@@ -122,11 +129,13 @@ export async function buildSessionSnapshot(input: {
           ...(input.target === undefined ? {} : { target: input.target }),
           ...(input.lastError === undefined ? {} : { lastError: input.lastError }),
         };
-  const projection = withGoalSummaryTitleFallback(
-    projectionWithoutTitleFallback,
-    input.session,
-    input.messages,
-  );
+  const projection = input.derivedFacts
+    ? withGoalSummaryTitleFallbackFromFacts(
+        projectionWithoutTitleFallback,
+        input.session,
+        input.derivedFacts.firstUserMessage,
+      )
+    : withGoalSummaryTitleFallback(projectionWithoutTitleFallback, input.session, input.messages);
   const mapMessagesStartedAt = performance.now();
   const messages = await mapSnapshotMessages(input.app, input.messages, diagnostics);
   if (diagnostics) {
@@ -158,6 +167,7 @@ export async function buildSessionSnapshot(input: {
     runtime: mapRuntimeState({
       activeTurn,
       deliveryKind: input.deliveryKind,
+      derivedFacts: input.derivedFacts,
       eventSeq: input.eventSeq,
       messages: input.messages,
       persistedContextUsageBreakdownEvents: input.persistedContextUsageBreakdownEvents,
@@ -175,9 +185,9 @@ export async function buildSessionSnapshot(input: {
     }),
     settings,
     slashCommands,
-    goalStats: buildGoalStats(projection, input.messages),
+    goalStats: buildGoalStats(projection, input.messages, input.derivedFacts),
     todos: input.todos?.map(mapTodoItem) ?? [],
-    todoGroups: buildTodoGroups(input.messages, input.todos ?? [], projection),
+    todoGroups: buildTodoGroups(input.messages, input.todos ?? [], projection, input.derivedFacts),
   };
 }
 
@@ -619,6 +629,7 @@ function mapSessionProjection(projection: SessionProjection): ZCodeSessionProjec
 function mapRuntimeState(input: {
   activeTurn?: ReturnType<ZCodeApp["runtime"]["getActiveTurnInfo"]>;
   deliveryKind?: ZCodeDeliveryKind;
+  derivedFacts?: SessionSnapshotDerivedFacts;
   eventSeq: number;
   messages: MessageWithParts[];
   persistedContextUsageBreakdownEvents?: readonly SessionEvent[];
@@ -629,7 +640,9 @@ function mapRuntimeState(input: {
   // session 恢复/subscribe 快照如果把它回填成 runtime.activeTurnId，会让已 idle/complete 的任务误显示为 thinking。
   const activeTurnId = input.activeTurn?.turnId;
   const contextUsage = resolveSessionContextUsage({
-    messages: input.messages,
+    ...(input.derivedFacts
+      ? { derivedFacts: input.derivedFacts }
+      : { messages: input.messages }),
     persistedContextUsageBreakdownEvents: input.persistedContextUsageBreakdownEvents,
     projection: input.projection,
   });
@@ -664,15 +677,22 @@ interface ContextUsageBreakdownCandidate {
  * V4 冷恢复只需要 context usage，过去却通过 full legacy snapshot 间接读取。
  * 抽出纯投影后，两条路径继续共享 active-branch token/cache 与 breakdown 对齐规则。
  */
-export function resolveSessionContextUsage(input: {
-  messages: readonly MessageWithParts[];
-  persistedContextUsageBreakdownEvents?: readonly SessionEvent[];
-  projection: SessionProjection;
-}): ZCodeSessionContextUsage | undefined {
-  const persistedContextUsage = contextUsageFromPersistedMessages(
-    input.messages,
-    input.projection.contextWindow,
-  );
+export function resolveSessionContextUsage(
+  input:
+    | {
+        messages: readonly MessageWithParts[];
+        persistedContextUsageBreakdownEvents?: readonly SessionEvent[];
+        projection: SessionProjection;
+      }
+    | {
+        derivedFacts: SessionSnapshotDerivedFacts;
+        persistedContextUsageBreakdownEvents?: readonly SessionEvent[];
+        projection: SessionProjection;
+      },
+): ZCodeSessionContextUsage | undefined {
+  const persistedContextUsage = "derivedFacts" in input
+    ? contextUsageFromDerivedFacts(input.derivedFacts, input.projection.contextWindow)
+    : contextUsageFromPersistedMessages(input.messages, input.projection.contextWindow);
   return applyContextUsageBreakdown(
     contextUsageFromProjection(
       input.projection,
@@ -682,6 +702,53 @@ export function resolveSessionContextUsage(input: {
     ) ?? persistedContextUsage,
     latestContextUsageBreakdownFromEvents(input.persistedContextUsageBreakdownEvents ?? []),
   );
+}
+
+function contextUsageFromDerivedFacts(
+  facts: SessionSnapshotDerivedFacts,
+  contextWindow: number,
+): ZCodeSessionContextUsage | undefined {
+  if (contextWindow <= 0) return undefined;
+  const cache = cacheUsageFromDerivedFacts(facts.cacheUsage);
+  const candidate = facts.contextUsageCandidate;
+  if (!candidate) return undefined;
+  if (candidate.kind === "compactionBoundary") {
+    const used = positiveInteger(candidate.tokens ?? undefined);
+    if (used === undefined) return undefined;
+    // 与全量 compaction 路径完全一致：命中 boundary 时不带 cache（压缩前 cache 不挂压缩后水位）。
+    return { cost: null, size: contextWindow, used };
+  }
+  const used = contextUsedFromTokens(candidate.tokens);
+  if (used === undefined) return undefined;
+  return {
+    ...(cache ? { cache } : {}),
+    cost: null,
+    size: contextWindow,
+    used,
+  };
+}
+
+function cacheUsageFromDerivedFacts(
+  cacheUsage: SessionSnapshotDerivedFacts["cacheUsage"],
+): ZCodeSessionContextUsage["cache"] | undefined {
+  if (!cacheUsage || cacheUsage.hitRateRequestCount <= 0) return undefined;
+  return {
+    inputTokens: cacheUsage.latestInputTokens,
+    cacheReadTokens: cacheUsage.latestCacheReadTokens,
+    cacheWriteTokens: cacheUsage.latestCacheWriteTokens,
+    latestHitRate:
+      cacheUsage.latestInputTokens > 0
+        ? cacheUsage.latestCacheReadTokens / cacheUsage.latestInputTokens
+        : null,
+    hitRate:
+      cacheUsage.totalInputTokens > 0
+        ? cacheUsage.totalCacheReadTokens / cacheUsage.totalInputTokens
+        : null,
+    hitRateRequestCount: cacheUsage.hitRateRequestCount,
+    totalInputTokens: cacheUsage.totalInputTokens,
+    totalCacheReadTokens: cacheUsage.totalCacheReadTokens,
+    totalCacheWriteTokens: cacheUsage.totalCacheWriteTokens,
+  };
 }
 
 function applyContextUsageBreakdown(
@@ -1181,15 +1248,21 @@ interface GoalIterationBucket {
 function buildGoalStats(
   projection: SessionProjection,
   messages: readonly MessageWithParts[],
+  derivedFacts?: SessionSnapshotDerivedFacts,
 ): ZCodeSessionGoalStats | undefined {
   const target = projection.target;
   if (!target) {
     return undefined;
   }
-  const goalIterations = collectGoalIterationBuckets(messages, {
-    projection,
-    target,
-  });
+  const goalIterations = derivedFacts
+    ? collectGoalIterationBucketsFromFacts(derivedFacts.goalAssistantRows, {
+        projection,
+        target,
+      })
+    : collectGoalIterationBuckets(messages, {
+        projection,
+        target,
+      });
   const activeIterationCount = getGoalActiveIterationCount(projection, target);
   const derivedTokensUsed = goalIterations.reduce(
     (sum, iteration) => sum + iteration.tokensUsed,
@@ -1223,7 +1296,11 @@ function buildTodoGroups(
   messages: readonly MessageWithParts[],
   currentTodos: readonly TodoItem[],
   projection: SessionProjection,
+  derivedFacts?: SessionSnapshotDerivedFacts,
 ): ZCodeSessionTodoGroup[] {
+  if (derivedFacts) {
+    return buildTodoGroupsFromFacts(derivedFacts.todoWriteRows, currentTodos, projection);
+  }
   const target = projection.target;
   const timeline = getTargetGoalVerificationTimeline(projection, target);
   const groups = new Map<string, ZCodeSessionTodoGroup>();
@@ -1299,6 +1376,79 @@ function buildTodoGroups(
   });
 }
 
+/**
+ * 窄查版 Todo 分组：与全量 buildTodoGroups 的循环逐行对齐，只把「遍历消息×tool part」
+ * 换成仓储已按 created+id 排序归约的原始行；过滤（tool 名、主代理来源、input 校验）
+ * 仍复用既有纯函数，保证分组/覆盖/时间与全量路径逐字段一致。
+ */
+function buildTodoGroupsFromFacts(
+  rows: SessionSnapshotDerivedFacts["todoWriteRows"],
+  currentTodos: readonly TodoItem[],
+  projection: SessionProjection,
+): ZCodeSessionTodoGroup[] {
+  const target = projection.target;
+  const timeline = getTargetGoalVerificationTimeline(projection, target);
+  const groups = new Map<string, ZCodeSessionTodoGroup>();
+  const todoOwners = new Map<string, { fingerprint: string; groupId: string }>();
+  const sortedRows = [...rows].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    const byMessage = String(a.messageId).localeCompare(String(b.messageId));
+    return byMessage;
+  });
+  for (const row of sortedRows) {
+    if (
+      !isTodoWriteToolName(row.tool) ||
+      !isMainAgentToolProjectionSource(row.partMetadata, readToolStateMetadata(row.state))
+    ) {
+      continue;
+    }
+    const todos = readTodosFromToolInput(row.state.input);
+    if (!todos) {
+      continue;
+    }
+    const updatedAt = readToolStateUpdatedAt(row.state) ?? row.completedAt ?? row.createdAt;
+    const goalIteration = getGoalIterationForMessageTime(row.createdAt, target, timeline);
+    const groupId = goalIteration ? `goal-iteration-${goalIteration}` : "session";
+    const group = ensureTodoGroup(groups, {
+      goalIteration,
+      groupId,
+      startedAt: goalIteration
+        ? getGoalIterationStartedAt(goalIteration, target, timeline, row.createdAt)
+        : row.createdAt,
+      targetId: goalIteration ? target?.targetID : undefined,
+      updatedAt,
+    });
+    for (const todo of todos) {
+      const fingerprint = normalizeTodoContent(todo.content);
+      const ownerKey = `${target?.targetID ?? "session"}\u0000${fingerprint}`;
+      const owner = todoOwners.get(ownerKey);
+      if (owner) {
+        const ownerGroup = groups.get(owner.groupId);
+        if (ownerGroup) {
+          addOrUpdateTodoInGroup(ownerGroup, owner.fingerprint, todo);
+          ownerGroup.updatedAt = Math.max(ownerGroup.updatedAt ?? 0, updatedAt);
+        }
+        continue;
+      }
+      todoOwners.set(ownerKey, { fingerprint, groupId });
+      addOrUpdateTodoInGroup(group, fingerprint, todo);
+    }
+  }
+  if (groups.size === 0 && currentTodos.length > 0) {
+    groups.set("session-current", {
+      id: "session-current",
+      source: "session",
+      todos: currentTodos.map(mapTodoItem),
+    });
+  }
+  return [...groups.values()].sort((left, right) => {
+    const leftTime = left.startedAt ?? Number.MAX_SAFE_INTEGER;
+    const rightTime = right.startedAt ?? Number.MAX_SAFE_INTEGER;
+    if (leftTime !== rightTime) return leftTime - rightTime;
+    return left.id.localeCompare(right.id);
+  });
+}
+
 function ensureTodoGroup(
   groups: Map<string, ZCodeSessionTodoGroup>,
   input: {
@@ -1352,6 +1502,38 @@ function getGoalActiveIterationCount(
     targetStatus: target?.status ?? null,
     timeline,
   });
+}
+
+function collectGoalIterationBucketsFromFacts(
+  rows: SessionSnapshotDerivedFacts["goalAssistantRows"],
+  options: { projection: SessionProjection; target?: SessionGoal | null },
+): GoalIterationBucket[] {
+  const target = options.target ?? null;
+  const timeline = getTargetGoalVerificationTimeline(options.projection, target);
+  const buckets: GoalIterationBucket[] = [];
+  const byIteration = new Map<number, GoalIterationBucket>();
+  const sortedRows = [...rows].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    return String(a.messageId).localeCompare(String(b.messageId));
+  });
+  for (const row of sortedRows) {
+    const goalIteration = getGoalIterationForMessageTime(row.createdAt, target, timeline);
+    if (!goalIteration) continue;
+    const bucket =
+      byIteration.get(goalIteration) ??
+      createGoalIterationBucket(goalIteration, target, timeline, row.createdAt);
+    if (!byIteration.has(goalIteration)) {
+      byIteration.set(goalIteration, bucket);
+      buckets.push(bucket);
+    }
+    bucket.messageIds.add(String(row.messageId));
+    const completedAt = row.completedAt ?? row.createdAt;
+    bucket.toolCallCount += row.toolCallCount;
+    bucket.tokensUsed += tokenTotal(row.tokens);
+    bucket.timeUsedSeconds += Math.max(0, Math.ceil((completedAt - row.createdAt) / 1000));
+    bucket.updatedAt = Math.max(bucket.updatedAt ?? 0, completedAt);
+  }
+  return buckets;
 }
 
 function collectGoalIterationBuckets(
