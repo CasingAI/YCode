@@ -7,6 +7,7 @@
 
 import type { SessionId } from "../interfaces/shared.js";
 import type {
+  HistoryTextPageFacts,
   ListSessionsInput,
   MessageWithParts,
   SessionInfo,
@@ -29,11 +30,9 @@ import {
 import type { IsolatedHistoryJob, IsolatedHistoryJobResult } from "./history-isolated-job.js";
 import {
   buildTurns,
-  countToolCalls,
   isHiddenHistorySession,
   makeSnippet,
   parseHistoryKeywords,
-  renderTurnsPage,
 } from "./history-projection.js";
 
 const DEFAULT_LIST_LIMIT = 20;
@@ -47,10 +46,25 @@ export interface HistoryStoreReads {
   getSession(sessionID: SessionId): Promise<SessionInfo | null>;
   messages(input: { sessionID: SessionId }): Promise<MessageWithParts[]>;
   sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>;
-  /** HistorySearch 的 SQL 下推读路径；缺席时回落逐会话 messages()，输出逐字一致。 */
+  /**
+   * HistorySearch 的 SQL 下推读路径；缺席时返回明确局部错误，不回退逐会话
+   * messages() 全量读取（超大会话治理，见 docs/specs/unbounded-history-read-inventory.md #2）。
+   */
   historyTextMessages?(
     input: { sessionIDs: SessionId[] },
   ): Promise<Record<string, MessageWithParts[]>>;
+  /**
+   * HistoryRead 有界文本页读：按段游标只读 text 片段形成有界页，同时给出
+   * 全文段数/字符数与会话工具调用总数；缺席时返回明确局部错误，不回退
+   * messages() 全量读取（入口清单 #1）。
+   */
+  historyTextPage?(input: {
+    sessionID: SessionId;
+    role: "assistant" | "user" | "both";
+    fromSegment?: number | null;
+    offset?: number;
+    maxChars?: number;
+  }): Promise<HistoryTextPageFacts>;
 }
 
 export function throwIfHistoryQueryAborted(signal?: AbortSignal): void {
@@ -155,36 +169,49 @@ export async function runHistoryReadQuery(
       error: `会话不存在：${sessionId}。先用 HistoryList 查到正确的 session id。`,
     });
   }
-  const messages = await store.messages({ sessionID: sessionId });
-  throwIfHistoryQueryAborted(options.signal);
-  const turns = buildTurns(messages, role);
+  // 有界文本页读：按段游标只读 text 片段，禁止 messages() 全量回退（入口清单 #1）。
   // 工具调用次数是会话级事实，与 role 过滤无关：role=user 时正文为空，
-  // 但会话做过多少次工具调用仍然要报出来。
-  const toolCallCount = countToolCalls(messages);
-  if (fromSegment !== null && (fromSegment < 1 || fromSegment > turns.length)) {
+  // 但会话做过多少次工具调用仍然要报出来（由窄读计数查询给出）。
+  if (!store.historyTextPage) {
     return buildReadFailure({
       status: "failed",
       sessionId,
       role,
-      error: `from_segment=${fromSegment} 超出范围：全文共 ${turns.length} 段`,
+      error: "当前存储未实现 HistoryRead 有界文本页读能力（historyTextPage），已拒绝无界全量读取。",
     });
   }
-  const page = renderTurnsPage(turns, pageRequest, toolCallCount);
+  const facts = await store.historyTextPage({
+    sessionID: sessionId,
+    role,
+    fromSegment,
+    offset: pageRequest.offset,
+    maxChars: pageRequest.maxChars,
+  });
+  throwIfHistoryQueryAborted(options.signal);
+  if (fromSegment !== null && (fromSegment < 1 || fromSegment > facts.totalSegments)) {
+    return buildReadFailure({
+      status: "failed",
+      sessionId,
+      role,
+      toolCallCount: facts.toolCallCount,
+      error: `from_segment=${fromSegment} 超出范围：全文共 ${facts.totalSegments} 段`,
+    });
+  }
   return {
     status: "success",
     sessionId,
     role,
     title: session.title !== "" ? session.title : null,
-    totalSegments: page.totalSegments,
-    totalChars: page.totalChars,
-    toolCallCount: page.toolCallCount,
+    totalSegments: facts.totalSegments,
+    totalChars: facts.totalChars,
+    toolCallCount: facts.toolCallCount,
     page: {
-      start: page.startOffset,
-      end: page.endOffset,
-      nextOffset: page.nextOffset,
-      viaSegment: page.viaSegment,
+      start: facts.startOffset,
+      end: facts.endOffset,
+      nextOffset: facts.nextOffset,
+      viaSegment: facts.viaSegment,
     },
-    content: page.content,
+    content: facts.content,
   };
 }
 
@@ -243,28 +270,32 @@ export async function runHistorySearchQuery(
     if (session.time.updated > spanMax) spanMax = session.time.updated;
   };
 
-  if (store.historyTextMessages) {
-    // SQL 下推路径：批量只读文本片段（工具/推理片段不出库），批间检查取消信号。
-    const readTextMessages = store.historyTextMessages.bind(store);
-    for (let start = 0; start < candidates.length; start += HISTORY_SEARCH_SESSION_BATCH) {
-      throwIfHistoryQueryAborted(options.signal);
-      const batch = candidates.slice(start, start + HISTORY_SEARCH_SESSION_BATCH);
-      const grouped = await readTextMessages({
-        sessionIDs: batch.map((session) => session.id as SessionId),
-      });
-      for (const session of batch) {
-        noteScanned(session);
-        const messages = grouped[session.id];
-        if (!messages) continue;
-        collectSessionHits(session, messages);
-      }
-    }
-  } else {
-    // 测试替身 / 未实现可选方法的宿主：逐会话读全文，行为与下推路径逐字一致。
-    for (const session of candidates) {
-      throwIfHistoryQueryAborted(options.signal);
+  if (!store.historyTextMessages) {
+    // 无下推读能力时返回明确局部错误，不回退逐会话 messages() 全量读取，
+    // 也不假报无命中（入口清单 #2，见 session-history-tools.md）。
+    return {
+      status: "failed",
+      query: input.query,
+      scopeNote: "",
+      hits: [],
+      total: 0,
+      offset: 0,
+      truncated: false,
+      error: "当前存储未实现 HistorySearch 文本搜索读能力（historyTextMessages），已拒绝无界全量读取。",
+    };
+  }
+  // SQL 下推路径：批量只读文本片段（工具/推理片段不出库），批间检查取消信号。
+  const readTextMessages = store.historyTextMessages.bind(store);
+  for (let start = 0; start < candidates.length; start += HISTORY_SEARCH_SESSION_BATCH) {
+    throwIfHistoryQueryAborted(options.signal);
+    const batch = candidates.slice(start, start + HISTORY_SEARCH_SESSION_BATCH);
+    const grouped = await readTextMessages({
+      sessionIDs: batch.map((session) => session.id as SessionId),
+    });
+    for (const session of batch) {
       noteScanned(session);
-      const messages = await store.messages({ sessionID: session.id as SessionId });
+      const messages = grouped[session.id];
+      if (!messages) continue;
       collectSessionHits(session, messages);
     }
   }
@@ -325,6 +356,16 @@ export async function runIsolatedHistoryQuery(
     return {
       kind: "historyTextMessages",
       output: await store.historyTextMessages(job.input),
+    };
+  }
+  if (job.kind === "historyTextPage") {
+    if (!store.historyTextPage) {
+      throw new Error("historyTextPage is not available on this store");
+    }
+    throwIfHistoryQueryAborted(options.signal);
+    return {
+      kind: "historyTextPage",
+      output: await store.historyTextPage(job.input),
     };
   }
   return {

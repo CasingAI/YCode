@@ -140,7 +140,7 @@ export const HistoryReadInputSchema = z
       .min(0)
       .optional()
       .describe(
-        `Maximum characters to return per call. Default ${HISTORY_DEFAULT_MAX_CHARS}; 0 = unbounded (a huge session can overflow the context window; only use when the full transcript is truly needed).`,
+        `Maximum characters to return per call. Default ${HISTORY_DEFAULT_MAX_CHARS}; 0 = read the full transcript logically, but a single call still returns one bounded page (default budget) with nextOffset to continue.`,
       ),
   })
   .strict();
@@ -151,7 +151,7 @@ export const HistoryReadPageSchema = z
   .object({
     start: z.number().int().nonnegative(),
     end: z.number().int().nonnegative(),
-    /** null 表示已到末尾（或 maxChars=0 全量）。 */
+    /** null 表示已到末尾；maxChars=0 时单次仍有界分页，续读传 offset=nextOffset。 */
     nextOffset: z.number().int().nonnegative().nullable(),
     /** fromSegment 命中时记录实际起始段号；纯 offset 翻页为 null。 */
     viaSegment: z.number().int().min(1).nullable(),

@@ -10,6 +10,8 @@ import type {
   CreateSessionTaskLinkInput,
   CreateSessionInput,
   FileDiff,
+  HistoryTextPageFacts,
+  SessionIndexFacts,
   ForkCommitBundle,
   ForkChildSessionMetadata,
   GoalStatus,
@@ -1038,6 +1040,44 @@ export class SqliteSessionStore
     return messageRepository.messages(this.db, input);
   }
 
+  // 超大会话治理窄读委托（入口清单 #3/#6/#7/#8/#10/#11）：同步直连仓储，
+  // 与 messages() 同形态；调用方禁止再用 messages() 全量后筛选。
+  async messagesPage(
+    input: Parameters<NonNullable<SessionStorePort["messagesPage"]>>[0],
+  ): Promise<MessageWithParts[]> {
+    return messageRepository.messagesPage(this.db, input);
+  }
+
+  async orderedMessageIds(
+    input: Parameters<NonNullable<SessionStorePort["orderedMessageIds"]>>[0],
+  ): Promise<string[]> {
+    return messageRepository.orderedMessageIds(this.db, input);
+  }
+
+  async sessionIndexFacts(
+    input: Parameters<NonNullable<SessionStorePort["sessionIndexFacts"]>>[0],
+  ): Promise<SessionIndexFacts> {
+    return messageRepository.sessionIndexFacts(this.db, input);
+  }
+
+  async findUserMessageIdBySourceCommandId(
+    input: Parameters<NonNullable<SessionStorePort["findUserMessageIdBySourceCommandId"]>>[0],
+  ): Promise<string | null> {
+    return messageRepository.findUserMessageIdBySourceCommandId(this.db, input);
+  }
+
+  async findMessageIdByMetadataValue(
+    input: Parameters<NonNullable<SessionStorePort["findMessageIdByMetadataValue"]>>[0],
+  ): Promise<string | null> {
+    return messageRepository.findMessageIdByMetadataValue(this.db, input);
+  }
+
+  async hasVisibleRealUserMessageAmong(
+    input: Parameters<NonNullable<SessionStorePort["hasVisibleRealUserMessageAmong"]>>[0],
+  ): Promise<boolean> {
+    return messageRepository.hasVisibleRealUserMessageAmong(this.db, input);
+  }
+
   async sessionMessageCounts(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>> {
     return messageRepository.sessionMessageCounts(this.db, input);
   }
@@ -1052,6 +1092,20 @@ export class SqliteSessionStore
     }
     const result = await this.runIsolatedHistoryJob({ kind: "historyTextMessages", input });
     return result.kind === "historyTextMessages" ? result.output : {};
+  }
+
+  async historyTextPage(
+    input: Parameters<NonNullable<SessionStorePort["historyTextPage"]>>[0],
+  ): Promise<HistoryTextPageFacts> {
+    // 与 historyTextMessages 同登记：文件库走只读旁路，内存库回落主连接。
+    if (!canOpenHistoryReadLane(this.dbPath)) {
+      return messageRepository.historyTextPage(this.db, input);
+    }
+    const result = await this.runIsolatedHistoryJob({ kind: "historyTextPage", input });
+    if (result.kind !== "historyTextPage") {
+      throw new Error("HistoryTextPage isolated job returned a mismatched result");
+    }
+    return result.output;
   }
 
   async runIsolatedHistoryJob(

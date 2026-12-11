@@ -20,17 +20,17 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 
 | # | 调用点 | 实际使用字段 | 分类 | 目标能力 | 状态 |
 |---|---|---|---|---|---|
-| 1 | `contracts/src/tools/history-query.ts:158` HistoryRead | 全部消息拼段、工具计数、分页渲染 | 尾窗/范围页 | 按段游标的文本页（只读 text 片段）+ 工具计数窄查询 | 待迁移 |
-| 2 | `contracts/src/tools/history-query.ts:267` HistorySearch 无旁路回退 | 全部消息拼段搜索 | — | 删除全量回退；无 `historyTextMessages` 时返回明确局部错误 | 待迁移 |
-| 3 | `core/src/runtime/methods/promote-orphaned-user-input.ts:109` | 按 `anchor.sourceCommandId` 查重一条 user 消息 | 点读 | `findUserMessageIdBySourceCommandId` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 1 | `contracts/src/tools/history-query.ts` HistoryRead | 全部消息拼段、工具计数、分页渲染 | 尾窗/范围页 | 按段游标的文本页（只读 text 片段）+ 工具计数窄查询 | 已完成：改走仓储 `historyTextPage`（两遍有界读、段序按消息稳定序重排），无能力返回明确局部错误、禁止全量回退；与 `buildTurns`/`renderTurnsPage` 真源差分测试通过（`boundedMessageReads`、`session-history-tools`）；`maxChars:0` 仍按默认 24000 字符有界分页 |
+| 2 | `contracts/src/tools/history-query.ts` HistorySearch 无旁路回退 | 全部消息拼段搜索 | — | 删除全量回退；无 `historyTextMessages` 时返回明确局部错误 | 已完成：删除内存全量回退分支；无 `historyTextMessages` 返回 `failed` 局部错误，下推窗口与段号坐标经差分测试等价 |
+| 3 | `core/src/runtime/methods/promote-orphaned-user-input.ts:109` | 按 `anchor.sourceCommandId` 查重一条 user 消息 | 点读 | `findUserMessageIdBySourceCommandId` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
 | 4 | `bootstrap/src/zcode-protocol-v4/assistant-feedback-persistence.ts:32` | 按 messageId 找一条 assistant 并改 metadata | 点读 | 既有 `messageWithParts` | 待迁移 |
 | 5 | `bootstrap/src/app/workflow-actor-transcript.ts:55` | 只要消息总数 `.length` | 计数 | `sessionMessageCounts` | 待迁移 |
-| 6 | `adapters/.../sqlite-session-store.ts:920` | 按 `metadata.contextId` 找一条消息 | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
-| 7 | `core/src/runtime/methods/stable-fork-boundary.ts:33` | boundary/start 定位、有序 ID 区间、前缀 ID 集合 | ID 范围 | `orderedMessageIds` + 最小信息扫描（序位替代前缀集合） | 待迁移（仅端口声明落盘，仓储实现未落盘） |
-| 8 | `core/src/runtime/methods/session-title.ts:633` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 6 | `adapters/.../sqlite-session-store.ts:920` | 按 `metadata.contextId` 找一条消息 | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
+| 7 | `core/src/runtime/methods/stable-fork-boundary.ts:33` | boundary/start 定位、有序 ID 区间、前缀 ID 集合 | ID 范围 | `orderedMessageIds` + 最小信息扫描（序位替代前缀集合） | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
+| 8 | `core/src/runtime/methods/session-title.ts:633` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
 | 9 | `core/src/runtime/methods/session-title.ts:419` | 最新可见 user 锚点 + 向前回填 1200 字符文本 | 尾窗/范围页 | 尾部文本页（只读 text 片段，倒序分页直至预算满足） | 待迁移 |
-| 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
-| 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 待迁移（仅端口声明落盘，仓储实现与协议改动未落盘） |
+| 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
+| 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 待迁移（仓储实现与 store 委托已落盘，协议与调用点未迁移） |
 | 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 整个内存历史发给抽取模型 | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 待迁移 |
 | 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近输出（待逐行确认使用字段后定类） | 以实际使用为准 | 点读或尾窗文本页 | 待迁移 |
 | 14 | `core/src/runtime/helpers/compact-preservation.ts:21` | 压缩保留轮次材料 | 显式批处理（收窄） | 只读保留轮次范围 | 待迁移 |

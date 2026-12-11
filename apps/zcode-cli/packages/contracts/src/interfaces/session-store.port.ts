@@ -1333,6 +1333,23 @@ export interface SessionIndexFacts {
   searchableText: string;
 }
 
+/**
+ * HistoryRead 有界文本页窄读的返回：段号坐标、分页换算与旧全量
+ * `buildTurns` + `renderTurnsPage` 路径逐字一致，但只计算本页所需段块，
+ * 并附全文段数/字符数与会话工具调用总数（会话级事实，与 role 过滤无关）。
+ * `maxChars=0` 只表示逻辑读全文，单次仍按默认页预算有界返回并给出 nextOffset。
+ */
+export interface HistoryTextPageFacts {
+  content: string;
+  totalSegments: number;
+  totalChars: number;
+  toolCallCount: number;
+  startOffset: number;
+  endOffset: number;
+  nextOffset: number | null;
+  viaSegment: number | null;
+}
+
 export interface SessionStorePort extends SubagentForkIsolationStorePort {
   createSession(input: CreateSessionInput): Promise<SessionInfo>;
   /**
@@ -1461,15 +1478,27 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
    * 跨会话搜索专用批量读（HistorySearch 的 SQL 下推读路径）。只返回带文本片段的
    * user/assistant 消息，parts 只含 text 类型片段；消息与片段的排序规则与
    * `messages()` 相同（段号坐标系不变），没有文本片段的消息不出现。未实现时
-   * HistorySearch 回落逐会话 `messages()`，输出必须逐字一致。
+   * HistorySearch 返回明确局部错误，不得回退逐会话 `messages()` 全量读取。
    */
   historyTextMessages?(
     input: { sessionIDs: SessionId[] },
   ): Promise<Record<string, MessageWithParts[]>>;
   /**
+   * HistoryRead 有界文本页读：按段游标只读 text 片段形成有界页，不把整个
+   * 会话的消息行解码进内存；段号坐标与 buildTurns 全量路径逐字一致。
+   * 未实现时 HistoryRead 返回明确局部错误，不得回退 messages() 全量读取。
+   */
+  historyTextPage?(input: {
+    sessionID: SessionId;
+    role: "assistant" | "user" | "both";
+    fromSegment?: number | null;
+    offset?: number;
+    maxChars?: number;
+  }): Promise<HistoryTextPageFacts>;
+  /**
    * History 三件套的隔离扫描作业。SQLite 文件库实现为只读旁路（独立线程、
-   * 一次性只读连接、同时只一路）；未实现时 handler 走 listSessions/messages
-   * 的内存循环。取消信号必须能终止正在跑的作业。
+   * 一次性只读连接、同时只一路）；未实现时 handler 走窄读方法的内存装配。
+   * 取消信号必须能终止正在跑的作业。
    */
   runIsolatedHistoryJob?(
     job: IsolatedHistoryJob,

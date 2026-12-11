@@ -7,7 +7,11 @@
 // 详见 docs/specs/session-history-tools.md。
 
 import type { MessageInfo, MessageWithParts } from "../interfaces/session-store.port.js";
-import { HISTORY_SNIPPET_CONTEXT_CHARS, type HistoryReadRole } from "./history.js";
+import {
+  HISTORY_DEFAULT_MAX_CHARS,
+  HISTORY_SNIPPET_CONTEXT_CHARS,
+  type HistoryReadRole,
+} from "./history.js";
 
 /** 子代理会话 id 前缀；list/search 默认隐藏，与 MCP server 行为一致。 */
 export const SUBAGENT_SESSION_ID_PREFIX = "sess_subagent_";
@@ -103,7 +107,7 @@ export interface HistoryTranscriptPage {
   toolCallCount: number;
   startOffset: number;
   endOffset: number;
-  /** null 表示已到末尾（或 maxChars=0 全量）。 */
+  /** null 表示已到末尾；maxChars=0 单次仍有界分页，续读传 offset=nextOffset。 */
   nextOffset: number | null;
   /** fromSegment 命中时记录实际起始段号；纯 offset 翻页为 null。 */
   viaSegment: number | null;
@@ -133,8 +137,11 @@ export function renderTurnsPage(
     startOffset = acc;
     viaSegment = page.fromSegment;
   }
-  const end = page.maxChars === 0 ? total : Math.min(total, startOffset + page.maxChars);
-  const nextOffset = page.maxChars === 0 || end >= total ? null : end;
+  // maxChars===0 只表示逻辑读全文：单次仍按默认页预算有界返回并给出 nextOffset，
+  // 禁止单次把整会话文本拼成一页返回（超大会话治理，见 session-history-tools.md）。
+  const budget = page.maxChars === 0 ? HISTORY_DEFAULT_MAX_CHARS : page.maxChars;
+  const end = Math.min(total, startOffset + budget);
+  const nextOffset = end >= total ? null : end;
   const content =
     startOffset >= total ? "（offset 已超出全文长度，没有更多内容）" : full.slice(startOffset, end);
   return {

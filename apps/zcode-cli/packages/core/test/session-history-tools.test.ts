@@ -104,6 +104,13 @@ function sessionInfo(id: string, overrides: Partial<SessionInfo> = {}): SessionI
   } as SessionInfo;
 }
 
+/** 按 historyTextMessages 契约投影：片段只剩 text、无文本片段的消息缺席。 */
+function projectTextOnly(messages: readonly MessageWithParts[]): MessageWithParts[] {
+  return messages
+    .map((row) => ({ info: row.info, parts: row.parts.filter((part) => part.type === "text") }))
+    .filter((row) => row.parts.length > 0);
+}
+
 function stubStore(
   sessions: SessionInfo[],
   messagesBySession: Record<string, MessageWithParts[]>,
@@ -113,6 +120,58 @@ function stubStore(
     listSessions: async () => sessions,
     getSession: async (sessionID: SessionId) => sessions.find((s) => s.id === sessionID) ?? null,
     messages: async ({ sessionID }: { sessionID: SessionId }) => messagesBySession[sessionID] ?? [],
+    // 超大会话治理后窄读为必备能力（见 session-history-tools.md）：替身以纯函数
+    // 投影模拟仓储窄读，坐标与全量路径逐字一致（仓储实现由 adapters 差分测试钉住）。
+    historyTextMessages: async ({ sessionIDs }: { sessionIDs: SessionId[] }) =>
+      Object.fromEntries(
+        sessionIDs
+          .filter((id) => id in messagesBySession)
+          .map((id) => [id, projectTextOnly(messagesBySession[id])]),
+      ),
+    historyTextPage: async (input: {
+      sessionID: SessionId;
+      role: "assistant" | "user" | "both";
+      fromSegment?: number | null;
+      offset?: number;
+      maxChars?: number;
+    }) => {
+      const messages = messagesBySession[input.sessionID] ?? [];
+      const turns = buildTurns(messages, input.role);
+      // renderTurnsPage 在 fromSegment 越界时会直接抛错；仓储窄读契约要求先返回
+      // 真实段数由装配层判定越界，故越界时返回空页携带真实 totalSegments。
+      const fromSegment = input.fromSegment ?? null;
+      if (fromSegment !== null && (fromSegment < 1 || fromSegment > turns.length)) {
+        return {
+          content: "",
+          totalSegments: turns.length,
+          totalChars: 0,
+          toolCallCount: countToolCalls(messages),
+          startOffset: 0,
+          endOffset: 0,
+          nextOffset: null,
+          viaSegment: fromSegment,
+        };
+      }
+      const page = renderTurnsPage(
+        turns,
+        {
+          offset: input.offset ?? 0,
+          maxChars: input.maxChars ?? 24000,
+          fromSegment: input.fromSegment ?? null,
+        },
+        countToolCalls(messages),
+      );
+      return {
+        content: page.content,
+        totalSegments: page.totalSegments,
+        totalChars: page.totalChars,
+        toolCallCount: page.toolCallCount,
+        startOffset: page.startOffset,
+        endOffset: page.endOffset,
+        nextOffset: page.nextOffset,
+        viaSegment: page.viaSegment,
+      };
+    },
     ...(counts
       ? {
           sessionMessageCounts: async ({ sessionIDs }: { sessionIDs: SessionId[] }) =>
@@ -228,7 +287,7 @@ test("坐标系一致性：search 命中段 N ≡ read(role=both, fromSegment=N)
   assert.ok(page.content.includes("alpha"));
 });
 
-test("renderTurnsPage：默认截断给 nextOffset，maxChars=0 全量，offset 越界有明确文案", () => {
+test("renderTurnsPage：默认截断给 nextOffset，maxChars=0 仍有界分页，offset 越界有明确文案", () => {
   const turns = buildTurns(threeTurns(), "both");
 
   const paged = renderTurnsPage(turns, { offset: 0, maxChars: 10, fromSegment: null });
@@ -860,6 +919,12 @@ test("HistorySearch：默认排除已归档，includeArchived=true 才纳入并�
     },
     getSession: async (sessionID: SessionId) => sessions.find((s) => s.id === sessionID) ?? null,
     messages: async ({ sessionID }: { sessionID: SessionId }) => messagesBySession[sessionID] ?? [],
+    historyTextMessages: async ({ sessionIDs }: { sessionIDs: SessionId[] }) =>
+      Object.fromEntries(
+        sessionIDs
+          .filter((id) => id in messagesBySession)
+          .map((id) => [id, projectTextOnly(messagesBySession[id])]),
+      ),
   } as unknown as SessionStorePort;
 
   const hidden = HistorySearchOutputSchema.parse(
@@ -1119,7 +1184,7 @@ function stubStoreWithTextPushdown(
   } as unknown as SessionStorePort;
 }
 
-test("HistorySearch：有/无 historyTextMessages 两种 store 输出逐字一致", async () => {
+test("HistorySearch：窄读路径输出与段号坐标一致，缺失窄读返回明确局部错误", async () => {
   const now = Date.now();
   const sessions = [
     sessionInfo("sess_main", { time: { created: now, updated: now } }),
@@ -1130,20 +1195,30 @@ test("HistorySearch：有/无 historyTextMessages 两种 store 输出逐字一�
     // 工具片段在前、文本在后：下推路径剥掉工具片段后，段号必须与全文路径一致
     sess_tools: [assistantTurnWithToolPart("工具会话的 root cause 分析")],
   };
-  const plain = HistorySearchOutputSchema.parse(
-    await historySearchToolEntry.handler({ query: "root cause" }, fakeContext(stubStore(sessions, messagesBySession))),
-  );
   const pushed = HistorySearchOutputSchema.parse(
     await historySearchToolEntry.handler(
       { query: "root cause" },
       fakeContext(stubStoreWithTextPushdown(sessions, messagesBySession)),
     ),
   );
-  assert.deepEqual(pushed, plain);
+  assert.equal(pushed.status, "success");
   assert.deepEqual(
     pushed.hits.map((h) => [h.sessionId, h.segment]),
     [["sess_main", 1], ["sess_tools", 1]],
   );
+
+  // 缺失 historyTextMessages 的宿主不得回退逐会话全量读取，必须返回明确局部错误。
+  const bare = {
+    listSessions: async () => sessions,
+    getSession: async (sessionID: SessionId) => sessions.find((s) => s.id === sessionID) ?? null,
+    messages: async ({ sessionID }: { sessionID: SessionId }) => messagesBySession[sessionID] ?? [],
+  } as unknown as SessionStorePort;
+  const missing = HistorySearchOutputSchema.parse(
+    await historySearchToolEntry.handler({ query: "root cause" }, fakeContext(bare)),
+  );
+  assert.equal(missing.status, "failed");
+  assert.equal(missing.hits.length, 0);
+  assert.ok(missing.error?.includes("historyTextMessages"), `错误文案应说明缺失能力：${missing.error}`);
 });
 
 test("HistorySearch：时间窗经 updatedSince 下推给 listSessions", async () => {

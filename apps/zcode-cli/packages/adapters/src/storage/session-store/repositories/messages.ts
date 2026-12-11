@@ -1,13 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  HistoryTextPageFacts,
   MessageId,
   MessageInfo,
   MessagePart,
   MessageWithParts,
   PartId,
   SessionId,
+  SessionIndexFacts,
   SessionStorePort,
 } from "@zcode/contracts";
+import { HISTORY_DEFAULT_MAX_CHARS } from "@zcode/contracts";
+import { parseModelSelectionValue } from "@zcode/contracts/model";
 import { decodeMessageRow, decodePartRow, partCreatedAt } from "../codecs.js";
 import { encodeJson } from "../json.js";
 import type { MessageRow, PartRow } from "../rows.js";
@@ -355,6 +359,610 @@ export async function historyTextMessages(
   return result;
 }
 
+// ── 超大会话治理窄读（见 docs/specs/unbounded-history-read-inventory.md）──
+// 排序键与 messages() 逐字一致：sequence is null, sequence, time_created, rowid。
+// 定序只读 id 列；选中后只解码选中的行，禁止整包读出再切片。
+const MESSAGE_ORDER = "sequence is null, sequence, time_created, rowid";
+const PART_ORDER = "message_id, sequence is null, sequence, time_created, id";
+
+type OrderedKeyRow = {
+  id: string;
+  sequence: number | null;
+  time_created: number;
+  rowid: number;
+};
+
+function readOrderedKeys(db: DatabaseSync, sessionID: SessionId): OrderedKeyRow[] {
+  return db
+    .prepare(
+      `select id, sequence, time_created, rowid from message
+      where session_id = ?
+      order by ${MESSAGE_ORDER}`,
+    )
+    .all(sessionID) as unknown as OrderedKeyRow[];
+}
+
+function compareOrderedKey(a: OrderedKeyRow, b: OrderedKeyRow): number {
+  const aNull = a.sequence === null ? 1 : 0;
+  const bNull = b.sequence === null ? 1 : 0;
+  if (aNull !== bNull) return aNull - bNull;
+  if (a.sequence !== null && b.sequence !== null && a.sequence !== b.sequence) {
+    return a.sequence - b.sequence;
+  }
+  if (a.time_created !== b.time_created) return a.time_created - b.time_created;
+  return a.rowid - b.rowid;
+}
+
+function orderIndexOf(keys: readonly OrderedKeyRow[], messageId: string): number {
+  return keys.findIndex((key) => key.id === messageId);
+}
+
+/** 审计用：返回与 SQL 排序逐字一致的键比较结果（单测差分留痕）。 */
+export function compareOrderedKeysForTest(a: OrderedKeyRow, b: OrderedKeyRow): number {
+  return compareOrderedKey(a, b);
+}
+
+/** 只查 id 列按稳定序返回（与 `messages()` 的消息顺序逐字一致）。 */
+export async function orderedMessageIds(
+  db: DatabaseSync,
+  input: { sessionID: SessionId },
+): Promise<string[]> {
+  return readOrderedKeys(db, input.sessionID).map((key) => key.id);
+}
+
+/**
+ * 有界分页读：定序、锚点范围与 limit 全部在存储层内完成，只解码选中消息。
+ * `tail=true` 取过滤集最后 limit 条，否则取前 limit 条；`limit` 缺省返回过滤集全部。
+ * 锚点语义与旧全量后切片对齐：`afterMessageId` 取序位之后（缺席等价从头），
+ * `beforeMessageId` 取序位之前（缺席为空）。`messageIds` 先限定集合（未知 id 静默缺席）。
+ */
+export async function messagesPage(
+  db: DatabaseSync,
+  input: {
+    sessionID: SessionId;
+    messageIds?: readonly string[];
+    afterMessageId?: string;
+    beforeMessageId?: string;
+    limit?: number;
+    tail?: boolean;
+  },
+): Promise<MessageWithParts[]> {
+  let keys = readOrderedKeys(db, input.sessionID);
+  if (input.messageIds !== undefined) {
+    const allowed = new Set(input.messageIds);
+    keys = keys.filter((key) => allowed.has(key.id));
+  }
+  let start = 0;
+  let end = keys.length;
+  if (input.afterMessageId !== undefined) {
+    const index = orderIndexOf(keys, input.afterMessageId);
+    start = index >= 0 ? index + 1 : 0;
+  }
+  if (input.beforeMessageId !== undefined) {
+    const index = orderIndexOf(keys, input.beforeMessageId);
+    end = index >= 0 ? index : 0;
+  }
+  let selected = keys.slice(start, Math.max(start, end));
+  if (input.limit !== undefined) {
+    const limit = Math.max(0, Math.floor(input.limit));
+    selected =
+      input.tail === true
+        ? selected.slice(limit === 0 ? selected.length : -limit)
+        : selected.slice(0, limit);
+  }
+  if (selected.length === 0) return [];
+  const selectedIds = selected.map((key) => key.id);
+  const placeholders = selectedIds.map(() => "?").join(", ");
+  const messageRows = db
+    .prepare(`select * from message where session_id = ? and id in (${placeholders})`)
+    .all(input.sessionID, ...selectedIds) as unknown as MessageRow[];
+  const messageById = new Map(messageRows.map((row) => [row.id, row] as const));
+  const partRows = db
+    .prepare(
+      `select * from part
+      where session_id = ? and message_id in (${placeholders})
+      order by ${PART_ORDER}`,
+    )
+    .all(input.sessionID, ...selectedIds) as unknown as PartRow[];
+  const partsByMessage = new Map<string, MessagePart[]>();
+  for (const row of partRows) {
+    const part = decodePartRow(row);
+    const list = partsByMessage.get(row.message_id) ?? [];
+    list.push(part);
+    partsByMessage.set(row.message_id, list);
+  }
+  const result: MessageWithParts[] = [];
+  for (const id of selectedIds) {
+    const row = messageById.get(id);
+    if (!row) continue;
+    result.push({
+      info: decodeMessageRow(row),
+      parts: partsByMessage.get(row.id) ?? [],
+    });
+  }
+  return result;
+}
+
+const SEARCHABLE_TEXT_MAX_CHARS = 200_000;
+
+type IndexFactMessageRow = {
+  id: string;
+  time_created: number;
+  data: string;
+};
+
+type IndexFactPartRow = {
+  message_id: string;
+  data: string;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function metadataRecord(value: unknown): Record<string, unknown> | undefined {
+  return asRecord(value);
+}
+
+function partTextOf(part: Record<string, unknown>): string {
+  return typeof part.text === "string" ? part.text : "";
+}
+
+type ProjectionPolicy =
+  | "realUserInput"
+  | "visibleAssistant"
+  | "providerContextOnly"
+  | "timelineOnly"
+  | "hiddenSynthetic";
+
+const PROVIDER_CONTEXT_SYNTHETIC_SOURCES = new Set([
+  "agent_control_message",
+  "background_task",
+  "goal-continuation",
+  "goal_completion_verification",
+  "goal_state_change",
+  "plugin_reference",
+  "queued_system_notification",
+  "resume_goal_state",
+  "resume_referenced_session_context",
+  "rewind",
+  "selection_side_chat",
+  "subagent",
+  "subagent_message",
+  "target_continuation",
+  "task_notification",
+  "task_status",
+  "todo_reminder",
+]);
+
+/**
+ * 投影策略真源的存储层镜像（packages/shared/src/conversation-message-projection-policy.ts）。
+ * 判定顺序与共享实现逐分支一致；派生字段只能经此函数，禁止按 role/文本另写近似判定。
+ */
+function projectionPolicy(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): ProjectionPolicy {
+  const semantics = asRecord(info.semantics);
+  if (semantics?.kind === "compact_summary" || info.summary !== undefined) {
+    return "providerContextOnly";
+  }
+  if (semantics) {
+    if (semantics.kind === "timeline_event") return "timelineOnly";
+    if (
+      semantics.origin === "real_user" &&
+      info.synthetic !== true &&
+      info.visibility !== "model-only"
+    ) {
+      return "realUserInput";
+    }
+    if (
+      info.role === "assistant" &&
+      semantics.kind === "assistant_response" &&
+      semantics.uiVisibility === "visible" &&
+      semantics.transcriptVisibility === "visible"
+    ) {
+      return "visibleAssistant";
+    }
+    if (semantics.providerVisibility === "visible") return "providerContextOnly";
+    if (semantics.kind === "fork_notice") return "timelineOnly";
+    if (
+      semantics.origin === "agent_runtime" ||
+      semantics.uiVisibility === "hidden" ||
+      semantics.transcriptVisibility === "hidden"
+    ) {
+      return "hiddenSynthetic";
+    }
+  }
+  const hasModelOnlyPart = parts.some((part) => {
+    const meta = metadataRecord(part.metadata);
+    return meta?.visibility === "model-only" || stringValue(meta?.source) === "goal-continuation";
+  });
+  if (info.visibility === "model-only" || hasModelOnlyPart) return "providerContextOnly";
+  const infoMetadata = metadataRecord(info.metadata);
+  const isTimelineOnly =
+    semantics?.kind === "timeline_event" ||
+    stringValue(info.source) === "fork" ||
+    stringValue(infoMetadata?.source) === "fork" ||
+    parts.some((part) => {
+      const meta = metadataRecord(part.metadata);
+      if (part.type === "timeline") return true;
+      const forkContext = asRecord(meta?.forkContext);
+      if (forkContext?.kind === "session_fork") return true;
+      return (
+        part.type === "compaction" &&
+        (typeof meta?.timelineStatus === "string" || typeof part.summaryMessageId === "string")
+      );
+    });
+  if (isTimelineOnly) return "timelineOnly";
+  const source =
+    stringValue(info.source) ??
+    stringValue(infoMetadata?.source) ??
+    stringValue(semantics?.source) ??
+    parts
+      .map((part) => stringValue(metadataRecord(part.metadata)?.source))
+      .find((value): value is string => Boolean(value));
+  if (source === "fork") return "timelineOnly";
+  if (source !== undefined && PROVIDER_CONTEXT_SYNTHETIC_SOURCES.has(source)) {
+    return "providerContextOnly";
+  }
+  const joined = parts
+    .filter((part) => part.type === "text" && part.ignored !== true)
+    .map((part) => partTextOf(part))
+    .join("");
+  const trimmedStart = joined.trimStart();
+  const hasLegacySystemText =
+    trimmedStart.startsWith('<system-reminder source="goal-continuation">') ||
+    (trimmedStart.startsWith("<system-reminder>") &&
+      (trimmedStart.includes("Continue working toward the active session goal.") ||
+        trimmedStart.includes("Current session goal state"))) ||
+    trimmedStart.includes("Conversation rewind applied.") ||
+    trimmedStart.includes("Workspace rewind applied.");
+  if (hasLegacySystemText) return "providerContextOnly";
+  const hasSynthetic = info.synthetic === true || parts.some((part) => part.synthetic === true);
+  const hasLegacyNotificationText =
+    trimmedStart.startsWith("<task-notification>") ||
+    trimmedStart.startsWith("<subagent-notification>");
+  if (hasSynthetic && hasLegacyNotificationText) return "providerContextOnly";
+  if (hasSynthetic) return "hiddenSynthetic";
+  return info.role === "assistant" ? "visibleAssistant" : "realUserInput";
+}
+
+function textPartsOf(parts: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  return parts.filter((part) => part.type === "text");
+}
+
+function isModelOnlySyntheticUserMessage(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): boolean {
+  if (info.role !== "user") return false;
+  const infoMetadata = metadataRecord(info.metadata);
+  if (
+    stringValue(info.source) === "subagent_message" ||
+    stringValue(infoMetadata?.source) === "subagent_message" ||
+    parts.some(
+      (part) =>
+        part.type === "text" &&
+        stringValue(metadataRecord(part.metadata)?.source) === "subagent_message",
+    )
+  ) {
+    return true;
+  }
+  const policy = projectionPolicy(info, parts);
+  return policy === "providerContextOnly" || policy === "hiddenSynthetic";
+}
+
+function isCompactSummaryMessage(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): boolean {
+  if (info.role !== "user") return false;
+  return parts.some((part) => {
+    if (part.type !== "compaction") return false;
+    const meta = metadataRecord(part.metadata);
+    return typeof meta?.timelineStatus !== "string";
+  });
+}
+
+function isGoalContinuationReminderText(text: string): boolean {
+  const normalized = text.trimStart();
+  return (
+    normalized.startsWith('<system-reminder source="goal-continuation">') ||
+    (normalized.startsWith("<system-reminder>") &&
+      normalized.includes("Continue working toward the active session goal."))
+  );
+}
+
+function isGoalStateReminderText(text: string): boolean {
+  const normalized = text.trimStart();
+  return normalized.startsWith("<system-reminder>") && normalized.includes("Current session goal state");
+}
+
+function isGoalContinuationReminderMessage(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): boolean {
+  if (info.role !== "user") return false;
+  const joined = textPartsOf(parts)
+    .map((part) => partTextOf(part))
+    .join("");
+  return (
+    stringValue(info.source) === "goal-continuation" ||
+    stringValue(metadataRecord(info.metadata)?.source) === "goal-continuation" ||
+    isGoalContinuationReminderText(joined)
+  );
+}
+
+function isGoalModelOnlyReminderMessage(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): boolean {
+  return (
+    info.role === "user" &&
+    (isGoalContinuationReminderMessage(info, parts) ||
+      isGoalStateReminderText(
+        textPartsOf(parts)
+          .map((part) => partTextOf(part))
+          .join(""),
+      ))
+  );
+}
+
+/** 与 resolveZCodeVisibleSessionTitle 的首条 user 选择一致：realUserInput 且非 goal model-only 提醒。 */
+function isRealUserInputForTitle(
+  info: Record<string, unknown>,
+  parts: readonly Record<string, unknown>[],
+): boolean {
+  return (
+    info.role === "user" &&
+    projectionPolicy(info, parts) === "realUserInput" &&
+    !isGoalModelOnlyReminderMessage(info, parts)
+  );
+}
+
+function latestModelFromInfo(info: Record<string, unknown>) {
+  if (info.role === "user") {
+    return parseModelSelectionValue(info.modelSelection);
+  }
+  if (info.role === "assistant") {
+    const providerId = info.providerId;
+    const modelId = info.modelId;
+    if (typeof providerId === "string" && providerId && typeof modelId === "string" && modelId) {
+      const selection = parseModelSelectionValue({
+        providerId,
+        modelId,
+        ...(typeof info.reasoningLevel === "string" && info.reasoningLevel
+          ? { options: { reasoningLevel: info.reasoningLevel } }
+          : {}),
+      });
+      return selection;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 索引事实窄读：只在 `activeMessageIds`（缺省全会话）上计算，不得全量解码 parts。
+ * 只取派生所需列（message: data/time_created；text/compaction 片段 data），
+ * 可见性/标题/搜索口径与 services 全量推导逐字一致（见实现注释指向的共享真源）。
+ * `hasUserVisibleContent` 只算消息侧存在性（标题/target 短路由 Host 侧负责）。
+ */
+export async function sessionIndexFacts(
+  db: DatabaseSync,
+  input: { sessionID: SessionId; activeMessageIds?: readonly string[] },
+): Promise<SessionIndexFacts> {
+  const keys = readOrderedKeys(db, input.sessionID);
+  let orderedKeys = keys;
+  if (input.activeMessageIds !== undefined) {
+    const allowed = new Set(input.activeMessageIds);
+    orderedKeys = keys.filter((key) => allowed.has(key.id));
+  }
+  if (orderedKeys.length === 0) {
+    return { hasUserVisibleContent: false, searchableText: "" };
+  }
+  const ids = orderedKeys.map((key) => key.id);
+  const placeholders = ids.map(() => "?").join(", ");
+  const messageRows = db
+    .prepare(
+      `select id, time_created, data from message
+      where session_id = ? and id in (${placeholders})`,
+    )
+    .all(input.sessionID, ...ids) as unknown as IndexFactMessageRow[];
+  const messageInfoById = new Map<string, Record<string, unknown>>();
+  const createdAtById = new Map<string, number>();
+  for (const row of messageRows) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.data) as unknown;
+    } catch {
+      parsed = undefined;
+    }
+    const info = asRecord(parsed) ?? {};
+    messageInfoById.set(row.id, info);
+    createdAtById.set(row.id, row.time_created);
+  }
+  const partRows = db
+    .prepare(
+      `select message_id, data from part
+      where session_id = ? and message_id in (${placeholders})
+        and (json_extract(data, '$.type') = 'text' or json_extract(data, '$.type') = 'compaction')
+      order by ${PART_ORDER}`,
+    )
+    .all(input.sessionID, ...ids) as unknown as IndexFactPartRow[];
+  const partsByMessage = new Map<string, Record<string, unknown>[]>();
+  for (const row of partRows) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.data) as unknown;
+    } catch {
+      continue;
+    }
+    const part = asRecord(parsed);
+    if (!part) continue;
+    const list = partsByMessage.get(row.message_id) ?? [];
+    list.push(part);
+    partsByMessage.set(row.message_id, list);
+  }
+
+  let latestModel: SessionIndexFacts["latestModel"] = undefined;
+  for (let index = orderedKeys.length - 1; index >= 0; index -= 1) {
+    const info = messageInfoById.get(orderedKeys[index]!.id);
+    if (!info) continue;
+    const model = latestModelFromInfo(info);
+    if (model) {
+      latestModel = model;
+      break;
+    }
+  }
+
+  let hasUserVisibleContent = false;
+  let derivedTitleText: string | undefined = undefined;
+  let firstUserMessage: SessionIndexFacts["firstUserMessage"] = undefined;
+  const searchableParts: string[] = [];
+  let searchableTotal = 0;
+
+  for (const key of orderedKeys) {
+    const info = messageInfoById.get(key.id) ?? {};
+    const parts = partsByMessage.get(key.id) ?? [];
+    const role = typeof info.role === "string" ? info.role : "";
+
+    if (
+      role === "user" &&
+      !hasUserVisibleContent &&
+      !isModelOnlySyntheticUserMessage(info, parts) &&
+      textPartsOf(parts).some((part) => partTextOf(part).trim().length > 0)
+    ) {
+      hasUserVisibleContent = true;
+    }
+
+    if (derivedTitleText === undefined && isRealUserInputForTitle(info, parts)) {
+      const text = textPartsOf(parts)
+        .map((part) => partTextOf(part))
+        .join("")
+        .trim();
+      if (text) {
+        derivedTitleText = text.slice(0, 80);
+      }
+    }
+
+    const isVisible = !isModelOnlySyntheticUserMessage(info, parts) && !isCompactSummaryMessage(info, parts);
+    if (isVisible && searchableTotal < SEARCHABLE_TEXT_MAX_CHARS) {
+      const texts = textPartsOf(parts);
+      if (texts.length > 0) {
+        const chosen = role === "assistant" ? texts.slice(-1) : texts;
+        for (const part of chosen) {
+          const content = partTextOf(part).trim();
+          if (!content) continue;
+          searchableParts.push(content);
+          searchableTotal += content.length;
+          if (searchableTotal >= SEARCHABLE_TEXT_MAX_CHARS) break;
+        }
+      }
+    }
+  }
+
+  const firstUserKeys = orderedKeys
+    .filter((key) => {
+      const info = messageInfoById.get(key.id);
+      return info?.role === "user";
+    })
+    .sort((a, b) => {
+      const aInfo = messageInfoById.get(a.id) ?? {};
+      const bInfo = messageInfoById.get(b.id) ?? {};
+      const aCreated = createdAtById.get(a.id) ?? a.time_created;
+      const bCreated = createdAtById.get(b.id) ?? b.time_created;
+      if (aCreated !== bCreated) return aCreated - bCreated;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  const firstKey = firstUserKeys[0];
+  if (firstKey) {
+    const parts = partsByMessage.get(firstKey.id) ?? [];
+    const text = parts
+      .map((part) => (part.type === "text" ? partTextOf(part) : ""))
+      .join("\n");
+    firstUserMessage = {
+      createdAt: createdAtById.get(firstKey.id) ?? firstKey.time_created,
+      text,
+    };
+  }
+
+  return {
+    ...(latestModel ? { latestModel } : {}),
+    hasUserVisibleContent,
+    ...(derivedTitleText !== undefined ? { derivedTitleText } : {}),
+    ...(firstUserMessage ? { firstUserMessage } : {}),
+    searchableText: searchableParts.join("\n").slice(0, SEARCHABLE_TEXT_MAX_CHARS),
+  };
+}
+
+/** 按 user 消息的 `anchor.sourceCommandId` 定序取第一条匹配的 id，无则 null。 */
+export async function findUserMessageIdBySourceCommandId(
+  db: DatabaseSync,
+  input: { sessionID: SessionId; sourceCommandId: string },
+): Promise<string | null> {
+  const rows = db
+    .prepare(
+      `select id from message
+      where session_id = ? and json_extract(data, '$.role') = 'user'
+        and json_extract(data, '$.anchor.sourceCommandId') = ?
+      order by ${MESSAGE_ORDER}
+      limit 1`,
+    )
+    .all(input.sessionID, input.sourceCommandId) as unknown as Array<{ id: string }>;
+  return rows[0]?.id ?? null;
+}
+
+const METADATA_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/** 按 `info.metadata[key] === value` 定序取第一条匹配的 id，无则 null。key 非法抛错。 */
+export async function findMessageIdByMetadataValue(
+  db: DatabaseSync,
+  input: { sessionID: SessionId; key: string; value: string },
+): Promise<string | null> {
+  if (!METADATA_KEY_PATTERN.test(input.key)) {
+    throw new Error(`Invalid metadata key: ${input.key}`);
+  }
+  const rows = db
+    .prepare(
+      `select id from message
+      where session_id = ? and json_extract(data, '$.metadata.${input.key}') = ?
+      order by ${MESSAGE_ORDER}
+      limit 1`,
+    )
+    .all(input.sessionID, input.value) as unknown as Array<{ id: string }>;
+  return rows[0]?.id ?? null;
+}
+
+/**
+ * `messageIds` 中是否存在可见真实用户消息；判定与 session-title.ts 的
+ * `isVisibleRealUserMessage` 在 info 层等价（user 且非 synthetic 且非 model-only）。
+ */
+export async function hasVisibleRealUserMessageAmong(
+  db: DatabaseSync,
+  input: { sessionID: SessionId; messageIds: readonly string[] },
+): Promise<boolean> {
+  if (input.messageIds.length === 0) return false;
+  const ids = [...new Set(input.messageIds)];
+  const placeholders = ids.map(() => "?").join(", ");
+  const count = db
+    .prepare(
+      `select count(*) as n from message
+      where session_id = ? and id in (${placeholders})
+        and json_extract(data, '$.role') = 'user'
+        and json_extract(data, '$.synthetic') is not 1
+        and json_extract(data, '$.visibility') is not 'model-only'`,
+    )
+    .get(input.sessionID, ...ids) as unknown as { n: number } | undefined;
+  return (count?.n ?? 0) > 0;
+}
+
 export async function messageWithParts(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },
@@ -377,4 +985,272 @@ export async function messageWithParts(
     info: decodeMessageRow(messageRow),
     parts: partRows.map(decodePartRow),
   };
+}
+
+
+// ── HistoryRead 有界文本页（入口清单 #1，见 docs/specs/session-history-tools.md）──
+// 与旧 buildTurns + renderTurnsPage 全量路径逐字等价：段头 `[序号] 时间 role`、
+// 段间 "\n\n"、文本片段过滤（trim 为空丢弃、原样 join("\n")、空串再滤）、
+// wantMessage 的 role/semantics 判定。但实现上按消息逐条流式迭代 text 片段
+// （走 part_history_text_idx 覆盖索引），只保留页窗口内的段块，全文总量只累加
+// 长度，禁止把整个会话拼成 full 字符串或解码全部行。
+// 段判定必须与 contracts 的 wantMessage 逐分支一致，改一处必须同步另一处并
+// 重跑 boundedMessageReads 与 historyTextPage 差分测试。
+
+type HistorySegmentMeta = {
+  messageId: string;
+  role: "user" | "assistant";
+  at: number | null;
+  length: number;
+};
+
+function historyTextWant(info: MessageInfo, roleWanted: "assistant" | "user" | "both"): boolean {
+  if (info.role !== "user" && info.role !== "assistant") return false;
+  const sem = info.semantics;
+  if (sem?.kind === "timeline_event") return false;
+  if (sem?.transcriptVisibility === "hidden") return false;
+  const wantUser = roleWanted === "user" || (roleWanted === "both" && info.role === "user");
+  if (wantUser && sem?.origin !== "real_user") return false;
+  return roleWanted === "both" || info.role === roleWanted;
+}
+
+// 与 contracts formatHistoryTime 逐字一致：有效时间才格式化，否则 "-"。
+function formatHistoryTextTime(ms: number | null): string {
+  const date = ms ? new Date(ms) : undefined;
+  if (!date || Number.isNaN(date.getTime())) return "-";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function parseLightMessage(data: string): Record<string, unknown> {
+  const value = JSON.parse(data) as unknown;
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function lightCreatedAt(light: Record<string, unknown> | undefined): number | null {
+  const time = light?.time as { created?: unknown } | undefined;
+  return typeof time?.created === "number" ? time.created : null;
+}
+
+export async function historyTextPage(
+  db: DatabaseSync,
+  input: {
+    sessionID: SessionId;
+    role: "assistant" | "user" | "both";
+    fromSegment?: number | null;
+    offset?: number;
+    maxChars?: number;
+  },
+): Promise<HistoryTextPageFacts> {
+  const keys = readOrderedKeys(db, input.sessionID);
+  const toolRow = db
+    .prepare(
+      "select count(*) as n from part where session_id = ? and json_extract(data, '$.type') = 'tool'",
+    )
+    .get(input.sessionID) as unknown as { n: number } | undefined;
+  const toolCallCount = toolRow?.n ?? 0;
+
+  const budget =
+    input.maxChars === undefined || input.maxChars === 0
+      ? HISTORY_DEFAULT_MAX_CHARS
+      : input.maxChars;
+
+  // 窗口定位须先知道各段块长：流式扫一遍只建段界（消息 id + 块长），不保留正文。
+  // 消息行判定走轻量列（role + semantics 子字段 + time.created），避免全量解码；
+  // 页窗口确定后只对窗口内段点读正文。此为两遍有界读，两遍都只碰 text 片段。
+  const segments: HistorySegmentMeta[] = [];
+  let totalChars = 0;
+  if (keys.length > 0) {
+    const placeholders = keys.map(() => "?").join(", ");
+    const messageRows = db
+      .prepare(`select id, data from message where session_id = ? and id in (${placeholders})`)
+      .all(input.sessionID, ...keys.map((key) => key.id)) as unknown as Array<{
+      id: string;
+      data: string;
+    }>;
+    const lightById = new Map<string, Record<string, unknown>>();
+    for (const row of messageRows) lightById.set(row.id, parseLightMessage(row.data));
+    const textPartStatement = db.prepare(
+      `select message_id, data from part
+      where json_extract(data, '$.type') = 'text' and session_id = ?
+      order by message_id, sequence is null, sequence, time_created, id`,
+    );
+    // 片段按 message_id 字典序流式迭代（走覆盖索引），但段序必须服从消息稳定序
+    // （keys 的 sequence/time_created/rowid）：先按 id 字典序收齐各段长度，
+    // 再按 keys 下标重排后统一计算段号头与 totalChars，避免 id 命名与
+    // 稳定序不一致时段号头错位（boundedMessageReads 差分测试覆盖）。
+    const keyIndexById = new Map<string, number>();
+    keys.forEach((key, index) => keyIndexById.set(key.id, index));
+    const rawSegments: Array<Omit<HistorySegmentMeta, "length"> & { textLength: number }> = [];
+    let currentId: string | null = null;
+    let currentWanted = false;
+    let currentTextLength = 0;
+    let currentPieceCount = 0;
+    const finishSegment = (): void => {
+      if (currentId === null || currentPieceCount === 0) return;
+      const light = lightById.get(currentId);
+      const at = lightCreatedAt(light);
+      const role = light?.role === "assistant" ? "assistant" : "user";
+      rawSegments.push({ messageId: currentId, role, at, textLength: currentTextLength });
+    };
+    for (const record of textPartStatement.iterate(input.sessionID) as Iterable<{
+      message_id: string;
+      data: string;
+    }>) {
+      if (currentId !== null && record.message_id !== currentId) {
+        finishSegment();
+        currentId = null;
+        currentWanted = false;
+        currentTextLength = 0;
+        currentPieceCount = 0;
+      }
+      if (currentId === null) {
+        currentId = record.message_id;
+        const light = lightById.get(record.message_id);
+        const info = light
+          ? (decodeMessageRow({
+              id: record.message_id,
+              session_id: input.sessionID,
+              sequence: null,
+              time_created: 0,
+              time_updated: 0,
+              data: JSON.stringify(light),
+            } as MessageRow) as MessageInfo)
+          : null;
+        currentWanted = info ? historyTextWant(info, input.role) : false;
+      }
+      if (!currentWanted) continue;
+      const part = decodePartRow({
+        id: "",
+        message_id: record.message_id,
+        session_id: input.sessionID,
+        sequence: null,
+        time_created: 0,
+        time_updated: 0,
+        data: record.data,
+      } as PartRow);
+      if (part.type !== "text") continue;
+      if (part.text.trim() === "") continue;
+      if (part.text === "") continue;
+      currentTextLength += part.text.length + (currentPieceCount > 0 ? 1 : 0);
+      currentPieceCount += 1;
+    }
+    finishSegment();
+    // 按消息稳定序（keys 下标）重排后统一计算段号头长与全文总量。
+    rawSegments.sort(
+      (a, b) =>
+        (keyIndexById.get(a.messageId) ?? Number.MAX_SAFE_INTEGER) -
+        (keyIndexById.get(b.messageId) ?? Number.MAX_SAFE_INTEGER),
+    );
+    for (const seg of rawSegments) {
+      const head = `[${segments.length + 1}] ${formatHistoryTextTime(seg.at)} ${seg.role}\n`;
+      const length = head.length + seg.textLength;
+      segments.push({ messageId: seg.messageId, role: seg.role, at: seg.at, length });
+      totalChars += length + (segments.length > 1 ? 2 : 0);
+    }
+  }
+
+  const totalSegments = segments.length;
+  const startOffset = resolvePageStart(segments, input);
+  const outOfRange = startOffset >= totalChars;
+  const endOffset = Math.min(totalChars, startOffset + budget);
+  const nextOffset = endOffset >= totalChars ? null : endOffset;
+
+  let content = "";
+  if (outOfRange) {
+    content = "（offset 已超出全文长度，没有更多内容）";
+  } else {
+    const pieces: string[] = [];
+    let remaining = endOffset - startOffset;
+    for (let i = 0; i < segments.length && remaining > 0; i++) {
+      // 全文坐标：段 i 块区间 [blockStart, blockEnd)，段间分隔符占 2 字符，
+      // 分页必须按全文逐字切片（含跨段分隔符），与真源 full.slice 逐字一致。
+      const blockStart = pageStartOf(segments, i);
+      const blockEnd = blockStart + segments[i].length;
+      const segNumber = i + 1;
+      const block = readSegmentBlockText(db, input.sessionID, segments[i], segNumber);
+      if (i > 0 && remaining > 0) {
+        const sepStart = blockStart - 2;
+        const sepEnd = Math.min(blockStart, endOffset);
+        if (sepEnd > startOffset && sepStart < endOffset) {
+          const take = Math.min(sepEnd - Math.max(sepStart, startOffset), remaining);
+          pieces.push("\n\n".slice(Math.max(sepStart, startOffset) - sepStart, Math.max(sepStart, startOffset) - sepStart + take));
+          remaining -= take;
+        }
+        if (remaining <= 0) break;
+      }
+      if (blockEnd <= startOffset || blockStart >= endOffset) continue;
+      const skip = Math.max(0, startOffset - blockStart);
+      const slice = block.slice(skip, skip + remaining);
+      pieces.push(slice);
+      remaining -= slice.length;
+    }
+    content = pieces.join("");
+  }
+  return {
+    content,
+    totalSegments,
+    totalChars,
+    toolCallCount,
+    startOffset,
+    endOffset,
+    nextOffset,
+    viaSegment:
+      input.fromSegment !== undefined && input.fromSegment !== null ? input.fromSegment : null,
+  };
+}
+
+function pageStartOf(segments: readonly HistorySegmentMeta[], index: number): number {
+  let acc = 0;
+  for (let i = 0; i < index; i++) acc += segments[i].length + 2;
+  return acc;
+}
+
+function resolvePageStart(
+  segments: readonly HistorySegmentMeta[],
+  input: { fromSegment?: number | null; offset?: number },
+): number {
+  if (input.fromSegment !== undefined && input.fromSegment !== null) {
+    let acc = 0;
+    for (let i = 0; i < input.fromSegment - 1 && i < segments.length; i++) {
+      acc += segments[i].length + 2;
+    }
+    return acc;
+  }
+  return input.offset ?? 0;
+}
+
+function locateSegmentIndex(segments: readonly HistorySegmentMeta[], startOffset: number): number {
+  for (let i = 0; i < segments.length; i++) {
+    const start = pageStartOf(segments, i);
+    if (startOffset < start + segments[i].length) return i;
+  }
+  return segments.length;
+}
+
+function readSegmentBlockText(
+  db: DatabaseSync,
+  sessionID: SessionId,
+  segment: HistorySegmentMeta,
+  segmentNumber: number,
+): string {
+  const partRows = db
+    .prepare(
+      `select session_id, message_id, sequence, time_created, id, data from part
+      where json_extract(data, '$.type') = 'text' and session_id = ? and message_id = ?
+      order by sequence is null, sequence, time_created, id`,
+    )
+    .all(sessionID, segment.messageId) as unknown as PartRow[];
+  const texts: string[] = [];
+  for (const row of partRows) {
+    const part = decodePartRow(row);
+    if (part.type !== "text") continue;
+    if (part.text.trim() === "") continue;
+    if (part.text === "") continue;
+    texts.push(part.text);
+  }
+  const head = `[${segmentNumber}] ${formatHistoryTextTime(segment.at)} ${segment.role}\n`;
+  return head + texts.join("\n");
 }

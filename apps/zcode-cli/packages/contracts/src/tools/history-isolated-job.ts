@@ -9,7 +9,12 @@
 // 详见 docs/specs/session-history-tools.md 与 database-execution-governance.md。
 
 import type { SessionId } from "../interfaces/shared.js";
-import type { ListSessionsInput, MessageWithParts, SessionInfo } from "../interfaces/session-store.port.js";
+import type {
+  HistoryTextPageFacts,
+  ListSessionsInput,
+  MessageWithParts,
+  SessionInfo,
+} from "../interfaces/session-store.port.js";
 import type {
   HistoryListInput,
   HistoryListOutput,
@@ -24,14 +29,25 @@ export type IsolatedHistoryJob =
   | { kind: "read"; input: HistoryReadInput; currentSessionId: SessionId }
   | { kind: "search"; input: HistorySearchInput }
   | { kind: "listSessions"; input: ListSessionsInput }
-  | { kind: "historyTextMessages"; input: { sessionIDs: SessionId[] } };
+  | { kind: "historyTextMessages"; input: { sessionIDs: SessionId[] } }
+  | {
+      kind: "historyTextPage";
+      input: {
+        sessionID: SessionId;
+        role: "assistant" | "user" | "both";
+        fromSegment?: number | null;
+        offset?: number;
+        maxChars?: number;
+      };
+    };
 
 export type IsolatedHistoryJobResult =
   | { kind: "list"; output: HistoryListOutput }
   | { kind: "read"; output: HistoryReadOutput }
   | { kind: "search"; output: HistorySearchOutput }
   | { kind: "listSessions"; output: SessionInfo[] }
-  | { kind: "historyTextMessages"; output: Record<string, MessageWithParts[]> };
+  | { kind: "historyTextMessages"; output: Record<string, MessageWithParts[]> }
+  | { kind: "historyTextPage"; output: HistoryTextPageFacts };
 
 export interface IsolatedHistoryJobOptions {
   signal?: AbortSignal;
