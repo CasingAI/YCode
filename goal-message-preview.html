@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Goal 消息预览</title>
+    <!--
+      原型约定：以示例时间线为唯一数据来源。按 Goal 标识归组，不要求轮次相邻。
+      长消息放在首个关联输出的位置，内部保留轮次原序，不折叠。普通消息不并入。
+      对照场景：第 78 和 79 轮之间有普通问答。切换显示方式不改变原始消息。
+    -->
+    <style>
+      :root {
+        color-scheme: dark;
+        --ui-font-size: 14px;
+        --background: #171717;
+        --surface: #1e1e1e;
+        --selected: #333;
+        --border: #333;
+        --foreground: #e8e8e8;
+        --muted: #a6a6a6;
+        --accent: #b4c7f5;
+        --success: #abd6b7;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--background);
+        color: var(--foreground);
+        font: var(--ui-font-size)/1.55 system-ui, "Microsoft YaHei", sans-serif;
+      }
+      main { max-width: 760px; margin: auto; padding: 0 20px 32px; }
+      .toolbar, .goal-header, .message-meta, .turn-result {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .toolbar {
+        justify-content: space-between;
+        flex-wrap: wrap;
+        padding-block: 18px;
+        border-bottom: 1px solid var(--border);
+      }
+      h1, h2, p { margin: 0; }
+      h1 { font-size: calc(var(--ui-font-size) + 2px); font-weight: 600; }
+      h2 { font-size: inherit; font-weight: 600; }
+      .switch {
+        display: inline-flex;
+        padding: 3px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+      button {
+        border: 0;
+        border-radius: 5px;
+        padding: 4px 10px;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        cursor: pointer;
+      }
+      button[aria-pressed="true"] { background: var(--selected); color: var(--foreground); }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      #messages { display: grid; gap: 16px; margin-top: 18px; }
+      .message { max-width: 92%; }
+      .message.user { justify-self: end; }
+      .message-meta { margin-bottom: 4px; }
+      .user .message-meta { justify-content: flex-end; }
+      .message p { padding: 7px 0; }
+      .user p { padding: 8px 12px; border-radius: 12px; background: var(--selected); }
+      .goal-message {
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--surface);
+      }
+      .goal-header {
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+      }
+      .goal-icon { display: inline-flex; color: var(--accent); }
+      .goal-header time { margin-left: auto; }
+      .iteration { padding: 11px 14px; }
+      .iteration + .iteration { border-top: 1px solid var(--border); }
+      .tool {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: fit-content;
+        margin-top: 7px;
+        padding: 1px 7px;
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        color: var(--muted);
+      }
+      .turn-result { flex-wrap: wrap; margin-top: 7px; }
+      .turn-result .passed { color: var(--success); }
+      .turn-result time { margin-left: auto; }
+      .message-meta, .tool, .turn-result, time {
+        color: var(--muted);
+        font-size: calc(var(--ui-font-size) - 2px);
+      }
+      time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+      @media (max-width: 450px) {
+        main { padding-inline: 12px; }
+        .toolbar { padding-block: 12px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header class="toolbar">
+        <h1>Goal 消息预览</h1>
+        <div class="switch" role="group" aria-label="消息显示方式">
+          <button id="merged" type="button" aria-pressed="true">合并显示</button>
+          <button id="original" type="button" aria-pressed="false">原始顺序</button>
+        </div>
+      </header>
+      <section id="messages" aria-label="聊天记录"></section>
+    </main>
+    <script>
+      const goal = { id: "export", title: "修复大文件导出" };
+      const timeline = [
+        { role: "user", time: "14:00", text: "/goal 修复大文件导出" },
+        {
+          goal, iteration: 78, time: "14:02",
+          text: "定位到导出会先把整个文件读进内存，大文件因此卡住。",
+          tool: "读取 export.ts", result: "目标未完成，任务继续",
+        },
+        { role: "user", time: "14:03", text: "对了，这个项目的本地预览怎么启动？" },
+        { role: "assistant", time: "14:03", text: "在项目目录运行 pnpm dev。" },
+        {
+          goal, iteration: 79, time: "14:06",
+          text: "改成分块写入。导出过程中不再一次性读取整个文件。",
+          tool: "编辑 export.ts", result: "目标未完成，任务继续",
+        },
+        {
+          goal, iteration: 80, time: "14:09",
+          text: "用一份大文件走完导出，生成的文件可以正常打开。",
+          tool: "运行导出测试", result: "目标已完成", passed: true,
+        },
+      ];
+
+      const messages = document.querySelector("#messages");
+      const merged = document.querySelector("#merged");
+      const original = document.querySelector("#original");
+
+      function make(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text) node.textContent = text;
+        return node;
+      }
+
+      function renderMessage(entry) {
+        const message = make("article", `message ${entry.role}`);
+        const meta = make("header", "message-meta");
+        meta.append(entry.role === "user" ? "你" : "助手", make("time", "", entry.time));
+        message.append(meta, make("p", "", entry.text));
+        return message;
+      }
+
+      function renderGoalMessage(entry) {
+        const message = make("article", "goal-message");
+        const header = make("header", "goal-header");
+        const icon = make("span", "goal-icon", "◎");
+        icon.setAttribute("aria-hidden", "true");
+        header.append(icon, make("h2", "", `Goal · ${entry.goal.title}`));
+        message.append(header);
+        return message;
+      }
+
+      function renderIteration(entry) {
+        const section = make("section", "iteration");
+        const tool = make("div", "tool", `↳ ${entry.tool}`);
+        const result = make("footer", "turn-result");
+        result.append(
+          make("span", entry.passed ? "passed" : "", `第 ${entry.iteration} 次迭代 · ${entry.result}`),
+          make("time", "", entry.time),
+        );
+        section.append(make("p", "", entry.text), tool, result);
+        return section;
+      }
+
+      function render(groupByGoal) {
+        merged.setAttribute("aria-pressed", groupByGoal);
+        original.setAttribute("aria-pressed", !groupByGoal);
+        const layout = document.createDocumentFragment();
+        const byGoal = new Map();
+        for (const entry of timeline) {
+          if (!entry.goal) {
+            layout.append(renderMessage(entry));
+            continue;
+          }
+          let message = groupByGoal ? byGoal.get(entry.goal.id) : undefined;
+          if (!message) {
+            message = renderGoalMessage(entry);
+            layout.append(message);
+            byGoal.set(entry.goal.id, message);
+          }
+          message.append(renderIteration(entry));
+        }
+        messages.replaceChildren(layout);
+      }
+
+      merged.addEventListener("click", () => render(true));
+      original.addEventListener("click", () => render(false));
+      render(true);
+    </script>
+  </body>
+</html>
