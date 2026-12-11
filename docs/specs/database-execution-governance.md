@@ -36,6 +36,8 @@
 
 架构检查规则：生产代码（排除测试）不得在上表登记模块或例外之外直接打开数据库（以 `new DatabaseSync` 为检查点）。检查规则落在 `scripts/architecture/`，例外路径与上表逐项对应；已落地为 `scripts/architecture/database-open.mjs` 的 `databaseOpenViolations` 扫描（由 `scripts/architecture/index.mjs` 调用）：在模块主循环之外独立全文件扫描（覆盖未受管的 legacy 模块），排除测试文件与构建产物目录（dist/dist-server 等），登记路径集合与上表逐项对应；现有差异如实报告，不靠刷新基线消除违规。
 
+超大会话历史读取补充（2026-12-11）：生产侧无界 `.messages(` 调用必须登记在 `unbounded-history-read-inventory.md` 并受架构守门约束；`session/indexSnapshot` 删除原始 `messages` 数组，改用 `sessionIndexFacts` 派生的有界索引事实（口径见 `task-index-runtime-reconcile.md`）。本文件仍是数据库打开入口登记真源，不新造平行登记。
+
 ## 自动分流规则
 
 操作由所有者显式登记后由调度器选择路径，调用方不自己挑线程。登记项至少包含：操作标识、所属物理数据库、一致性要求、顺序依赖、执行预算（时长/队列/结果大小上限）、保守（回退）路径。**不能**仅凭 SQL 是 `SELECT`、RPC 名称含 read/query 或「以前执行很快」推断独立性。

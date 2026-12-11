@@ -1319,6 +1319,20 @@ export interface SubagentForkIsolationStorePort {
   ): Promise<SubagentFirstExecutionInitResult>;
 }
 
+/**
+ * 索引事实窄读的返回：全部由存储层在有界列上计算，与全量 `messages()` 推导等价。
+ * `latestModel` 按消息映射口径从尾向前取第一个可合成的模型选择；
+ * `derivedTitleText` 为首条真实用户输入的 joined 文本 trim 后前 80 字；
+ * `searchableText` 与 services 的 buildSearchableTextFromMessages 逐字一致。
+ */
+export interface SessionIndexFacts {
+  latestModel?: ModelSelection;
+  hasUserVisibleContent: boolean;
+  derivedTitleText?: string;
+  firstUserMessage?: { createdAt: number; text: string };
+  searchableText: string;
+}
+
 export interface SessionStorePort extends SubagentForkIsolationStorePort {
   createSession(input: CreateSessionInput): Promise<SessionInfo>;
   /**
@@ -1391,6 +1405,53 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
     messageID: MessageId;
   }): Promise<MessageWithParts | null>;
   messages(input: { sessionID: SessionId }): Promise<MessageWithParts[]>;
+  /**
+   * 有界分页读：定序、锚点范围与 limit 全部在存储层内完成，只解码选中消息，
+   * 输出顺序与 `messages()` 一致。`tail=true` 取过滤集最后 limit 条，否则取前
+   * limit 条；`limit` 缺省返回过滤集全部（有界由调用方负责）。锚点语义：
+   * `afterMessageId` 取序位之后、`beforeMessageId` 取序位之前；锚点缺席时
+   * after 等价从头开始、before 为空，与旧 `messages()` 全量后切片对齐。
+   */
+  messagesPage?(input: {
+    sessionID: SessionId;
+    messageIds?: readonly string[];
+    afterMessageId?: string;
+    beforeMessageId?: string;
+    limit?: number;
+    tail?: boolean;
+  }): Promise<MessageWithParts[]>;
+  /** 只查 id 列按稳定序返回（与 `messages()` 的消息顺序逐字一致）。 */
+  orderedMessageIds?(input: { sessionID: SessionId }): Promise<string[]>;
+  /**
+   * 索引事实窄读：只在 `activeMessageIds`（缺省全会话）上计算，不得全量解码
+   * parts。字段口径与全量 `messages()` 推导逐字一致（见实现注释指向的共享真源）。
+   */
+  sessionIndexFacts?(input: {
+    sessionID: SessionId;
+    activeMessageIds?: readonly string[];
+  }): Promise<SessionIndexFacts>;
+  /** 按 user 消息的 `anchor.sourceCommandId` 定序取第一条匹配的 id，无则 null。 */
+  findUserMessageIdBySourceCommandId?(input: {
+    sessionID: SessionId;
+    sourceCommandId: string;
+  }): Promise<string | null>;
+  /**
+   * 按 `info.metadata[key] === value` 定序取第一条匹配的 id，无则 null。
+   * `key` 只接受 `^[A-Za-z0-9_-]+$`，其余抛错（防 json 路径注入）。
+   */
+  findMessageIdByMetadataValue?(input: {
+    sessionID: SessionId;
+    key: string;
+    value: string;
+  }): Promise<string | null>;
+  /**
+   * `messageIds` 中是否存在可见真实用户消息；判定与 session-title.ts 的
+   * `isVisibleRealUserMessage` 在 info 层等价（user 且非 synthetic 且非 model-only）。
+   */
+  hasVisibleRealUserMessageAmong?(input: {
+    sessionID: SessionId;
+    messageIds: readonly string[];
+  }): Promise<boolean>;
   /**
    * 一批会话各自的消息总数（HistoryList 的展示列）。可选方法：宿主未实现时
    * 调用方降级为省略 messageCount，不得把缺席当成 0 写进展示事实。

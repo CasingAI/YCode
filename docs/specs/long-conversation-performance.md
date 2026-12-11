@@ -19,7 +19,7 @@
 | -------------- | ----------------- | ------------------------------------------------------------------ |
 | 请求排队       | CLI transport     | 请求帧到达 → 进入执行通道开始                                      |
 | 授权与驻留等待 | protocol server   | handler 开始前的 sessionResidentPool 等待                          |
-| 恢复读取       | resume 协调器     | store.messages 读取、分支合成、artifact 摘要、usage/subagent seeds |
+| 恢复读取       | resume 协调器     | 代次有界读取（尾窗/范围页/ID 集合/窄字段）、分支合成、artifact 摘要、usage/subagent seeds |
 | 会话快照装配   | protocol server   | 活动分支投影、`buildSessionSnapshot` 内的投影获取、消息映射、图片内联、设置映射与命令发现 |
 | 响应编码       | CLI transport     | 普通 NDJSON 响应的 JSON 序列化；与 v4 topic 的 wire 分片编码是两条不同路径，不得混称或互换归因 |
 | 投影物化       | ProductProjection | merge、hydration replay、派生物化                                  |
@@ -47,20 +47,21 @@
 - 连接断开、Host dispose、超时、队列取消都释放 waiter；一个客户端离开不取消其他调用方仍在等待的共享扫描。
 - UI 侧扫描状态仍归当前 SessionPane（见 `session-storage-warning.md`），本次只统一**请求发起**入口，不改横幅与详情的产品规则。
 
-## 恢复读取去重
+## 恢复读取去重（有界代次材料）
 
-- 冷恢复的父 transcript 读取（`store.messages`）在同一恢复代次内只执行一次：activation/resume 产生的 `persistedMessages` 是该次恢复的权威材料，首次 READY hydrate、usage 统计与 subagent seeds 共用它，不再各自重读。
-- 材料交接有一次性、代次绑定的作用域：成功 hydrate、分支更改（revert/rewind）、消息持久变更（补投、compact 修复）、会话关闭/deactivate、失败、Host dispose 时消费或失效；无 TTL、无永久缓存，不保留第二份百 MB 历史。
-- 没有真实持久变更时 resume→首次 subscribe 只读一次；恢复补投、compact timeline 修复等明确改变持久数据时允许一次必要重读并记录原因（日志事件，非性能数字）。
+- 冷恢复不再以「一次完整 `store.messages`」为权威材料。恢复协调器（`ColdSessionResumeCoordinator`）持有一次代次绑定、单飞的有界读取器：按用途向存储层取尾窗、范围页、ID 集合与窄字段（`messagesPage` / `orderedMessageIds` / `sessionIndexFacts` 等，见 `unbounded-history-read-inventory.md`），首次 READY hydrate、usage 统计与 subagent seeds 共用这份代次材料，不再各自整包重读。需要全量遍历的恢复步骤（分支合成、压缩边界后上下文）按显式批处理登记执行，内存与单批字节不随历史增长。
+- 普通打开、切换会话与定位只构建当前可见尾窗或锚点窗，不触发 `ensureResumed` 完整恢复；明确需要续聊或命令时才激活 runtime。冷观察不创建第二个 runtime、队列或已接受命令事实。
+- 材料交接有一次性、代次绑定的作用域：成功 hydrate、分支更改（revert/rewind）、消息持久变更（补投、compact 修复）、会话关闭/deactivate、失败、Host dispose 时消费或失效；无 TTL、无永久缓存，不保留第二份百 MB 历史。分页跨批不得拼接两个分支版本：同一代次材料绑定稳定序键与可验证代次，遇到相关变更按操作契约重取或返回 stale，并限制重试次数。
+- 没有真实持久变更时 resume→首次 subscribe 不重复扫描同一历史；恢复补投、compact timeline 修复等明确改变持久数据时允许按受影响范围刷新并记录原因（日志事件，非性能数字）。
 - raw seq 缺口回填是**轻量通道**：只读持久 raw events（保留原始 seq/id），不得为补 seq 触发完整冷物化（transcript、artifact、usage、subagent 全量合并），也不得把冷合成 1..N 当 raw seq。
-- 同一次 legacy 快照装配内，协议序号、rewind 事件与 context usage 派生应复用同一份事件材料快照，避免为同一目标重复全量读取和复制事件数组。复用只限本次装配作用域，不形成跨请求历史缓存；runtime 自身投影的既有读取不计入也不被承诺消除。事件顺序、delta 合并结果和协议序号必须与逐次读取路径逐字段一致；不得把 raw seq 直接冒充协议序号。
+- 同一次 legacy 快照装配内，协议序号、rewind 事件与 context usage 派生应复用同一份事件材料快照，避免为同一目标重复全量读取和复制事件数组。复用只限本次装配作用域，不形成跨请求历史缓存。runtime 自身投影（`rebuildProjection` 等）同样受无界入口清单约束：热路径按本轮变化量增量折叠，整包重建仅在显式批处理登记下执行。事件顺序、delta 合并结果和协议序号必须与逐次读取路径逐字段一致；不得把 raw seq 直接冒充协议序号。
 - 文件回退预览的 checkpoint artifact 读取与当前文件状态读取采用有界并发（上限 8）、单次计划内同 URI／同路径只读一次；结果按 checkpoint 与 operations 原顺序回填，unsafe／ignored 分类、冲突判定与 apply 复检语义不变；不按 revision 缓存预览结果，执行时文件状态复检保留。
 - 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
 
 ## 产物定位与历史读取
 
 - artifact 定位在同一次恢复作用域内按目录建一次索引（artifactId→文件名），read/stat 共用；索引随恢复作用域结束释放，写入/删除按 exact miss 刷新，不用定时器。URI、文件名与持久格式不变。
-- 单次完整 `store.messages` 读取依旧是恢复权威材料；数据库读取优化（排序键前置、减少大 JSON 参与临时排序）必须有前后查询计划、输出等价与峰值内存数据支持，message/part 的 sequence 与 tie-break 顺序不得改变。
+- 恢复权威材料是代次绑定的有界读取器（见「恢复读取去重（有界代次材料）」），不是单次完整 `store.messages`；数据库读取优化（排序键前置、减少大 JSON 参与临时排序）必须有前后查询计划、输出等价与峰值内存数据支持，message/part 的 sequence 与 tie-break 顺序不得改变。无界全量读取只允许显式批处理登记（见 `unbounded-history-read-inventory.md`）。
 
 ## 取窗与编码计量
 
@@ -77,7 +78,7 @@
 1. 固定样本会话（约 1.4 万行、百 MB 工具产物）冷打开端到端耗时较基线中位数改善 ≥ 35%；未达标时按新的阶段计时继续定位最大剩余阶段，不以局部优化通过结项。
 2. 同一 60 事件批量在相同大历史上 ingest，累计 CPU 较基线降低 ≥ 85%；单事件 P95 与最长同步阻塞一并报告。
 3. 存储扫描挂起期间，发送与退订请求在扫描释放前进入 handler；同会话并发查询 Host 只执行一次扫描；跨会话扫描并发有界；超时后无持续遍历。
-4. 慢速 monkeypatch 证明：恢复链路对 `store.messages` 的调用次数为 1（无持久变更时）；artifact 摘要的目录枚举次数等于目录数，不与 checkpoint 数相乘。
+4. 慢速 monkeypatch 证明：冷恢复全链路对无界 `store.messages` 的调用次数为 0（无持久变更时走代次有界读取器）；artifact 摘要的目录枚举次数等于目录数，不与 checkpoint 数相乘。
 5. 取窗加入无关历史前缀后，新增行的序列化调用次数不增加；四方向输出与参考实现随机差分一致。
 6. wire 黄金向量（多字节 UTF-8、Base64 余数、VQL 跨位、接近上限、坏 CRC、缺片/重片/乱序）在新旧实现间逐字节一致；分片编码中位数改善 ≥ 40%。
 7. 计划卡在确认/阻止/失败场景下都有可见结果；一次在途动作只形成一次提交。

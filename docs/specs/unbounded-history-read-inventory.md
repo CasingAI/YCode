@@ -1,0 +1,91 @@
+# Spec 附表：无界历史读取入口清单
+
+本文件是「超大会话全链路治理」的可核对入口清单（总纲见 `long-conversation-performance.md`）。它逐项登记当前生产代码中会整包读取会话历史或事件的调用点、实际使用的字段、迁移目标与状态；结项条件是下表每项关闭，或进入文末「显式批处理登记表」并写明所有者、无界理由与守门豁免。清单以 2026-12-11 全仓检索为准（`.messages(` 生产调用 50 处、事件 `getEvents(` 生产调用约 30 处），行号是登记时快照，复核时用检索命令重新定位：
+
+```text
+rg -n "\.messages\(" apps packages --glob '*.ts' --glob '!**/dist*/**' --glob '!**/*.test.*' --glob '!**/test/**' --glob '!**/tests/**'
+rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dist*/**' --glob '!**/*.test.*' --glob '!**/test/**' --glob '!**/tests/**'
+```
+
+## 分类与目标能力
+
+- **点读 / 存在性**：只用一条消息或一个布尔。目标：仓储点查（`messageWithParts`、按锚点/元数据的查找、存在性查询），禁止整包后 `find`。
+- **尾窗 / 范围页**：只用尾部、锚点之后或指定集合。目标：`messagesPage`（SQL 内定序裁剪后解码）。
+- **ID 范围**：只需要有序 ID 集合或区间。目标：`orderedMessageIds` + SQL 范围/序位查询。
+- **索引派生事实**：只需要模型、标题材料、可见性、搜索正文。目标：`sessionIndexFacts`（Agent 侧派生，协议不传原始 `messages`）。
+- **计数**：只需要条数。目标：`sessionMessageCounts`。
+- **显式批处理**：确实需要遍历全部历史（分叉拷贝、导入、修复、完整分享/导出）。目标：流式或分批执行，内存峰值不随历史增长；逐项登记在文末，不使用无界数组接口作为常规路径。
+
+## `messages()` 调用点登记
+
+| # | 调用点 | 实际使用字段 | 分类 | 目标能力 | 状态 |
+|---|---|---|---|---|---|
+| 1 | `contracts/src/tools/history-query.ts:158` HistoryRead | 全部消息拼段、工具计数、分页渲染 | 尾窗/范围页 | 按段游标的文本页（只读 text 片段）+ 工具计数窄查询 | 待迁移 |
+| 2 | `contracts/src/tools/history-query.ts:267` HistorySearch 无旁路回退 | 全部消息拼段搜索 | — | 删除全量回退；无 `historyTextMessages` 时返回明确局部错误 | 待迁移 |
+| 3 | `core/src/runtime/methods/promote-orphaned-user-input.ts:109` | 按 `anchor.sourceCommandId` 查重一条 user 消息 | 点读 | `findUserMessageIdBySourceCommandId` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 4 | `bootstrap/src/zcode-protocol-v4/assistant-feedback-persistence.ts:32` | 按 messageId 找一条 assistant 并改 metadata | 点读 | 既有 `messageWithParts` | 待迁移 |
+| 5 | `bootstrap/src/app/workflow-actor-transcript.ts:55` | 只要消息总数 `.length` | 计数 | `sessionMessageCounts` | 待迁移 |
+| 6 | `adapters/.../sqlite-session-store.ts:920` | 按 `metadata.contextId` 找一条消息 | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 7 | `core/src/runtime/methods/stable-fork-boundary.ts:33` | boundary/start 定位、有序 ID 区间、前缀 ID 集合 | ID 范围 | `orderedMessageIds` + 最小信息扫描（序位替代前缀集合） | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 8 | `core/src/runtime/methods/session-title.ts:633` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 9 | `core/src/runtime/methods/session-title.ts:419` | 最新可见 user 锚点 + 向前回填 1200 字符文本 | 尾窗/范围页 | 尾部文本页（只读 text 片段，倒序分页直至预算满足） | 待迁移 |
+| 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 待迁移（仅端口声明落盘，仓储实现未落盘） |
+| 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 待迁移（仅端口声明落盘，仓储实现与协议改动未落盘） |
+| 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 整个内存历史发给抽取模型 | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 待迁移 |
+| 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近输出（待逐行确认使用字段后定类） | 以实际使用为准 | 点读或尾窗文本页 | 待迁移 |
+| 14 | `core/src/runtime/helpers/compact-preservation.ts:21` | 压缩保留轮次材料 | 显式批处理（收窄） | 只读保留轮次范围 | 待迁移 |
+| 15 | `core/src/runtime/methods/rewind-message.ts:204/:462` | 分支前缀、锚点定位、被剪后缀 | ID 范围 | `orderedMessageIds` + 序位范围 | 待迁移 |
+| 16 | `core/src/runtime/methods/resume.ts:120/:182` | 冷恢复权威材料 | 显式批处理 | 代次有界读取器（见 `cold-resume-material-dedup.md`），预览与激活分离 | 待迁移 |
+| 17 | `core/src/runtime/methods/events.ts:611/:694` | `rebuildProjection` 全量事件折叠与消息配对 | 显式批处理 | 已知 base 上增量折叠；异常恢复走检查点/事件页 | 待迁移 |
+| 18 | `core/src/runtime/methods/session-fork.ts:1185/:1291/:1433/:1460` | 分叉前缀拷贝与子会话种子 | 显式批处理 | SQL set-based 按 ID 范围复制，提交前不可见 | 待迁移 |
+| 19 | `core/src/runtime/methods/workspace-fork.ts:111` | 工作区 fork 的父会话材料 | 显式批处理 | 同 #18 | 待迁移 |
+| 20 | `core/src/runtime/methods/turn.ts:511` | 导入消息落库 | 显式批处理 | 分批写入，单批有界 | 待迁移 |
+| 21 | `core/src/runtime/methods/turn-resume.ts:179` | 失败轮定位与续跑材料 | ID 范围/点读（待逐行确认） | 按轮定位窄查询 | 待迁移 |
+| 22 | `core/src/runtime/methods/workspace-checkpoints.ts:211/:343` | checkpoint 对应消息定位与列表材料 | 以实际使用为准 | 事件窄读 + 点读 | 待迁移 |
+| 23 | `bootstrap/src/session-transcript.ts:49` | 会话转录导出/展示材料 | 显式批处理 | 流式逐行/逐页输出 | 待迁移 |
+| 24 | `bootstrap/src/zcode-protocol-v4/cold-event-merge.ts:74` | 冷恢复分支合成 | 尾窗/范围页 + 显式批处理 | 消费代次有界读取器；`?? store.messages` 兜底删除或显式报错 | 待迁移 |
+| 25 | `bootstrap/src/app/dynamic-workflow-import.ts:362` | 工作流导入源会话转录 | 显式批处理 | 分页读取 | 待迁移 |
+| 26 | `bootstrap/src/zcode-protocol-v4/persistent-command-facts.ts:25` | 命令对账持久事实 | 点读（待逐行确认） | 按命令 ID 窄查 | 待迁移 |
+| 27 | `bootstrap/src/app/script-workflow-utils.ts:151` | 脚本工作流 seed 材料 | 以实际使用为准 | 范围页或点读 | 待迁移 |
+| 28 | `bootstrap/src/zcode-protocol/server-operations.ts:1033/:1849/:1867` | fork/子代理种子装配 | 显式批处理 | 按目标前缀范围读取 | 待迁移 |
+| 29 | `bootstrap/src/zcode-protocol/server-operations.ts:3678` 附近快照装配 | 快照消息材料 | 尾窗/范围页 | `messageLimit` 下推源端 | 待迁移 |
+| 30 | `bootstrap/src/app/subagent-observation.ts:41/:55/:101` | 子代理观察的父/子会话材料 | 以实际使用为准 | 点读/尾窗/范围页逐项定类 | 待迁移 |
+| 31 | `bootstrap/src/app/workflow-actor-transcript.ts:85/:88` | 目标/源会话存在性与 seed | 点读/范围页 | 按 ID 点查与范围页 | 待迁移 |
+| 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:1223/:1246/:1265/:1459/:1508/:2220` | 冷恢复、usage、seeds、快照材料 | 尾窗/范围页 + 显式批处理 | 代次有界读取器统一供给 | 待迁移 |
+| 33 | `adapters/.../history-read-lane-store.ts:12`、`sqlite-session-store.ts:1038` | 端口实现本身 | 基础设施 | 保留实现；生产调用方禁止直调无界入口（由架构守门约束） | 守门对象 |
+
+## 事件 `getEvents()` 调用点登记
+
+| # | 调用点组 | 实际使用 | 分类 | 目标能力 | 状态 |
+|---|---|---|---|---|---|
+| E1 | `server-operations.ts:701/:2037/:3777/:4053/:4072/:1851` 旧协议 events、快照装配、索引回源 | 按 afterSeq/limit 分页、rewind 事件、usage 派生 | 范围页 | `getEventsAfter` + 源端 limit；同次装配共享一份事件材料（既有契约保留） | 待迁移 |
+| E2 | `core/src/runtime/methods/events.ts:583`、`resume.ts:231`、`turn-resume` 相关 | 投影重建/恢复 | 显式批处理 | 增量折叠 + 检查点 | 待迁移 |
+| E3 | `rewind.ts:247`、`rewind-message.ts:131/:162`、`file-rewind.ts:435`、`workspace-checkpoints.ts:102/:159`、`workspace-fork.ts:130`、`workspace-checkpoint-persistence.ts:127/:198` | 按类型/时点定位少量事件 | 窄查 | 按类型或序位窄读（新增仓储能力时登记） | 待迁移 |
+| E4 | `message-persistence.ts:425`、`success-terminal-admission.ts:77`、`permission-full-access.ts:106` | 终态/权限判定只需少量事件 | 窄查 | 按类型取最近/存在性窄查 | 待迁移 |
+| E5 | `subagent.ts:87`、`v4-bridge.ts:329/:431/:1521`、`subagent-observation.ts:42/:56/:102` | 子代理事件与冷合并材料 | 范围页/显式批处理 | 按子会话序位分页；冷合并走代次材料 | 待迁移（`subagent.ts:87` 的 `readChildSessionEvents` 回调须改为分页契约，禁止整包传递） |
+
+## 其他无界形态登记
+
+| 形态 | 位置 | 目标 |
+|---|---|---|
+| 协议快照内联 `messages` 数组 | `packages/shared/src/zcode-protocol/index.ts` 的 `zcodeSessionIndexSnapshotResultSchema`；legacy read/resume/subscribe/messages/events 及 fork/compact/goal/stop/setModel 的内联快照 | 索引快照删除 `messages` 改派生字段；其余动作只回确认与有界状态，长内容走既有有界通道；参数缺省也有界（源端裁剪） |
+| 全文件 `readFile` + `JSON.parse` | 分享导入索引/marker/`shared-conversation.json`、Claude JSONL（已流式化，见 `conversation-share-ui.md` 增补） | 保留已落地的字节守门；`shared-conversation.json` 等整读解析按体积上限与流式解析继续收窄 |
+| `rowsRange` 聚合后全量驻留 | V4 投影冷恢复与 Renderer 翻页 | 存储端分页 + Renderer 窗口驻留预算（已落地单会话 8 MiB 窗口预算；跨会话总预算与 `loadAllOlder` 水合继续收窄） |
+| 模型请求组装整历史 | 项目记忆抽取（#12）、冷恢复 hydrate | 按预算与游标增量组装，禁止整包复制进第二请求 |
+
+## 显式批处理登记表（豁免无界常规路径，仍受守门约束）
+
+下表登记确实需要遍历全部历史的操作。登记不等于豁免内存峰值：每项必须写明执行者、批大小与取消语义，并由架构守门只允许登记文件内的流式/分批入口。
+
+| 操作 | 所有者 | 批次与取消 | 状态 |
+|---|---|---|---|
+| 会话分叉拷贝（session/workspace fork） | runtime fork 所有者 | 按 ID 范围 SQL set-based 复制，单事务提交前不可见 | 待迁移，仅登记文件可调用范围入口 |
+| 旧数据修复 / 完整导入 | runtime/store 所有者 | 分批读写，可取消，失败不留半会话 | 待迁移 |
+| 全会话分享 / 导出 | 分享服务所有者 | 逐页投影、背压写文件/上传（部分分享已下推筛选，见 `conversationShareService` 既有实现） | 部分完成 |
+| 冷恢复物化（activation/resume） | resume 协调器（`ColdSessionResumeCoordinator`） | 代次单飞 + 有界读取器；普通打开只取尾窗，续聊才激活 | 待迁移 |
+
+## 守门规则
+
+- 架构检查新增「生产侧无界历史读取」规则（`scripts/architecture/`，与 `databaseOpenViolations` 同风格独立全文件扫描）：生产代码出现 `.messages(` 调用且文件不在本清单登记的豁免集合（端口实现、历史旁路实现、`SessionStorePort.messages` 定义所在文件）内即违规；新增调用点必须先登记本表并写明分类、目标能力与迁移状态。
+- `SessionStorePort.messages` 本身不删除（显式批处理与测试夹具仍需），但新增生产调用一律禁止；存量调用逐项迁移后从豁免集合移除。
+- 本表状态在每次迁移完成后同步更新；结项审计逐行核对：状态为「待迁移」的行必须有明确的未完成理由登记，不得静默遗留。

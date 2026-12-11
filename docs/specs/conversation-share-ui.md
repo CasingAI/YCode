@@ -19,6 +19,7 @@
 - `zcode://share/import?code=...` 继续支持导入分享。
 - 导入后的分享内容继续使用只读时间线展示。
 - `IConversationShareService`、服务注册、RPC 描述、HTTP 客户端和已有数据格式保持不变。
+- 超大会话治理补充：分享行筛选下推到分页循环与 Claude JSONL 流式逐行解析已落地（`conversationShareService`、`sessionHistoryJsonl`，见 `unbounded-history-read-inventory.md`）；本 spec 的顶栏入口下线规则不变，publish 整包序列化、`shared-conversation.json` 整读解析与附件整 artifact 入内存等剩余路径按入口清单继续收窄。
 - 本次不改变远控、编辑器、终端、侧栏或会话导航行为。
 
 ## 状态与边界

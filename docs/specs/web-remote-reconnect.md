@@ -64,7 +64,7 @@ close 与 error 可能连续到达，必须由 socket generation/settled 标记�
 
 V4 握手缓存必须以当前 attachment 身份为键，而不是以稳定 service proxy 为键。attachment 换代后，旧 Promise 只能完成旧代调用或被连接代际拒绝，不能让新代复用 `handshakeComplete`；新代第一次业务 RPC 必须重新执行 `helloConversationV4` 与 `initializeConversationV4`。
 
-attachment 重新就绪还必须使 conversation、sessions-index 和其他 V4 transport 的本地 ownership 失效：清空旧 subscription/decoder/恢复 flight，保持页面层与 store 身份不变，再由各 transport owner 发起新的订阅。不得把旧 attachment 的订阅、ACK 或 command 自动转发到新 attachment。transport replacement 事件不等同于 CLI runtime restart，也不改变 `desktop-continuous` 与 `web-remote-replayable` 的 delivery profile。target 切换时必须先使旧 transport ownership 失效，再迁移普通或动态事件订阅；新 attachment 的 registrar 即使同步推送初始帧，也不得让该帧进入旧 decoder 或旧 subscription。通知期间新建的订阅由 `subscribe()` 自行绑定，不得在迁移段被再绑一次；通知回调里重入 `setTarget` 只保留最后一次换代并在当前切换完成后应用；单个通知回调或上游 `dispose` 抛错不得中断其余订阅迁移。
+attachment 重新就绪还必须使 conversation、sessions-index 和其他 V4 transport 的本地 ownership 失效：清空旧 subscription/decoder/恢复 flight，保持页面层与 store 身份不变，再由各 transport owner 发起新的订阅。不得把旧 attachment 的订阅、ACK 或 command 自动转发到新 attachment。transport replacement 事件不等同于 CLI runtime restart，也不改变 `desktop-continuous` 与 `web-remote-replayable` 的 delivery profile。target 切换时必须先使旧 transport ownership 失效，再迁移普通或动态事件订阅；新 attachment 的 registrar 即使同步推送初始帧，也不得让该帧进入旧 decoder 或旧 subscription。通知期间新建的订阅由 `subscribe()` 自行绑定，不得在迁移段被再绑一次；通知回调里重入 `setTarget` 只保留最后一次换代并在当前切换完成后应用；单个通知回调或上游 `dispose` 抛错不得中断其余订阅迁移。超大会话治理补充：新 attachment 重订后只取有界窗口或快照（尾窗/锚点窗），不得要求旧 attachment 的大帧或整包历史；`desktop-continuous` 与 `web-remote-replayable` 的 delivery profile 及上述换代语义不变。
 
 ## 重试规则
 

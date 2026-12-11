@@ -151,6 +151,7 @@ Fork 对子代理历史的继承不沿用下方 workspace checkpoint 的引用�
 - 协议改动同步 `packages/shared/src/zcode-protocol-v4`（CommandPayloadMap、rows actions），严格类型 + 运行时校验；桌面 `desktop-continuous` 与手机 `web-remote-replayable` 两条链路同时验证（截断后的恢复/回放语义）。
 - `revert` 元数据结构（单前缀 + branchGeneration）保持不变；本 spec 不引入多分支。
 - checkpoint / file-rewind 条目的唯一所有者仍是 runtime 持久化层（父会话写、子会话 fork 时按规则 31-36 复制）；CLI 投影与 UI 不新增状态，只消费既有条目恢复出的事件。
+- 分支前缀读取实现约束（超大会话治理）：rewind/kept 前缀按稳定序位或 ID 范围窄查（`orderedMessageIds` / `messagesPage`），不得为编辑校验整包读取历史；`revert` 元数据形状与 checkpoint 所有者不变（见 `docs/specs/unbounded-history-read-inventory.md` #15）。
 
 ## 验收场景
 
