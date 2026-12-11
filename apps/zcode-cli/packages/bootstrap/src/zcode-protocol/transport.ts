@@ -6,7 +6,12 @@ import type {
   ZCodeProtocolRequestId,
   ZCodeProtocolResponse,
 } from "@zcode/shared";
-import { zcodeProtocolMessageSchema, zcodeProtocolMethods } from "@zcode/shared";
+import {
+  NdjsonFrameTooLargeError,
+  NdjsonLineFramer,
+  zcodeProtocolMessageSchema,
+  zcodeProtocolMethods,
+} from "@zcode/shared";
 import type { Logger, TraceId } from "@zcode/contracts";
 import { V4_METHODS } from "@zcode/shared/zcode-protocol-v4";
 
@@ -21,6 +26,12 @@ type ZCodeProtocolMessageHandler = (
 ) => Promise<ZCodeProtocolOutgoingMessage | undefined>;
 
 const PROTOCOL_EOF_DRAIN_MS = 100;
+
+// 单帧物理上限与待写队列上限（长会话性能：大帧曾把 Host 事件循环同步阻塞）。
+// 超过单帧上限的响应改为结构化 error 回复，避免无界内存与超大 JSON 同步序列化；
+// 待写队列超限说明消费端已明显跟不上，终结连接而不是静默丢弃响应帧。
+const MAX_NDJSON_FRAME_BYTES = 1024 * 1024;
+const MAX_PENDING_WRITE_BYTES = 4 * 1024 * 1024;
 
 // 请求通道归类（docs/specs/long-conversation-performance.md §请求通道与扫描调度）：
 // serial 是默认 FIFO 串行链；control 是既有 stop/cancel 旁路；
@@ -58,7 +69,12 @@ interface ZCodeProtocolNdjsonConnectionOptions {
 }
 
 export class ZCodeProtocolNdjsonConnection {
-  private buffer = "";
+  private readonly framer = new NdjsonLineFramer(MAX_NDJSON_FRAME_BYTES);
+  private readonly pendingWrites: { line: string; bytes: number }[] = [];
+  private pendingWriteBytes = 0;
+  private writeBlocked = false;
+  private drainListenerAttached = false;
+  private drainListener?: () => void;
   private processing: Promise<void> = Promise.resolve();
   private lastQueuedMessageStarted: Promise<void> = Promise.resolve();
   private closedPromise: Promise<void>;
@@ -127,13 +143,18 @@ export class ZCodeProtocolNdjsonConnection {
       const encodeStartedAt = performance.now();
       const line = `${JSON.stringify(message)}\n`;
       const encodeMs = performance.now() - encodeStartedAt;
+      const responseBytes = Buffer.byteLength(line, "utf8");
+      if (responseBytes > MAX_NDJSON_FRAME_BYTES) {
+        this.sendOversized(message, responseBytes);
+        return;
+      }
       const writeStartedAt = performance.now();
-      this.options.output.write(line);
+      this.writeLine(line, responseBytes);
       const writeMs = performance.now() - writeStartedAt;
       // 最近一次 send 的编码与写出 admission 证据（仅供紧随其后的车道计时读取）。
       this.lastSendTiming = {
         encodeMs: Math.round(encodeMs * 100) / 100,
-        responseBytes: Buffer.byteLength(line, "utf8"),
+        responseBytes,
         writeMs: Math.round(writeMs * 100) / 100,
       };
     } catch (error) {
@@ -141,26 +162,143 @@ export class ZCodeProtocolNdjsonConnection {
     }
   }
 
+  /**
+   * 超限出站帧：响应改为小体积结构化错误回复，其余（notification/request）直接丢弃。
+   * 保持同步 void，不改 send 签名；不把超大内容写入日志或错误信息。
+   */
+  private sendOversized(message: ZCodeProtocolOutgoingMessage, responseBytes: number): void {
+    const method = "method" in message ? message.method : undefined;
+    this.options.logger?.warn("ZCode Protocol outgoing frame too large", {
+      event: "zcode_protocol.response.too_large",
+      module: "bootstrap.zcode_protocol",
+      status: "failed",
+      actualBytes: responseBytes,
+      maxBytes: MAX_NDJSON_FRAME_BYTES,
+      ...(method === undefined ? {} : { method }),
+    });
+    const isResponse = "id" in message && ("result" in message || "error" in message);
+    if (!isResponse) {
+      // notification/request 没有可回写的 id，丢弃并保持连接语义不变。
+      return;
+    }
+    const encodeStartedAt = performance.now();
+    const replacementLine = `${JSON.stringify({
+      error: { code: -32603, message: "response too large" },
+      id: message.id,
+    })}\n`;
+    const replacementEncodeMs = performance.now() - encodeStartedAt;
+    const replacementBytes = Buffer.byteLength(replacementLine, "utf8");
+    const writeStartedAt = performance.now();
+    this.writeLine(replacementLine, replacementBytes);
+    const writeMs = performance.now() - writeStartedAt;
+    // 计时记录实际写出的 replacement 帧，而不是从未写出的超大帧。
+    this.lastSendTiming = {
+      encodeMs: Math.round(replacementEncodeMs * 100) / 100,
+      responseBytes: replacementBytes,
+      writeMs: Math.round(writeMs * 100) / 100,
+    };
+  }
+
+  /**
+   * 单帧写出：未被背压阻塞时直接 write；阻塞后只入队，等 drain 按序冲刷。
+   * 待写队列超过上限说明消费端长期停顿，抛错交给 send 的 onError 路径终结连接。
+   */
+  private writeLine(line: string, bytes: number): void {
+    if (this.writeBlocked) {
+      this.pendingWrites.push({ bytes, line });
+      this.pendingWriteBytes += bytes;
+      if (this.pendingWriteBytes > MAX_PENDING_WRITE_BYTES) {
+        throw new Error(
+          `ZCode Protocol pending output exceeded limit: ${this.pendingWriteBytes} bytes > ${MAX_PENDING_WRITE_BYTES} bytes`,
+        );
+      }
+      return;
+    }
+    const accepted = this.options.output.write(line);
+    if (!accepted) {
+      this.writeBlocked = true;
+      this.attachDrainListener();
+    }
+  }
+
+  private attachDrainListener(): void {
+    if (this.drainListenerAttached) return;
+    const onDrain = (): void => {
+      this.drainListenerAttached = false;
+      this.drainListener = undefined;
+      this.options.output.off?.("drain", onDrain);
+      this.flushPendingWrites();
+    };
+    this.drainListenerAttached = true;
+    this.drainListener = onDrain;
+    // fake stream 可能只实现 write/on/off，安全调用避免测试注入时崩溃。
+    this.options.output.on?.("drain", onDrain);
+  }
+
+  private flushPendingWrites(): void {
+    this.writeBlocked = false;
+    while (this.pendingWrites.length > 0) {
+      const next = this.pendingWrites[0]!;
+      let accepted: boolean;
+      try {
+        accepted = this.options.output.write(next.line);
+      } catch (error) {
+        this.onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      this.pendingWrites.shift();
+      this.pendingWriteBytes -= next.bytes;
+      if (!accepted) {
+        this.writeBlocked = true;
+        this.attachDrainListener();
+        return;
+      }
+    }
+  }
+
   private readonly onData = (chunk: Buffer | string): void => {
     if (this.terminal || this.draining) return;
-    this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    let newlineIndex = this.buffer.indexOf("\n");
-    while (newlineIndex >= 0) {
-      const line = this.buffer.slice(0, newlineIndex).trim();
-      this.buffer = this.buffer.slice(newlineIndex + 1);
-      if (line.length > 0) {
-        this.dispatchLine(line);
+    let lines: string[];
+    try {
+      lines = this.framer.push(chunk);
+    } catch (error) {
+      this.handleFrameError(error);
+      return;
+    }
+    for (const line of lines) {
+      // 既有行为：CLI 端按空白裁剪行首尾，空行跳过。
+      const trimmed = line.trim();
+      if (trimmed.length > 0) {
+        this.dispatchLine(trimmed);
       }
-      newlineIndex = this.buffer.indexOf("\n");
+      if (this.terminal) return;
     }
   };
 
+  /** 帧解析错误：超限记 warn 后终结连接；其余错误同样走 fail，不污染日志内容。 */
+  private handleFrameError(error: unknown): void {
+    if (error instanceof NdjsonFrameTooLargeError) {
+      this.options.logger?.warn("ZCode Protocol inbound frame too large", {
+        event: "zcode_protocol.frame.too_large",
+        module: "bootstrap.zcode_protocol",
+        status: "failed",
+        actualBytes: error.actualBytes,
+        maxBytes: error.maxBytes,
+      });
+      this.fail(error);
+      return;
+    }
+    this.fail(error instanceof Error ? error : new Error(String(error)));
+  }
+
   private readonly onClose = (): void => {
     if (this.terminal || this.draining) return;
-    const trailing = this.buffer.trim();
-    if (trailing.length > 0) {
-      this.dispatchLine(trailing);
-      this.buffer = "";
+    const trailing = this.framer.flushTrailing();
+    if (trailing !== null) {
+      const trimmed = trailing.trim();
+      if (trimmed.length > 0) {
+        this.dispatchLine(trimmed);
+      }
     }
     this.draining = true;
     this.notifyTransportClosed(new Error("ZCode Protocol client connection closed"));
@@ -209,6 +347,15 @@ export class ZCodeProtocolNdjsonConnection {
     if (this.drainTimer) clearTimeout(this.drainTimer);
     if (this.eventLoopDelayTimer) clearInterval(this.eventLoopDelayTimer);
     this.eventLoopDelayTimer = undefined;
+    // 终结后不再写出任何排队帧，并清理 drain 监听，避免关闭后回调仍持有连接。
+    this.pendingWrites.length = 0;
+    this.pendingWriteBytes = 0;
+    this.writeBlocked = false;
+    if (this.drainListener) {
+      this.options.output.off?.("drain", this.drainListener);
+      this.drainListener = undefined;
+    }
+    this.drainListenerAttached = false;
     this.options.input.off("data", this.onData);
     this.options.input.off("end", this.onClose);
     this.options.input.off("close", this.onClose);

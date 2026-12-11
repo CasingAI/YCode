@@ -1,8 +1,11 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
 import { Emitter } from "@zcode/rpc";
 import type { ZCodeProtocolMessage } from "@zcode/shared";
-import { zcodeProtocolMessageSchema } from "@zcode/shared";
+import {
+  NdjsonFrameTooLargeError,
+  NdjsonLineFramer,
+  zcodeProtocolMessageSchema,
+} from "@zcode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type {
   ZCodeProtocolTransport,
@@ -30,6 +33,8 @@ const E2E_COVERAGE_STDIO_EOF_EXIT_WAIT_MS = 5_000;
 const PROCESS_TREE_FORCE_AFTER_MS = 2_000;
 const PROCESS_TREE_WINDOWS_TASKKILL_TIMEOUT_MS = 1_000;
 const PROCESS_TREE_WINDOWS_EXIT_OBSERVATION_GRACE_MS = 250;
+// 单帧物理上限：与 CLI 端共同约束 NDJSON 线上帧大小，避免超大帧无界占用内存。
+const MAX_NDJSON_FRAME_BYTES = 1024 * 1024;
 const processTreeLogger = createServiceLogger("zcode-agent-process-tree");
 
 export class ZCodeStdioTransport implements ZCodeProtocolTransport {
@@ -38,8 +43,7 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   private readonly messageEmitter = new Emitter<ZCodeProtocolMessage>();
   private readonly closeEmitter = new Emitter<ZCodeProtocolTransportClosedEvent>();
   private readonly stderrCollector: AgentStderrCollector;
-  private readonly stdoutDecoder = new StringDecoder("utf8");
-  private stdoutBuffer = "";
+  private readonly stdoutFramer = new NdjsonLineFramer(MAX_NDJSON_FRAME_BYTES);
   private stdoutFlushed = false;
   private readersDisposed = false;
   private disposed = false;
@@ -79,10 +83,21 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   }
 
   async send(message: ZCodeProtocolMessage): Promise<void> {
-    if (this.disposed || this.closed || this.child.killed || !this.child.stdin.writable) {
-      throw new Error("ZCode agent stdio transport is closed");
-    }
+    this.assertWritable();
     const frame = `${JSON.stringify(message)}\n`;
+    const frameBytes = Buffer.byteLength(frame, "utf8");
+    if (frameBytes > MAX_NDJSON_FRAME_BYTES) {
+      // 超限帧直接拒绝，不写入；错误信息只含字节数与上限，不含帧内容。
+      throw new Error(
+        `ZCode protocol frame too large: ${frameBytes} bytes exceeds limit of ${MAX_NDJSON_FRAME_BYTES} bytes`,
+      );
+    }
+    // 尊重 stdin 背压：缓冲区已满时先等一次 drain，避免持续 write 放大内存。
+    if (this.child.stdin.writableNeedDrain) {
+      await this.waitForStdinDrain();
+      // 等待期间连接可能已关闭，写入前重新校验。
+      this.assertWritable();
+    }
     await new Promise<void>((resolve, reject) => {
       this.child.stdin.write(frame, (error) => {
         if (error) {
@@ -91,6 +106,39 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
         }
         resolve();
       });
+    });
+  }
+
+  private assertWritable(): void {
+    if (this.disposed || this.closed || this.child.killed || !this.child.stdin.writable) {
+      throw new Error("ZCode agent stdio transport is closed");
+    }
+  }
+
+  /** 等待 stdin 的 drain；error/close 时 reject，沿用现有 Promise 语义。 */
+  private waitForStdinDrain(): Promise<void> {
+    const stdin = this.child.stdin;
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        stdin.off("drain", onDrain);
+        stdin.off("error", onError);
+        stdin.off("close", onClose);
+      };
+      const onDrain = (): void => {
+        cleanup();
+        resolve();
+      };
+      const onError = (error: Error): void => {
+        cleanup();
+        reject(error);
+      };
+      const onClose = (): void => {
+        cleanup();
+        reject(new Error("ZCode agent stdio transport is closed"));
+      };
+      stdin.once("drain", onDrain);
+      stdin.once("error", onError);
+      stdin.once("close", onClose);
     });
   }
 
@@ -210,36 +258,49 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     if (this.closed) {
       return;
     }
-    this.stdoutBuffer += typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk);
-    this.drainStdoutFrames();
+    let frames: string[];
+    try {
+      frames = this.stdoutFramer.push(chunk);
+    } catch (error) {
+      this.handleStdoutFrameError(error);
+      return;
+    }
+    for (const frame of frames) {
+      this.handleStdoutFrame(frame);
+      if (this.closed) {
+        return;
+      }
+    }
   };
+
+  /** 收帧超限沿用解析失败语义：只报告字节信息，不泄露帧内容。 */
+  private handleStdoutFrameError(error: unknown): void {
+    if (error instanceof NdjsonFrameTooLargeError) {
+      this.fireClose({ reason: `protocol_frame_too_large: ${error.message}` });
+      return;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    this.fireClose({ reason: `protocol_frame_error: ${reason}` });
+  }
 
   private readonly handleStdoutEnd = (): void => {
     if (this.stdoutFlushed) {
       return;
     }
     this.stdoutFlushed = true;
-    this.stdoutBuffer += this.stdoutDecoder.end();
-    const trailing = this.stdoutBuffer;
-    this.stdoutBuffer = "";
-    if (trailing.length > 0 && !this.closed) {
+    let trailing: string | null;
+    try {
+      trailing = this.stdoutFramer.flushTrailing();
+    } catch (error) {
+      this.handleStdoutFrameError(error);
+      this.fireClose({ reason: "stdout_closed" });
+      return;
+    }
+    if (trailing !== null && trailing.length > 0 && !this.closed) {
       this.handleStdoutFrame(trailing);
     }
     this.fireClose({ reason: "stdout_closed" });
   };
-
-  private drainStdoutFrames(): void {
-    let newlineIndex = this.stdoutBuffer.indexOf("\n");
-    while (newlineIndex >= 0) {
-      const frame = this.stdoutBuffer.slice(0, newlineIndex);
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
-      this.handleStdoutFrame(frame);
-      if (this.closed) {
-        return;
-      }
-      newlineIndex = this.stdoutBuffer.indexOf("\n");
-    }
-  }
 
   private handleStdoutFrame(frame: string): void {
     const line = frame.endsWith("\r") ? frame.slice(0, -1) : frame;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { zcodeProtocolMethods } from "@zcode/shared";
@@ -338,4 +339,164 @@ test("request_lane 阶段计时拆分 queueMs/handlingMs 并随请求 trace 关�
   // 协议 trace 随请求记录：Host 侧慢请求日志按同一 traceId 互查。
   assert.equal(unsubTiming.traceId, unsubTraceId);
   assert.equal(rowsTiming.traceId, undefined, "不带 trace 的请求不得伪造 traceId");
+});
+
+// ---------------------------------------------------------------------------
+// NDJSON 传输治理（long-conversation-performance）：线性收帧、1 MiB 帧上限、
+// 发送背压与待写队列上限。FakeWritable 只实现 write/on/off，验证 fake stream 安全。
+// ---------------------------------------------------------------------------
+const MAX_FRAME_BYTES = 1024 * 1024;
+
+class FakeWritable extends EventEmitter {
+  readonly written: string[] = [];
+  blocked = false;
+
+  write(chunk: string): boolean {
+    this.written.push(chunk);
+    return !this.blocked;
+  }
+
+  writtenMessages(): Array<Record<string, unknown>> {
+    return this.written.map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+}
+
+function createGovernanceConnection(
+  handler: Parameters<typeof ZCodeProtocolNdjsonConnection>[0]["handleMessage"],
+): {
+  connection: ZCodeProtocolNdjsonConnection;
+  input: PassThrough;
+  output: FakeWritable;
+} {
+  const input = new PassThrough();
+  const output = new FakeWritable();
+  const connection = new ZCodeProtocolNdjsonConnection({
+    input,
+    output: output as unknown as NodeJS.WritableStream,
+    handleMessage: handler,
+  });
+  return { connection, input, output };
+}
+
+test("收帧跨 chunk：半帧到达后拼接并只派发一次", async () => {
+  const seen: string[] = [];
+  const { connection, input } = createGovernanceConnection(async (message) => {
+    if ("method" in message) seen.push(message.method);
+    return undefined;
+  });
+  connection.start();
+  const waitForClose = connection.waitForClose();
+
+  const frame = Buffer.from(
+    `${JSON.stringify(request(1, V4_METHODS.conversationUnsubscribe))}\n`,
+    "utf8",
+  );
+  // 在任意字节位置切开，验证 framer 线性拼接。
+  input.write(frame.subarray(0, 7));
+  input.write(frame.subarray(7));
+  await settleMacrotasks();
+  assert.deepEqual(seen, [V4_METHODS.conversationUnsubscribe]);
+
+  input.end();
+  await waitForClose;
+});
+
+test("EOF 尾帧（无换行）经 flushTrailing 派发", async () => {
+  const seen: string[] = [];
+  const { connection, input } = createGovernanceConnection(async (message) => {
+    if ("method" in message) seen.push(message.method);
+    return undefined;
+  });
+  connection.start();
+  const waitForClose = connection.waitForClose();
+
+  // 不带换行结尾，模拟 EOF 前最后半帧。
+  input.write(JSON.stringify(request(1, V4_METHODS.conversationUnsubscribe)));
+  input.end();
+  await waitForClose;
+  assert.deepEqual(seen, [V4_METHODS.conversationUnsubscribe]);
+});
+
+test("入站帧超过 1 MiB 时以 NDJSON_FRAME_TOO_LARGE 终结连接", async () => {
+  const { connection, input } = createGovernanceConnection(async () => undefined);
+  connection.start();
+  const waitForClose = connection.waitForClose();
+
+  input.write(Buffer.alloc(MAX_FRAME_BYTES + 1, 0x61));
+  await assert.rejects(
+    waitForClose,
+    (error: unknown) =>
+      error instanceof Error &&
+      (error as Error & { code?: string }).code === "NDJSON_FRAME_TOO_LARGE" &&
+      (error as Error & { actualBytes?: number }).actualBytes === MAX_FRAME_BYTES + 1,
+  );
+});
+
+test("超限响应改写为 -32603 error 响应且不写出超大帧", async () => {
+  const huge = "x".repeat(MAX_FRAME_BYTES + 1024);
+  const { connection, input, output } = createGovernanceConnection(async (message) => ({
+    id: typeof message.id === "string" ? message.id : String(message.id),
+    result: { big: huge },
+  }) as never);
+  connection.start();
+  const waitForClose = connection.waitForClose();
+
+  input.write(`${JSON.stringify(request(1, V4_METHODS.conversationUnsubscribe))}\n`);
+  await settleMacrotasks();
+  input.end();
+  await waitForClose;
+
+  assert.equal(output.written.length, 1);
+  const [written] = output.writtenMessages();
+  assert.equal(written?.id, "1");
+  const error = written?.error as { code?: number; message?: string } | undefined;
+  assert.equal(error?.code, -32603);
+  assert.equal(error?.message, "response too large");
+  assert.ok(Buffer.byteLength(output.written[0]!, "utf8") <= MAX_FRAME_BYTES);
+});
+
+test("超限 notification/request 直接丢弃且不写出", () => {
+  const huge = "x".repeat(MAX_FRAME_BYTES + 1024);
+  const { connection, output } = createGovernanceConnection(async () => undefined);
+
+  connection.send({ method: "test/huge-notification", params: { big: huge } } as never);
+  connection.send({ id: "req-1", method: "test/huge-request", params: { big: huge } } as never);
+  assert.equal(output.written.length, 0);
+});
+
+test("背压：write 返回 false 后入队，drain 按序冲刷", () => {
+  const { connection, output } = createGovernanceConnection(async () => undefined);
+  output.blocked = true;
+
+  connection.send({ method: "test/one", params: {} } as never);
+  connection.send({ method: "test/two", params: {} } as never);
+  connection.send({ method: "test/three", params: {} } as never);
+  // 第一次写被底层接受但返回 false，后两条只入队。
+  assert.equal(output.written.length, 1);
+
+  output.blocked = false;
+  output.emit("drain");
+
+  assert.equal(output.written.length, 3);
+  assert.deepEqual(
+    output.writtenMessages().map((message) => message.method),
+    ["test/one", "test/two", "test/three"],
+  );
+});
+
+test("待写队列超过 4 MiB 时终结连接并报告字节数", async () => {
+  const { connection, output } = createGovernanceConnection(async () => undefined);
+  const waitForClose = connection.waitForClose();
+  output.blocked = true;
+
+  connection.send({ method: "test/prime", params: {} } as never);
+  for (let index = 0; index < 6; index += 1) {
+    // 每条约 0.9 MiB，5 条即可越过 4 MiB 待写上限。
+    connection.send({
+      method: `test/big-${index}`,
+      params: { payload: "x".repeat(900_000) },
+    } as never);
+  }
+
+  await assert.rejects(waitForClose, /pending output exceeded limit: .* bytes/);
 });
