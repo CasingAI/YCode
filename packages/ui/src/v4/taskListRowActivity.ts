@@ -12,6 +12,8 @@ const TASK_LIST_ROW_ACTIVITY_FIELD = "__zcodeSessionActivity" as const;
 export interface TaskListRowActivity {
   phase: SessionSummary["phase"];
   lastActivityAt: number;
+  /** sessions-index 透传的侧栏时间线时间；缺席时排序回退 lastActivityAt（经 updatedAt 投影）。 */
+  timelineActivityAt?: number;
   hasBackgroundWork: boolean;
   /** phase=error 时区分「这一轮真失败」与「投影失同步（可自愈）」。 */
   lastErrorCode?: string;
@@ -98,6 +100,13 @@ export function mergeTaskListMembershipFields(
       ...membershipTask,
       createdAt: activityTask.createdAt,
       updatedAt: activity.lastActivityAt,
+      // 时间线时间缺失时保留 membership 侧已知的更新值，既有镜像不得被一次缺席帧冲掉。
+      timelineActivityAt:
+        activity.timelineActivityAt !== undefined &&
+        Number.isSafeInteger(activity.timelineActivityAt) &&
+        activity.timelineActivityAt > 0
+          ? activity.timelineActivityAt
+          : membershipTask.timelineActivityAt,
       status: activityTask.status,
       unreadAt: membershipOwnsUnreadAt ? membershipTask.unreadAt : activityTask.unreadAt,
     },

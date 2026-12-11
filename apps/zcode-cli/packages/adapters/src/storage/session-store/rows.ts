@@ -25,6 +25,7 @@ export interface SessionRow {
   time_compacting: number | null;
   time_archived: number | null;
   last_turn_has_plan_card: number | null;
+  timeline_activity_at: number | null;
 }
 
 export interface MessageRow {

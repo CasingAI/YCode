@@ -972,6 +972,14 @@ export class SqliteSessionStore
     sessionRepository.setSessionLastTurnPlanCard(this.db, input);
   }
 
+  async setSessionTimelineActivityAt(input: {
+    sessionID: SessionId;
+    timelineActivityAt: number;
+  }): Promise<void> {
+    this.throwBeforeWrite();
+    sessionRepository.setSessionTimelineActivityAt(this.db, input);
+  }
+
   async claimLegacySessionWorkspace(input: ClaimLegacySessionWorkspaceInput): Promise<number> {
     this.throwBeforeWrite();
     return sessionRepository.claimLegacySessionWorkspace(this.db, input);
@@ -1101,6 +1109,7 @@ export class SqliteSessionStore
     sessionID: SessionId;
     message: MessageInfo;
     parts: MessagePart[];
+    timelineActivityAt?: number;
   }): Promise<{ skippedSharedContextIds: string[] }> {
     this.throwBeforeWrite();
     return sessionInputRepository.promoteSessionInput(this.db, input);

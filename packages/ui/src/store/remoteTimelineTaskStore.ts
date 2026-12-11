@@ -3,6 +3,7 @@ import type { ZCodeTaskMeta } from "@zcode/shared";
 import type { ZCodeTaskListSortBy, IZCodeTaskService } from "@zcode/services";
 import { logger } from "@/logger.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { getRemoteWorkspaceSession } from "@/store/remoteWorkspaceSessionStore.js";
 
 interface RemoteTimelineTaskState {
@@ -36,13 +37,17 @@ function sortTimelineTasks(
       if (right.createdAt !== left.createdAt) {
         return right.createdAt - left.createdAt;
       }
-      if (right.updatedAt !== left.updatedAt) {
-        return right.updatedAt - left.updatedAt;
+      const rightTimelineCreated = getTaskEffectiveTimelineAt(right);
+      const leftTimelineCreated = getTaskEffectiveTimelineAt(left);
+      if (rightTimelineCreated !== leftTimelineCreated) {
+        return rightTimelineCreated - leftTimelineCreated;
       }
       return right.taskId.localeCompare(left.taskId);
     }
-    if (right.updatedAt !== left.updatedAt) {
-      return right.updatedAt - left.updatedAt;
+    const rightTimeline = getTaskEffectiveTimelineAt(right);
+    const leftTimeline = getTaskEffectiveTimelineAt(left);
+    if (rightTimeline !== leftTimeline) {
+      return rightTimeline - leftTimeline;
     }
     if (right.createdAt !== left.createdAt) {
       return right.createdAt - left.createdAt;

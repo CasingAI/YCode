@@ -35,6 +35,7 @@ import {
   type QueryId,
   type SessionEvent,
   SessionEventType,
+  type SessionInputPromotedPayload,
   type SessionId,
   type SessionInfo,
   type SessionTaskType,
@@ -1607,6 +1608,9 @@ export async function activateSessionForResume(
   // 表现为原会话消失、冒出"新任务刚刚"）。恢复路径回填 store 的真实时间。
   if (session.time?.created) record.createdAt = session.time.created;
   if (session.time?.updated) record.updatedAt = session.time.updated;
+  if (session.timelineActivityAt !== undefined && session.timelineActivityAt > 0) {
+    record.timelineActivityAt = session.timelineActivityAt;
+  }
   context.assertServing?.();
   context.sessions.set(params.sessionId, record);
   // 补投列表在 resume 之前构造（含历史幽灵行）：core 会在水合前把列表升格进转录，
@@ -2007,6 +2011,7 @@ export async function readSessionIndexSnapshot(
     app: record.app,
     fallbackCreatedAt: record.createdAt,
     fallbackUpdatedAt: record.updatedAt,
+    fallbackTimelineActivityAt: record.timelineActivityAt,
     lastError: record.restoreWarning,
     messages,
     projection,
@@ -3161,6 +3166,25 @@ function reconcileRecordPersistence(record: ZCodeProtocolSessionRecord): void {
   if (record.app.runtime?.isSessionPersisted?.() === true) record.persistence = "immediate";
 }
 
+/**
+ * 同步进程内记录的时间线活动时间。整轮完成值由 Core 在分类并落库成功后回填到
+ * 事件信封；确认接收值取 promotion 事件载荷中的原始 admittedAt。两者都必须先于
+ * v4 gateway ingest，使同帧摘要读到新值；本函数只单调合并，绝不使用当前时钟补值。
+ */
+function syncTimelineActivityFromSessionEvent(
+  record: ZCodeProtocolSessionRecord,
+  event: SessionEvent,
+): void {
+  let candidate: number | undefined;
+  if (event.type === SessionEventType.TurnComplete && event.timelineActivityAt !== undefined) {
+    candidate = event.timelineActivityAt;
+  } else if (event.type === SessionEventType.SessionInputPromoted) {
+    candidate = (event.payload as SessionInputPromotedPayload).timelineActivityAt;
+  }
+  if (candidate === undefined || !Number.isSafeInteger(candidate) || candidate <= 0) return;
+  record.timelineActivityAt = Math.max(record.timelineActivityAt ?? 0, candidate);
+}
+
 export function onSessionEvent(
   context: ZCodeProtocolAgentServerContext,
   record: ZCodeProtocolSessionRecord,
@@ -3220,6 +3244,10 @@ export function onSessionEvent(
     record.updatedAt = Date.now();
   }
   reconcileRecordPersistence(record);
+  // 时间线内存值必须在 gateway ingest 前同步：同一 TurnComplete / promotion
+  // 帧派生的摘要要携带本次确认值，否则列表会晚一帧才换位。通用 updatedAt 的
+  // bump 只服务驻留与未读，不在此顺写 timelineActivityAt。
+  syncTimelineActivityFromSessionEvent(record, event);
   // 调试旁路不依赖聊天订阅；放在 deliveryKind 判断之前，避免旧订阅退出后诊断再次断流。
   observeSessionDebug(record, event);
   // v4 通道：权威事件无条件喂给 v4 投影/发布器——v4 订阅不依赖旧协议的
@@ -3626,6 +3654,8 @@ async function createRecord(
     protocolToolInputTransmissions: new Map(),
     stateRevision: 0,
     taskType,
+    // 新建记录尚无合格活动，先以创建时刻作基线；恢复路径随后回填持久值覆盖。
+    timelineActivityAt: now,
     traceContext,
     updatedAt: now,
     workspace,
@@ -3798,6 +3828,7 @@ async function snapshotWithDiagnostics(
     eventSeq,
     fallbackCreatedAt: record.createdAt,
     fallbackUpdatedAt: record.updatedAt,
+    fallbackTimelineActivityAt: record.timelineActivityAt,
     lastError: record.restoreWarning,
     messages: limitMessages(messages, options.messageLimit),
     modelAvailability: options.modelAvailability,

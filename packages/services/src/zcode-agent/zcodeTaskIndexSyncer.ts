@@ -265,6 +265,9 @@ function buildBaselineMetaFromSummary(
     workspaceIdentity: target.workspaceIdentity,
     createdAt: summary.createdAt,
     updatedAt: summary.lastActivityAt,
+    ...(summary.timelineActivityAt !== undefined && summary.timelineActivityAt > 0
+      ? { timelineActivityAt: summary.timelineActivityAt }
+      : {}),
     mode: "build",
     provider: ZCODE_AGENT_PROVIDER,
     ...(summary.parentSessionId ? { forkedFromTaskId: summary.parentSessionId } : {}),
@@ -800,6 +803,12 @@ export function createZCodeTaskIndexSyncer(
       unreadSignal: unreadSignal ?? null,
       terminalActivityAt: terminalActivityAt ?? null,
     });
+    const timelineActivityAt =
+      summary.timelineActivityAt !== undefined &&
+      Number.isSafeInteger(summary.timelineActivityAt) &&
+      summary.timelineActivityAt > 0
+        ? summary.timelineActivityAt
+        : undefined;
     const updatedAt = Date.now();
     void taskIndexRepo
       .applyAgentPatch({
@@ -809,8 +818,17 @@ export function createZCodeTaskIndexSyncer(
         // error 的 lastError 详情不在 sessions-index 摘要里，留给随后的回源 snapshot
         // 写权威值（patch 不带 lastError 键 = 保留现值）；completed 沿旧语义清空。
         patch: failed
-          ? { status: "error", updatedAt }
-          : { status: "completed", lastError: undefined, updatedAt },
+          ? {
+              status: "error",
+              updatedAt,
+              ...(timelineActivityAt !== undefined ? { timelineActivityAt } : {}),
+            }
+          : {
+              status: "completed",
+              lastError: undefined,
+              updatedAt,
+              ...(timelineActivityAt !== undefined ? { timelineActivityAt } : {}),
+            },
       })
       .then((meta) => {
         if (meta) {
@@ -923,6 +941,39 @@ export function createZCodeTaskIndexSyncer(
         moveGroupedTaskToTop: true,
       });
       return;
+    }
+    const nextTimelineActivityAt =
+      next.timelineActivityAt !== undefined &&
+      Number.isSafeInteger(next.timelineActivityAt) &&
+      next.timelineActivityAt > 0
+        ? next.timelineActivityAt
+        : undefined;
+    if (
+      nextTimelineActivityAt !== undefined &&
+      nextTimelineActivityAt > (previous?.timelineActivityAt ?? 0)
+    ) {
+      void taskIndexRepo
+        .applyAgentPatch({
+          workspacePath: target.workspacePath,
+          workspaceIdentity: target.workspaceIdentity,
+          taskId: target.sessionId,
+          patch: {
+            updatedAt: next.lastActivityAt,
+            timelineActivityAt: nextTimelineActivityAt,
+          },
+        })
+        .then((meta) => {
+          if (meta) {
+            emitWorkspaceTaskListChanged(broadcastTargetFrom(target), meta, "task_meta_changed");
+          }
+        })
+        .catch((error) => {
+          logger.warn(
+            undefined,
+            "同步 v4 时间线活动时间到 task index 失败 taskId=" + target.sessionId,
+            error,
+          );
+        });
     }
     const title = next.title.trim();
     if (title && (previous === undefined || previous.title !== next.title)) {
@@ -2150,6 +2201,9 @@ function buildMetaFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): 
     workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
     createdAt: snapshot.session.createdAt,
     updatedAt: snapshot.session.updatedAt,
+    ...(snapshot.session.timelineActivityAt !== undefined && snapshot.session.timelineActivityAt > 0
+      ? { timelineActivityAt: snapshot.session.timelineActivityAt }
+      : {}),
     mode: fromZCodeMode(snapshot.session.mode),
     // 与完整快照路径相同的“最近消息优先于 settings.current”口径；
     // 回源路径没有 modelOverride（显式切模型走 syncTaskModel 独立入口）。
@@ -2257,6 +2311,9 @@ function buildMetaFromSnapshot(
     workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
     createdAt: snapshot.session.createdAt,
     updatedAt: snapshot.session.updatedAt,
+    ...(snapshot.session.timelineActivityAt !== undefined && snapshot.session.timelineActivityAt > 0
+      ? { timelineActivityAt: snapshot.session.timelineActivityAt }
+      : {}),
     mode: fromZCodeMode(snapshot.session.mode),
     // 用户显式切模型或历史模型不可用时，session 操作已经带了新的可用模型。
     // 这类场景要同步覆盖 sqlite 的 task model，否则下次恢复仍会从已删除的历史模型起跳；

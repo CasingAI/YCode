@@ -158,6 +158,7 @@ export async function persistUserPrompt(
       sessionID: this.sessionId,
       message,
       parts,
+      timelineActivityAt: options.intent?.admittedAt,
     });
     this.logger?.debug("Session input promoted", {
       ...traceContextToLogContext(traceContext),
@@ -179,6 +180,11 @@ export async function persistUserPrompt(
           pendingInputId: options.sessionInputId,
           sourceCommandId,
           messageId: messageID,
+          // 与 promotion 事务写入的 timelineActivityAt 同源（intent 的 admittedAt）：
+          // bootstrap 内存同步取事件载荷原值，避免用处理时刻冒充确认时刻。
+          ...(options.intent?.admittedAt !== undefined
+            ? { timelineActivityAt: options.intent.admittedAt }
+            : {}),
         },
         traceContext,
       ),

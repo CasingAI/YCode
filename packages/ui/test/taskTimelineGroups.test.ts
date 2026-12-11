@@ -18,11 +18,7 @@ interface TimelineTaskItem {
   updatedAt: number;
 }
 
-function item(
-  taskId: string,
-  createdAt: number,
-  updatedAt: number = createdAt,
-): TimelineTaskItem {
+function item(taskId: string, createdAt: number, updatedAt: number = createdAt): TimelineTaskItem {
   return { taskId, createdAt, updatedAt };
 }
 
@@ -45,9 +41,7 @@ test("运行中的昨日会话不把「昨天」组顶到「今天」前面（�
   );
   // 组内行序保持输入序。
   assert.deepEqual(
-    groups
-      .find((group) => group.key === "yesterday")
-      ?.items.map((item) => item.taskId),
+    groups.find((group) => group.key === "yesterday")?.items.map((item) => item.taskId),
     ["running-yesterday", "yesterday-b"],
   );
 });
@@ -122,5 +116,24 @@ test("空输入返回空数组", () => {
       locale: "zh-CN",
     }),
     [],
+  );
+});
+
+test("sortBy=updated 分组用有效时间线时间：流式推进不跨组", () => {
+  // 通用 updatedAt 已推进到今天，但时间线时间仍停在昨天时，必须分到昨天组。
+  const streaming = {
+    taskId: "streaming-yesterday",
+    createdAt: daysAgoBeforeNow(5),
+    updatedAt: daysAgoBeforeNow(0),
+    timelineActivityAt: daysAgoBeforeNow(1),
+  };
+  const groups = groupTaskTimelineItems([streaming], {
+    sortBy: "updated",
+    now: NOW,
+    locale: "zh-CN",
+  });
+  assert.deepEqual(
+    groups.map((group) => group.key),
+    ["yesterday"],
   );
 });

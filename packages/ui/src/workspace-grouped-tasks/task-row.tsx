@@ -29,6 +29,7 @@ import { useIsTaskTitleGenerating } from "@/hooks/useIsTaskTitleGenerating.js";
 import { TitleGeneratingText } from "@/components/ui/title-generating.js";
 import { useFeedbackStore } from "@/feedback/feedbackStore.js";
 import { getTaskListAttention, getTaskListRowActivity } from "@/v4/taskListRowActivity.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { GroupedTaskContextMenuContent } from "@/workspace-grouped-tasks/task-context-menu-content.js";
 import { TaskRowActionButton } from "@/workspace-grouped-tasks/task-row-action-button.js";
 import { TaskInteractionBadge } from "@/TaskInteractionBadge.js";
@@ -137,7 +138,7 @@ function GroupedTaskRowComponent({
     task.taskId,
   );
   const taskChangeParts = formatGroupedTaskHoverChangeParts(getTaskChangeSummary(task));
-  const taskTimeLabel = formatTaskRelativeTime(task.updatedAt, intl);
+  const taskTimeLabel = formatTaskRelativeTime(getTaskEffectiveTimelineAt(task), intl);
   const isTaskCron = isCronTask(task);
   // 月亮身份改为持久 meta 标记判断；off-peak store 反查在任务被删除后会丢失
   // 会话溯源，且让每一行多背一个全局 store 订阅。

@@ -342,6 +342,12 @@ export interface ZCodeTaskMeta {
    * Host tasks-index 是唯一权威，只增不减；用于跨端迟到终态与通知的已读裁决。
    */
   lastSeenActivityAt?: number;
+  /**
+   * 侧栏时间线专用活动时间：只由 CLI 在确认接收用户消息或用户可见整轮成功完成时推进，
+   * Host tasks-index 只镜像不生成。它决定侧栏排序/分组/相对时间，不能替代 updatedAt
+   * 的驻留与未读水位语义；缺失时 UI 回退 updatedAt。
+   */
+  timelineActivityAt?: number;
   /** 持久化的任务状态，记录最后一次 prompt 的结果 */
   status?: ZCodeTaskPersistStatus;
   /** sessions-index 提供的队首阻塞交互摘要，供未打开的后台 task 渲染侧栏状态。 */

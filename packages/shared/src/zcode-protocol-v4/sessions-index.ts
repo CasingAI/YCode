@@ -63,6 +63,9 @@ export const sessionSummarySchema = z.object({
   // 完成已读版本：与正文 snapshot 同源，由 Host tasks-index 保存 lastSeenActivityAt
   // 统一裁决跨端迟到提醒；不用客户端接收时间或会随 epoch 重置的 seq。
   lastActivityAt: timestampSchema,
+  // 侧栏时间线专用活动时间；只由确认接收的用户消息或用户可见整轮成功完成推进。
+  // optional 兼容旧 frame / 旧 CLI，缺失时 UI 回退到 lastActivityAt。
+  timelineActivityAt: timestampSchema.optional(),
   // ≤120 字符。
   lastAssistantPreview: z.string().optional(),
   createdAt: timestampSchema,

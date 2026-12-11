@@ -78,6 +78,7 @@ interface TaskIndexRow {
   last_unread_at: number;
   last_seen_activity_at: number;
   unread_activity_at: number | null;
+  timeline_activity_at: number | null;
   pinned: number;
   archived: number;
   deleted: number;
@@ -153,6 +154,7 @@ interface TaskIndexStatePatch {
   lastError?: ZCodeTaskMeta["lastError"];
   target?: ZCodeTaskMeta["target"];
   updatedAt?: number;
+  timelineActivityAt?: number;
 }
 
 // 关键业务逻辑：聊天内容搜索只需要可匹配文本，不需要把完整超长会话无限塞进 sqlite 索引。
@@ -231,6 +233,11 @@ function rowToMeta(row: TaskIndexRow): ZCodeTaskMeta {
         unreadAt: row.unread_at ?? undefined,
         // 已读水位只认标量列，不能让旧 meta_json 或另一端的缓存覆盖。
         lastSeenActivityAt: row.last_seen_activity_at || undefined,
+        // 时间线时间以标量列为唯一权威，旧 meta_json 或另一端缓存不得覆盖。
+        timelineActivityAt:
+          row.timeline_activity_at !== null && row.timeline_activity_at > 0
+            ? row.timeline_activity_at
+            : undefined,
         // cron 身份以 meta_json 为准；cron_automation_id 列是索引投影，仅作兜底：
         // 历史行 meta_json 里可能还没有该字段，回退读列，下次写入会自动回填进 meta_json。
         cronAutomationId: parsed.data.cronAutomationId ?? row.cron_automation_id ?? undefined,
@@ -266,6 +273,10 @@ function rowToMeta(row: TaskIndexRow): ZCodeTaskMeta {
     offPeakTaskId: row.off_peak_task_id ?? undefined,
     unreadAt: row.unread_at ?? undefined,
     lastSeenActivityAt: row.last_seen_activity_at || undefined,
+    timelineActivityAt:
+      row.timeline_activity_at !== null && row.timeline_activity_at > 0
+        ? row.timeline_activity_at
+        : undefined,
     status: (row.task_status as ZCodeTaskMeta["status"]) ?? undefined,
   };
 }
@@ -274,7 +285,11 @@ function rowToMeta(row: TaskIndexRow): ZCodeTaskMeta {
 function serializeMetaJson(meta: ZCodeTaskMeta): string {
   // 已读水位以 tasks.last_seen_activity_at 为唯一权威；meta_json 不保留副本，
   // 避免 seed/upsert 携带旧值让两端缓存出现两个水位来源。
-  const { lastSeenActivityAt: _lastSeenActivityAt, ...persisted } = meta;
+  const {
+    lastSeenActivityAt: _lastSeenActivityAt,
+    timelineActivityAt: _timelineActivityAt,
+    ...persisted
+  } = meta;
   return JSON.stringify(persisted);
 }
 
@@ -738,6 +753,7 @@ export class TaskIndexRepo {
           last_unread_at,
           last_seen_activity_at,
           unread_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -956,6 +972,7 @@ export class TaskIndexRepo {
           last_unread_at,
           last_seen_activity_at,
           unread_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -964,7 +981,7 @@ export class TaskIndexRepo {
           meta_json
         FROM tasks
         WHERE ${where.join(" AND ")}
-        ORDER BY updated_at DESC, created_at DESC, task_id DESC`,
+        ORDER BY CASE WHEN timeline_activity_at IS NULL OR timeline_activity_at <= 0 THEN updated_at WHEN updated_at < timeline_activity_at THEN updated_at ELSE timeline_activity_at END DESC, created_at DESC, task_id DESC`,
       )
       .all(...args) as unknown as TaskIndexRow[];
     if (rows.length === 0) {
@@ -1220,6 +1237,7 @@ export class TaskIndexRepo {
           last_unread_at,
           last_seen_activity_at,
           unread_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -1246,6 +1264,7 @@ export class TaskIndexRepo {
           @last_unread_at,
           @last_seen_activity_at,
           @unread_activity_at,
+          @timeline_activity_at,
           @pinned,
           @archived,
           @deleted,
@@ -1285,6 +1304,11 @@ export class TaskIndexRepo {
             WHEN @write_unread_at = 1 THEN @unread_activity_at
             ELSE tasks.unread_activity_at
           END,
+          -- 时间线时间只镜像 CLI 权威值、只增不减；缺失（NULL 参数 COALESCE 为 0）不得覆盖已有值。
+          timeline_activity_at = MAX(
+            COALESCE(tasks.timeline_activity_at, 0),
+            COALESCE(@timeline_activity_at, 0)
+          ),
           pinned = excluded.pinned,
           archived = excluded.archived,
           deleted = excluded.deleted,
@@ -1314,6 +1338,12 @@ export class TaskIndexRepo {
         last_unread_at: record.meta.unreadAt ?? 0,
         last_seen_activity_at: record.meta.lastSeenActivityAt ?? 0,
         unread_activity_at: record.writeUnreadAt ? (record.unreadActivityAt ?? null) : null,
+        timeline_activity_at:
+          record.meta.timelineActivityAt !== undefined &&
+          Number.isSafeInteger(record.meta.timelineActivityAt) &&
+          record.meta.timelineActivityAt > 0
+            ? record.meta.timelineActivityAt
+            : null,
         write_unread_at: record.writeUnreadAt ? 1 : 0,
         pinned: record.pinned ? 1 : 0,
         archived: record.archived ? 1 : 0,
@@ -1408,6 +1438,10 @@ export class TaskIndexRepo {
           cronAutomationId: params.meta.cronAutomationId ?? existingMeta?.cronAutomationId,
           // off-peak 身份同款兜底：快照不带标记时保全既有归属。
           offPeakTaskId: params.meta.offPeakTaskId ?? existingMeta?.offPeakTaskId,
+          // 时间线时间只增不减：快照缺失或更旧时保留已有镜像，不能被通用 updatedAt 的 max 逻辑带回。
+          timelineActivityAt:
+            Math.max(params.meta.timelineActivityAt ?? 0, existingMeta?.timelineActivityAt ?? 0) ||
+            undefined,
           updatedAt,
           unreadAt: params.meta.unreadAt ?? existingMeta?.unreadAt,
         };
@@ -1821,6 +1855,10 @@ export class TaskIndexRepo {
           status: params.patch.status ?? current.status,
           lastError: "lastError" in params.patch ? params.patch.lastError : current.lastError,
           target: "target" in params.patch ? params.patch.target : current.target,
+          timelineActivityAt:
+            params.patch.timelineActivityAt !== undefined && params.patch.timelineActivityAt > 0
+              ? Math.max(params.patch.timelineActivityAt, current.timelineActivityAt ?? 0)
+              : current.timelineActivityAt,
         };
         const persistedMeta = this.writeRecord({
           meta: nextMeta,
@@ -1848,7 +1886,10 @@ export class TaskIndexRepo {
     workspacePath: string;
     workspaceIdentity?: string;
     taskId: string;
-    patch: Pick<TaskIndexStatePatch, "title" | "status" | "lastError" | "target" | "updatedAt">;
+    patch: Pick<
+      TaskIndexStatePatch,
+      "title" | "status" | "lastError" | "target" | "updatedAt" | "timelineActivityAt"
+    >;
   }): Promise<ZCodeTaskMeta | null> {
     await this.ensureReady();
     return this.enqueueWrite(params, () => {
@@ -1866,6 +1907,10 @@ export class TaskIndexRepo {
         status: params.patch.status ?? current.status,
         lastError: "lastError" in params.patch ? params.patch.lastError : current.lastError,
         target: "target" in params.patch ? params.patch.target : current.target,
+        timelineActivityAt:
+          params.patch.timelineActivityAt !== undefined && params.patch.timelineActivityAt > 0
+            ? Math.max(params.patch.timelineActivityAt, current.timelineActivityAt ?? 0)
+            : current.timelineActivityAt,
       };
       return this.writeRecord({
         meta: nextMeta,
@@ -1914,6 +1959,7 @@ export class TaskIndexRepo {
           updated_at,
           unread_at,
           last_seen_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -1927,7 +1973,7 @@ export class TaskIndexRepo {
           AND (@provider IS NULL OR provider = @provider)
           AND (@pinned IS NULL OR pinned = @pinned)
           AND (@archived IS NULL OR archived = @archived)
-        ORDER BY updated_at DESC, created_at DESC, task_id DESC`,
+        ORDER BY CASE WHEN timeline_activity_at IS NULL OR timeline_activity_at <= 0 THEN updated_at WHEN updated_at < timeline_activity_at THEN updated_at ELSE timeline_activity_at END DESC, created_at DESC, task_id DESC`,
       )
       .all({
         workspace_key: targetWorkspaceKey,
@@ -2029,6 +2075,7 @@ export class TaskIndexRepo {
           updated_at,
           unread_at,
           last_seen_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -2108,10 +2155,12 @@ export class TaskIndexRepo {
     if (limit !== null) {
       listArgs.push(limit);
     }
+    const effectiveTimelineOrder =
+      "CASE WHEN timeline_activity_at IS NULL OR timeline_activity_at <= 0 THEN updated_at WHEN updated_at < timeline_activity_at THEN updated_at ELSE timeline_activity_at END";
     const orderBy =
       params.sortBy === "created"
         ? "created_at DESC, updated_at DESC, task_id DESC"
-        : "updated_at DESC, created_at DESC, task_id DESC";
+        : effectiveTimelineOrder + " DESC, created_at DESC, task_id DESC";
     const rows = this.getDatabase()
       .prepare(
         `SELECT
@@ -2132,6 +2181,7 @@ export class TaskIndexRepo {
           updated_at,
           unread_at,
           last_seen_activity_at,
+          timeline_activity_at,
           pinned,
           archived,
           deleted,
@@ -2439,6 +2489,7 @@ export class TaskIndexRepo {
                 updated_at,
                 unread_at,
                 last_seen_activity_at,
+                timeline_activity_at,
                 pinned,
                 archived,
                 deleted,

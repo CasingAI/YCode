@@ -670,6 +670,20 @@ nodes:
     codeSeeds:
       - file: apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts
         symbol: ProductProjection
+  - id: persistence.session-timeline-activity
+    kind: persistence
+    label: CLI-owned sidebar timeline activity time
+    aliases:
+      - timelineActivityAt
+      - 时间线活动时间
+      - 侧栏最近更新时间
+    codeSeeds:
+      - symbol: timelineActivityAt
+        file: packages/shared/src/zcode-protocol-v4/sessions-index.ts
+    invariants:
+      - Only CLI-confirmed user input admission or a user-visible successful turn completion may advance it.
+      - Streaming, tool progress, errors, and replay never advance it.
+      - It does not replace lastActivityAt for residency or unread watermarks.
   - id: service.conversation-topic-publisher
     kind: service
     label: CLI conversation delta publication and subscription recovery
@@ -1306,6 +1320,20 @@ edges:
     type: must-not-replace
     rank: invariant-only
     condition: Task index metadata is distinct from canonical conversation content and runtime state.
+  - from: persistence.session-timeline-activity
+    to: persistence.task-index
+    type: mirrors-for-pagination
+    rank: must-inspect
+    condition: Host mirrors the CLI-owned timelineActivityAt for pre-limit sorting; it never generates the value.
+  - from: persistence.session-timeline-activity
+    to: boundary.desktop-continuous
+    type: delivered-by
+    rank: must-inspect
+  - from: persistence.session-timeline-activity
+    to: boundary.web-remote-replayable
+    type: delivered-by
+    rank: must-inspect
+    condition: Desktop receives live updates; mobile replay and rehydration converge to the same persisted value without regenerating it.
   - from: capability.mobile-remote-webrtc
     to: state.mobile-remote-webrtc-host
     type: peer-lifecycle-owned-by

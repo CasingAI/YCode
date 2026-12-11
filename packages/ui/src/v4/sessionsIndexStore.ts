@@ -13,6 +13,7 @@ import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "@zcode/services";
 import { logger } from "@/logger.js";
 import { measureRendererPerformance } from "@/lib/rendererPerformanceDiagnostics.js";
 import type { SessionsIndexTransport } from "@/v4/agentSessionsIndexTransport.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 
 interface SessionsIndexState {
   /** workspaceId → 已知；null = 尚无 snapshot。 */
@@ -756,12 +757,22 @@ export class SessionsIndexStore {
     this.emit();
   }
 
-  /** 会话列表（默认按 lastActivityAt 降序；分组/pin 是更上层逻辑）。 */
+  /** 会话列表（默认按有效时间线时间降序；分组/pin 是更上层逻辑）。 */
   getSessions(): SessionSummary[] {
     if (this.cachedList === null) {
-      this.cachedList = [...this.state.sessions.values()].sort(
-        (a, b) => b.lastActivityAt - a.lastActivityAt,
-      );
+      this.cachedList = [...this.state.sessions.values()].sort((a, b) => {
+        // SessionSummary 的通用时间是 lastActivityAt，先映射成 helper 的 updatedAt 口径再比较。
+        const timelineDiff =
+          getTaskEffectiveTimelineAt({
+            updatedAt: b.lastActivityAt,
+            timelineActivityAt: b.timelineActivityAt,
+          }) -
+          getTaskEffectiveTimelineAt({
+            updatedAt: a.lastActivityAt,
+            timelineActivityAt: a.timelineActivityAt,
+          });
+        return timelineDiff !== 0 ? timelineDiff : b.lastActivityAt - a.lastActivityAt;
+      });
     }
     return this.cachedList;
   }

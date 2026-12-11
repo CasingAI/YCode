@@ -79,6 +79,12 @@ export interface SessionEvent {
   timestamp: Date;
   traceId: TraceId;
   sequenceNumber: number;
+  /**
+   * Core 在持久化汇完成权威分类并成功写入时间线活动时间后回填的已确认值，
+   * 仅供 live sink 同步进程内存记录。未分类、写入失败或非整轮成功事件必须缺席；
+   * bootstrap 不得用事件时间戳或当前时钟替代。
+   */
+  timelineActivityAt?: number;
   payload: unknown;
 }
 
@@ -592,6 +598,11 @@ export interface SessionInputPromotedPayload {
   pendingInputId: string;
   sourceCommandId: string;
   messageId: MessageId;
+  /**
+   * promotion 事务内写入的原始确认时间（intent.admittedAt）。
+   * bootstrap 同步内存时间线时间时只能用该值，不能用事件处理时刻的当前时钟。
+   */
+  timelineActivityAt?: number;
 }
 
 export interface TurnCompletePayload {

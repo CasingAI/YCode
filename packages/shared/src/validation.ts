@@ -1301,6 +1301,7 @@ export const zcodeTaskMetaSchema = z.object({
   offPeakTaskId: nonEmptyStringSchema.optional(),
   unreadAt: z.number().int().nonnegative().optional(),
   lastSeenActivityAt: z.number().int().nonnegative().optional(),
+  timelineActivityAt: z.number().int().nonnegative().optional(),
   status: zcodeTaskPersistStatusSchema.optional(),
   lastError: z
     .object({

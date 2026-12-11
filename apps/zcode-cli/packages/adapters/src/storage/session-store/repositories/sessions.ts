@@ -24,6 +24,7 @@ export function createSession(
   const now = Date.now();
   const timeCreated = input.time?.created ?? now;
   const timeUpdated = input.time?.updated ?? timeCreated;
+  const timelineActivityAt = input.timelineActivityAt ?? timeUpdated;
 
   db
     .prepare(
@@ -33,8 +34,8 @@ export function createSession(
         title, title_source, title_message_id, version,
         share_url, summary_additions, summary_deletions, summary_files, summary_diffs,
         revert, permission, time_created, time_updated, time_title_updated,
-        time_compacting, time_archived
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, ?, ?, ?, ?, null, null)
+        time_compacting, time_archived, timeline_activity_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, ?, ?, ?, ?, null, null, ?)
       on conflict(id) do update set
         project_id = excluded.project_id,
         workspace_id = excluded.workspace_id,
@@ -51,7 +52,8 @@ export function createSession(
         share_url = excluded.share_url,
         permission = coalesce(excluded.permission, session.permission),
         time_title_updated = excluded.time_title_updated,
-        time_updated = excluded.time_updated
+        time_updated = excluded.time_updated,
+        timeline_activity_at = coalesce(session.timeline_activity_at, excluded.timeline_activity_at)
       `,
     )
     .run(
@@ -73,6 +75,7 @@ export function createSession(
       timeCreated,
       timeUpdated,
       input.titleSource || input.titleMessageID ? timeUpdated : null,
+      timelineActivityAt,
     );
 
   return mustGetSession(db, input.id);
@@ -232,7 +235,13 @@ export async function listSessions(
     values.push(limitValue);
   }
   const rows = db
-    .prepare(`select * from session ${where} order by time_updated desc, id desc${limit}`)
+    .prepare(
+      `select * from session ${where} order by case
+        when timeline_activity_at is null or timeline_activity_at <= 0 then time_updated
+        when time_updated < timeline_activity_at then time_updated
+        else timeline_activity_at
+      end desc, id desc${limit}`,
+    )
     .all(...values) as unknown as SessionRow[];
   return rows.map(decodeSessionRow);
 }
@@ -341,6 +350,17 @@ export async function clearRevert(db: DatabaseSync, sessionID: SessionId): Promi
     revert: null,
     summary: null,
   });
+}
+
+export function setSessionTimelineActivityAt(
+  db: DatabaseSync,
+  input: { sessionID: SessionId; timelineActivityAt: number },
+): void {
+  if (!Number.isSafeInteger(input.timelineActivityAt) || input.timelineActivityAt <= 0) return;
+  db.prepare(
+    `update session set timeline_activity_at = max(coalesce(timeline_activity_at, 0), ?)
+     where id = ?`,
+  ).run(input.timelineActivityAt, input.sessionID);
 }
 
 export function touchSession(db: DatabaseSync, sessionID: SessionId, timeUpdated: number): void {

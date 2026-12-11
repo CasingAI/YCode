@@ -18,7 +18,9 @@ import type {
   SessionId,
   TargetCompletionVerificationPayload,
   TraceContext,
+  TurnCompletePayload,
   TurnInputIntentMetadata,
+  TurnStartedPayload,
   UserInputAutoResolutionUpdatedPayload,
 } from "../deps.js";
 import { titleFromInput, slugify, projectIdFromDirectory } from "../helpers/index.js";
@@ -125,7 +127,16 @@ export async function appendEvent(
     // 出现 raw seq 空洞，投影永久冻结在缺口之前（列表上表现为「运行中 + 等待确认」）。
     phase = "session_event.persist_durable";
     try {
-      await persistDurableSessionEvent.call(this, storedEvent, traceContext);
+      const timelineActivityAt = await persistDurableSessionEvent.call(
+        this,
+        storedEvent,
+        traceContext,
+      );
+      // 持久化汇已完成分类并成功落库后才回填：live sink 同步内存时间线时间时
+      // 只能读该值，分类不通过或写入失败都保持缺席，禁止用事件时间戳冒充。
+      if (timelineActivityAt !== undefined) {
+        storedEvent.timelineActivityAt = timelineActivityAt;
+      }
     } catch (error) {
       this.logger?.warn("Session event durable persistence failed", {
         ...traceContextToLogContext(traceContext),
@@ -322,7 +333,7 @@ async function persistDurableSessionEvent(
   this: AgentRuntimeInternal,
   event: SessionEvent,
   traceContext: TraceContext,
-): Promise<void> {
+): Promise<number | undefined> {
   if (!this.sessionStore) return;
 
   if (event.type === SessionEventType.CheckpointCreated) {
@@ -475,6 +486,10 @@ async function persistDurableSessionEvent(
     return;
   }
 
+  if (event.type === SessionEventType.TurnComplete) {
+    return persistTimelineActivityForTurnComplete.call(this, event, traceContext);
+  }
+
   if (event.type !== SessionEventType.TargetCompletionVerification) {
     return;
   }
@@ -544,6 +559,112 @@ async function persistDurableSessionEvent(
       status: "failed",
     });
   }
+}
+
+/**
+ * 时间线活动时间只认已提交的整轮成功终态。这里按同轮 TurnStarted 关联分类，而不是
+ * 把判定复制到每个 TurnComplete 发射点：控制轮、手动压缩、模型-only 内部轮与
+ * parent_guide 都不是面向用户的最终回答。Hook 阻断的合成成功也不推进，尽管它
+ * 已进入事件流。续跑沿用原 turnId，因此能找到原失败轮的 TurnStarted。
+ */
+export async function persistTimelineActivityForTurnComplete(
+  this: AgentRuntimeInternal,
+  event: SessionEvent,
+  traceContext: TraceContext,
+): Promise<number | undefined> {
+  if (!this.sessionStore?.setSessionTimelineActivityAt || event.type !== SessionEventType.TurnComplete) {
+    return;
+  }
+  const payload = event.payload as TurnCompletePayload;
+  if (payload.resultType !== "success" || payload.terminationReason) return;
+
+  let timelineActivityAt = event.timestamp.getTime();
+  try {
+    const storedEvents = await this.eventStore.getEvents(this.sessionId);
+    const started = [...storedEvents]
+      .reverse()
+      .find(
+        (candidate) =>
+          candidate.type === SessionEventType.TurnStarted &&
+          candidate.sequenceNumber < event.sequenceNumber &&
+          ((event.turnId && candidate.turnId === event.turnId) ||
+            (payload.inputId !== undefined &&
+              (candidate.payload as TurnStartedPayload).inputId === payload.inputId)),
+      );
+    const startedPayload = started?.payload as TurnStartedPayload | undefined;
+    const hasProductBoundary =
+      startedPayload?.messageId !== undefined &&
+      payload.historyRoundCount !== undefined &&
+      payload.historyRoundCount > 0;
+    if (
+      !startedPayload ||
+      startedPayload.executionKind === "controlOnly" ||
+      startedPayload.inputVisibility === "model-only" ||
+      startedPayload.targetId !== undefined ||
+      startedPayload.inputSource === "goal-continuation" ||
+      startedPayload.inputSource === "subagent_message" ||
+      !hasProductBoundary
+    ) {
+      return;
+    }
+
+    const messages = await this.sessionStore.messages({ sessionID: this.sessionId });
+    const boundary = await latestCompletedAssistantForTurn(this, messages, startedPayload);
+    if (!boundary) return;
+    timelineActivityAt = boundary.time.completed ?? timelineActivityAt;
+  } catch (error) {
+    this.logger?.warn("Failed to resolve timeline activity for turn completion", {
+      ...traceContextToLogContext(traceContext),
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "session.timeline_activity.resolve_failed",
+      module: "core.runtime",
+      sessionEventSequenceNumber: event.sequenceNumber,
+      sessionEventType: event.type,
+      status: "failed",
+    });
+    return;
+  }
+
+  try {
+    await this.sessionStore.setSessionTimelineActivityAt({
+      sessionID: this.sessionId,
+      timelineActivityAt,
+    });
+    // 只有落库成功才把已确认值交给 live sink（appendEvent 回填信封）；
+    // 写入失败时保持缺席，内存记录不得领先持久事实。
+    return timelineActivityAt;
+  } catch (error) {
+    this.logger?.warn("Failed to persist timeline activity for turn completion", {
+      ...traceContextToLogContext(traceContext),
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "session.timeline_activity.persist_failed",
+      module: "core.runtime",
+      sessionEventSequenceNumber: event.sequenceNumber,
+      sessionEventType: event.type,
+      status: "failed",
+    });
+  }
+}
+
+async function latestCompletedAssistantForTurn(
+  runtime: AgentRuntimeInternal,
+  messages: Awaited<ReturnType<NonNullable<AgentRuntimeInternal["sessionStore"]>["messages"]>>,
+  startedPayload: TurnStartedPayload,
+) {
+  const startIndex = messages.findLastIndex(
+    (message) => message.info.id === startedPayload.messageId,
+  );
+  if (startIndex < 0) return undefined;
+  const candidates = messages.slice(startIndex + 1);
+  for (let index = candidates.length - 1; index >= 0; index -= 1) {
+    const message = candidates[index]!;
+    if (message.info.role !== "assistant" || message.info.error) continue;
+    if (message.info.time.completed === undefined) continue;
+    // 子代理/后台内部回合的来源不能冒充主对话最终交付；普通主回复没有该来源约束。
+    if (runtime.config.taskType === "subagent_child") return undefined;
+    return message.info;
+  }
+  return undefined;
 }
 
 function targetCompletionVerificationTimelineMessageId(

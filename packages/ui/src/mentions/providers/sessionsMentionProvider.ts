@@ -10,6 +10,7 @@ import { filterMentionItemsWithOptions } from "@/mentions/mentionSearch.js";
 import type { MentionCategoryResult, MentionItem } from "@/mentions/mentionTypes.js";
 import type { SessionMentionWorkspaceScope } from "@/mentions/mentionPanelRouting.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import {
   useBaseWorkspaceServices,
   useWorkspaceServicesResolution,
@@ -45,7 +46,9 @@ function compareSessionTasks(
       buildTaskWorkspaceKey(right.workspacePath, right.workspaceIdentity) === currentWorkspaceKey;
     if (leftCurrent !== rightCurrent) return leftCurrent ? -1 : 1;
   }
-  if (right.updatedAt !== left.updatedAt) return right.updatedAt - left.updatedAt;
+  const rightTimeline = getTaskEffectiveTimelineAt(right);
+  const leftTimeline = getTaskEffectiveTimelineAt(left);
+  if (rightTimeline !== leftTimeline) return rightTimeline - leftTimeline;
   if (right.createdAt !== left.createdAt) return right.createdAt - left.createdAt;
   return left.title.localeCompare(right.title);
 }

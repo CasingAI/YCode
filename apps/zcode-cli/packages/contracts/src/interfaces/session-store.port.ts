@@ -175,6 +175,11 @@ export interface SessionInfo {
    * 不是 false。真值由 v4 sessions-index 实时投影派生，这里只存冷启动种子可读的提示。
    */
   lastTurnHasPlanCard?: boolean;
+  /**
+   * 侧栏时间线专用活动时间。只由已确认的用户输入接收或用户可见整轮成功完成推进；
+   * 不得从通用 time.updated 重新推导，也不得用于驻留或未读水位。
+   */
+  timelineActivityAt?: number;
   time: {
     created: number;
     updated: number;
@@ -200,6 +205,7 @@ export interface CreateSessionInput {
   version: string;
   shareURL?: string;
   permission?: PermissionRuleset;
+  timelineActivityAt?: number;
   time?: {
     created?: number;
     updated?: number;
@@ -1352,6 +1358,14 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
     lastTurnHasPlanCard: boolean;
   }): Promise<void>;
   /**
+   * 时间线活动时间的单调窄写。只允许已确认的用户输入接收或用户可见整轮成功完成调用；
+   * 实现不得走全字段 updateSession，写入失败由调用方降级且不得影响正文或终态发布。
+   */
+  setSessionTimelineActivityAt?(input: {
+    sessionID: SessionId;
+    timelineActivityAt: number;
+  }): Promise<void>;
+  /**
    * 用 host task-index allowlist 为旧远端 session 补写 workspace identity。
    * 实现必须同时校验 id、directory 与 workspace_id is null，禁止覆盖已有 identity。
    */
@@ -1446,6 +1460,8 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
     sessionID: SessionId;
     message: MessageInfo;
     parts: MessagePart[];
+    /** 原始用户输入确认时间；与消息/账本升格同事务单调写入 timelineActivityAt。 */
+    timelineActivityAt?: number;
   }): Promise<{ skippedSharedContextIds: string[] }>;
   /**
    * 非原子 promotion 标记：message 持久化已在别处完成的路径（background wake 的

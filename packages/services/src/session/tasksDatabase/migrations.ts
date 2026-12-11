@@ -9,6 +9,7 @@ import { importLegacyAutomationSelections } from "#src/session/tasksDatabase/pro
 import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "#src/session/tasksDatabase/official-glm-selection-v3.js";
 import { GROUP_EMOJI_MIGRATION_SQL } from "#src/session/tasksDatabase/group-emoji-v4.js";
 import { TASK_READ_WATERMARK_MIGRATION_SQL } from "#src/session/tasksDatabase/task-read-watermark-v6.js";
+import { TASK_TIMELINE_ACTIVITY_MIGRATION_SQL } from "#src/session/tasksDatabase/task-timeline-activity-v7.js";
 
 const DELAY_AUTOMATION_MIGRATION_SQL = `
   ALTER TABLE automations ADD COLUMN schedule_type TEXT NOT NULL DEFAULT 'scheduled';
@@ -88,6 +89,11 @@ const tasksDatabaseMigrations = createDatabaseMigrations("tasks_schema_migration
     checksumInput: [TASK_READ_WATERMARK_MIGRATION_SQL],
     apply: applyTaskReadWatermarkMigration,
   },
+  {
+    id: "0007_task_timeline_activity",
+    checksumInput: [TASK_TIMELINE_ACTIVITY_MIGRATION_SQL],
+    apply: applyTaskTimelineActivityMigration,
+  },
 ]);
 
 export const {
@@ -101,6 +107,15 @@ function applyGroupEmojiMigration(db: DatabaseSync): void {
   const existing = db.prepare(`PRAGMA table_info(task_groups)`).all();
   if (existing.some((entry) => entry.name === "emoji")) return;
   db.exec(GROUP_EMOJI_MIGRATION_SQL);
+}
+
+/** 0007 给 tasks 加侧栏时间线活动时间列，并以存量 updated_at 一次性回填基线。 */
+function applyTaskTimelineActivityMigration(db: DatabaseSync): void {
+  const existing = db.prepare(`PRAGMA table_info(tasks)`).all();
+  const names = new Set(existing.map((entry) => entry.name));
+  if (!names.has("timeline_activity_at")) {
+    db.exec(TASK_TIMELINE_ACTIVITY_MIGRATION_SQL);
+  }
 }
 
 /** 0006 给 tasks 加已读水位与自动未读活动版本两列。 */

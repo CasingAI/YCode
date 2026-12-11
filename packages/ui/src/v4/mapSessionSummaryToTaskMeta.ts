@@ -82,11 +82,20 @@ export function mapSessionSummaryToTaskMeta(
           }
         : {}),
       ...(previous?.unreadAt ? { unreadAt: previous.unreadAt } : {}),
+      // 时间线字段的 sessions-index 权威值；summary 缺失时沿用 previous 已知值，禁止用通用活动时间顶替。
+      ...(summary.timelineActivityAt !== undefined && summary.timelineActivityAt > 0
+        ? { timelineActivityAt: summary.timelineActivityAt }
+        : previous?.timelineActivityAt !== undefined && previous.timelineActivityAt > 0
+          ? { timelineActivityAt: previous.timelineActivityAt }
+          : {}),
     },
     {
       phase: summary.phase,
       lastActivityAt: summary.lastActivityAt,
       hasBackgroundWork: summary.hasBackgroundWork,
+      ...(summary.timelineActivityAt !== undefined && summary.timelineActivityAt > 0
+        ? { timelineActivityAt: summary.timelineActivityAt }
+        : {}),
       // 行首圆点的 plan 卡描边依据；缺席时 sidecar 也缺席，UI 侧按无描边渲染。
       ...(summary.lastTurnHasPlanCard ? { lastTurnHasPlanCard: true } : {}),
       ...(summary.pendingInteractionSummary

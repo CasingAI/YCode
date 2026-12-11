@@ -65,6 +65,12 @@ function mergeTaskIndexRowWithSession(
     // session activity 是创建/活动时间与终态的实时权威；task row 只在 summary 缺失时兜底。
     createdAt: sessionTask.createdAt || taskIndexTask.createdAt,
     updatedAt: (activity?.lastActivityAt ?? sessionTask.updatedAt) || taskIndexTask.updatedAt,
+    // 通用活动时间保持 sessions-index 投影；时间线字段独立透传，实时值优先，
+    // 缺失时保留 tasks-index 已镜像的值，不得用通用时间顶替或冲掉。
+    timelineActivityAt:
+      sessionTask.timelineActivityAt !== undefined && sessionTask.timelineActivityAt > 0
+        ? sessionTask.timelineActivityAt
+        : taskIndexTask.timelineActivityAt,
     status: sessionTask.status ?? taskIndexTask.status,
     forkedFromTaskId: sessionTask.forkedFromTaskId ?? taskIndexTask.forkedFromTaskId,
     // pending interaction 属于当前 session 投影；summary 已到达但字段为空时必须清掉旧持久值。

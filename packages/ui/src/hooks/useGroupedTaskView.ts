@@ -21,6 +21,7 @@ import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import { mergeTaskWithOptimisticMeta } from "@/lib/zcodeTaskMetaMerge.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import {
   useWorkspaceTaskOptimisticOverlayByWorkspaceKey,
   type WorkspaceOptimisticTaskOverlay,
@@ -225,8 +226,10 @@ function mergeGroupedTaskViewWithOptimistic(params: {
     )
     .map(([, task]) => task)
     .sort((left, right) => {
-      if (right.updatedAt !== left.updatedAt) {
-        return right.updatedAt - left.updatedAt;
+      const rightTimeline = getTaskEffectiveTimelineAt(right);
+      const leftTimeline = getTaskEffectiveTimelineAt(left);
+      if (rightTimeline !== leftTimeline) {
+        return rightTimeline - leftTimeline;
       }
       if (right.createdAt !== left.createdAt) {
         return right.createdAt - left.createdAt;

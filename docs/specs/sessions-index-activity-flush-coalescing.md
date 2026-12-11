@@ -19,8 +19,8 @@
 
 分类事实源在 `SessionsIndexProjection`（`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/sessions-index-projection.ts`）：
 
-- **activity-only**：新旧摘要只在 `lastActivityAt` 上不同（其余字段全部等价，判定复用 `summariesEqual` 的单一比较表，加「忽略活动字段」开关，不另立第二份字段清单）。
-- **可见变化**：其余任何字段变化（phase / sessionEnded / title / preview / 描边 / pendingInteraction / goal / error / workflow）。
+- **activity-only**：新旧摘要只在 `lastActivityAt` 上不同（其余字段全部等价，判定复用 `summariesEqual` 的单一比较表，加「忽略活动字段」开关，不另立第二份字段清单）。`timelineActivityAt` 变化不是 activity-only：它直接改变侧栏排序与相对时间，应像可见变化一样立即发布。
+- **可见变化**：`timelineActivityAt` 或其余任何字段变化（phase / sessionEnded / title / preview / 描边 / pendingInteraction / goal / error / workflow）。
 
 ### 2. 调度所有权：网关是唯一 flush 调度者
 

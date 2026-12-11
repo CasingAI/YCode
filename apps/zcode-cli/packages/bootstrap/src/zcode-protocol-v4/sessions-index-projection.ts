@@ -16,6 +16,7 @@ export interface SessionSummaryDeriveExtra {
   workspaceId: string;
   createdAt: number;
   lastActivityAt: number;
+  timelineActivityAt?: number;
   parentSessionId?: string;
 }
 
@@ -109,6 +110,10 @@ function deriveSessionSummary(
     // 否则客户端会拿一个尚未显示在正文里的水位确认已读。旧快照没有该字段时
     // 回退 record.updatedAt，保持既有行为。
     lastActivityAt: snapshot.lastActivityAt ?? extra.lastActivityAt,
+    // 时间线时间只透传宿主已确认值；缺失时不带键，绝不用当前时钟或通用活动时间补值。
+    ...(extra.timelineActivityAt !== undefined && extra.timelineActivityAt > 0
+      ? { timelineActivityAt: extra.timelineActivityAt }
+      : {}),
     ...(lastAssistantPreview ? { lastAssistantPreview } : {}),
     createdAt: extra.createdAt,
   };
@@ -149,6 +154,10 @@ function summariesEqual(
     // 漏判等会让列表的描边永远停在旧值。
     a.lastTurnHasPlanCard === b.lastTurnHasPlanCard &&
     (options?.ignoreLastActivityAt === true || a.lastActivityAt === b.lastActivityAt) &&
+    // timelineActivityAt 直接决定侧栏排序/分组/相对时间：它的变化既不能被
+    // conflation 吞掉，也不能被 ignoreLastActivityAt 一并忽略；仅它变化时
+    // 必须像可见变化一样产帧并立即发布（见合并窗口规格）。
+    a.timelineActivityAt === b.timelineActivityAt &&
     a.lastAssistantPreview === b.lastAssistantPreview &&
     a.createdAt === b.createdAt
   );
@@ -207,6 +216,16 @@ export class SessionsIndexProjection {
       }
       if (prev.createdAt > 0 && summary.createdAt > prev.createdAt) {
         summary.createdAt = prev.createdAt;
+      }
+      // 时间线时间只增不减：冷恢复窗口里缺失或更小的降级值不得覆盖种子/上一帧的
+      // 已确认值，否则刚确认接收或刚完成整轮的会话会立刻被压回旧位置。
+      if (prev.timelineActivityAt !== undefined && prev.timelineActivityAt > 0) {
+        if (
+          summary.timelineActivityAt === undefined ||
+          summary.timelineActivityAt < prev.timelineActivityAt
+        ) {
+          summary.timelineActivityAt = prev.timelineActivityAt;
+        }
       }
       if (!summary.lastAssistantPreview && prev.lastAssistantPreview) {
         summary.lastAssistantPreview = prev.lastAssistantPreview;

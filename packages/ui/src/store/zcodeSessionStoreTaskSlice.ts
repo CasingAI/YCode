@@ -12,6 +12,7 @@ import {
 import type { ZCodeUiError } from "@/lib/zcodeUiError.js";
 import { removeTaskFromHistory } from "@/lib/taskNavigationHistory.js";
 import { mergeTaskWithOptimisticMeta } from "@/lib/zcodeTaskMetaMerge.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import type {
   ConfigOptionsStatus,
   ElicitationFormDraft,
@@ -38,8 +39,10 @@ type SetFn = (
 
 function sortTasksByUpdatedAt(tasks: readonly ZCodeTaskMeta[]): ZCodeTaskMeta[] {
   return [...tasks].sort((left, right) => {
-    if (right.updatedAt !== left.updatedAt) {
-      return right.updatedAt - left.updatedAt;
+    const rightTimeline = getTaskEffectiveTimelineAt(right);
+    const leftTimeline = getTaskEffectiveTimelineAt(left);
+    if (rightTimeline !== leftTimeline) {
+      return rightTimeline - leftTimeline;
     }
     if (right.createdAt !== left.createdAt) {
       return right.createdAt - left.createdAt;

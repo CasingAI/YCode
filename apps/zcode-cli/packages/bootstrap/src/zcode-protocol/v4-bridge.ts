@@ -1763,6 +1763,10 @@ export function createConversationV4Gateway(
         // undefined（旧会话未落盘）不带字段，与「没有计划卡」同表现。
         ...(session.lastTurnHasPlanCard ? { lastTurnHasPlanCard: true } : {}),
         lastActivityAt: session.time?.updated ?? 0,
+        // 冷启动只透传持久权威值；旧会话缺失时不带键，由 UI 回退通用活动时间。
+        ...(session.timelineActivityAt !== undefined && session.timelineActivityAt > 0
+          ? { timelineActivityAt: session.timelineActivityAt }
+          : {}),
         createdAt: session.time?.created ?? 0,
       }));
     } catch (error) {
@@ -1918,6 +1922,10 @@ export function createConversationV4Gateway(
       return {
         createdAt: record.createdAt,
         lastActivityAt: record.updatedAt,
+        // 内存记录没有时间线时间（如旧记录）时不带键，网关不得用当前时钟补值。
+        ...(record.timelineActivityAt !== undefined && record.timelineActivityAt > 0
+          ? { timelineActivityAt: record.timelineActivityAt }
+          : {}),
         ...(record.parentSessionId ? { parentSessionId: String(record.parentSessionId) } : {}),
       };
     },

@@ -240,6 +240,8 @@ export type {
   TurnSteerInput,
   TurnInputIntentMetadata,
   TurnExecutionKind,
+  TurnCompletePayload,
+  TurnStartedPayload,
   TurnSteerRejectReason,
   TurnSteerResult,
   TurnSteerSource,

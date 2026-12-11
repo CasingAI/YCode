@@ -165,6 +165,8 @@ export const zcodeSessionInfoSchema = z
     target: zcodeSessionGoalSchema.nullable().optional(),
     createdAt: timestampMsSchema,
     updatedAt: timestampMsSchema,
+    // 侧栏时间线专用活动时间；可选以兼容旧快照与旧 Agent，缺失时读方回退 updatedAt。
+    timelineActivityAt: timestampMsSchema.optional(),
     archivedAt: timestampMsSchema.optional(),
   })
   .strict();

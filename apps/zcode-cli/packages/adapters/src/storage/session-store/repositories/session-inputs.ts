@@ -16,6 +16,7 @@ import type {
 import { encodeJson } from "../json.js";
 import { messages as readMessages, saveMessage, savePart } from "./messages.js";
 import * as sessionEntryRepository from "./session-entries.js";
+import { setSessionTimelineActivityAt } from "./sessions.js";
 
 interface SessionInputRow {
   id: string;
@@ -204,6 +205,7 @@ export async function promoteSessionInput(
     sessionID: SessionId;
     message: MessageInfo;
     parts: MessagePart[];
+    timelineActivityAt?: number;
   },
 ): Promise<PromoteSessionInputOutcome> {
   const now = Date.now();
@@ -301,6 +303,12 @@ export async function promoteSessionInput(
         where id = ? and session_id = ?
         `,
     ).run(String(input.message.id), input.sessionID, now, input.id, input.sessionID);
+    if (input.timelineActivityAt !== undefined) {
+      setSessionTimelineActivityAt(db, {
+        sessionID: input.sessionID,
+        timelineActivityAt: input.timelineActivityAt,
+      });
+    }
     db.exec("commit");
     return { skippedSharedContextIds };
   } catch (error) {

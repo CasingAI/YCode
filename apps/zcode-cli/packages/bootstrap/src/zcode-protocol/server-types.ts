@@ -113,6 +113,8 @@ export interface ZCodeProtocolSessionRecord {
   traceContext: TraceContext;
   unsubscribe?: () => void;
   updatedAt: number;
+  /** 侧栏时间线专用时间；与通用 updatedAt 分离，后者继续服务驻留与未读水位。 */
+  timelineActivityAt?: number;
   workspace: ZCodeWorkspaceRef;
   activeAbortController?: AbortController;
   /** background runner 释放 ready lock 后，持久化/snapshot/broadcast 尚未完成的引用计数。 */

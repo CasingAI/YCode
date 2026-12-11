@@ -52,6 +52,11 @@ export function mergeTaskWithOptimisticMeta(
     // 最终列表误显示 idle。这里补 status 回退，避免 running/completed/error 被乐观层吞掉。
     status: preferredTask.status ?? fallbackTask.status,
     unreadAt,
+    // 时间线字段只增不减：两边都有时取较大值，单边缺席时保留另一边已知值。
+    timelineActivityAt: Math.max(
+      preferredTask.timelineActivityAt ?? 0,
+      fallbackTask.timelineActivityAt ?? 0,
+    ),
   };
 }
 

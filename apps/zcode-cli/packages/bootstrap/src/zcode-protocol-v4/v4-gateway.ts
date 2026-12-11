@@ -268,6 +268,7 @@ export interface V4GatewayHost {
   getSessionIndexMeta?(sessionId: string): {
     createdAt: number;
     lastActivityAt: number;
+    timelineActivityAt?: number;
     parentSessionId?: string;
   } | null;
   /**
@@ -1437,16 +1438,24 @@ export class ConversationV4Gateway {
     }
   }
 
-  /** 会话列表元信息（宿主 hook 缺省时的兜底：createdAt=0，lastActivityAt=now）。 */
+  /**
+   * 会话列表元信息（宿主 hook 缺省时的兜底：createdAt=0，lastActivityAt=now）。
+   * timelineActivityAt 是例外：它只能来自宿主的已确认值，缺失时不带键，
+   * 绝不能复用 lastActivityAt 的 now 兜底，否则历史会话会被伪装成刚刚活动。
+   */
   private resolveIndexMeta(sessionId: string): {
     createdAt: number;
     lastActivityAt: number;
+    timelineActivityAt?: number;
     parentSessionId?: string;
   } {
     const meta = this.host.getSessionIndexMeta?.(sessionId);
     return {
       createdAt: meta?.createdAt ?? 0,
       lastActivityAt: meta?.lastActivityAt ?? this.now(),
+      ...(meta?.timelineActivityAt !== undefined && meta.timelineActivityAt > 0
+        ? { timelineActivityAt: meta.timelineActivityAt }
+        : {}),
       ...(meta?.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
     };
   }

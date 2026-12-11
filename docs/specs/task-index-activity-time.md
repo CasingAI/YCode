@@ -44,6 +44,21 @@
 
 本 spec 确立活动时间的唯一事实源、合法写入者、goal 变更的归因规则，以及会话事件的完整分类。活动时间的写入只有一条路径：事件分类。
 
+## 时间线活动时间（`timelineActivityAt`）
+
+本节定义侧栏「最近更新」与日期分组使用的独立时间，不替代上文的通用活动时间。`record.updatedAt`、`lastActivityAt`、tasks-index `updated_at` 和终态未读水位保持原语义；驻留淘汰与完成已读版本继续只读这些字段。
+
+CLI 会话库拥有 `timelineActivityAt`，对应可选的 sessions-index、快照和 `ZCodeTaskMeta.timelineActivityAt` 投影字段。有效值为该字段与 `updatedAt` 之中的较小者；字段缺失或非法时回退到 `updatedAt`。Host 只镜像权威值，不生成时间。
+
+只有两类事件推进该时间：
+
+1. 用户消息被运行时确认接收。新建会话的首条消息、普通发送、带新正文的修改重试，以及忙碌时被接受的排队或引导消息均按目标会话计；用户显式重试同一消息不算新消息。`CommandInbox` 的 `admittedAt`/队列标识是幂等键；预准入账本写入、重复 ACK、队列提升、引导降级均不重复推进。消息确认后被取消也不回拨已确认的接收时间。
+2. 面向用户的整轮回答成功提交。终态必须是运行时已裁决的用户可见成功回合；单次 `ModelComplete`、工具完成、Hook 阻断的合成成功、控制回合、`parent_guide` 提前结束、目标中间迭代、验证或其他内部回合、后台子任务均不推进。运行时按该终态的原始事件时间单调写入；重放不生成当前时间。
+
+流式输出、工具进度、自动重试、失败、中止、恢复、重放、配置、标题、`/compact`、只改目标状态的事件均不推进。用户显式 goal 变更仍按上文推进通用 `updatedAt`，但不推进时间线时间，除非同时交付了面向用户的回答。
+
+升级前会话在首次读取或迁移时以当时持久化 `updatedAt` 固定基线，后续升级不得从继续变化的通用活动时间重新推导。新建无合格活动时回退创建时间。写入必须单调；持久化失败保留旧时间并按现有日志约定记录，不吞掉正文或终态帧，后续只能用原始已确认时间补写。
+
 ## 时间字段链路（谁是事实源）
 
 ```
@@ -63,7 +78,9 @@
 
 ## 合法写入者
 
-`record.updatedAt`（= `lastActivityAt`）只有一条写入路径：`onSessionEvent` 中**不在** `isNonActivitySessionEvent` 名单里的用户内容活动事件。除此之外没有任何东西可以写它——包括恢复边界：`activateSessionForResume` 只把 `session.time.created/updated`（持久化事实）回填到记录上，不制造新时间。
+`record.updatedAt`（= `lastActivityAt`）只有一条写入路径：`onSessionEvent` 中**不在** `isNonActivitySessionEvent` 名单里的用户内容活动事件。除此之外没有任何东西可以写它——包括恢复边界：`activateSessionForResume` 只把 `session.time.created/updated`（持久化事实）回填到记录上，不制造新时间。该路径不得写入 `timelineActivityAt`；后者使用上一节的运行时确认边界。
+
+恢复时同时回填持久化的 `timelineActivityAt`。升级前记录没有该值时按上一节固定基线，不能用 `createRecord` 或恢复的当前时钟生成新值。
 
 tasks-index `updated_at` 的合法写入者：
 

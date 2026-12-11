@@ -3,6 +3,7 @@ import type { ZCodeTaskMeta } from "@zcode/shared";
 import type { IZCodeTaskService } from "@zcode/services";
 import { logger } from "@/logger.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { getRemoteWorkspaceSession } from "@/store/remoteWorkspaceSessionStore.js";
 
 interface RemotePinnedTaskState {
@@ -25,8 +26,10 @@ function getWorkspaceKey(workspacePath: string, workspaceIdentity?: string): str
 
 function sortPinnedTasks(tasks: ZCodeTaskMeta[]): ZCodeTaskMeta[] {
   return [...tasks].sort((left, right) => {
-    if (right.updatedAt !== left.updatedAt) {
-      return right.updatedAt - left.updatedAt;
+    const rightTimeline = getTaskEffectiveTimelineAt(right);
+    const leftTimeline = getTaskEffectiveTimelineAt(left);
+    if (rightTimeline !== leftTimeline) {
+      return rightTimeline - leftTimeline;
     }
     if (right.createdAt !== left.createdAt) {
       return right.createdAt - left.createdAt;

@@ -24,6 +24,7 @@ import {
   isTaskListRowProjectionDesynced,
 } from "@/lib/taskListItemPresentation.js";
 import { getTaskListAttention, getTaskListRowActivity } from "@/v4/taskListRowActivity.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { TaskListItemContextMenu } from "@/TaskListItemContextMenu.js";
 import { TaskGroupTag } from "@/workspace-grouped-tasks/task-group-tag.js";
 import type { TaskGroupTagInfo } from "@/hooks/useTaskGroupTagMap.js";
@@ -107,6 +108,7 @@ function areTaskListItemTaskFieldsEqual(left: ZCodeTaskMeta, right: ZCodeTaskMet
     left.title === right.title &&
     left.forkedFromTaskId === right.forkedFromTaskId &&
     left.updatedAt === right.updatedAt &&
+    left.timelineActivityAt === right.timelineActivityAt &&
     left.unreadAt === right.unreadAt &&
     getTaskAutomationIdentity(left) === getTaskAutomationIdentity(right) &&
     left.status === right.status &&
@@ -421,7 +423,7 @@ export const MemoTaskItem = memo(function TaskListItem({
   // hover:none 只代表触屏端需要常驻 action，不代表应永久隐藏时间、状态和变更摘要。
   // 元信息仅在真实 hover / focus 交互时让位，保持旧触屏布局的“元信息 + action”语义。
   const shouldSuppressWorkspaceTaskMetadata = hoverActionsVisible || focusActionsVisible;
-  const taskTimeLabel = formatTaskRelativeTime(task.updatedAt, intl);
+  const taskTimeLabel = formatTaskRelativeTime(getTaskEffectiveTimelineAt(task), intl);
   const taskChangeSummary = getTaskChangeSummary(task);
   const isRemoteTask = Boolean(task.workspaceIdentity?.trim());
   const archiveLabel = intl.formatMessage({
@@ -813,9 +815,7 @@ export const MemoTaskItem = memo(function TaskListItem({
                 </Badge>
               ) : null}
               {/* 单行行（按项目行、置顶行）：groupTagCompact 由调用方按行型传入，圆形形态。 */}
-              {groupTag ? (
-                <TaskGroupTag group={groupTag} compact={groupTagCompact} />
-              ) : null}
+              {groupTag ? <TaskGroupTag group={groupTag} compact={groupTagCompact} /> : null}
             </div>
 
             {!hasPendingInteraction ? (

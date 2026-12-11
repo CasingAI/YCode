@@ -84,6 +84,7 @@ export async function buildSessionSnapshot(input: {
   eventSeq: number;
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
+  fallbackTimelineActivityAt?: number;
   lastError?: SessionProjection["lastError"];
   messages: MessageWithParts[];
   modelAvailability?: "all" | "current";
@@ -166,6 +167,7 @@ export async function buildSessionSnapshot(input: {
       app: input.app,
       fallbackCreatedAt: input.fallbackCreatedAt,
       fallbackUpdatedAt: input.fallbackUpdatedAt,
+      fallbackTimelineActivityAt: input.fallbackTimelineActivityAt,
       projection,
       session: input.session,
       workspace: input.workspace,
@@ -332,6 +334,7 @@ export function mapSessionInfo(input: {
   app?: Pick<ZCodeApp, "getMode" | "getModel" | "sessionId" | "traceId">;
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
+  fallbackTimelineActivityAt?: number;
   projection?: SessionProjection;
   session?: SessionInfo | null;
   taskType?: SessionInfo["taskType"];
@@ -351,6 +354,15 @@ export function mapSessionInfo(input: {
     input.fallbackUpdatedAt ??
     input.projection?.updatedAt.getTime() ??
     createdAt;
+  // 时间线时间只透传持久化/记录的已确认值：缺失就缺席，绝不用当前时钟补值，
+  // 否则刚打开任务就会被伪装成“刚刚活动”并改变侧栏顺序。
+  const persistedTimelineActivityAt = input.session?.timelineActivityAt;
+  const timelineActivityAt =
+    persistedTimelineActivityAt !== undefined && persistedTimelineActivityAt > 0
+      ? persistedTimelineActivityAt
+      : input.fallbackTimelineActivityAt !== undefined && input.fallbackTimelineActivityAt > 0
+        ? input.fallbackTimelineActivityAt
+        : undefined;
   return {
     archivedAt: input.session?.time.archived,
     createdAt,
@@ -365,6 +377,7 @@ export function mapSessionInfo(input: {
     title: input.session?.title ?? "",
     titleSource: input.session?.titleSource,
     updatedAt,
+    ...(timelineActivityAt !== undefined ? { timelineActivityAt } : {}),
     workspace: input.workspace,
   };
 }
@@ -1592,6 +1605,7 @@ export function buildSessionIndexSnapshot(input: {
   app: ZCodeApp;
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
+  fallbackTimelineActivityAt?: number;
   lastError?: SessionProjection["lastError"];
   messages: readonly MessageWithParts[];
   projection: SessionProjection;
@@ -1640,6 +1654,7 @@ export function buildSessionIndexSnapshot(input: {
       app: input.app,
       fallbackCreatedAt: input.fallbackCreatedAt,
       fallbackUpdatedAt: input.fallbackUpdatedAt,
+      fallbackTimelineActivityAt: input.fallbackTimelineActivityAt,
       projection,
       session: input.session,
       workspace: input.workspace,

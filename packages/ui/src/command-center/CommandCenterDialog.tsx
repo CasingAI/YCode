@@ -30,6 +30,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { FileDisplayIcon, resolveFileDisplayDescriptor } from "@/lib/fileDisplay.js";
 import { formatModelDisplayName } from "@/lib/modelDisplayName.js";
 import { formatTaskRelativeTime } from "@/lib/taskListItemPresentation.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { toWorkspaceRelativePath } from "@/lib/taskChangeSummary.js";
 import { getPathLeaf } from "@/lib/path.js";
 import { logger } from "@/logger.js";
@@ -1349,7 +1350,7 @@ export const CommandCenterDialog = memo(function CommandCenterDialogComponent({
               <MessageSquareIcon className="size-3.5 text-foreground-subtle" />
               <span className="min-w-0 flex-1 truncate">{title}</span>
               <CommandShortcut className={quickPickMetadataClassName}>
-                {formatTaskRelativeTime(task.updatedAt, intl)}
+                {formatTaskRelativeTime(getTaskEffectiveTimelineAt(task), intl)}
               </CommandShortcut>
             </CommandItem>
           );
@@ -1483,7 +1484,7 @@ export const CommandCenterDialog = memo(function CommandCenterDialogComponent({
                 </span>
               ) : null}
               <CommandCenterConversationTimestamp>
-                {formatTaskRelativeTime(task.updatedAt, intl)}
+                {formatTaskRelativeTime(getTaskEffectiveTimelineAt(task), intl)}
               </CommandCenterConversationTimestamp>
             </CommandItem>
           );

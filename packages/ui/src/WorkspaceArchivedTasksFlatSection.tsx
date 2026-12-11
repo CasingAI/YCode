@@ -8,6 +8,7 @@ import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatTaskRelativeTime } from "@/lib/taskListItemPresentation.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 import { getTaskChangeSummary } from "@/lib/taskChangeSummary.js";
 import { getPathLeaf } from "@/lib/path.js";
 import { logger } from "@/logger.js";
@@ -129,7 +130,7 @@ export function WorkspaceArchivedTasksFlatSection({
           const { services } = workspaceServices;
           const taskTitle = task.title || intl.formatMessage({ id: "taskList.untitled" });
           const taskTimeLabel = formatTaskRelativeTime(
-            sortBy === "created" ? task.createdAt : task.updatedAt,
+            sortBy === "created" ? task.createdAt : getTaskEffectiveTimelineAt(task),
             intl,
           );
           const taskChangeSummary = getTaskChangeSummary(task);

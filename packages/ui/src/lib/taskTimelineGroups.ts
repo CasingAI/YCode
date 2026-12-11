@@ -1,4 +1,5 @@
 import type { Locale, ZCodeTaskMeta } from "@zcode/shared";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -25,11 +26,7 @@ interface TaskTimelineGroup<TTask> {
 
 function startOfDay(timestamp: number): number {
   const date = new Date(timestamp);
-  return new Date(
-    date.getFullYear(),
-    date.getMonth(),
-    date.getDate(),
-  ).getTime();
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
 function startOfMonth(timestamp: number): number {
@@ -81,11 +78,7 @@ function resolveTaskTimelineGroupKey(
   }
 
   const nowDate = new Date(now);
-  const lastMonthStart = new Date(
-    nowDate.getFullYear(),
-    nowDate.getMonth() - 1,
-    1,
-  ).getTime();
+  const lastMonthStart = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1).getTime();
   if (itemDayStart >= lastMonthStart) {
     return { kind: "lastMonth" };
   }
@@ -107,9 +100,7 @@ export function getTaskTimelineGroupMessage(groupKey: TaskTimelineGroupKey): {
 }
 
 function serializeTaskTimelineGroupKey(groupKey: TaskTimelineGroupKey): string {
-  return groupKey.kind === "daysAgo"
-    ? `${groupKey.kind}:${groupKey.daysAgo ?? 0}`
-    : groupKey.kind;
+  return groupKey.kind === "daysAgo" ? `${groupKey.kind}:${groupKey.daysAgo ?? 0}` : groupKey.kind;
 }
 
 // 组间的固定时间序（新 → 旧）。daysAgo 的天数上界是 3，thisWeek 组内行的天数差至少是 4，
@@ -130,8 +121,7 @@ function compareTaskTimelineGroupKeys(
   right: TaskTimelineGroupKey,
 ): number {
   const orderDiff =
-    TASK_TIMELINE_GROUP_KIND_ORDER[left.kind] -
-    TASK_TIMELINE_GROUP_KIND_ORDER[right.kind];
+    TASK_TIMELINE_GROUP_KIND_ORDER[left.kind] - TASK_TIMELINE_GROUP_KIND_ORDER[right.kind];
   if (orderDiff !== 0) {
     return orderDiff;
   }
@@ -139,7 +129,7 @@ function compareTaskTimelineGroupKeys(
 }
 
 export function groupTaskTimelineItems<
-  TTask extends Pick<ZCodeTaskMeta, "createdAt" | "updatedAt">,
+  TTask extends Pick<ZCodeTaskMeta, "createdAt" | "updatedAt" | "timelineActivityAt">,
 >(
   items: TTask[],
   options: {
@@ -153,12 +143,8 @@ export function groupTaskTimelineItems<
 
   for (const item of items) {
     const timestamp =
-      options.sortBy === "created" ? item.createdAt : item.updatedAt;
-    const label = resolveTaskTimelineGroupKey(
-      timestamp,
-      options.now,
-      options.locale,
-    );
+      options.sortBy === "created" ? item.createdAt : getTaskEffectiveTimelineAt(item);
+    const label = resolveTaskTimelineGroupKey(timestamp, options.now, options.locale);
     const key = serializeTaskTimelineGroupKey(label);
     const existingGroup = groupByKey.get(key);
     if (existingGroup) {
@@ -172,9 +158,7 @@ export function groupTaskTimelineItems<
 
   // 组序不依赖输入行序（跨工作区合并、乐观覆盖都可能带来局部乱序）：
   // 组序由分组语义唯一决定（新 → 旧），组内行序保持输入序（compareZCodeTaskListItems 的纯时间序）不变。
-  groups.sort((left, right) =>
-    compareTaskTimelineGroupKeys(left.label, right.label),
-  );
+  groups.sort((left, right) => compareTaskTimelineGroupKeys(left.label, right.label));
 
   return groups;
 }

@@ -2,7 +2,7 @@ import { Clock } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ZCodeTaskMeta } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { getTaskListRowActivity } from "@/v4/taskListRowActivity.js";
+import { getTaskEffectiveTimelineAt } from "@/lib/taskListOrdering.js";
 
 export function WorkspaceLastActivity({ task }: { task: ZCodeTaskMeta | null }) {
   const { intl } = useZCodeIntl();
@@ -11,9 +11,7 @@ export function WorkspaceLastActivity({ task }: { task: ZCodeTaskMeta | null }) 
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
-  const timestamp = task
-    ? (getTaskListRowActivity(task)?.lastActivityAt ?? task.updatedAt)
-    : undefined;
+  const timestamp = task ? getTaskEffectiveTimelineAt(task) : undefined;
   if (!timestamp || !Number.isFinite(timestamp)) return null;
   const minutes = Math.max(0, Math.floor((now - timestamp) / 60_000));
   const time =

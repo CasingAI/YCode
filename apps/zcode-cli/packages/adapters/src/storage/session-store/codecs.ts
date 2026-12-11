@@ -76,6 +76,10 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
     // NULL = 未写过（旧会话/未落过盘），解码为 unknown：冷启动种子据此不带描边字段。
     lastTurnHasPlanCard:
       row.last_turn_has_plan_card === null ? undefined : row.last_turn_has_plan_card === 1,
+    timelineActivityAt:
+      row.timeline_activity_at === null || row.timeline_activity_at <= 0
+        ? undefined
+        : row.timeline_activity_at,
   };
 }
 
