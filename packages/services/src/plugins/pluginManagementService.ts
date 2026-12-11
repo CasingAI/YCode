@@ -10,8 +10,6 @@ interface PluginManagementServiceDependencies {
     IZCodeAgentService,
     | "listPlugins"
     | "getPluginReferenceCatalog"
-    | "resolveSuggestedPluginReference"
-    | "onDynamicPluginOperationProgress"
     | "getPluginsOverview"
     | "addPluginMarketplace"
     | "removePluginMarketplace"
@@ -36,9 +34,6 @@ export function createPluginManagementService(
   return {
     listPlugins: (params) => agent.listPlugins(params),
     getPluginReferenceCatalog: (params) => agent.getPluginReferenceCatalog(params),
-    resolveSuggestedPluginReference: (params) => agent.resolveSuggestedPluginReference(params),
-    onDynamicPluginOperationProgress: (operationId) =>
-      agent.onDynamicPluginOperationProgress(operationId),
     getPluginsOverview: (params) => agent.getPluginsOverview(params),
     addPluginMarketplace: (params) => agent.addPluginMarketplace(params),
     removePluginMarketplace: (params) => agent.removePluginMarketplace(params),

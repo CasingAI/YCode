@@ -355,7 +355,6 @@ export const zcodeProtocolNotifications = {
   mcpTelemetry: "process/mcpTelemetry",
   mcpResourceSamples: "process/mcpResourceSamples",
   toolExecResource: "process/toolExecResource",
-  pluginOperationProgress: "plugins/operationProgress",
   processResourceSample: "process/resourceSample",
   diskIoBatch: "process/diskIoBatch",
 } as const;
@@ -3106,49 +3105,6 @@ export const zcodeWorkflowsMoveResultSchema = z.union([
 ]);
 export type ZCodeWorkflowsMoveResult = z.infer<typeof zcodeWorkflowsMoveResultSchema>;
 
-// 推荐 Prompt 的可信插件解析：UI 不拆解 stableId，也不从旧目录快照推断可安装性。
-export const zcodePluginSuggestedReferenceStatusSchema = z.enum([
-  "ready",
-  "disabled",
-  "missing",
-  "conflict",
-  "unavailable",
-]);
-export type ZCodePluginSuggestedReferenceStatus = z.infer<
-  typeof zcodePluginSuggestedReferenceStatusSchema
->;
-export const zcodePluginOperationStateSchema = z.enum([
-  "checking",
-  "refreshing",
-  "installing",
-  "enabling",
-  "cancelling",
-  "cancelled",
-  "complete",
-  "failed",
-]);
-export type ZCodePluginOperationState = z.infer<typeof zcodePluginOperationStateSchema>;
-export const zcodePluginOperationProgressNotificationSchema = z
-  .object({
-    operationId: nonEmptyString,
-    state: z.literal("refreshing"),
-  })
-  .strict();
-export type ZCodePluginOperationProgressNotification = z.infer<
-  typeof zcodePluginOperationProgressNotificationSchema
->;
-export const zcodePluginsResolveSuggestedReferenceParamsSchema = z
-  .object({
-    workspace: zcodeWorkspaceRefSchema,
-    stableId: nonEmptyString,
-    operationId: nonEmptyString,
-    clientMode: zcodeDeliveryKindSchema,
-    deliveryKind: zcodeDeliveryKindSchema,
-  })
-  .strict();
-export type ZCodePluginsResolveSuggestedReferenceParams = z.infer<
-  typeof zcodePluginsResolveSuggestedReferenceParamsSchema
->;
 export const zcodePluginsSetEnabledParamsSchema = z
   .object({
     workspace: zcodeWorkspaceRefSchema,
@@ -3193,34 +3149,6 @@ export const zcodePluginStoreListingSchema = z
   })
   .strict();
 export type ZCodePluginStoreListing = z.infer<typeof zcodePluginStoreListingSchema>;
-
-export const zcodePluginsResolveSuggestedReferenceResultSchema = z
-  .object({
-    stableId: nonEmptyString,
-    status: zcodePluginSuggestedReferenceStatusSchema,
-    marketplace: nonEmptyString.optional(),
-    pluginName: nonEmptyString.optional(),
-    sourceTrust: z.literal("official").optional(),
-    // 官方 Marketplace listing 的可选展示投影；不参与身份、安装或权限判断。
-    icon: z.string().optional(),
-    listing: zcodePluginStoreListingSchema.optional(),
-    diagnostics: z.array(zcodePluginDiagnosticSchema),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.status !== "ready" && value.status !== "disabled" && value.status !== "missing") {
-      return;
-    }
-    if (!value.marketplace || !value.pluginName || value.sourceTrust !== "official") {
-      context.addIssue({
-        code: "custom",
-        message: "actionable suggested Plugin results require trusted install identity",
-      });
-    }
-  });
-export type ZCodePluginsResolveSuggestedReferenceResult = z.infer<
-  typeof zcodePluginsResolveSuggestedReferenceResultSchema
->;
 
 export const zcodePluginMarketplaceSummarySchema = z
   .object({
@@ -3814,7 +3742,6 @@ export const zcodeProtocolMethods = {
   workflowsRuns: "workflows/runs",
   // 在项目档 / 全局档之间移动同名文件。
   workflowsMove: "workflows/move",
-  pluginsResolveSuggestedReference: "plugins/resolveSuggestedReference",
   pluginsSetEnabled: "plugins/setEnabled",
   pluginsOverview: "plugins/overview",
   pluginsMarketplaceAdd: "plugins/marketplace/add",

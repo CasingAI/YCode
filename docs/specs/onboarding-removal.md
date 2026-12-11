@@ -55,9 +55,11 @@
 
 - 「界面模式」的所有者不变：`packages/ui/src/store/index.ts` 的 `interfaceMode`
   （localStorage 持久化），「更多」菜单与设置页照旧读写。
-- 「工作区记忆」「主动任务推荐」的所有者不变：`AppSettings.memoryEnabled` 与
-  `AppSettings.proactiveSuggestionsEnabled`。原本这两处还会把值反写进引导记录，
-  现在只写 settings 本身——settings 一直是事实源，记录只是镜像。
+- 「工作区记忆」的所有者不变：`AppSettings.memoryEnabled`。原本还会把值反写进
+  引导记录，现在只写 settings 本身——settings 一直是事实源，记录只是镜像。
+  「主动任务推荐」已按 `draft-suggestion-and-web-help-removal.md` 删除，
+  `AppSettings.proactiveSuggestionsEnabled` 仅作存量兼容字段保留，不再有界面
+  入口和读取方。
 - 迁移向导的开关仍由 `packages/ui/src/store/index.ts` 的 `onboardingDialogRequested`
   持有，入口只负责置位。
 
@@ -72,8 +74,8 @@
 
 - 引导记录相关的一切失败语义随通道一起消失：不再有 `onboarding-record.json` 的读、
   写、超时与认领逻辑，也不再有「记录写失败但引导已保存」这类分支。
-- 偏好开关的失败语义不变：`ProactiveSuggestionsSetting` 与工作区记忆开关仍然是
-  先写 settings、写失败弹 toast。
+- 工作区记忆开关的失败语义不变：仍然是先写 settings、写失败弹 toast。
+  「主动任务推荐」的设置写入路径已删除，不再有该失败分支。
 - 迁移向导的失败语义不变：detect 失败仍在向导内展示错误。
 
 ## 迁移边界
@@ -90,8 +92,8 @@
    （没有欢迎页），可正常 detect 与导入。
 3. 全局没有职业问卷界面：不再出现「你的主要工作方向是？」这类页面，快捷键
    `CmdOrCtrl+Shift+O` 不再打开任何东西。
-4. 「更多」菜单仍可切界面模式；设置页仍可开关工作区记忆与主动任务推荐，且重启后
-   保持上次选择。
+4. 「更多」菜单仍可切界面模式；设置页仍可开关工作区记忆，且重启后保持上次
+   选择。主动任务推荐入口已删除，旧值残留不产生效果。
 5. 账号相关行为不变：未登录时可用命令面板的「连接 / 登录」连账号，已登录时菜单里
    有「断开连接」。
 6. `pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed` 通过。

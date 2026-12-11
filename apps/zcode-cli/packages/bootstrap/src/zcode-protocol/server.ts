@@ -70,10 +70,7 @@ import {
   updatePluginMarketplace,
   validatePlugin,
 } from "./plugins.js";
-import {
-  getPluginReferenceCatalog,
-  resolveSuggestedPluginReference,
-} from "./plugin-reference-catalog.js";
+import { getPluginReferenceCatalog } from "./plugin-reference-catalog.js";
 import { getSkillReferenceCatalog } from "./skill-reference-catalog.js";
 import {
   deleteSavedWorkflowOp,
@@ -704,10 +701,6 @@ export class ZCodeProtocolAgentServer {
         return await listSavedWorkflowRunsOp(this.context, request.params);
       case zcodeProtocolMethods.workflowsMove:
         return await moveSavedWorkflowOp(this.context, request.params);
-      case zcodeProtocolMethods.pluginsResolveSuggestedReference:
-        return await this.withPluginOperationSignal(request, (signal) =>
-          resolveSuggestedPluginReference(this.context, request.params, signal),
-        );
       case zcodeProtocolMethods.pluginsSetEnabled:
         return await this.withPluginOperationSignal(request, (signal) =>
           setPluginEnabled(this.context, request.params, signal),

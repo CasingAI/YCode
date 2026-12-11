@@ -395,8 +395,6 @@ export function App({
     createTaskFindNavigationState,
   );
   const [fileChangeFindMatchCount, setFileChangeFindMatchCount] = useState(0);
-  const [canOpenCommunityFromQuickPick, setCanOpenCommunityFromQuickPick] =
-    useState(false);
   const [gitSelectedSourceId, setGitSelectedSourceId] =
     useState<GitChangeSourceId>("unstaged");
   const [gitRefreshVersion, setGitRefreshVersion] = useState(0);
@@ -739,7 +737,7 @@ export function App({
   const openFeedbackTickets = useFeedbackStore((state) => state.openTickets);
   const isLoggedIn = Boolean(user);
   const handleOpenFeedback = useCallback(() => {
-    void platform.openFeedback();
+    void platform.openFeedback?.();
   }, [platform]);
 
   useEffect(() => {
@@ -757,7 +755,7 @@ export function App({
     };
   }, [openFeedbackSubmit, openFeedbackTickets, platform]);
   const handleOpenCommunity = useCallback(
-    () => platform.openCommunity(),
+    () => platform.openCommunity?.(),
     [platform],
   );
   const handleOpenProductDocs = useCallback(() => {
@@ -1303,26 +1301,8 @@ export function App({
         : null,
   });
 
-  useEffect(() => {
-    let disposed = false;
-
-    void platform.canOpenCommunity(locale).then(
-      (visible) => {
-        if (!disposed) {
-          setCanOpenCommunityFromQuickPick(visible);
-        }
-      },
-      () => {
-        if (!disposed) {
-          setCanOpenCommunityFromQuickPick(false);
-        }
-      },
-    );
-
-    return () => {
-      disposed = true;
-    };
-  }, [locale, platform]);
+  // 社群可用性仅由平台能力决定，不再无条件查询；Desktop 实现 canOpenCommunity 时才注册命令。
+  const canOpenCommunityFromQuickPick = typeof platform.canOpenCommunity === "function";
 
   const quickPickCommands = useMemo(
     () =>
@@ -1362,8 +1342,13 @@ export function App({
           },
 
           switchTheme: handleSwitchTheme,
-          openFeedback: handleOpenFeedback,
-          openCommunity: handleOpenCommunity,
+          // 仅平台提供对应能力时才把反馈/社群注册为命令，Web 不渲染也不请求帮助配置。
+          ...(typeof platform.openFeedback === "function"
+            ? { openFeedback: handleOpenFeedback }
+            : {}),
+          ...(typeof platform.openCommunity === "function"
+            ? { openCommunity: handleOpenCommunity }
+            : {}),
           openProductDocs: handleOpenProductDocs,
           login: onLogin,
           logout: onLogout,

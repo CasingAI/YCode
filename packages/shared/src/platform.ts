@@ -674,8 +674,8 @@ export interface IPlatformService {
     request: string | ApplicationIconRequest,
   ): Promise<ApplicationIconInfo | null>;
 
-  /** 打开反馈入口，由平台自行解析最终地址 */
-  openFeedback(): Promise<void>;
+  /** 打开反馈入口，由平台自行解析最终地址；仅 Desktop 实现，Web 远控不提供 */
+  openFeedback?(): Promise<void>;
 
   /** 订阅 main 进程打开内置反馈对话框事件（Desktop） */
   onOpenFeedbackDialog?(handler: () => void): () => void;
@@ -683,11 +683,11 @@ export interface IPlatformService {
   /** 订阅 main 进程打开我的工单面板事件（Desktop） */
   onOpenTicketsPanel?(handler: () => void): () => void;
 
-  /** 打开用户社群入口，由平台自行解析当前语言对应渠道 */
-  openCommunity(): Promise<void>;
+  /** 打开用户社群入口，由平台自行解析当前语言对应渠道；仅 Desktop 实现，Web 远控不提供 */
+  openCommunity?(): Promise<void>;
 
-  /** 查询当前语言下是否存在可用的用户社群入口 */
-  canOpenCommunity(locale: Locale): Promise<boolean>;
+  /** 查询当前语言下是否存在可用的用户社群入口；仅 Desktop 实现，Web 远控不提供 */
+  canOpenCommunity?(locale: Locale): Promise<boolean>;
 
   /** 在系统文件管理器中打开指定路径 */
   openInFileManager(

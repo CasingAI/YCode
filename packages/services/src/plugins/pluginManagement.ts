@@ -7,9 +7,7 @@
 // 插件能力面自身的协议演进，不在会话 v4 词表范围内）。
 // 注意与既有 IPluginsService（已 retired 的 marketplace pluginStore 通道）区分：
 // 那套接口按 pluginName+marketplace 寻址且方法语义过时，不复用避免签名冲突。
-import type { Event } from "@zcode/rpc";
 import type {
-  ZCodePluginOperationProgressNotification,
   ZCodePluginsConfigureResult,
   ZCodePluginsCancelOperationResult,
   ZCodePluginsDescribeResult,
@@ -32,7 +30,6 @@ import type {
   ZCodeAgentDescribePluginParams,
   ZCodeAgentInstallPluginParams,
   ZCodeAgentPluginReferenceCatalogParams,
-  ZCodeAgentResolveSuggestedPluginReferenceParams,
   ZCodeAgentResetPluginConfigParams,
   ZCodeAgentPluginViewParams,
   ZCodeAgentRemovePluginMarketplaceParams,
@@ -54,12 +51,6 @@ export interface IPluginManagementService {
   getPluginReferenceCatalog(
     params: ZCodeAgentPluginReferenceCatalogParams,
   ): Promise<ZCodePluginsReferenceCatalogResult>;
-  resolveSuggestedPluginReference(
-    params: ZCodeAgentResolveSuggestedPluginReferenceParams,
-  ): Promise<import("@zcode/shared").ZCodePluginsResolveSuggestedReferenceResult>;
-  onDynamicPluginOperationProgress(
-    operationId: string,
-  ): Event<ZCodePluginOperationProgressNotification>;
   getPluginsOverview(params: ZCodeAgentPluginViewParams): Promise<ZCodePluginsOverviewResult>;
   addPluginMarketplace(
     params: ZCodeAgentAddPluginMarketplaceParams,

@@ -6,7 +6,8 @@
 启动登录页（WelcomeScreen 门禁）、职业/模式偏好引导（OccupationOnboarding）、
 配置迁移向导（OnboardingDialog 首启自动检测）都跳过。用户直接进入主界面，
 一切按默认配置运行（interfaceMode=coding、memoryEnabled=false、
-proactiveSuggestionsEnabled 关闭、occupation 不落盘）。
+occupation 不落盘；主动任务推荐已按 `draft-suggestion-and-web-help-removal.md`
+删除，`proactiveSuggestionsEnabled` 仅作存量兼容字段保留）。
 
 实现方式主体是「跳过」而非「删除」：登录、迁移的全部代码与手动入口保持原样，
 仅关闭启动路径的自动触发，随时可以单点恢复。此后有两处例外改为直接删除：

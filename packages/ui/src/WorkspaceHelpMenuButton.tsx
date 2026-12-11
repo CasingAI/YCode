@@ -53,8 +53,10 @@ export function WorkspaceHelpMenuButton({
     openSubmit: openFeedbackSubmit,
   });
   const handleOpenCommunity = () => {
-    void platform.openCommunity();
+    void platform.openCommunity?.();
   };
+  // 社群入口仅 Desktop 提供；Web 不渲染，桌面继续显示。
+  const canOpenCommunity = typeof platform.openCommunity === "function";
   // 资源管理器是宿主能力：桌面开独立 Electron 窗口，Web 开独立浏览器窗口。
   const canOpenResourceManager = typeof platform.openResourceManager === "function";
   const handleOpenResourceManager = () => {
@@ -96,10 +98,12 @@ export function WorkspaceHelpMenuButton({
           <BookOpenIcon className="size-4" />
           {intl.formatMessage({ id: "workspaceHeader.help.docs" })}
         </DropdownMenuItem>
-        <DropdownMenuItem onSelect={handleOpenCommunity}>
-          <UsersIcon className="size-4" />
-          {intl.formatMessage({ id: "workspaceHeader.help.community" })}
-        </DropdownMenuItem>
+        {canOpenCommunity ? (
+          <DropdownMenuItem onSelect={handleOpenCommunity}>
+            <UsersIcon className="size-4" />
+            {intl.formatMessage({ id: "workspaceHeader.help.community" })}
+          </DropdownMenuItem>
+        ) : null}
         <DropdownMenuItem onSelect={helpMenuActions.openIssueReport}>
           <MessageSquareIcon className="size-4" />
           {intl.formatMessage({ id: "workspaceHeader.help.issueReport" })}

@@ -108,13 +108,6 @@ export interface ZCodeAgentPluginReferenceCatalogParams extends ZCodeAgentWorksp
 export interface ZCodeAgentSkillReferenceCatalogParams extends ZCodeAgentWorkspaceTarget {
   sessionId?: string;
 }
-export interface ZCodeAgentResolveSuggestedPluginReferenceParams extends ZCodeAgentWorkspaceTarget {
-  stableId: string;
-  operationId: string;
-  clientMode: "desktop-continuous" | "web-remote-replayable";
-  deliveryKind: "desktop-continuous" | "web-remote-replayable";
-}
-
 // ---- 定时任务(automation)管理参数 ----
 
 export interface ZCodeAgentCreateAutomationParams extends ZCodeAgentWorkspaceTarget {

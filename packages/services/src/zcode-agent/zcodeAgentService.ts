@@ -56,8 +56,6 @@ import {
   zcodeWorkflowsMoveResultSchema,
   zcodeWorkflowsRunsResultSchema,
   zcodeWorkflowsUpdateMetaResultSchema,
-  zcodePluginsResolveSuggestedReferenceResultSchema,
-  zcodePluginOperationProgressNotificationSchema,
   zcodePluginsRestoreBuiltinResultSchema,
   zcodePluginsSetEnabledResultSchema,
   zcodePluginsCancelOperationResultSchema,
@@ -120,7 +118,6 @@ import {
   type ZCodeMcpTelemetryEvent,
   type ZCodeMcpResourceSample,
   type ZCodeToolExecResource,
-  type ZCodePluginOperationProgressNotification,
   type ZCodeTaskMode,
   type ZCodeAutomationWritableMode,
 } from "@zcode/shared";
@@ -197,7 +194,6 @@ import type {
   ZCodeAgentMoveSavedWorkflowParams,
   ZCodeAgentSavedWorkflowTarget,
   ZCodeAgentUpdateSavedWorkflowMetaParams,
-  ZCodeAgentResolveSuggestedPluginReferenceParams,
   ZCodeAgentPluginViewParams,
   ZCodeAgentUninstallPluginParams,
   ZCodeAgentUpdatePluginParams,
@@ -1207,10 +1203,6 @@ export function createZCodeAgentService(
   const toolExecResourceEmitter = new Emitter<ZCodeToolExecResource>();
   const mcpResourceSamplesEmitter = new Emitter<ZCodeMcpResourceSample[]>();
   const mcpTelemetryEmitter = new Emitter<ZCodeMcpTelemetryEvent>();
-  const pluginOperationProgressEmitters = new Map<
-    string,
-    Emitter<ZCodePluginOperationProgressNotification>
-  >();
   // v4 conversation 帧 fan-out：workspace 级 emitter，renderer 侧按 topic 自行路由。
   const conversationFrameEmitters = new Map<string, Emitter<ConversationTopicWireCandidate>>();
   const localTtftFactsEmitter = new Emitter<{ workspaceKey: string; facts: LocalTtftFacts }>();
@@ -1660,21 +1652,6 @@ export function createZCodeAgentService(
     return created;
   }
 
-  function getPluginOperationProgressEmitter(operationId: string) {
-    const existing = pluginOperationProgressEmitters.get(operationId);
-    if (existing) return existing;
-    let created: Emitter<ZCodePluginOperationProgressNotification>;
-    created = new Emitter({
-      onDidRemoveLastListener: () => {
-        if (pluginOperationProgressEmitters.get(operationId) !== created) return;
-        pluginOperationProgressEmitters.delete(operationId);
-        created.dispose();
-      },
-    });
-    pluginOperationProgressEmitters.set(operationId, created);
-    return created;
-  }
-
   function getConversationFrameEmitter(workspace: ZCodeAgentWorkspaceTarget) {
     const key = resolveWorkspaceKey(workspace);
     const existing = conversationFrameEmitters.get(key);
@@ -2043,22 +2020,6 @@ export function createZCodeAgentService(
             logger.debug(undefined, "丢弃无效 ZCode CLI MCP 遥测事件", {
               issues: parsed.error.issues.map((issue) => ({
                 code: issue.code,
-                path: issue.path.join("."),
-              })),
-            });
-          }
-          return;
-        }
-
-        if (message.method === zcodeProtocolNotifications.pluginOperationProgress) {
-          const parsed = zcodePluginOperationProgressNotificationSchema.safeParse(message.params);
-          if (parsed.success) {
-            pluginOperationProgressEmitters.get(parsed.data.operationId)?.fire(parsed.data);
-          } else {
-            logger.warn(undefined, "丢弃无效 ZCode Protocol 插件操作进度", {
-              issues: parsed.error.issues.map((issue) => ({
-                code: issue.code,
-                message: issue.message,
                 path: issue.path.join("."),
               })),
             });
@@ -3339,10 +3300,6 @@ export function createZCodeAgentService(
     mcpTelemetryEmitter.dispose();
     toolExecResourceEmitter.dispose();
     mcpResourceSamplesEmitter.dispose();
-    for (const emitter of pluginOperationProgressEmitters.values()) {
-      emitter.dispose();
-    }
-    pluginOperationProgressEmitters.clear();
     for (const emitter of conversationFrameEmitters.values()) {
       emitter.dispose();
     }
@@ -4150,26 +4107,6 @@ export function createZCodeAgentService(
         { workspace: buildWorkspaceRef(params), name: params.name },
         zcodeWorkflowsMoveResultSchema,
       );
-    },
-
-    async resolveSuggestedPluginReference(params: ZCodeAgentResolveSuggestedPluginReferenceParams) {
-      const client = await getPluginManagementClient();
-      return client.request(
-        zcodeProtocolMethods.pluginsResolveSuggestedReference,
-        {
-          workspace: buildWorkspaceRef(params),
-          stableId: params.stableId,
-          operationId: params.operationId,
-          clientMode: params.clientMode,
-          deliveryKind: params.deliveryKind,
-        },
-        zcodePluginsResolveSuggestedReferenceResultSchema,
-        { timeoutMs: PLUGIN_MANAGEMENT_REQUEST_TIMEOUT_MS },
-      );
-    },
-
-    onDynamicPluginOperationProgress(operationId: string) {
-      return getPluginOperationProgressEmitter(operationId).event;
     },
 
     async collectLocalRuntimeChildProcesses(signal?: AbortSignal) {
