@@ -7,7 +7,11 @@ import type {
   V4ConversationRowsRangeResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import { conversationTopic } from "@zcode/shared/zcode-protocol-v4";
-import { ConversationProjectionStore } from "@/v4/conversationProjectionStore.js";
+import {
+  ConversationProjectionStore,
+  hasOlderRows,
+  MIN_RETAINED_WINDOW_ROWS,
+} from "@/v4/conversationProjectionStore.js";
 import type { ConversationTransport } from "@/v4/transport.js";
 
 const SESSION_ID = "sess-older-commit";
@@ -50,6 +54,18 @@ function makeSnapshot(params: {
   } as unknown as ConversationSnapshot;
 }
 
+/** 构造带大正文行的快照；正文用于压出编码等效字节预算的淘汰。 */
+function makeBigSnapshot(rowIds: readonly number[], text: string): ConversationSnapshot {
+  const snapshot = makeSnapshot({ rowIds });
+  return {
+    ...snapshot,
+    rows: {
+      ...snapshot.rows,
+      window: rowIds.map((rowId) => userRow(rowId, text)),
+    },
+  } as ConversationSnapshot;
+}
+
 interface Harness {
   store: ConversationProjectionStore;
   rowsRangeCalls: number;
@@ -60,7 +76,10 @@ interface Harness {
   enableDeltaFrames(): Promise<void>;
 }
 
-async function createHarness(initial: ConversationSnapshot): Promise<Harness> {
+async function createHarness(
+  initial: ConversationSnapshot,
+  options?: { committedWindowBudgetBytes?: number },
+): Promise<Harness> {
   let rowsRangeCalls = 0;
   let rowsRangeHandler = (beforeRowId: number): V4ConversationRowsRangeResult => ({
     rows: [userRow(beforeRowId - 1, `older ${beforeRowId - 1}`)],
@@ -91,7 +110,7 @@ async function createHarness(initial: ConversationSnapshot): Promise<Harness> {
     onRuntimeRestart: () => () => {},
   } as unknown as ConversationTransport;
 
-  const store = new ConversationProjectionStore(TOPIC, transport);
+  const store = new ConversationProjectionStore(TOPIC, transport, options);
   await store.connect();
   // 帧由 SessionDataLayer 路由进 store，不走 transport.onFrame。
   // fromSeq 必须接住当前水位，否则 store 按断档处理（规则 2）而不落增量。
@@ -561,4 +580,116 @@ test("补齐页码：取数失败不计数", async () => {
   });
   await harness.store.loadOlder();
   assert.equal(harness.store.getState().olderFillPageCount, 0, "失败重试不得进计数");
+});
+
+// ---------------------------------------------------------------------------
+// 驻留预算：已提交窗口与待提交缓冲都有编码等效字节上限。超限只淘汰最旧端，
+// 被淘汰的更早历史仍可按当前首行游标重新 loadOlder 取回。
+
+test("已提交窗口超预算：淘汰最旧页到预算内、保留行数下限，并可按新首行重取", async () => {
+  const ROW_TEXT = "x".repeat(64 * 1024);
+  // 下限 60 行 × ~64KiB ≈ 3.75MiB，预算取 4MiB 才能同时满足「字节 ≤ 预算」和
+  // 「至少保留 60 行」；256KiB 与 64KiB 行的下限在算术上不可兼得。
+  const BUDGET = 4 * 1024 * 1024;
+  const initialRows = Array.from({ length: MIN_RETAINED_WINDOW_ROWS }, (_, index) =>
+    userRow(1_000 + index, ROW_TEXT),
+  );
+  const harness = await createHarness(
+    makeBigSnapshot(
+      initialRows.map((row) => row.rowId),
+      ROW_TEXT,
+    ),
+    { committedWindowBudgetBytes: BUDGET },
+  );
+  const pageRows = Array.from({ length: 20 }, (_, index) => userRow(900 + index, ROW_TEXT));
+  harness.setRowsRange(() => ({
+    rows: pageRows,
+    atSeq: 1_000,
+    atRevision: 1,
+    atLogEpoch: "epoch-1",
+    hasMore: true,
+  }));
+
+  await harness.store.loadOlder();
+  assert.equal(harness.store.getState().pendingOlder?.rows.length, 20, "缓冲未超预算，不得丢弃");
+
+  assert.deepEqual(harness.store.commitPendingOlder(), { committed: true });
+  const window = harness.store.getState().snapshot?.rows.window ?? [];
+  assert.ok(window.length < initialRows.length + pageRows.length, "合并后必须淘汰最旧端");
+  assert.ok(window.length >= MIN_RETAINED_WINDOW_ROWS, "必须保留行数下限");
+  const bytes = harness.store.estimatedWindowBytes();
+  assert.ok(bytes <= BUDGET, `已提交窗口字节 ${bytes} 应不超过预算 ${BUDGET}`);
+  assert.equal(hasOlderRows(harness.store.getState().snapshot), true, "淘汰不得把更早历史判成没有");
+  assert.equal(harness.store.getState().pendingOlder, null);
+
+  const keptIds = new Set(window.map((row) => row.rowId));
+  const evictedRows = [...pageRows, ...initialRows]
+    .filter((row) => !keptIds.has(row.rowId))
+    .sort((left, right) => left.rowId - right.rowId);
+  assert.ok(evictedRows.length > 0, "应确有被淘汰的行");
+  const newFirstRowId = window[0]?.rowId;
+
+  let refetchCursor: number | null = null;
+  harness.setRowsRange((beforeRowId) => {
+    refetchCursor = beforeRowId;
+    return {
+      rows: evictedRows,
+      atSeq: 1_000,
+      atRevision: 1,
+      atLogEpoch: "epoch-1",
+      hasMore: true,
+    };
+  });
+  await harness.store.loadOlder();
+
+  assert.equal(refetchCursor, newFirstRowId, "重取游标必须是淘汰后的窗口首行");
+  const pending = harness.store.getState().pendingOlder;
+  assert.deepEqual(
+    pending?.rows.map((row) => row.rowId),
+    evictedRows.map((row) => row.rowId),
+    "被淘汰页应能按新首行游标原样取回",
+  );
+  assert.deepEqual(pending?.rows, evictedRows, "取回内容必须与淘汰前一致");
+  assert.equal(pending?.hasMoreOlder, true);
+});
+
+test("补齐缓冲单独超预算：作废缓冲并 bump 中断信号，不会无限累积", async () => {
+  const ROW_TEXT = "y".repeat(64 * 1024);
+  // 单行约 64KiB；两行即超过 128KiB 预算。
+  const BUDGET = 128 * 1024;
+  const harness = await createHarness(makeSnapshot({ rowIds: [1_000] }), {
+    committedWindowBudgetBytes: BUDGET,
+  });
+  let nextRowId = 1_000;
+  harness.setRowsRange(() => {
+    nextRowId -= 1;
+    return {
+      rows: [userRow(nextRowId, ROW_TEXT)],
+      atSeq: 1_000,
+      atRevision: 1,
+      atLogEpoch: "epoch-1",
+      hasMore: true,
+    };
+  });
+  const beforeSeq = harness.store.getState().olderFillInterruptedSeq;
+
+  await harness.store.loadOlder();
+  assert.equal(harness.store.getState().pendingOlder?.rows.length, 1, "单行未超预算");
+
+  await harness.store.loadOlder();
+  const state = harness.store.getState();
+  assert.equal(state.pendingOlder, null, "缓冲超预算必须作废，不得无限累积");
+  assert.equal(state.loadingOlder, false);
+  assert.equal(state.fetchingOlder, false);
+  assert.equal(state.olderFillInterruptedSeq, beforeSeq + 1, "必须留下显式中断信号");
+  assert.equal(state.olderFillInterruptKind, "discarded");
+  assert.deepEqual(
+    state.snapshot?.rows.window.map((row) => row.rowId),
+    [1_000],
+    "窗口不受缓冲作废影响",
+  );
+
+  const calls = harness.rowsRangeCalls;
+  await harness.store.loadOlder();
+  assert.equal(harness.rowsRangeCalls, calls, "冷却窗口内不得重试自旋");
 });

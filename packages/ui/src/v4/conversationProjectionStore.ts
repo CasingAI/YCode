@@ -9,6 +9,7 @@ import {
   applyConversationDeltas,
   parseConversationTopic,
   PROTOCOL_V4_LIMITS,
+  utf8JsonByteLength,
   type ConversationQueryDirectoryEntry,
   type ConversationDelta,
   type ConversationRow,
@@ -25,6 +26,60 @@ import type { PendingOlderCommitResult } from "@/v4/timelinePrependCommit.js";
 import type { ConversationTransport } from "@/v4/transport.js";
 import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
 import { measureRendererPerformance } from "@/lib/rendererPerformanceDiagnostics.js";
+
+/**
+ * 已提交窗口的编码等效字节预算（默认 8 MiB）。
+ *
+ * 上滚补齐与窗口合并会不断把历史行累积进 Renderer；没有上限时连续上滚会把整段
+ * 会话历史（可达上百 MB）常驻内存。预算以 `utf8JsonByteLength(row)` 计量——与
+ * CLI 侧单帧体积预算同一套编码口径，不是 DOM 高度或字符数。
+ *
+ * 可在构造选项中注入更小上限（测试用）；生产沿用默认值。
+ */
+export const DEFAULT_COMMITTED_WINDOW_BUDGET_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 预算淘汰的行数下限：至少保留最新 `snapshotTailWindowRows`（60）行。
+ *
+ * 与首窗尾窗常量对齐；窗口本身不足该行数时不淘汰。下限优先于预算：窗口只剩
+ * 60 行但字节仍超预算时不再继续淘汰，避免可见区被削到不足一屏。
+ */
+export const MIN_RETAINED_WINDOW_ROWS = PROTOCOL_V4_LIMITS.snapshotTailWindowRows;
+
+/**
+ * 行对象编码等效字节缓存。
+ *
+ * 键是行对象身份：delta 应用的规范语义保证行对象只做不可变整行替换，写入窗口后
+ * 不再被原地修改（specs/conversation-timeline-turn-window-fill.md 规则 2b），
+ * 因此字节值与行对象身份一一对应，缓存不会 stale。只对新行计算一次，合并/淘汰时
+ * 绝不重复 stringify 旧行。行对象被投影丢弃后由 GC 释放缓存条目。
+ */
+const rowEncodedBytesCache = new WeakMap<ConversationRow, number>();
+
+/** 单行编码等效字节（按行对象身份缓存）。 */
+function encodedRowBytes(row: ConversationRow): number {
+  const cached = rowEncodedBytesCache.get(row);
+  if (cached !== undefined) return cached;
+  const bytes = utf8JsonByteLength(row);
+  rowEncodedBytesCache.set(row, bytes);
+  return bytes;
+}
+
+/** 行集合的编码等效字节合计；命中 WeakMap 缓存，不重复 stringify。 */
+function measureRowsEncodedBytes(rows: readonly ConversationRow[]): number {
+  let total = 0;
+  for (const row of rows) total += encodedRowBytes(row);
+  return total;
+}
+
+/** 构造选项：目前只暴露窗口预算，保持既有 `new Store(topic, transport)` 调用兼容。 */
+export interface ConversationProjectionStoreOptions {
+  /**
+   * 已提交窗口的编码等效字节预算；省略时用 {@link DEFAULT_COMMITTED_WINDOW_BUDGET_BYTES}。
+   * 仅用于测试注入更小上限，生产不得依赖此选项调参。
+   */
+  committedWindowBudgetBytes?: number;
+}
 
 /**
  * runtime 换代打断 subscribe 后的退避节奏。
@@ -547,6 +602,8 @@ export class ConversationProjectionStore {
       })
     | null = null;
   private closed = false;
+  /** 已提交窗口的编码等效字节预算；见 DEFAULT_COMMITTED_WINDOW_BUDGET_BYTES。 */
+  private readonly committedWindowBudgetBytes: number;
   /**
    * 流式 delta 帧缓冲：同一渲染帧内到达的多帧合并为一次 apply + 一次 setState。
    *
@@ -565,7 +622,10 @@ export class ConversationProjectionStore {
   constructor(
     readonly topic: string,
     private readonly transport: ConversationTransport,
+    options: ConversationProjectionStoreOptions = {},
   ) {
+    this.committedWindowBudgetBytes =
+      options.committedWindowBudgetBytes ?? DEFAULT_COMMITTED_WINDOW_BUDGET_BYTES;
     liveProjectionStores.add(this);
     this.offAssemblyFault = transport.onAssemblyFault((fault) => {
       if (fault.topic === this.topic) {
@@ -938,20 +998,30 @@ export class ConversationProjectionStore {
       // retry）。在这里清掉会让新窗口的更早内容一直无人拉取。
       // contiguousToTail 回到 true：snapshot 永远是尾窗（订阅流的当前有效分支），
       // 换窗的中部语义只属于 rows/range 整替换，不属于订阅推送。
+      // 权威尾窗通常只有 60 行上下，仍按预算兜底（极长单行 / 测试注入小上限）。
+      const incomingWindow = frame.payload.snapshot.rows.window;
+      const trimmedWindow = this.trimWindowToBudget(incomingWindow);
+      const snapshot =
+        trimmedWindow === incomingWindow
+          ? frame.payload.snapshot
+          : {
+              ...frame.payload.snapshot,
+              rows: { ...frame.payload.snapshot.rows, window: trimmedWindow },
+            };
       this.setState({
-        snapshot: frame.payload.snapshot,
+        snapshot,
         planDirectoryRevision: this.state.planDirectoryRevision + 1,
         queryDirectoryRevision: this.state.queryDirectoryRevision + 1,
         windowEpoch: this.state.windowEpoch + 1,
         contiguousToTail: true,
       });
       this.subscriptionHasAppliedBase = true;
-      this.reconcileOptimistic(frame.payload.snapshot);
-      this.reconcileAcceptedInputProjection(frame.payload.snapshot);
+      this.reconcileOptimistic(snapshot);
+      this.reconcileAcceptedInputProjection(snapshot);
       // initial 丢失时，publisher 允许完整 online snapshot 建立首个
       // applied base；其中的持久 transition 可能早于本次订阅，不能冒充实时新事件。
       // 首帧只播种观察基线，后续 online 跃迁才通知 pane。
-      this.observeModelTransition(frame.payload.snapshot, context.online && hadAppliedBase);
+      this.observeModelTransition(snapshot, context.online && hadAppliedBase);
       if (context.subscribeMode !== null && context.frameReceivedAt !== undefined) {
         const snapshotAppliedAt = monotonicNow();
         this.sessionOpenRendererTiming = {
@@ -1429,6 +1499,17 @@ export class ConversationProjectionStore {
       // 由 hasMore=false 让补齐循环停在这里（否则空页会自旋）。
       const rows = appendOlderRowsToFill(pending?.rows ?? [], result.rows);
       const nextBeforeRowId = result.rows[0]?.rowId ?? pending?.nextBeforeRowId ?? null;
+      // 待提交缓冲单独超预算：不能靠淘汰已提交窗口腾位——pending 行全部更旧，
+      // 淘汰窗口最旧端会在 pending 与剩余窗口之间留下行空洞，破坏补齐事务连续性。
+      // 缓冲只是待提交且游标可重取，按既有作废语义清空并 bump 中断信号、进冷却，
+      // 让 Timeline 解锁并按新游标重取（与连续丢弃达上限的分支同一结果）。
+      // 已提交窗口由替换/合并/提交三处各自保证不超预算，因此一次事务内总量上界是
+      // 「窗口预算 + 缓冲预算」，不会无限累积。
+      const pendingBytes = measureRowsEncodedBytes(rows);
+      if (pendingBytes > this.committedWindowBudgetBytes) {
+        this.discardPendingOlderForBudget(pendingBytes);
+        return;
+      }
       this.setState({
         pendingOlder: {
           rows,
@@ -1501,6 +1582,28 @@ export class ConversationProjectionStore {
   }
 
   /**
+   * 补齐事务缓冲单独超过字节预算：作废缓冲并 bump 中断信号。
+   *
+   * 与「连续丢弃达上限」走同一套既有作废语义（清缓冲 + 2s 冷却 + loadingOlder 回落），
+   * 因为此刻再累积只会无界吃内存，而缓冲是待提交且游标可重取的——作废后 Timeline
+   * 依 `olderFillInterruptedSeq` 重新求值，冷却到期再按新游标重取。
+   */
+  private discardPendingOlderForBudget(pendingBytes: number): void {
+    this.loadOlderRetryAfterMs =
+      Date.now() + ConversationProjectionStore.LOAD_OLDER_FAILURE_COOLDOWN_MS;
+    logger.warn(
+      `[v4-store] ${this.topic} 补齐缓冲超预算（${pendingBytes} > ${this.committedWindowBudgetBytes} 字节），作废缓冲并冷却 ${ConversationProjectionStore.LOAD_OLDER_FAILURE_COOLDOWN_MS}ms`,
+    );
+    this.setState({
+      pendingOlder: null,
+      olderFillPageCount: 0,
+      loadingOlder: false,
+      olderFillInterruptedSeq: this.state.olderFillInterruptedSeq + 1,
+      olderFillInterruptKind: "discarded",
+    });
+  }
+
+  /**
    * 把缓冲的更早行并入窗口。调用方必须已经保证「用户此刻无法输入滚动」
    * （滚动已静止，且容器在该同步块内不可滚），否则前插测高与 scrollTop 补偿
    * 会与用户手势竞争。
@@ -1526,11 +1629,15 @@ export class ConversationProjectionStore {
       this.setState(next);
       return { committed: false, retry: true };
     }
-    const window = mergeOlderRows(current.rows.window, pending.rows);
-    if (window === null) {
+    const merged = mergeOlderRows(current.rows.window, pending.rows);
+    if (merged === null) {
       this.setState(next);
       return { committed: false, retry: false };
     }
+    // 一次提交可能把缓冲累积的全部页并入，合并后按预算淘汰最旧端（保留下限行数）。
+    // 淘汰发生在已排序的连续窗口上，不会在 pending 与窗口之间留下行空洞；被淘汰的
+    // 更早历史仍可用新首行作 beforeRowId 重新 loadOlder 取回。
+    const window = this.trimWindowToBudget(merged);
     this.setState({
       ...next,
       snapshot: { ...current, rows: { ...current.rows, window } },
@@ -1581,7 +1688,7 @@ export class ConversationProjectionStore {
       this.setState({
         snapshot: {
           ...current,
-          rows: { ...current.rows, window: [...result.rows] },
+          rows: { ...current.rows, window: this.trimWindowToBudget(result.rows) },
         },
         pendingOlder: null,
         olderFillPageCount: 0,
@@ -1638,7 +1745,11 @@ export class ConversationProjectionStore {
       this.setState({
         snapshot: {
           ...current,
-          rows: { ...current.rows, window: [...current.rows.window, ...fresh] },
+          rows: {
+            ...current.rows,
+            // 向下补页只会在尾部追加；追加后仍按预算裁最旧端，中部窗口不会无界增长。
+            window: this.trimWindowToBudget([...current.rows.window, ...fresh]),
+          },
         },
         ...(result.hasMoreNewer !== true ? { contiguousToTail: true } : {}),
       });
@@ -1680,7 +1791,7 @@ export class ConversationProjectionStore {
       this.setState({
         snapshot: {
           ...current,
-          rows: { ...current.rows, window: [...result.rows] },
+          rows: { ...current.rows, window: this.trimWindowToBudget(result.rows) },
         },
         pendingOlder: null,
         olderFillPageCount: 0,
@@ -2082,6 +2193,35 @@ export class ConversationProjectionStore {
   /** 内存诊断：当前 rows.window 行数；只读。 */
   countProjectionRows(): number {
     return this.state.snapshot?.rows.window.length ?? 0;
+  }
+
+  /** 内存诊断/测试：当前已提交窗口的编码等效字节；只读。 */
+  estimatedWindowBytes(): number {
+    return measureRowsEncodedBytes(this.state.snapshot?.rows.window ?? []);
+  }
+
+  /**
+   * 已提交窗口超预算时从最旧端逐行淘汰，返回新窗口数组；无需淘汰时返回同一引用
+   * （调用方据此避免无谓换引用）。
+   *
+   * 只裁窗口头部，不递增 `windowEpoch` / `windowReplaceEpoch`——淘汰不是换窗，
+   * Timeline 的滚动记忆与前插基线不该因此复位；`contiguousToTail` 也不动，live tail
+   * 跟随保持原语义。被淘汰的行仍在 CLI 侧，`loadOlder`（beforeRowId = 当前首行）
+   * 可重新取回，因此不修改任何 hasMore 事实。
+   */
+  private trimWindowToBudget(window: ConversationRow[]): ConversationRow[] {
+    if (window.length <= MIN_RETAINED_WINDOW_ROWS) return window;
+    let total = measureRowsEncodedBytes(window);
+    if (total <= this.committedWindowBudgetBytes) return window;
+    const maxStart = window.length - MIN_RETAINED_WINDOW_ROWS;
+    let start = 0;
+    while (start < maxStart && total > this.committedWindowBudgetBytes) {
+      const evicted = window[start];
+      if (evicted === undefined) break;
+      total -= encodedRowBytes(evicted);
+      start += 1;
+    }
+    return start === 0 ? window : window.slice(start);
   }
 
   /** 退订并终结本 store（仅 SessionDataLayer 调用）。 */
