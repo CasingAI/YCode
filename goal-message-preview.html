@@ -5,207 +5,208 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Goal 消息预览</title>
     <!--
-      原型约定：以示例时间线为唯一数据来源。按 Goal 标识归组，不要求轮次相邻。
-      长消息放在首个关联输出的位置，内部保留轮次原序，不折叠。普通消息不并入。
-      对照场景：第 78 和 79 轮之间有普通问答。切换显示方式不改变原始消息。
+      单页原型：按 Goal 标识归组，在首个关联输出处呈现；普通消息不并入，示例时间线不改写。
+      第 78、79 轮之间有独立问答。展开「已工作」可按原序看到过程、正文和阶段横幅；
+      收起只留下最后一轮的正文与终态。不新增 Goal 卡片，不接入运行时。
     -->
     <style>
       :root {
         color-scheme: dark;
         --ui-font-size: 14px;
-        --background: #171717;
-        --surface: #1e1e1e;
-        --selected: #333;
-        --border: #333;
-        --foreground: #e8e8e8;
-        --muted: #a6a6a6;
-        --accent: #b4c7f5;
-        --success: #abd6b7;
+        --color-background: #161616;
+        --color-foreground: #e8e8e8;
+        --color-foreground-subtle: #989898;
+        --color-border: rgb(255 255 255 / 10%);
+        --color-divider: rgb(255 255 255 / 5%);
+        --color-input: #2b2b2b;
       }
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        background: var(--background);
-        color: var(--foreground);
+        background: var(--color-background);
+        color: var(--color-foreground);
         font: var(--ui-font-size)/1.55 system-ui, "Microsoft YaHei", sans-serif;
       }
-      main { max-width: 760px; margin: auto; padding: 0 20px 32px; }
-      .toolbar, .goal-header, .message-meta, .turn-result {
+      main { max-width: 760px; margin-inline: auto; padding: 24px clamp(16px, 4vw, 24px); }
+      #messages { display: grid; gap: 12px; }
+      p { margin: 0; }
+      .user {
+        justify-self: end;
+        max-width: 90%;
+        padding: 8px 12px;
+        border: 1px solid var(--color-border);
+        border-radius: 12px;
+        background: var(--color-input);
+      }
+      summary {
         display: flex;
         align-items: center;
         gap: 8px;
-      }
-      .toolbar {
-        justify-content: space-between;
-        flex-wrap: wrap;
-        padding-block: 18px;
-        border-bottom: 1px solid var(--border);
-      }
-      h1, h2, p { margin: 0; }
-      h1 { font-size: calc(var(--ui-font-size) + 2px); font-weight: 600; }
-      h2 { font-size: inherit; font-weight: 600; }
-      .switch {
-        display: inline-flex;
-        padding: 3px;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-      }
-      button {
-        border: 0;
-        border-radius: 5px;
-        padding: 4px 10px;
-        background: transparent;
-        color: var(--muted);
-        font: inherit;
+        color: var(--color-foreground-subtle);
+        list-style: none;
         cursor: pointer;
       }
-      button[aria-pressed="true"] { background: var(--selected); color: var(--foreground); }
-      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-      #messages { display: grid; gap: 16px; margin-top: 18px; }
-      .message { max-width: 92%; }
-      .message.user { justify-self: end; }
-      .message-meta { margin-bottom: 4px; }
-      .user .message-meta { justify-content: flex-end; }
-      .message p { padding: 7px 0; }
-      .user p { padding: 8px 12px; border-radius: 12px; background: var(--selected); }
-      .goal-message {
-        overflow: hidden;
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        background: var(--surface);
+      summary::-webkit-details-marker { display: none; }
+      summary:hover { color: var(--color-foreground); }
+      summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+      .history > summary { padding-bottom: 4px; border-bottom: 1px solid var(--color-divider); }
+      .usage { font-size: calc(var(--ui-font-size) - 1px); }
+      .chevron { transition: transform 120ms ease; }
+      details[open] > summary > .chevron { transform: rotate(90deg); }
+      .history-content { padding-top: 12px; }
+      .process > summary { gap: 6px; padding-block: 3px; }
+      .process-content {
+        margin-left: 8px;
+        padding-left: 14px;
+        border-left: 1px solid var(--color-border);
+        color: var(--color-foreground-subtle);
       }
-      .goal-header {
-        padding: 10px 14px;
-        border-bottom: 1px solid var(--border);
-      }
-      .goal-icon { display: inline-flex; color: var(--accent); }
-      .goal-header time { margin-left: auto; }
-      .iteration { padding: 11px 14px; }
-      .iteration + .iteration { border-top: 1px solid var(--border); }
-      .tool {
+      .process-content p { padding-block: 2px; }
+      .response { margin-top: 8px; }
+      .marker {
         display: flex;
         align-items: center;
-        gap: 6px;
-        width: fit-content;
-        margin-top: 7px;
-        padding: 1px 7px;
-        border: 1px solid var(--border);
-        border-radius: 5px;
-        color: var(--muted);
+        gap: 12px;
+        padding-block: 8px;
+        color: var(--color-foreground-subtle);
       }
-      .turn-result { flex-wrap: wrap; margin-top: 7px; }
-      .turn-result .passed { color: var(--success); }
-      .turn-result time { margin-left: auto; }
-      .message-meta, .tool, .turn-result, time {
-        color: var(--muted);
-        font-size: calc(var(--ui-font-size) - 2px);
+      .marker::before, .marker::after {
+        content: "";
+        flex: 1;
+        min-width: 32px;
+        height: 1px;
+        background: var(--color-divider);
       }
-      time { white-space: nowrap; font-variant-numeric: tabular-nums; }
-      @media (max-width: 450px) {
-        main { padding-inline: 12px; }
-        .toolbar { padding-block: 12px; }
-      }
+      .marker span { display: inline-flex; align-items: center; gap: 6px; text-align: center; }
+      .icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; }
+      @media (prefers-reduced-motion: reduce) { .chevron { transition: none; } }
     </style>
   </head>
   <body>
-    <main>
-      <header class="toolbar">
-        <h1>Goal 消息预览</h1>
-        <div class="switch" role="group" aria-label="消息显示方式">
-          <button id="merged" type="button" aria-pressed="true">合并显示</button>
-          <button id="original" type="button" aria-pressed="false">原始顺序</button>
-        </div>
-      </header>
-      <section id="messages" aria-label="聊天记录"></section>
-    </main>
+    <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position: absolute">
+      <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+      <symbol id="goal" viewBox="0 0 24 24">
+        <path d="M12 13V2l8 4-8 4" /><path d="M20 10a8 8 0 1 1-12-5" /><path d="M16 13a4 4 0 1 1-8-1" />
+      </symbol>
+      <symbol id="archive" viewBox="0 0 24 24">
+        <rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4" />
+      </symbol>
+      <symbol id="boxes" viewBox="0 0 24 24">
+        <path d="m12 3 4 2v5l-4 2-4-2V5l4-2Zm-4 7-4 2v5l4 2 4-2v-5m4-2 4 2v5l-4 2-4-2M8 5l4 2 4-2m-4 2v5m-8 0 4 2 4-2 4 2 4-2M8 14v5m8-5v5" />
+      </symbol>
+    </svg>
+    <main id="messages" aria-label="聊天记录"></main>
     <script>
-      const goal = { id: "export", title: "修复大文件导出" };
       const timeline = [
-        { role: "user", time: "14:00", text: "/goal 修复大文件导出" },
+        { role: "user", text: "/goal 修复大文件导出" },
         {
-          goal, iteration: 78, time: "14:02",
+          goalId: "export", iteration: 78, activity: "1 次文件读取", tool: "读取 export.ts",
+          thought: "先确认内存是在读取文件时增长，还是在写入时增长。",
           text: "定位到导出会先把整个文件读进内存，大文件因此卡住。",
-          tool: "读取 export.ts", result: "目标未完成，任务继续",
         },
-        { role: "user", time: "14:03", text: "对了，这个项目的本地预览怎么启动？" },
-        { role: "assistant", time: "14:03", text: "在项目目录运行 pnpm dev。" },
+        { role: "user", text: "对了，本地 Web 预览怎么启动？" },
+        { role: "assistant", text: "在项目目录运行 pnpm dev:web。" },
+        { goalId: "export", compact: true },
         {
-          goal, iteration: 79, time: "14:06",
-          text: "改成分块写入。导出过程中不再一次性读取整个文件。",
-          tool: "编辑 export.ts", result: "目标未完成，任务继续",
+          goalId: "export", iteration: 79, activity: "编辑 1 次", tool: "编辑 export.ts",
+          thought: "按固定大小分块写入，不在内存里保留整个文件。",
+          text: "已改成分块写入，导出时不再一次性读取整个文件。",
         },
         {
-          goal, iteration: 80, time: "14:09",
-          text: "用一份大文件走完导出，生成的文件可以正常打开。",
-          tool: "运行导出测试", result: "目标已完成", passed: true,
+          goalId: "export", iteration: 80, activity: "终端 1 次", tool: "运行导出测试",
+          thought: "用大文件验证写入过程，再打开输出确认内容完整。",
+          text: "大文件导出已修复。验证了导出可以完成，生成的文件也能正常打开。",
+          complete: true,
         },
       ];
 
-      const messages = document.querySelector("#messages");
-      const merged = document.querySelector("#merged");
-      const original = document.querySelector("#original");
-
-      function make(tag, className, text) {
+      function element(tag, className, text) {
         const node = document.createElement(tag);
         if (className) node.className = className;
         if (text) node.textContent = text;
         return node;
       }
 
-      function renderMessage(entry) {
-        const message = make("article", `message ${entry.role}`);
-        const meta = make("header", "message-meta");
-        meta.append(entry.role === "user" ? "你" : "助手", make("time", "", entry.time));
-        message.append(meta, make("p", "", entry.text));
-        return message;
+      function icon(name) {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("class", name === "chevron" ? "icon chevron" : "icon");
+        svg.setAttribute("aria-hidden", "true");
+        svg.setAttribute("stroke-width", "2");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        const use = document.createElementNS(ns, "use");
+        use.setAttribute("href", `#${name}`);
+        svg.append(use);
+        return svg;
       }
 
-      function renderGoalMessage(entry) {
-        const message = make("article", "goal-message");
-        const header = make("header", "goal-header");
-        const icon = make("span", "goal-icon", "◎");
-        icon.setAttribute("aria-hidden", "true");
-        header.append(icon, make("h2", "", `Goal · ${entry.goal.title}`));
-        message.append(header);
-        return message;
+      function renderMarker(name, text) {
+        const row = element("div", "marker");
+        const label = element("span");
+        label.append(icon(name), text);
+        row.append(label);
+        return row;
       }
 
-      function renderIteration(entry) {
-        const section = make("section", "iteration");
-        const tool = make("div", "tool", `↳ ${entry.tool}`);
-        const result = make("footer", "turn-result");
-        result.append(
-          make("span", entry.passed ? "passed" : "", `第 ${entry.iteration} 次迭代 · ${entry.result}`),
-          make("time", "", entry.time),
-        );
-        section.append(make("p", "", entry.text), tool, result);
-        return section;
+      function renderIterationMarker(entry) {
+        const result = entry.complete ? "目标已完成" : "目标未完成，任务继续";
+        return renderMarker("goal", `第 ${entry.iteration} 次迭代 · ${result}`);
       }
 
-      function render(groupByGoal) {
-        merged.setAttribute("aria-pressed", groupByGoal);
-        original.setAttribute("aria-pressed", !groupByGoal);
-        const layout = document.createDocumentFragment();
-        const byGoal = new Map();
-        for (const entry of timeline) {
-          if (!entry.goal) {
-            layout.append(renderMessage(entry));
-            continue;
+      function renderProcess(entry) {
+        const details = element("details", "process");
+        const summary = element("summary");
+        const content = element("div", "process-content");
+        summary.append(icon("boxes"), `${entry.activity} · 思考 1 次`, icon("chevron"));
+        content.append(element("p", "", `思考 · ${entry.thought}`), element("p", "", entry.tool));
+        details.append(summary, content);
+        return details;
+      }
+
+      function renderGoal(entries) {
+        const message = element("article");
+        const history = element("details", "history");
+        const summary = element("summary");
+        const content = element("div", "history-content");
+        const latest = entries.at(-1);
+        const toolCount = entries.filter((entry) => entry.tool).length;
+        summary.append("已工作 9 分钟", element("span", "usage", `· 工具 ${toolCount} 次`), icon("chevron"));
+        history.open = true;
+        for (const entry of entries) {
+          if (entry.compact) {
+            content.append(renderMarker("archive", "上下文已压缩"));
+          } else {
+            content.append(renderProcess(entry));
+            if (entry !== latest) {
+              content.append(element("p", "response", entry.text), renderIterationMarker(entry));
+            }
           }
-          let message = groupByGoal ? byGoal.get(entry.goal.id) : undefined;
-          if (!message) {
-            message = renderGoalMessage(entry);
-            layout.append(message);
-            byGoal.set(entry.goal.id, message);
-          }
-          message.append(renderIteration(entry));
         }
-        messages.replaceChildren(layout);
+        history.append(summary, content);
+        message.append(history, element("p", "response", latest.text), renderIterationMarker(latest));
+        return message;
       }
 
-      merged.addEventListener("click", () => render(true));
-      original.addEventListener("click", () => render(false));
-      render(true);
+      const messages = document.querySelector("#messages");
+      const ordered = [];
+      const goalGroups = new Map();
+      for (const entry of timeline) {
+        if (!entry.goalId) {
+          ordered.push(entry);
+          continue;
+        }
+        let group = goalGroups.get(entry.goalId);
+        if (!group) {
+          group = { entries: [] };
+          goalGroups.set(entry.goalId, group);
+          ordered.push(group);
+        }
+        group.entries.push(entry);
+      }
+      messages.append(...ordered.map((entry) => (
+        entry.entries ? renderGoal(entry.entries) : element("p", entry.role, entry.text)
+      )));
     </script>
   </body>
 </html>
