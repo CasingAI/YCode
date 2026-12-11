@@ -416,10 +416,17 @@ async function buildSessionTitleRegenerationMaterial(
   this: AgentRuntimeInternal,
   traceContext: TraceContext,
 ): Promise<{ firstUserMessageID: MessageId; text: string } | null> {
-  const messages = await this.sessionStore?.messages({ sessionID: this.sessionId });
-  if (!messages || messages.length === 0) return null;
-
+  // 尾窗窄读替代全量 messages()（入口清单 #9，超大会话治理）：素材预算 1200 字符，
+  // 从尾向前的整页 messagesPage 逐页收集直至预算满足或扫完；缺 messagesPage 时
+  // 回落全量（旧 adapter/test double 保持可用）。语义与旧两趟扫描逐字一致：
+  // 锚点=最新可见真实 user 且正文非空；回填遇超预算整条丢弃（break）。
+  const store = this.sessionStore;
+  if (!store) return null;
   const MATERIAL_BUDGET_CHARS = 1200;
+  const messages = store.messagesPage
+    ? await readTitleMaterialTailWindow(store, this.sessionId, MATERIAL_BUDGET_CHARS)
+    : await store.messages({ sessionID: this.sessionId });
+  if (!messages || messages.length === 0) return null;
   // 第一趟：锚定最新的可见真实用户消息。它是素材存在性的唯一依据，不参与预算竞争。
   let anchorIndex = -1;
   let anchorText = "";
@@ -490,6 +497,37 @@ function extractMessageText(message: MessageWithParts): string {
     .map((part) => part.text ?? "")
     .join("\n")
     .trim();
+}
+
+/**
+ * 从尾向前的标题素材窗口：用 messagesPage 的 beforeMessageId 游标逐页回填，
+ * 直到累计文本达 MATERIAL_BUDGET_CHARS 或扫到会话开头才停；返回消息按稳定序正序。
+ * 等价于对全量 messages() 的后向两趟扫描（锚点+回填），窗口外更早消息不参与。
+ */
+async function readTitleMaterialTailWindow(
+  store: NonNullable<AgentRuntimeInternal["sessionStore"]>,
+  sessionID: AgentRuntimeInternal["sessionId"],
+  budgetChars: number,
+): Promise<MessageWithParts[]> {
+  const PAGE_SIZE = 32;
+  const collected: MessageWithParts[] = [];
+  let beforeMessageId: string | undefined;
+  let totalTextChars = 0;
+  for (;;) {
+    const page = await store.messagesPage!({
+      sessionID,
+      limit: PAGE_SIZE,
+      tail: true,
+      ...(beforeMessageId ? { beforeMessageId } : {}),
+    });
+    if (page.length === 0) break;
+    collected.unshift(...page);
+    for (const message of page) totalTextChars += extractMessageText(message).length;
+    if (totalTextChars >= budgetChars) break;
+    if (page.length < PAGE_SIZE) break;
+    beforeMessageId = String(page[0]!.info.id);
+  }
+  return collected;
 }
 
 /**
@@ -627,13 +665,24 @@ async function hasEditedFirstVisibleUserQuery(
 ): Promise<boolean> {
   const revert = session.revert;
   if (revert?.kind !== "conversation_rewind" || !revert.targetMessageID) return false;
-  const keptMessageIds = new Set(revert.keptMessageIDs ?? []);
-  if (keptMessageIds.size === 0) return true;
+  const keptMessageIds = revert.keptMessageIDs ?? [];
+  if (keptMessageIds.length === 0) return true;
 
-  const messages = await this.sessionStore?.messages({ sessionID: this.sessionId });
-  if (!messages) return false;
+  const store = this.sessionStore;
+  if (!store) return false;
+  // 存在性窄查替代全量 messages() 后 some（入口清单 #8，超大会话治理）；
+  // 缺窄读能力时回落全量（旧 adapter/test double 保持可用）。
+  if (store.hasVisibleRealUserMessageAmong) {
+    const hasVisible = await store.hasVisibleRealUserMessageAmong({
+      sessionID: this.sessionId,
+      messageIds: keptMessageIds.map(String),
+    });
+    return !hasVisible;
+  }
+  const kept = new Set(keptMessageIds);
+  const messages = await store.messages({ sessionID: this.sessionId });
   return !messages.some(
-    (message) => keptMessageIds.has(message.info.id) && isVisibleRealUserMessage(message),
+    (message) => kept.has(message.info.id) && isVisibleRealUserMessage(message),
   );
 }
 

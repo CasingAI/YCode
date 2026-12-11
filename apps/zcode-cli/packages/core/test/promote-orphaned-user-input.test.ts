@@ -90,6 +90,14 @@ function fakeRuntime(options: {
       getSessionInputById: async (id: string) =>
         options.record && id === options.record.id ? options.record : null,
       messages: async () => options.messages ?? [],
+      findUserMessageIdBySourceCommandId: async (input: { sourceCommandId: string }) => {
+        const hit = (options.messages ?? []).find(
+          (message) =>
+            message.info.role === "user" &&
+            message.info.anchor?.sourceCommandId === input.sourceCommandId,
+        );
+        return hit ? String(hit.info.id) : null;
+      },
       markSessionInputPromoted: async (input: { id: string; promotedMessageID: string }) => {
         promotedLedger.push(input);
       },

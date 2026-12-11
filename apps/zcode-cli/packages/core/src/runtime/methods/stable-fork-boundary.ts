@@ -30,25 +30,21 @@ export async function persistStableForkCompletionBoundary(
   const store = runtime.sessionStore;
   if (!store) return;
 
-  const messages = await store.messages({ sessionID: runtime.sessionId });
-  const boundaryIndex = messages.findLastIndex(
-    (message) =>
-      message.info.id === input.boundaryMessageId &&
-      message.info.role === "assistant" &&
-      !message.info.error &&
-      message.info.time.completed !== undefined,
-  );
-  const startIndex = messages.findLastIndex(
-    (message, index) =>
-      index <= boundaryIndex && message.info.id === input.startMessageId,
-  );
-  const boundary = messages[boundaryIndex];
+  // 窄读替代全量 messages()（入口清单 #7，超大会话治理）：点读 boundary 校验 exact
+  // segment，orderedMessageIds 只查 id 列定序；缺窄读能力时旧 adapter/test double
+  // 仍走全量路径。锚点数据形状不变（orderedMessageIds 仍是单轮 id 子集）。
+  const boundary = store.messageWithParts
+    ? await store.messageWithParts({
+        sessionID: runtime.sessionId,
+        messageID: input.boundaryMessageId,
+      })
+    : null;
+  const boundaryInfo = boundary?.info.id === input.boundaryMessageId ? boundary.info : null;
   if (
-    startIndex < 0 ||
-    boundaryIndex < startIndex ||
-    boundary?.info.role !== "assistant" ||
-    boundary.info.error ||
-    boundary.info.time.completed === undefined
+    !boundaryInfo ||
+    boundaryInfo.role !== "assistant" ||
+    boundaryInfo.error ||
+    boundaryInfo.time.completed === undefined
   ) {
     // 兼容只实现部分 SessionStorePort 的旧 adapter/test double，以及 turn 收口前被
     // edit/rewind 改写的 transcript。没有 exact segment 就不写伪 anchor，resolver
@@ -56,14 +52,48 @@ export async function persistStableForkCompletionBoundary(
     return;
   }
 
-  const orderedMessageIds = messages
-    .slice(startIndex, boundaryIndex + 1)
-    .map((message) => message.info.id);
-  const prefixMessageIds = new Set(
-    messages
-      .slice(0, boundaryIndex + 1)
-      .map((message) => String(message.info.id)),
-  );
+  // 段子集 id 序：优先窄查 orderedMessageIds 并按序位切段；缺能力回落全量（旧替身）。
+  let orderedMessageIds: MessageId[];
+  let boundaryIndex: number;
+  let prefixMessageIds: ReadonlySet<string>;
+  if (store.orderedMessageIds) {
+    const allIds = await store.orderedMessageIds({ sessionID: runtime.sessionId });
+    // start 定位取 boundary 之前最后一次出现（与旧 findLastIndex 语义一致）。
+    boundaryIndex = allIds.lastIndexOf(String(input.boundaryMessageId));
+    const startIndex =
+      boundaryIndex < 0
+        ? -1
+        : allIds.lastIndexOf(String(input.startMessageId), boundaryIndex);
+    if (startIndex < 0 || boundaryIndex < startIndex) return;
+    orderedMessageIds = allIds.slice(startIndex, boundaryIndex + 1) as MessageId[];
+    prefixMessageIds = new Set(allIds.slice(0, boundaryIndex + 1));
+  } else {
+    const messages = await store.messages({ sessionID: runtime.sessionId });
+    const fallbackBoundaryIndex = messages.findLastIndex(
+      (message) =>
+        message.info.id === input.boundaryMessageId &&
+        message.info.role === "assistant" &&
+        !message.info.error &&
+        message.info.time.completed !== undefined,
+    );
+    const startIndex = messages.findLastIndex(
+      (message, index) =>
+        index <= fallbackBoundaryIndex && message.info.id === input.startMessageId,
+    );
+    if (
+      startIndex < 0 ||
+      fallbackBoundaryIndex < startIndex ||
+      messages[fallbackBoundaryIndex] === undefined
+    ) {
+      return;
+    }
+    boundaryIndex = fallbackBoundaryIndex;
+    orderedMessageIds = messages
+      .slice(startIndex, boundaryIndex + 1)
+      .map((message) => message.info.id);
+    prefixMessageIds = new Set(messages.slice(0, boundaryIndex + 1).map((m) => String(m.info.id)));
+  }
+  void boundaryIndex;
   const target =
     typeof store.readTarget === "function"
       ? await store.readTarget({ sessionID: runtime.sessionId })
@@ -80,15 +110,17 @@ export async function persistStableForkCompletionBoundary(
       }
     : { kind: "none" as const };
 
+  // boundary 已在上方校验为 exact segment（窄读命中且 assistant/completed 无错）；
+  // 非空断言只收窄类型，不改变控制流。
   const anchor: MessageProjectionAnchor = {
-    ...boundary.info.anchor,
+    ...boundaryInfo!.anchor,
     ...(input.traceContext.turnId ? { turnId: input.traceContext.turnId } : {}),
     historyRoundCount: input.historyRoundCount,
     orderedMessageIds,
     boundaryMessageId: input.boundaryMessageId,
     goalBoundary,
   };
-  await store.saveMessage({ ...boundary.info, anchor });
+  await store.saveMessage({ ...boundaryInfo!, anchor });
 }
 
 function stableGoalSnapshot(target: SessionGoal): SessionGoal {

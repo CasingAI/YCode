@@ -1,6 +1,7 @@
 import {
   SessionEventType,
   createEventId,
+  type MessageId,
   type SessionEvent,
   type SessionEventStorePort,
   type SessionId,
@@ -29,8 +30,11 @@ export async function persistAssistantFeedback(
   input: PersistAssistantFeedbackInput,
 ): Promise<void> {
   const sessionId = input.sessionId as SessionId;
-  const messages = await input.sessionStore.messages({ sessionID: sessionId });
-  const assistant = messages.find((message) => String(message.info.id) === input.messageId);
+  // 点读单条消息改元数据，不再全量 messages() 后 find（入口清单 #4，超大会话治理）。
+  const assistant = await input.sessionStore.messageWithParts({
+    sessionID: sessionId,
+    messageID: input.messageId as MessageId,
+  });
   if (!assistant || assistant.info.role !== "assistant") {
     throw new Error("proto.staleTarget");
   }

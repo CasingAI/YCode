@@ -106,19 +106,22 @@ export async function promoteOrphanedUserInput(
 
   // 去重：转录里已有相同命令号的用户消息则跳过写消息（避免双气泡），
   // 账本若仍非 promoted 只补账本状态（markSessionInputPromoted 只动非 promoted 行）。
-  const existing = (await store.messages({ sessionID: this.sessionId })).find(
-    (message) =>
-      message.info.role === "user" && message.info.anchor?.sourceCommandId === sourceCommandId,
-  );
-  if (existing) {
+  // 点查单条 user 消息，不再全量 messages() 后 find（入口清单 #3，超大会话治理）。
+  const existingId = store.findUserMessageIdBySourceCommandId
+    ? await store.findUserMessageIdBySourceCommandId({
+        sessionID: this.sessionId,
+        sourceCommandId,
+      })
+    : null;
+  if (existingId) {
     if (store.markSessionInputPromoted) {
       await store.markSessionInputPromoted({
         id: record.id,
         sessionID: this.sessionId,
-        promotedMessageID: existing.info.id as MessageId,
+        promotedMessageID: existingId as MessageId,
       });
     }
-    return { status: "duplicate", messageId: existing.info.id as MessageId };
+    return { status: "duplicate", messageId: existingId as MessageId };
   }
 
   let resolvedAttachments: ResolvedTurnAttachment[] | undefined;

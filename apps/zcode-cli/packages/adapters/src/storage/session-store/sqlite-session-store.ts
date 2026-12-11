@@ -918,24 +918,27 @@ export class SqliteSessionStore
           ...(input.sourceId ? { sourceId: input.sourceId } : {}),
         },
       });
-      const contextMessage = (
-        await messageRepository.messages(this.db, { sessionID: input.sessionID })
-      ).find((message) => {
-        const metadata = message.info.metadata;
-        return Boolean(
-          metadata &&
-          typeof metadata === "object" &&
-          (metadata as Record<string, unknown>).contextId === input.contextId,
-        );
+      // 点查 metadata.contextId 对应消息再改状态，不再全量 messages() 后 find
+      // （入口清单 #6，超大会话治理）；仍在同一 immediate 事务内，语义不变。
+      const contextMessageId = await messageRepository.findMessageIdByMetadataValue(this.db, {
+        sessionID: input.sessionID,
+        key: "contextId",
+        value: input.contextId,
       });
-      if (contextMessage) {
-        await messageRepository.saveMessage(this.db, {
-          ...contextMessage.info,
-          metadata: {
-            ...(contextMessage.info.metadata ?? {}),
-            sharedContextStatus: input.status,
-          },
+      if (contextMessageId) {
+        const contextMessage = await messageRepository.messageWithParts(this.db, {
+          sessionID: input.sessionID,
+          messageID: contextMessageId as MessageId,
         });
+        if (contextMessage) {
+          await messageRepository.saveMessage(this.db, {
+            ...contextMessage.info,
+            metadata: {
+              ...(contextMessage.info.metadata ?? {}),
+              sharedContextStatus: input.status,
+            },
+          });
+        }
       }
       this.db.exec("commit");
       return true;
