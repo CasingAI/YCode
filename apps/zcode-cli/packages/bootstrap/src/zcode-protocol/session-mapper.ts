@@ -39,6 +39,7 @@ import {
   type PendingPermission,
   type SessionEvent,
   type SessionGoal,
+  type SessionIndexFacts,
   type SessionInfo,
   type SessionProjection,
   type TodoItem,
@@ -1101,6 +1102,38 @@ function readMessageText(message: MessageWithParts): string {
     .join("\n");
 }
 
+/**
+ * 轻量回源（无原始消息数组）时的标题回退：与 withGoalSummaryTitleFallback 同判定，
+ * 首条 user 的创建时间与全文（parts 以 "\n" join、非 text 段为空串）由仓储窄查
+ * `SessionIndexFacts.firstUserMessage` 提供，避免为标题回退全量读会话。
+ */
+function withGoalSummaryTitleFallbackFromFacts(
+  projection: SessionProjection,
+  session: SessionInfo | null | undefined,
+  firstUserMessage: SessionIndexFacts["firstUserMessage"],
+): SessionProjection {
+  const target = projection.target;
+  if (!target || target.summaryTitle || !session?.title) {
+    return projection;
+  }
+  if (
+    !firstUserMessage ||
+    Math.abs(firstUserMessage.createdAt - target.time.created) > 5_000
+  ) {
+    return projection;
+  }
+  if (normalizeText(firstUserMessage.text) !== normalizeText(target.objective)) {
+    return projection;
+  }
+  return {
+    ...projection,
+    target: {
+      ...target,
+      summaryTitle: session.title,
+    },
+  };
+}
+
 function normalizeText(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
@@ -1606,8 +1639,9 @@ export function buildSessionIndexSnapshot(input: {
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
   fallbackTimelineActivityAt?: number;
+  /** 存储层窄查派生的索引事实（协议只传派生材料，不传原始消息数组）。 */
+  indexFacts: SessionIndexFacts;
   lastError?: SessionProjection["lastError"];
-  messages: readonly MessageWithParts[];
   projection: SessionProjection;
   session?: SessionInfo | null;
   target?: SessionGoal | null;
@@ -1623,10 +1657,10 @@ export function buildSessionIndexSnapshot(input: {
           ...(input.target === undefined ? {} : { target: input.target }),
           ...(input.lastError === undefined ? {} : { lastError: input.lastError }),
         };
-  const projection = withGoalSummaryTitleFallback(
+  const projection = withGoalSummaryTitleFallbackFromFacts(
     projectionWithoutTitleFallback,
     input.session,
-    [...input.messages],
+    input.indexFacts.firstUserMessage,
   );
   const activeTurn = input.app.runtime.getActiveTurnInfo();
   // 与 mapSessionSettings 相同的合法性校验：setModel 后 runtime 可能短暂保留
@@ -1638,7 +1672,15 @@ export function buildSessionIndexSnapshot(input: {
       ? rawCurrentThoughtLevel
       : undefined;
   return {
-    messages: input.messages.map(mapMessageWithParts),
+    indexFacts: {
+      ...(input.indexFacts.latestModel ? { latestModel: input.indexFacts.latestModel } : {}),
+      hasUserVisibleContent: input.indexFacts.hasUserVisibleContent,
+      hasCompletedVisibleAssistantTurn: input.indexFacts.hasCompletedVisibleAssistantTurn === true,
+      ...(input.indexFacts.derivedTitleText
+        ? { derivedTitleText: input.indexFacts.derivedTitleText.slice(0, 80) }
+        : {}),
+      searchableText: input.indexFacts.searchableText.slice(0, 200_000),
+    },
     projection: {
       activeToolCalls: projection.activeToolCalls.map(mapActiveToolCall),
       lastError: projection.lastError,

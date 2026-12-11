@@ -1328,6 +1328,11 @@ export interface SubagentForkIsolationStorePort {
 export interface SessionIndexFacts {
   latestModel?: ModelSelection;
   hasUserVisibleContent: boolean;
+  /**
+   * 最近可见消息是否为已完成 assistant（工具续调 finish 不算完成）。
+   * 与 services 的 hasCompletedVisibleAssistantTurn 逐字一致，供任务状态派生。
+   */
+  hasCompletedVisibleAssistantTurn: boolean;
   derivedTitleText?: string;
   firstUserMessage?: { createdAt: number; text: string };
   searchableText: string;

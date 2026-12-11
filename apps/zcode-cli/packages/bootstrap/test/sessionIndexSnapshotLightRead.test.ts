@@ -3,6 +3,7 @@ import test from "node:test";
 import type {
   MessageWithParts,
   SessionGoal,
+  SessionIndexFacts,
   SessionInfo,
   SessionProjection,
 } from "@zcode/contracts";
@@ -18,6 +19,8 @@ import {
 // （buildSessionSnapshot）在索引语义字段上逐字段等价；轻量路径不得读取
 // 图片 artifact、不得枚举模型候选目录。slash 命令发现只存在于完整装配，
 // 轻量结果按严格 schema 不携带该字段即为计数证据的另一面。
+// 派生事实（indexFacts）由测试按仓储窄查口径手工给出，与完整快照的消息派生
+// 对照；轻量结果不再携带原始 messages 数组（超大会话治理，清单 #11）。
 
 const SESSION_ID = "sess-index-light";
 const T0 = 1_700_000_000_000;
@@ -106,6 +109,27 @@ function buildMessages(): MessageWithParts[] {
       ],
     },
   ] as unknown as MessageWithParts[];
+}
+
+// 与存储窄查 sessionIndexFacts 对 buildMessages 输出的等价派生（手工口径）：
+// 首条 user 全文以 "\n" join（非 text 段为空串）供 goal 标题回退判定。
+function buildIndexFacts(messages: MessageWithParts[]): SessionIndexFacts {
+  const firstUser = messages.find((message) => message.info.role === "user");
+  const firstUserText = firstUser
+    ? firstUser.parts
+        .map((part) => (part.type === "text" ? part.text : ""))
+        .join("\n")
+    : undefined;
+  return {
+    latestModel: { providerId: "test-provider", modelId: "actual-model" },
+    hasUserVisibleContent: true,
+    hasCompletedVisibleAssistantTurn: true,
+    derivedTitleText: "找出登录失败的原因",
+    ...(firstUser && firstUserText !== undefined
+      ? { firstUserMessage: { createdAt: firstUser.info.time.created, text: firstUserText } }
+      : {}),
+    searchableText: "找出登录失败的原因\n已定位登录失败的根因。",
+  };
 }
 
 function buildProjection(): SessionProjection {
@@ -227,7 +251,7 @@ test("轻量装配与完整快照逐字段等价，且不读 artifact、不枚�
     app,
     fallbackCreatedAt: T0,
     fallbackUpdatedAt: T0 + 9_000,
-    messages,
+    indexFacts: buildIndexFacts(messages),
     projection: buildProjection(),
     session,
     target: goal,
@@ -278,30 +302,27 @@ test("轻量装配与完整快照逐字段等价，且不读 artifact、不枚�
   assert.equal(light.runtime.activeTurnId, full.runtime.activeTurnId);
   assert.equal(light.runtime.activeTurnKind, full.runtime.activeTurnKind);
 
-  // 消息材料：正文与工具 parts 一致；图片 part 仅 URL 不同（轻量保留原始 artifact URI，
-  // 完整快照已内联为 data URL），其余字段逐字一致。
-  assert.equal(light.messages.length, full.messages.length);
-  for (let index = 0; index < light.messages.length; index += 1) {
-    const lightMessage = light.messages[index]!;
-    const fullMessage = full.messages[index]!;
-    assert.deepEqual(lightMessage.info, fullMessage.info);
-    assert.equal(lightMessage.parts.length, fullMessage.parts.length);
-    for (let partIndex = 0; partIndex < lightMessage.parts.length; partIndex += 1) {
-      const lightPart = lightMessage.parts[partIndex]!;
-      const fullPart = fullMessage.parts[partIndex]!;
-      if (lightPart.type === "file" && fullPart.type === "file") {
-        assert.equal(lightPart.url, IMAGE_URI, "轻量路径图片 part 应保留原始 URI");
-        assert.notEqual(fullPart.url, IMAGE_URI, "完整快照图片 part 应已内联");
-        assert.deepEqual(
-          { ...lightPart, url: "" },
-          { ...fullPart, url: "" },
-          "图片 part 除 URL 外字段必须一致",
-        );
-      } else {
-        assert.deepEqual(lightPart, fullPart);
-      }
-    }
-  }
+  // 派生事实：轻量结果只传派生材料，不再携带原始 messages 数组（清单 #11）。
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(light, "messages"),
+    false,
+    "轻量结果不得再携带原始消息数组",
+  );
+  assert.deepEqual(light.indexFacts, {
+    latestModel: { providerId: "test-provider", modelId: "actual-model" },
+    hasUserVisibleContent: true,
+    hasCompletedVisibleAssistantTurn: true,
+    derivedTitleText: "找出登录失败的原因",
+    searchableText: "找出登录失败的原因\n已定位登录失败的根因。",
+  });
+  // 完整快照侧仍带消息数组（对照组存在性）；图片 part 应已由 artifact URI 内联为 data URL。
+  assert.equal(full.messages.length, messages.length);
+  assert.notEqual(
+    (full.messages[0]?.parts.find((part) => part.type === "file") as { url?: string } | undefined)
+      ?.url,
+    IMAGE_URI,
+    "完整快照图片 part 应已内联",
+  );
 });
 
 test("轻量装配 target 三态与脏思考档位和完整快照同口径", async () => {
@@ -318,7 +339,7 @@ test("轻量装配 target 三态与脏思考档位和完整快照同口径", asy
 
   const lightNull = buildSessionIndexSnapshot({
     app,
-    messages,
+    indexFacts: buildIndexFacts(messages),
     projection: buildProjection(),
     session,
     target: null,
@@ -333,7 +354,7 @@ test("轻量装配 target 三态与脏思考档位和完整快照同口径", asy
 
   const lightAbsent = buildSessionIndexSnapshot({
     app,
-    messages,
+    indexFacts: buildIndexFacts(messages),
     projection: { ...buildProjection(), target: undefined },
     session,
     target: undefined,

@@ -5,6 +5,7 @@ import {
   generateTraceId,
   getZCodeUserVisibleMessages,
   isZCodeGoalContinuationReminderText,
+  isZCodeGoalStateReminderText,
   isZCodeModelOnlySyntheticUserMessage,
   resolveWorkspaceKey,
   resolveZCodeVisibleSessionTitle,
@@ -709,10 +710,7 @@ export function createZCodeTaskIndexSyncer(
     const meta = buildMetaFromIndexSnapshot(snapshot);
     // 旧 child 标签页的显式 resume 只读详情不能重新写成主任务（与完整快照路径同口径）。
     if (snapshot.session.sessionKind === "subagent_child") return meta;
-    const searchableText = buildSearchableTextFromMessages(
-      snapshot.messages,
-      snapshot.projection.target,
-    );
+    const searchableText = snapshot.indexFacts.searchableText;
     const { meta: persisted, initializedGroupedOrder } = options?.moveGroupedTaskToTop
       ? await taskIndexRepo.syncTaskMetaAtGroupedTop({ meta, searchableText })
       : {
@@ -2207,8 +2205,9 @@ function buildMetaFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): 
     mode: fromZCodeMode(snapshot.session.mode),
     // 与完整快照路径相同的“最近消息优先于 settings.current”口径；
     // 回源路径没有 modelOverride（显式切模型走 syncTaskModel 独立入口）。
+    // 最近消息模型由 Agent 侧窄查派生（indexFacts.latestModel），Host 只格式化。
     model: formatTaskMetaModelSelectionFromIndexSnapshot({
-      messages: snapshot.messages,
+      latestModel: snapshot.indexFacts.latestModel,
       settingsModelCurrent: snapshot.settings.model.current,
     }),
     thoughtLevel: snapshot.settings.thoughtLevel.current,
@@ -2239,11 +2238,25 @@ function buildMetaFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): 
 }
 
 function deriveTitleFromIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): string {
-  return resolveZCodeVisibleSessionTitle({
-    title: snapshot.session.title,
-    messages: snapshot.messages,
-    target: snapshot.projection.target,
-  });
+  const normalizedTitle = snapshot.session.title?.trim() ?? "";
+  if (
+    normalizedTitle &&
+    !isZCodeGoalContinuationReminderText(normalizedTitle) &&
+    !isZCodeGoalStateReminderText(normalizedTitle)
+  ) {
+    return normalizedTitle;
+  }
+  // 派生材料由 Agent 侧存储窄查询给出（首条 realUserInput 的 joined 前 80 字），
+  // 与 resolveZCodeVisibleSessionTitle 的取数口径一致；Host 只做标题/target 短路。
+  const derived = snapshot.indexFacts.derivedTitleText?.trim() ?? "";
+  if (derived) {
+    return derived.slice(0, 80);
+  }
+  const objective = snapshot.projection.target?.objective.trim() ?? "";
+  if (objective) {
+    return objective.slice(0, 80);
+  }
+  return "New session";
 }
 
 function hasUserVisibleContentInIndexSnapshot(snapshot: ZCodeSessionIndexSnapshotResult): boolean {
@@ -2254,11 +2267,7 @@ function hasUserVisibleContentInIndexSnapshot(snapshot: ZCodeSessionIndexSnapsho
   if (snapshot.projection.target?.objective.trim()) {
     return true;
   }
-  return snapshot.messages.some((message) => {
-    if (message.info.role !== "user") return false;
-    if (isZCodeModelOnlySyntheticUserMessage(message)) return false;
-    return message.parts.some((part) => part.type === "text" && part.text.trim().length > 0);
-  });
+  return snapshot.indexFacts.hasUserVisibleContent;
 }
 
 function buildSearchableTextFromMessages(

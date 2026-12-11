@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { Emitter } from "@zcode/rpc";
 import {
+  getZCodeUserVisibleMessages,
   resolveWorkspaceKey,
   type SessionSummary,
+  type ZCodeMessageWithParts,
   type ZCodeSessionIndexSnapshotResult,
   type ZCodeSessionStateSnapshot,
   type ZCodeWorkspaceEvent,
@@ -57,7 +59,16 @@ function buildSnapshot(sessionId: string, title: string): ZCodeSessionStateSnaps
   } as unknown as ZCodeSessionStateSnapshot;
 }
 
-/** 轻量等价夹具：与 buildSnapshot 同形语义，但消息带模型、正文与错误归因，供逐字段对账。 */
+/**
+ * 轻量等价夹具：与 buildSnapshot 同形语义，但带派生事实与错误归因，供逐字段对账。
+ * indexFacts 按存储窄查口径手工派生：latestModel 取最近可合成消息模型（assistant
+ * 的 providerId+modelId）；searchableText 与 Host 完整快照路径的
+ * buildSearchableTextFromMessages 逐字一致（可见过滤后 user 全段、assistant 只取
+ * 最后一段 text、逐段 trim、200000 上限）；hasCompletedVisibleAssistantTurn 按
+ * 「最近可见消息为已完成 assistant 且 finish 非 tool-calls」口径。
+ * 完整快照对照组仍需消息数组：buildEquivalenceMessages 另行给出（带旧
+ * info.model 形状供 resolveLatestMessageModelSelection 读取）。
+ */
 function buildIndexSnapshot(
   sessionId: string,
   title: string,
@@ -91,63 +102,98 @@ function buildIndexSnapshot(
         : {}),
       ...(options.lastError !== undefined ? { lastError: options.lastError } : {}),
     },
-    messages: [
-      {
-        info: {
-          role: "user",
-          messageId: "msg-user-1",
-          sessionId,
-          time: { created: 1_000 },
-        },
-        parts: [
-          {
-            type: "text",
-            messageId: "msg-user-1",
-            partId: "part-user-1",
-            sessionId,
-            text: "第一条用户正文",
-          },
-        ],
-      },
-      {
-        info: {
-          role: "assistant",
-          messageId: "msg-assistant-1",
-          sessionId,
-          parentMessageId: "msg-user-1",
-          model: { providerId: "test-provider", modelId: "actual-model" },
-          time: { created: 1_100, completed: 1_900 },
-          finish: "stop",
-        },
-        parts: [
-          {
-            type: "text",
-            messageId: "msg-assistant-1",
-            partId: "part-reasoning-hide",
-            sessionId,
-            text: "中间正文不应进入搜索（只取最后一段）",
-          },
-          {
-            type: "text",
-            messageId: "msg-assistant-1",
-            partId: "part-assistant-last",
-            sessionId,
-            text: "最后回复正文",
-          },
-          {
-            type: "tool",
-            messageId: "msg-assistant-1",
-            partId: "part-tool-1",
-            sessionId,
-            tool: "grep",
-            callId: "call-1",
-            state: { status: "completed" },
-          },
-        ],
-      },
-    ],
+    indexFacts: {
+      latestModel: { providerId: "test-provider", modelId: "actual-model" },
+      hasUserVisibleContent: true,
+      hasCompletedVisibleAssistantTurn: true,
+      derivedTitleText: "第一条用户正文",
+      // 与 buildSearchableTextFromMessages 同口径：user 全段 + assistant 最后一段。
+      searchableText: "第一条用户正文\n最后回复正文",
+    },
   };
   return indexSnapshot as unknown as ZCodeSessionIndexSnapshotResult;
+}
+
+/** 完整快照对照组的等价消息数组（旧 info.model 形状，供完整路径派生搜索/模型）。 */
+function buildEquivalenceMessages(sessionId: string): ZCodeMessageWithParts[] {
+  return [
+    {
+      info: {
+        role: "user",
+        messageId: "msg-user-1",
+        sessionId,
+        time: { created: 1_000 },
+      },
+      parts: [
+        {
+          type: "text",
+          messageId: "msg-user-1",
+          partId: "part-user-1",
+          sessionId,
+          text: "第一条用户正文",
+        },
+      ],
+    },
+    {
+      info: {
+        role: "assistant",
+        messageId: "msg-assistant-1",
+        sessionId,
+        parentMessageId: "msg-user-1",
+        model: { providerId: "test-provider", modelId: "actual-model" },
+        time: { created: 1_100, completed: 1_900 },
+        finish: "stop",
+      },
+      parts: [
+        {
+          type: "text",
+          messageId: "msg-assistant-1",
+          partId: "part-reasoning-hide",
+          sessionId,
+          text: "中间正文不应进入搜索（只取最后一段）",
+        },
+        {
+          type: "text",
+          messageId: "msg-assistant-1",
+          partId: "part-assistant-last",
+          sessionId,
+          text: "最后回复正文",
+        },
+        {
+          type: "tool",
+          messageId: "msg-assistant-1",
+          partId: "part-tool-1",
+          sessionId,
+          tool: "grep",
+          callId: "call-1",
+          state: { status: "completed" },
+        },
+      ],
+    },
+  ] as unknown as ZCodeMessageWithParts[];
+}
+
+/**
+ * 完整快照路径搜索正文的独立期望值（与 buildSearchableTextFromMessages 同口径实现）：
+ * 可见消息 user 全段、assistant 只取最后一段、逐段 trim、200000 上限。
+ */
+function expectedSearchableText(messages: readonly ZCodeMessageWithParts[]): string {
+  const parts: string[] = [];
+  let total = 0;
+  for (const message of getZCodeUserVisibleMessages(messages)) {
+    const textParts = message.parts.filter((part) => part.type === "text");
+    if (textParts.length === 0) continue;
+    const chosen = message.info.role === "assistant" ? textParts.slice(-1) : textParts;
+    for (const part of chosen) {
+      const content = part.type === "text" ? part.text.trim() : "";
+      if (!content) continue;
+      parts.push(content);
+      total += content.length;
+      if (total >= 200_000) break;
+    }
+    if (total >= 200_000) break;
+  }
+  return parts.join("\n").slice(0, 200_000);
 }
 
 interface Harness {
@@ -428,8 +474,10 @@ test("轻量回源等价：meta、搜索文本、lastError 与完整快照路径
     };
     indexSnapshots.set("sess-equiv", buildIndexSnapshot("sess-equiv", "等价会话", { lastError }));
     // 旧完整快照路径：syncSnapshotAndBroadcast 直接吃快照，落同一会话行做对照基准。
+    const equivalenceMessages = buildEquivalenceMessages("sess-equiv");
     const fullSnapshot = {
       ...indexSnapshots.get("sess-equiv")!,
+      messages: equivalenceMessages,
       protocol: { name: "zcode", version: 1 },
       settings: {
         thoughtLevel: { enabled: true, available: [], current: "high" },
@@ -482,6 +530,9 @@ test("轻量回源等价：meta、搜索文本、lastError 与完整快照路径
       fullSearch,
       "搜索文本（可见性过滤+assistant 最后一段+上限）必须逐字一致",
     );
+    // 独立期望值兜底：两条路径的搜索正文都必须与按消息数组独立派生的值一致，
+    // 避免夹具两侧互相对齐却都错。
+    assert.equal(fullSearch, expectedSearchableText(equivalenceMessages));
     assert.ok(fullSearch.includes("第一条用户正文"));
     assert.ok(fullSearch.includes("最后回复正文"));
     assert.ok(!fullSearch.includes("中间正文不应进入搜索"));

@@ -35,6 +35,7 @@ import {
   type QueryId,
   type SessionEvent,
   SessionEventType,
+  type SessionIndexFacts,
   type SessionInputPromotedPayload,
   type SessionId,
   type SessionInfo,
@@ -1999,26 +2000,100 @@ export async function readSessionIndexSnapshot(
   const record = requireSession(context, params.sessionId, {
     operation: "session_index_snapshot",
   });
-  const [persistedMessages, session, rewindEvents, persistedTarget] = await Promise.all([
-    readSessionMessages(context, record),
+  const [session, persistedTarget, indexFacts] = await Promise.all([
     getPersistedSession(context, record.app.sessionId),
-    readSessionRewindEvents(record),
     readSnapshotTarget(context, record),
+    readSessionIndexFacts(context, record),
   ]);
   const projection = await record.app.runtime.getProjection();
-  const messages = projectActiveSessionMessages(persistedMessages, session, rewindEvents);
   return buildSessionIndexSnapshot({
     app: record.app,
     fallbackCreatedAt: record.createdAt,
     fallbackUpdatedAt: record.updatedAt,
     fallbackTimelineActivityAt: record.timelineActivityAt,
+    indexFacts,
     lastError: record.restoreWarning,
-    messages,
     projection,
     session,
     target: persistedTarget,
     workspace: record.workspace,
   });
+}
+
+/**
+ * 任务索引事实：active 分支 id 集先定序（orderedMessageIds，只查 id 列），
+ * 再由存储窄查询在该集上派生模型/标题/可见性/首条 user/搜索正文。
+ * rewind 事件 payload 决定活动分支（与 projectActiveSessionMessages 同口径的
+ * 分支合成只取 id 集，不再整包读消息数组）；ack 过滤不改变派生事实口径。
+ * store 缺 sessionIndexFacts 时直接抛错，禁止回落全量 messages() 整包回源。
+ */
+async function readSessionIndexFacts(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+): Promise<SessionIndexFacts> {
+  const store = context.deps.sessionStore;
+  if (!store?.sessionIndexFacts) {
+    throw new Error("session store does not implement sessionIndexFacts; refusing unbounded index read");
+  }
+  const sessionID = record.app.sessionId as SessionId;
+  const session = await getPersistedSession(context, record.app.sessionId);
+  const rewindEvents = await readSessionRewindEvents(record);
+  let activeMessageIds: readonly string[] | undefined;
+  if (store.orderedMessageIds) {
+    const allIds = await store.orderedMessageIds({ sessionID });
+    activeMessageIds = activeBranchMessageIds(allIds, session, rewindEvents);
+  }
+  return store.sessionIndexFacts({
+    sessionID,
+    ...(activeMessageIds ? { activeMessageIds } : {}),
+  });
+}
+
+/** 与 projectActiveSessionMessages 同口径的分支合成：只算活动分支 id 集（稳定序）。 */
+function activeBranchMessageIds(
+  allIds: readonly string[],
+  session: SessionInfo | null | undefined,
+  rewindEvents: readonly SessionEvent[],
+): string[] {
+  let active: string[] = [...allIds];
+  const sessionRewindPayload = activeConversationRewindPayloadFromSession(session);
+  active = applyRewindBranchIds(active, allIds, {
+    createdMessageId: sessionRewindPayload?.createdMessageId,
+    keptMessageIds: session?.revert?.keptMessageIDs,
+    targetMessageId: sessionRewindPayload?.targetMessageId,
+  });
+  for (const event of rewindEvents) {
+    const payload = parseActiveConversationRewindPayload(event);
+    if (!payload?.targetMessageId) continue;
+    active = applyRewindBranchIds(active, allIds, payload);
+  }
+  return active;
+}
+
+function applyRewindBranchIds(
+  activeIds: string[],
+  allIds: readonly string[],
+  options: {
+    createdMessageId?: MessageId;
+    keptMessageIds?: readonly MessageId[];
+    targetMessageId?: MessageId;
+  },
+): string[] {
+  if (!options.targetMessageId) return activeIds;
+  const allSet = new Set(allIds);
+  if (options.keptMessageIds) {
+    const kept = options.keptMessageIds.map(String).filter((id) => allSet.has(id));
+    if (!options.createdMessageId) return kept;
+    const createdIndex = allIds.indexOf(String(options.createdMessageId));
+    return createdIndex >= 0 ? [...kept, ...allIds.slice(createdIndex)] : kept;
+  }
+  const targetIndex = activeIds.indexOf(String(options.targetMessageId));
+  if (targetIndex < 0) return activeIds;
+  const kept = activeIds.slice(0, targetIndex);
+  if (!options.createdMessageId) return kept;
+  const createdIndex = allIds.indexOf(String(options.createdMessageId));
+  if (createdIndex < 0) return kept;
+  return [...kept, ...allIds.slice(createdIndex)];
 }
 
 /**

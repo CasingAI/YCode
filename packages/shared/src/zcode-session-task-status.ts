@@ -46,6 +46,11 @@ function isToolCallContinuationFinish(finish: string | undefined): boolean {
 }
 
 function hasCompletedVisibleAssistantTurn(snapshot: SessionStatusCarrier): boolean {
+  // 索引快照不再带原始消息数组（超大会话治理）：Agent 侧派生「最近可见消息
+  // 是否为已完成 assistant」布尔事实经 indexFacts 传入；完整快照仍从消息数组推导。
+  if ("indexFacts" in snapshot) {
+    return snapshot.indexFacts.hasCompletedVisibleAssistantTurn === true;
+  }
   const visibleMessages = getZCodeUserVisibleMessages(snapshot.messages, {
     target: snapshot.projection.target,
   });

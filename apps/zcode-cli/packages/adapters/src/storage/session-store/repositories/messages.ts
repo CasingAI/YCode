@@ -765,7 +765,7 @@ export async function sessionIndexFacts(
     orderedKeys = keys.filter((key) => allowed.has(key.id));
   }
   if (orderedKeys.length === 0) {
-    return { hasUserVisibleContent: false, searchableText: "" };
+    return { hasUserVisibleContent: false, hasCompletedVisibleAssistantTurn: false, searchableText: "" };
   }
   const ids = orderedKeys.map((key) => key.id);
   const placeholders = ids.map(() => "?").join(", ");
@@ -893,9 +893,26 @@ export async function sessionIndexFacts(
     };
   }
 
+  // 最近可见消息是否为已完成 assistant（供任务状态派生，与 Host 全量口径一致）：
+  // 从尾向前找第一条可见消息，role=assistant、finish 非 tool-calls 续调、time.completed 为数字。
+  let hasCompletedVisibleAssistantTurn = false;
+  for (let index = orderedKeys.length - 1; index >= 0; index -= 1) {
+    const info = messageInfoById.get(orderedKeys[index]!.id) ?? {};
+    const parts = partsByMessage.get(orderedKeys[index]!.id) ?? [];
+    if (isModelOnlySyntheticUserMessage(info, parts) || isCompactSummaryMessage(info, parts)) {
+      continue;
+    }
+    const finish = typeof info.finish === "string" ? info.finish.trim().toLowerCase().replace(/_/g, "-") : "";
+    const time = (info.time ?? {}) as Record<string, unknown>;
+    hasCompletedVisibleAssistantTurn =
+      info.role === "assistant" && finish !== "tool-calls" && typeof time.completed === "number";
+    break;
+  }
+
   return {
     ...(latestModel ? { latestModel } : {}),
     hasUserVisibleContent,
+    hasCompletedVisibleAssistantTurn,
     ...(derivedTitleText !== undefined ? { derivedTitleText } : {}),
     ...(firstUserMessage ? { firstUserMessage } : {}),
     searchableText: searchableParts.join("\n").slice(0, SEARCHABLE_TEXT_MAX_CHARS),

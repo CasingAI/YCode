@@ -365,6 +365,7 @@ test("sessionIndexFacts：与全量推导逐字段等价（模型/标题/可见/
     await createSession(db, "sess_empty");
     assert.deepEqual(await sessionIndexFacts(db, { sessionID: "sess_empty" as SessionId }), {
       hasUserVisibleContent: false,
+      hasCompletedVisibleAssistantTurn: false,
       searchableText: "",
     });
   } finally {

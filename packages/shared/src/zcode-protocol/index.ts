@@ -1745,7 +1745,16 @@ export type ZCodeSessionIndexSnapshotParams = z.infer<typeof zcodeSessionIndexSn
 export const zcodeSessionIndexSnapshotResultSchema = z
   .object({
     session: zcodeSessionInfoSchema,
-    messages: z.array(zcodeMessageWithPartsSchema),
+    // 索引派生事实（超大会话治理）：Agent 侧由存储窄查询派生，禁止内联原始消息数组。
+    indexFacts: z
+      .object({
+        latestModel: modelSelectionSchema.optional(),
+        hasUserVisibleContent: z.boolean(),
+        hasCompletedVisibleAssistantTurn: z.boolean(),
+        derivedTitleText: z.string().max(80).optional(),
+        searchableText: z.string().max(200_000),
+      })
+      .strict(),
     settings: z
       .object({
         model: z

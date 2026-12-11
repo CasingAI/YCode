@@ -30,7 +30,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 8 | `core/src/runtime/methods/session-title.ts` `hasEditedFirstVisibleUserQuery` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 已完成：改走存在性窄查，缺能力回落全量 |
 | 9 | `core/src/runtime/methods/session-title.ts` `buildSessionTitleRegenerationMaterial` | 最新可见 user 锚点 + 向前回填 1200 字符文本 | 尾窗/范围页 | 尾部文本页（只读 text 片段，倒序分页直至预算满足） | 已完成：`messagesPage` 尾窗逐页回填至预算满足；缺能力回落全量，锚点/回填语义不变 |
 | 10 | `bootstrap/src/zcode-protocol/server-operations.ts:4045`（`readSessionMessages`） | 旧协议 read/messages/events 与索引快照的共同源 | 尾窗/范围页 + 索引事实 | `messagesPage`（按 active ID 集）/ `sessionIndexFacts` | 待迁移（仓储实现与 store 委托已落盘，调用点未迁移） |
-| 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 待迁移（仓储实现与 store 委托已落盘，协议与调用点未迁移） |
+| 11 | `bootstrap/src/zcode-protocol/server-operations.ts:1994` 任务索引回源 | 标题、最近模型、可见性、搜索正文 | 索引派生事实 | `sessionIndexFacts`；协议删除 `messages` | 已完成：协议删 `messages` 改 `indexFacts`（latestModel/hasUserVisibleContent/hasCompletedVisibleAssistantTurn/derivedTitleText/searchableText 均带上限）；Agent 侧按活动分支 id 集调 `sessionIndexFacts`，store 缺能力直接抛错拒绝无界回源；Host 标题/可见性/搜索/模型四处派生改走派生事实；仓储、bootstrap 轻读、Host 对账三层等价测试通过 |
 | 12 | `core/src/runtime/helpers/project-memory-extraction.ts:53` | 整个内存历史发给抽取模型 | 显式批处理（收窄） | 按上次抽取游标 + 稳定回合增量 + 字节预算；未迁移前登记豁免并限制发送字节 | 待迁移 |
 | 13 | `core/src/tool/handlers/task-output.ts:199` | 子会话最近输出（待逐行确认使用字段后定类） | 以实际使用为准 | 点读或尾窗文本页 | 待迁移 |
 | 14 | `core/src/runtime/helpers/compact-preservation.ts:21` | 压缩保留轮次材料 | 显式批处理（收窄） | 只读保留轮次范围 | 待迁移 |
