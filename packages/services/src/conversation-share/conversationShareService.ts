@@ -47,6 +47,7 @@ import {
   type ConversationSharePreflightResult,
   type ConversationShareAllowedArtifact,
   type ConversationShareTurnPreflightResult,
+  type ConversationShareSelection,
   type ImportConversationShareInput,
   type ImportConversationShareResult,
   type ImportedConversationShare,
@@ -80,6 +81,41 @@ const PREVIEW_PREFLIGHT_SNAPSHOT_MAX_ENTRIES = 200;
 // 预检 stat 的并发上限：本地几乎无差别，SSH/远程 workspace 下每次 stat 都是一次
 // 网络往返，串行会让「下一步」长时间停在 checking。上限保证不把远端 host 打爆。
 const SHARE_PREFLIGHT_STAT_CONCURRENCY = 6;
+
+/**
+ * 导入落盘的 `shared-conversation.json` 是导出会话的完整副本，合法体积可以很大，
+ * 所以上限取 1 GiB：目的不是限制正常功能，而是防止误读磁盘上的超大文件（或损坏文件）
+ * 让一次 UI 读取把整包内容拖进内存。超过时明确报错，不做截断。
+ */
+const SHARED_CONVERSATION_FILE_MAX_BYTES = 1024 * 1024 * 1024;
+/**
+ * `import index` 与导入 marker 都是本服务自己维护的小型元数据（一个 JSON 对象），
+ * 不应接近 64 MiB；超过说明文件被替换/损坏。超限直接报错，不静默当成“无此文件”。
+ */
+const SHARE_IMPORT_METADATA_FILE_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * 读取前校验文件大小；文件不存在（或 stat 失败）返回 undefined，让调用方保持原有的
+ * 缺失/不可读处理语义（通常是「没有这个文件就继续」）。只有文件存在且超限才抛错。
+ */
+async function statFileSizeIfPresent(filePath: string): Promise<number | undefined> {
+  try {
+    return (await stat(filePath)).size;
+  } catch {
+    return undefined;
+  }
+}
+
+async function assertFileWithinSizeLimit(
+  filePath: string,
+  limitBytes: number,
+  label: string,
+): Promise<void> {
+  const size = await statFileSizeIfPresent(filePath);
+  if (size !== undefined && size > limitBytes) {
+    throw new Error(`${label}超过大小上限 ${filePath}: ${size} bytes > ${limitBytes}`);
+  }
+}
 
 function wait(delayMs: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -728,6 +764,10 @@ export class ConversationShareService implements IConversationShareService {
     this.importIndexPath = join(this.conversationWorkspaceRoot, ".zcode-share-imports.json");
     this.logger = options.logger ?? createServiceLogger("conversation-share");
     this.completedImportsLoaded = this.loadCompletedImportIndex();
+    // 索引文件超限时 loadCompletedImportIndex 会 rejection（明确报错），但首次导入也可能
+    // 还没发生。挂一个空 handler 只是避免进程级 unhandled rejection；真正的消费者
+    // importShare 仍然 await 同一个 promise，能拿到原始错误。
+    void this.completedImportsLoaded.catch(() => undefined);
     if (this.zcodeSessionService) {
       void this.cleanupAbandonedImports().catch(() => undefined);
     }
@@ -781,7 +821,8 @@ export class ConversationShareService implements IConversationShareService {
   ): Promise<ConversationSharePreflightResult> {
     const capabilities = await this.client.getCapabilities();
     const supportedArtifactTypes = allowedArtifactSummaries(capabilities);
-    const conversation = await this.loadAllRows(input, agentService);
+    // 传入选区：分页过程中只保留选中轮次的行，避免把整段会话历史先装进内存。
+    const conversation = await this.loadAllRows(input, agentService, input.selection);
     const blockingIssues: ConversationShareFailureIssue[] = [];
     const skippableWarnings: ConversationShareFailureIssue[] = [];
     const deferredIssues: ConversationShareFailureIssue[] = [];
@@ -1399,6 +1440,13 @@ export class ConversationShareService implements IConversationShareService {
     // 存随界面语言变化的值（用户之后切语言，存的就错了）。本地化只在展示时做。
     const shareUrl = `${this.shareWebUrl}/${encodeURIComponent(input.shareCode)}`;
     await mkdir(shareRoot, { recursive: true });
+    // 守门放在 try 之外：marker 缺失/不可读仍按原逻辑继续创建，但存在且超限必须显式报错，
+    // 不能被下面的 catch 当成“没有 marker”吞掉。
+    await assertFileWithinSizeLimit(
+      markerPath,
+      SHARE_IMPORT_METADATA_FILE_MAX_BYTES,
+      "分享导入 marker ",
+    );
     try {
       const existingMarker = JSON.parse(await readFile(markerPath, "utf8")) as Record<
         string,
@@ -1721,11 +1769,16 @@ export class ConversationShareService implements IConversationShareService {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      const conversationPath = join(shareRoot, entry.name, "shared-conversation.json");
+      // 存在且超限时报错，不把损坏/误放的超大文件吞成“这个目录没有内容”。
+      await assertFileWithinSizeLimit(
+        conversationPath,
+        SHARED_CONVERSATION_FILE_MAX_BYTES,
+        "分享会话文件 ",
+      );
       let parsed: unknown;
       try {
-        parsed = JSON.parse(
-          await readFile(join(shareRoot, entry.name, "shared-conversation.json"), "utf8"),
-        );
+        parsed = JSON.parse(await readFile(conversationPath, "utf8"));
       } catch {
         continue;
       }
@@ -1762,6 +1815,12 @@ export class ConversationShareService implements IConversationShareService {
   }
 
   private async loadCompletedImportIndex(): Promise<void> {
+    // 文件不存在/不可读仍按原逻辑跳过；存在且超限则显式报错，避免把巨型索引整包解析。
+    await assertFileWithinSizeLimit(
+      this.importIndexPath,
+      SHARE_IMPORT_METADATA_FILE_MAX_BYTES,
+      "分享导入索引 ",
+    );
     let raw: unknown;
     try {
       raw = JSON.parse(await readFile(this.importIndexPath, "utf8"));
@@ -1932,7 +1991,7 @@ export class ConversationShareService implements IConversationShareService {
       throwServiceError("feature_disabled", "Requested share access mode is unavailable");
     }
 
-    const conversation = await this.loadAllRows(input, agentService);
+    const conversation = await this.loadAllRows(input, agentService, input.selection);
     const selected = selectRows(conversation.rows, input.selection);
     // 无法公开承载的已定稿结构先降级：删字段或丢整行，换成非阻断提示，
     // 后续所有投影与产物发现都基于这份 sanitized rows。
@@ -2180,6 +2239,12 @@ export class ConversationShareService implements IConversationShareService {
         contextId?: unknown;
         shareUrl?: unknown;
       };
+      // marker 是本次 import-owned 目录里的元数据；存在且超限时明确报错，而不是当成缺失。
+      await assertFileWithinSizeLimit(
+        markerPath,
+        SHARE_IMPORT_METADATA_FILE_MAX_BYTES,
+        "分享导入 marker ",
+      );
       try {
         marker = JSON.parse(await readFile(markerPath, "utf8")) as typeof marker;
       } catch {
@@ -2380,17 +2445,25 @@ export class ConversationShareService implements IConversationShareService {
     }
   }
 
-  private async loadAllRows(
+  /**
+   * 从尾部向前逐页拉取会话行，并在每页返回时交给 visitor。
+   *
+   * 页面按「新到旧」到达、单页内 rowId 升序；全局有序校验与水位校验都在这里完成，
+   * 这样调用方即使只保留部分行，也不会丢掉原有的排序/一致性守门。
+   */
+  private async forEachRowsPage(
     input: Pick<
       PublishTextConversationInput,
       "workspacePath" | "workspaceIdentity" | "remoteSessionId" | "sessionId"
     >,
     agentService: ConversationShareAgentService,
-  ): Promise<ConversationRowsRead> {
-    const pages: ConversationRow[][] = [];
+    visit: (rows: ConversationRow[]) => void,
+  ): Promise<{ revision: number; logEpoch: string }> {
     let beforeRowId: number | undefined;
     let logEpoch: string | undefined;
     let revision: number | undefined;
+    // 上一页（更新的页）的首行 rowId：下一页（更旧的页）整体必须落在它之前。
+    let newerPageFirstRowId: number | undefined;
 
     while (true) {
       const result = await agentService.conversationRowsRangeV4({
@@ -2409,25 +2482,143 @@ export class ConversationShareService implements IConversationShareService {
       }
       logEpoch = result.atLogEpoch;
       revision = result.atRevision;
-      pages.unshift(result.rows);
+
+      const rows = result.rows;
+      for (let index = 1; index < rows.length; index += 1) {
+        if (rows[index - 1]!.rowId >= rows[index]!.rowId) {
+          throwServiceError("invalid_contract", "Conversation rows are not globally ordered");
+        }
+      }
+      if (rows.length > 0) {
+        const pageFirstRowId = rows[0]!.rowId;
+        const pageLastRowId = rows[rows.length - 1]!.rowId;
+        if (newerPageFirstRowId !== undefined && pageLastRowId >= newerPageFirstRowId) {
+          throwServiceError("invalid_contract", "Conversation rows are not globally ordered");
+        }
+        newerPageFirstRowId = pageFirstRowId;
+      }
+
+      visit(rows);
+
       if (!result.hasMore) break;
-      const firstRowId = result.rows[0]?.rowId;
+      const firstRowId = rows[0]?.rowId;
       if (firstRowId === undefined || firstRowId === beforeRowId) {
         throwServiceError("invalid_contract", "Conversation row pagination did not advance");
       }
       beforeRowId = firstRowId;
     }
 
-    const rows = pages.flat();
-    for (let index = 1; index < rows.length; index += 1) {
-      const previous = rows[index - 1]!;
-      const current = rows[index]!;
-      if (previous.rowId >= current.rowId) {
-        throwServiceError("invalid_contract", "Conversation rows are not globally ordered");
-      }
-    }
     if (logEpoch === undefined || revision === undefined) {
       throwServiceError("invalid_contract", "Conversation rows are missing a read watermark");
+    }
+    return { revision, logEpoch };
+  }
+
+  /**
+   * rowAnchors 选择先把锚点行映射到 productTurnId，再按轮次过滤。
+   *
+   * 单次分页无法完成：锚点可能出现在任意页，而选中轮次的更早行可能已经被读过并丢弃。
+   * 因此先做一遍只读扫描（不保留行数组）解析锚点，第二遍再只累积选中轮次。
+   * 锚点缺失/缺少 productTurnId 时保持 selectRows 原有语义，抛 invalid_selection。
+   */
+  private async resolveSelectedProductTurnIdsForAnchors(
+    input: Pick<
+      PublishTextConversationInput,
+      "workspacePath" | "workspaceIdentity" | "remoteSessionId" | "sessionId"
+    >,
+    agentService: ConversationShareAgentService,
+    rowIds: readonly number[],
+  ): Promise<{ selectedProductTurnIds: Set<string>; revision: number; logEpoch: string }> {
+    const anchorRowIds = new Set(rowIds);
+    const productTurnIdByRowId = new Map<number, string | undefined>();
+    const watermark = await this.forEachRowsPage(input, agentService, (rows) => {
+      for (const row of rows) {
+        if (!anchorRowIds.has(row.rowId)) continue;
+        productTurnIdByRowId.set(row.rowId, row.productTurnId);
+      }
+    });
+    const selectedProductTurnIds = new Set<string>();
+    for (const rowId of anchorRowIds) {
+      const productTurnId = productTurnIdByRowId.get(rowId);
+      if (!productTurnId) {
+        throwServiceError("invalid_selection", "A selected row no longer exists");
+      }
+      selectedProductTurnIds.add(productTurnId);
+    }
+    return { selectedProductTurnIds, ...watermark };
+  }
+
+  /**
+   * 拉取参与本次分享的行。
+   *
+   * 提供 selection 时筛选下推到分页循环：只累积命中轮次的行（外加全部 turnHeader，
+   * 轮次序号依赖它们），未命中的行处理完即丢弃，避免先 flat 全量再在内存里筛选。
+   * 不传 selection（或 kind=all）时保持原有行为，返回全部行。
+   */
+  private async loadAllRows(
+    input: Pick<
+      PublishTextConversationInput,
+      "workspacePath" | "workspaceIdentity" | "remoteSessionId" | "sessionId"
+    >,
+    agentService: ConversationShareAgentService,
+    selection?: ConversationShareSelection,
+  ): Promise<ConversationRowsRead> {
+    let selectedProductTurnIds: Set<string> | undefined;
+    // rowAnchors 需要两遍分页；两遍之间必须保持同一水位，否则第二遍的行会和第一遍解析
+    // 出的选中轮次对不上。
+    let anchorWatermark: { revision: number; logEpoch: string } | undefined;
+    if (selection?.kind === "productTurns") {
+      selectedProductTurnIds = new Set(selection.productTurnIds);
+    } else if (selection?.kind === "rowAnchors") {
+      // 空选择交给 selectRows 按原有 invalid_selection 处理，无需额外扫描。
+      if (selection.rowIds.length === 0) {
+        selectedProductTurnIds = new Set<string>();
+      } else {
+        const resolved = await this.resolveSelectedProductTurnIdsForAnchors(
+          input,
+          agentService,
+          selection.rowIds,
+        );
+        selectedProductTurnIds = resolved.selectedProductTurnIds;
+        anchorWatermark = { revision: resolved.revision, logEpoch: resolved.logEpoch };
+      }
+    }
+
+    const collectedPages: ConversationRow[][] = [];
+    const { revision, logEpoch } = await this.forEachRowsPage(input, agentService, (page) => {
+      if (!selectedProductTurnIds) {
+        // 全会话分享：页面数组本身就是最终结果的一部分，直接保留引用。
+        if (page.length > 0) collectedPages.push(page);
+        return;
+      }
+      const kept: ConversationRow[] = [];
+      for (const row of page) {
+        if (
+          // turnHeader 必须全量保留：ordinalRows 需要按全部轮次的出现顺序编号。
+          row.kind === "turnHeader" ||
+          // 旧投影可能缺 productTurnId，只能交给 selectRows 按 turnId 判断归属，先保留。
+          row.productTurnId === undefined ||
+          selectedProductTurnIds.has(row.productTurnId)
+        ) {
+          kept.push(row);
+        }
+      }
+      if (kept.length > 0) collectedPages.push(kept);
+    });
+
+    if (
+      anchorWatermark &&
+      (revision !== anchorWatermark.revision || logEpoch !== anchorWatermark.logEpoch)
+    ) {
+      throwServiceError("invalid_conversation", "Conversation changed while preparing share");
+    }
+
+    // 页面从新到旧到达；pop 得到从旧到新，逐页 push 即得到全局升序行数组。
+    // 不经过 pages.flat() 的整包中间数组，且未命中的行已在上面丢弃。
+    const rows: ConversationRow[] = [];
+    while (collectedPages.length > 0) {
+      const page = collectedPages.pop()!;
+      for (const row of page) rows.push(row);
     }
     return { rows, revision, logEpoch };
   }

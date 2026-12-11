@@ -1,7 +1,23 @@
 import { createReadStream } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import type { JsonLineRecord } from "#src/session/claude-native/jsonLineRecord.js";
+
+/**
+ * 单个 Claude 原生 session JSONL 的总字节上限。
+ *
+ * 512 MiB 远高于正常会话（长会话通常几十 MiB），只用于拦截误指向超大文件/损坏文件的
+ * 读取，避免 createReadStream 把磁盘上任意大文件持续读入。超过时直接报错，不做截断。
+ */
+const MAX_JSONL_FILE_BYTES = 512 * 1024 * 1024;
+
+/**
+ * 单行字节上限。
+ *
+ * 单条 Claude 记录携带完整消息正文，16 MiB 足以覆盖极端长消息；超过说明文件结构异常
+ * （例如缺少换行），继续按行解析只会把整块内容驻留在内存里。超限直接报错。
+ */
+const MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024;
 
 function parseJsonLine(filePath: string, line: string, lineNumber: number): JsonLineRecord {
   try {
@@ -12,18 +28,26 @@ function parseJsonLine(filePath: string, line: string, lineNumber: number): Json
   }
 }
 
-export async function readJsonLinesFile(filePath: string): Promise<JsonLineRecord[]> {
-  const raw = await readFile(filePath, "utf-8");
-  const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  return lines.map((line, index) => parseJsonLine(filePath, line, index + 1));
-}
-
-export async function readJsonLinesFileHead(
+/**
+ * 逐行流式读取 JSONL 的共用实现。
+ *
+ * Head 版与全量版必须是同一套逐行解析/空行跳过/错误信息逻辑：两份实现一旦漂移，
+ * 扫描得到的候选与真正导入时的解析结果就可能不一致。`maxLines` 为 undefined 表示读全量。
+ */
+async function readJsonLines(
   filePath: string,
-  maxLines: number,
+  maxLines: number | undefined,
 ): Promise<JsonLineRecord[]> {
-  if (maxLines <= 0) {
+  if (maxLines !== undefined && maxLines <= 0) {
     return [];
+  }
+
+  // 先 stat 再读：防止误指向超大文件时仅仅“开始读取”就把巨量内容带进内存。
+  const fileStat = await stat(filePath);
+  if (fileStat.size > MAX_JSONL_FILE_BYTES) {
+    throw new Error(
+      `[claude-native] JSONL 文件超过大小上限 ${filePath}: ${fileStat.size} bytes > ${MAX_JSONL_FILE_BYTES}`,
+    );
   }
 
   const records: JsonLineRecord[] = [];
@@ -37,11 +61,18 @@ export async function readJsonLinesFileHead(
   try {
     for await (const line of reader) {
       lineNumber += 1;
+      // 空行不计入记录，但仍占用物理行号；解析错误里的行号必须与文件真实行对应。
       if (line.trim().length === 0) {
         continue;
       }
+      const lineBytes = Buffer.byteLength(line, "utf-8");
+      if (lineBytes > MAX_JSONL_LINE_BYTES) {
+        throw new Error(
+          `[claude-native] JSONL 单行超过大小上限 ${filePath}:${lineNumber} ${lineBytes} bytes > ${MAX_JSONL_LINE_BYTES}`,
+        );
+      }
       records.push(parseJsonLine(filePath, line, lineNumber));
-      if (records.length >= maxLines) {
+      if (maxLines !== undefined && records.length >= maxLines) {
         break;
       }
     }
@@ -50,4 +81,15 @@ export async function readJsonLinesFileHead(
     reader.close();
     stream.destroy();
   }
+}
+
+export function readJsonLinesFile(filePath: string): Promise<JsonLineRecord[]> {
+  return readJsonLines(filePath, undefined);
+}
+
+export function readJsonLinesFileHead(
+  filePath: string,
+  maxLines: number,
+): Promise<JsonLineRecord[]> {
+  return readJsonLines(filePath, maxLines);
 }
