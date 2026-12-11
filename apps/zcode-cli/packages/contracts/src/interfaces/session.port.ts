@@ -62,6 +62,40 @@ export interface SessionEventStorePort {
   getEventsAfter(sessionId: SessionId, sequenceNumber: number): Promise<SessionEvent[]>;
   getLatestSequenceNumber(sessionId: SessionId): Promise<number>;
   deleteSession(sessionId: SessionId): Promise<void>;
+  /**
+   * 按类型窄读（清单 E3/E4/E5）：只返回匹配类型的事件，稳定序（append 序）返回。
+   * 源端过滤，不把整会话事件数组拷贝给调用方再过滤。可选方法：宿主未实现时
+   * 调用方显式报错 fail-closed，不得回退全量 getEvents 后过滤。
+   */
+  eventsByType?(input: {
+    sessionID: SessionId;
+    types: readonly SessionEvent["type"][];
+  }): Promise<SessionEvent[]>;
+  /**
+   * 按序位分页窄读（清单 E1/E5）：只返回 sequenceNumber 大于 afterSequenceNumber
+   * 且类型匹配的一页，单页条数不超过 limit。源端分页，返回数组长度有界。
+   * 可选方法，缺席语义同 eventsByType。
+   */
+  eventsPage?(input: {
+    sessionID: SessionId;
+    afterSequenceNumber?: number;
+    types?: readonly SessionEvent["type"][];
+    limit: number;
+  }): Promise<SessionEvent[]>;
+  /**
+   * 自尾向前取最近匹配事件（清单 E4）：按类型过滤后返回最后一条，无匹配返回 null。
+   * 只需终态/权限单条判定的调用点用此能力，避免全量读取。
+   */
+  latestEventOfTypes?(input: {
+    sessionID: SessionId;
+    types: readonly SessionEvent["type"][];
+  }): Promise<SessionEvent | null>;
+  /**
+   * 按事件 id 点查（清单 E4）：权限授予与终态提交的「是否已落库」判定专用，
+   * 命中返回该事件、未命中返回 null，不读取整会话事件数组。
+   * 可选方法，缺席语义同 eventsByType。
+   */
+  findEventById?(input: { sessionID: SessionId; eventID: string }): Promise<SessionEvent | null>;
   /** 同步、O(sessions) 的只读统计；持久化实现可不提供。 */
   getStats?(): SessionEventStoreStats;
   /**

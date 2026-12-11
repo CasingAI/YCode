@@ -74,8 +74,14 @@ export async function isSuccessTerminalEventCommitted(
   if (events.some((candidate) => candidate.id === event.id)) return true;
   if (isSessionEventStoredError(error)) return true;
   try {
-    const stored = await this.eventStore.getEvents(this.sessionId);
-    return stored.some((candidate) => candidate.id === event.id);
+    // 按 id 点查（清单 E4）：只需判该事件是否已落库；缺窄查能力按未提交处理
+    // （返回 false），与既有「读失败即未提交」降级语义一致，不回落全量整包。
+    if (!this.eventStore.findEventById) return false;
+    const stored = await this.eventStore.findEventById({
+      sessionID: this.sessionId,
+      eventID: String(event.id),
+    });
+    return stored !== null;
   } catch {
     return false;
   }

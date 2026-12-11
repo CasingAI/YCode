@@ -10,6 +10,7 @@ import {
   createExploreSubagentPort,
   createCoreError,
   CoreErrorType,
+  SessionEventType,
 } from "../deps.js";
 import type {
   ExploreSubagentRuntimeRequest,
@@ -84,7 +85,20 @@ export function createDefaultSubagentPort(
     },
     // 失败/取消终态没有 TurnResult，只能回读子会话已落库事件取回真实用量。
     // child runtime 与父共用同一个 eventStore，按 childSessionId 读取不会串到父会话。
-    readChildSessionEvents: async (childSessionId) => this.eventStore.getEvents(childSessionId),
+    // 源端按类型窄查（清单 E5）：消费者只统计 TurnComplete（工具次数）、
+    // ModelStreaming（推理时长）与 SubagentStopped（嵌套合计）三类事件；
+    // 缺窄查能力时统计不可用，返回空数组走既有「无统计」降级，不回落整包。
+    readChildSessionEvents: async (childSessionId) => {
+      if (!this.eventStore.eventsByType) return [];
+      return this.eventStore.eventsByType({
+        sessionID: childSessionId,
+        types: [
+          SessionEventType.TurnComplete,
+          SessionEventType.ModelStreaming,
+          SessionEventType.SubagentStopped,
+        ],
+      });
+    },
     // live registry 为空时（父进程重启、切换 Parent Runtime）唯一的身份找回入口。
     // 宿主没实现持久化身份时返回 null，退化成只认 live registry。
     resolveSubagentIdentity: this.sessionStore?.resolveSubagentIdentity

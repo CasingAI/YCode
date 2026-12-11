@@ -507,12 +507,15 @@ export async function resumeFromStore(
 
   await restoreWorkspaceCheckpointEntries(this, traceContext);
   await restoreWorkspaceFileRewindEntries(this, traceContext);
-  const restoredEvents = await this.eventStore.getEvents(this.sessionId);
-  const restoredModeEvents = restoredEvents.filter(
-    (event) =>
-      event.type === SessionEventType.SessionCreated ||
-      event.type === SessionEventType.SessionModeChanged,
-  );
+  // 模式恢复窄查（清单 E2）：只需 SessionCreated/SessionModeChanged 两类事件
+  // 归约 mode；缺窄查能力按无模式事件处理（既有降级：落 session.permission），
+  // 禁止回落全量整包。
+  const restoredModeEvents = this.eventStore.eventsByType
+    ? await this.eventStore.eventsByType({
+        sessionID: this.sessionId,
+        types: [SessionEventType.SessionCreated, SessionEventType.SessionModeChanged],
+      })
+    : [];
   const restoredProjection =
     restoredModeEvents.length > 0 ? this.eventReducer.reduce(restoredModeEvents) : undefined;
   const restoredMode = restoredProjection?.mode;
@@ -583,8 +586,16 @@ export async function resumeFromStore(
         };
   }
   this.sessionPersisted = true;
+  // 标题同步只消费 SessionTitleUpdated（hasRestoredTitleEvent 内部只匹配该类型），
+  // 故在调用点按类型窄查喂入，禁止恢复全量整包读取（清单 E2）。
+  const restoredTitleEvents = this.eventStore.eventsByType
+    ? await this.eventStore.eventsByType({
+        sessionID: this.sessionId,
+        types: [SessionEventType.SessionTitleUpdated],
+      })
+    : [];
   await syncPersistedSessionTitleForResume.call(this, {
-    restoredEvents,
+    restoredEvents: restoredTitleEvents,
     session,
     traceContext,
   });

@@ -103,9 +103,17 @@ export async function grantPermissionFullAccess(
       applied.add(interactionId);
       appliedGrants.set(this, applied);
     }
-    const existing = (await this.eventStore.getEvents(this.sessionId)).find(
-      (item) => item.id === event.id,
-    );
+    // 按 id 点查（清单 E4）：只需判该事件是否已落库，不再整包读事件数组。
+    // 缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+    if (!this.eventStore.findEventById) {
+      throw new Error(
+        "session event store does not implement findEventById; refusing unbounded getEvents read",
+      );
+    }
+    const existing = await this.eventStore.findEventById({
+      sessionID: this.sessionId,
+      eventID: String(event.id),
+    });
     if (existing) await this.notifyEventSinks(existing, this.rootTraceContext);
     else await this.appendEvent(event, this.rootTraceContext);
     unpublishedPermissionGrants.delete(this);

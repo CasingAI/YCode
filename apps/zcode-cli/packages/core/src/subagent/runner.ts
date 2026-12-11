@@ -166,6 +166,8 @@ export interface ExploreSubagentPortOptions {
   /**
    * 读取子会话已落库事件。失败/取消终态没有 TurnResult，
    * 只能从这里取回终态前真实发生的工具与思考，避免把已做的工作记成 0。
+   * 契约只承诺统计所需三类事件（TurnComplete / ModelStreaming /
+   * SubagentStopped），实现方应在源端按类型窄查，不得整包传递（清单 E5）。
    */
   readChildSessionEvents?: (childSessionId: SessionId) => Promise<SessionEvent[]>;
   /**

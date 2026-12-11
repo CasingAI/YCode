@@ -1577,7 +1577,16 @@ export function createConversationV4Gateway(
         cloneModelSelection(targetMessage.info.modelSelection),
         cloneModelSelection(record.app.runtime.getSessionModelSelection()),
       );
-      const events = await record.eventStore.getEvents(sessionId as SessionId);
+      // 事件面定位窄查（清单 E3）：只消费 TurnStarted 首命中与其前最后一个
+      // TargetChanged；两类保序过滤与旧整包 find/filter 逐条等价。缺窄查能力
+      // 显式报错，禁止回落全量整包。
+      if (!record.eventStore.eventsByType) {
+        throw new Error("guard.forkTargetAmbiguous");
+      }
+      const events = await record.eventStore.eventsByType({
+        sessionID: sessionId as SessionId,
+        types: [SessionEventType.TurnStarted, SessionEventType.TargetChanged],
+      });
       const targetStarted = events.find(
         (event) =>
           event.type === SessionEventType.TurnStarted &&
@@ -1637,7 +1646,7 @@ export function createConversationV4Gateway(
       if (!goalBoundary) {
         // 无事件面先验时的回退（入口清单 #32）：在目标之前自尾向前分块找最近
         // assistant，取其 anchor.goalBoundary，与旧整包 slice+reverse 语义一致。
-        // 事件面（TurnStarted 前最后一个 TargetChanged）仍按 E3 登记，不在本批。
+        // 事件面已按类型窄查（见上方 TurnStarted/TargetChanged）；此处仅当事件面无先验时回退。
         if (!store.orderedMessageIds || !store.messagesPage) {
           throw new Error("guard.forkTargetAmbiguous");
         }

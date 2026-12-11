@@ -103,7 +103,17 @@ export async function listWorkspaceCheckpoints(
   this: AgentRuntimeInternal,
   options: { limit?: number } = {},
 ): Promise<WorkspaceCheckpointSummary[]> {
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 列表窄查（清单 E3）：只消费 CheckpointCreated 事件；缺窄查
+  // 能力显式报错，禁止回落全量整包。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   const previews = await this.loadCheckpointMessagePreviews();
   const summaries = sessionEvents
     .filter((event) => event.type === SessionEventType.CheckpointCreated)
@@ -160,7 +170,17 @@ export async function forkWorkspaceFromCheckpoint(
     });
   }
 
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 定位窄查（清单 E3）：同上，只取 CheckpointCreated 事件；
+  // 查空走既有 InvalidStateTransition，缺窄查能力显式报错。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   const checkpoint = selectCheckpointForRewind(sessionEvents, options.targetCheckpointId);
 
   if (!checkpoint) {

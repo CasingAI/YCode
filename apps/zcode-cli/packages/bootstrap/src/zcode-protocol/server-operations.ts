@@ -2221,7 +2221,18 @@ export async function readSessionContextUsage(
       "session store does not implement bounded usage reads (orderedMessageIds/messagesPage/sessionSnapshotDerivedFacts); refusing unbounded messages() read",
     );
   }
-  const events = await record.eventStore.getEvents(sessionId as SessionId);
+  // usage 派生事件窄查（清单 E1）：resolveSessionContextUsage 只消费
+  // ModelComplete 事件作 breakdown，原样全量传入等价于窄查结果；缺窄查能力
+  // 沿用本函数既有「缺能力显式报错」口径，禁止回落全量整包。
+  if (!record.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const events = await record.eventStore.eventsByType({
+    sessionID: sessionId as SessionId,
+    types: [SessionEventType.ModelComplete],
+  });
   // 保持 legacy buildSessionSnapshot 的取数顺序：先固定持久事实，再读取 runtime
   // projection。运行中首订阅若恰逢 ModelComplete/rewind，不能因窄读把 projection
   // 提前到并行阶段而制造新的跨水位组合。
@@ -4277,8 +4288,17 @@ async function readSessionMessages(
 async function readSessionContextUsageBreakdownEvents(
   record: ZCodeProtocolSessionRecord,
 ): Promise<SessionEvent[]> {
-  const events = await record.eventStore.getEvents(record.app.sessionId as SessionId);
-  return events.filter((event) => event.type === SessionEventType.ModelComplete);
+  // usage 派生窄查（清单 E1）：只消费 ModelComplete 事件；缺窄查能力显式报错，
+  // 禁止回落全量整包后过滤。
+  if (!record.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  return record.eventStore.eventsByType({
+    sessionID: record.app.sessionId as SessionId,
+    types: [SessionEventType.ModelComplete],
+  });
 }
 
 async function readActiveSessionMessages(
@@ -4296,8 +4316,17 @@ async function readActiveSessionMessages(
 async function readSessionRewindEvents(
   record: ZCodeProtocolSessionRecord,
 ): Promise<SessionEvent[]> {
-  const events = await record.eventStore.getEvents(record.app.sessionId as SessionId);
-  return events.filter((event) => event.type === SessionEventType.RewindTriggered);
+  // rewind 事件窄查（清单 E1）：只消费 RewindTriggered 事件；缺窄查能力显式报错，
+  // 禁止回落全量整包后过滤。
+  if (!record.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  return record.eventStore.eventsByType({
+    sessionID: record.app.sessionId as SessionId,
+    types: [SessionEventType.RewindTriggered],
+  });
 }
 
 function projectActiveSessionMessages(

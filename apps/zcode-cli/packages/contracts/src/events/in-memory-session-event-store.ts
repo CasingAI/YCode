@@ -116,6 +116,74 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
     );
   }
 
+  /**
+   * 按类型窄读：单次线性扫描收集匹配引用，不拷贝整会话事件数组；
+   * 输出顺序与旧「getEvents 后 filter」逐条一致（append 序保留）。
+   */
+  async eventsByType(input: {
+    sessionID: SessionId;
+    types: readonly SessionEvent["type"][];
+  }): Promise<SessionEvent[]> {
+    const wanted = new Set(input.types);
+    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    const out: SessionEvent[] = [];
+    for (const event of events) {
+      if (wanted.has(event.type)) out.push(event);
+    }
+    return out;
+  }
+
+  /**
+   * 按序位分页窄读：只收集 afterSequenceNumber 之后、类型匹配的前 limit 条，
+   * 满足页后立即停止扫描；返回数组长度有界，不拷贝整会话事件数组。
+   */
+  async eventsPage(input: {
+    sessionID: SessionId;
+    afterSequenceNumber?: number;
+    types?: readonly SessionEvent["type"][];
+    limit: number;
+  }): Promise<SessionEvent[]> {
+    const wanted = input.types ? new Set(input.types) : null;
+    const after = input.afterSequenceNumber ?? 0;
+    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    const out: SessionEvent[] = [];
+    for (const event of events) {
+      if (event.sequenceNumber <= after) continue;
+      if (wanted && !wanted.has(event.type)) continue;
+      out.push(event);
+      if (out.length >= input.limit) break;
+    }
+    return out;
+  }
+
+  /**
+   * 自尾向前取最近匹配：逆序扫描首命中即停，不构造中间数组。
+   */
+  async latestEventOfTypes(input: {
+    sessionID: SessionId;
+    types: readonly SessionEvent["type"][];
+  }): Promise<SessionEvent | null> {
+    const wanted = new Set(input.types);
+    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]!;
+      if (wanted.has(event.type)) return event;
+    }
+    return null;
+  }
+
+  /** 按事件 id 点查：线性扫描命中即停，不构造中间数组。 */
+  async findEventById(input: {
+    sessionID: SessionId;
+    eventID: string;
+  }): Promise<SessionEvent | null> {
+    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    for (const event of events) {
+      if (event.id === input.eventID) return event;
+    }
+    return null;
+  }
+
   async getLatestSequenceNumber(sessionId: SessionId): Promise<number> {
     return this.sessions.get(sessionId)?.latestSequenceNumber ?? 0;
   }

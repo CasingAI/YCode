@@ -587,17 +587,40 @@ export async function persistTimelineActivityForTurnComplete(
 
   let timelineActivityAt = event.timestamp.getTime();
   try {
-    const storedEvents = await this.eventStore.getEvents(this.sessionId);
-    const started = [...storedEvents]
-      .reverse()
-      .find(
-        (candidate) =>
-          candidate.type === SessionEventType.TurnStarted &&
-          candidate.sequenceNumber < event.sequenceNumber &&
-          ((event.turnId && candidate.turnId === event.turnId) ||
-            (payload.inputId !== undefined &&
-              (candidate.payload as TurnStartedPayload).inputId === payload.inputId)),
-      );
+    // 时间线活动定位窄查（清单 E2）：只需 TurnStarted 事件找同轮最近一条。
+    // 旧实现是「整包读 → reverse → find」，即全序最后一个匹配；用 eventsPage
+    // 按序位分页向后扫描可保留等价语义而不整包驻留：扫完全部页、页内与页间
+    // 都保留最后一个匹配（命中不提前停，直到确认没有更晚的匹配）。
+    // 缺窄查能力按未找到开始轮处理（既有降级：直接 return 不更新活动时间），
+    // 不回落全量整包。
+    let started: SessionEvent | undefined;
+    if (this.eventStore.eventsPage) {
+      const eventsPage = this.eventStore.eventsPage;
+      let afterSequenceNumber = 0;
+      const pageSize = 64;
+      for (;;) {
+        const page = await eventsPage({
+          sessionID: this.sessionId,
+          afterSequenceNumber,
+          types: [SessionEventType.TurnStarted],
+          limit: pageSize,
+        });
+        if (page.length === 0) break;
+        for (const candidate of page) {
+          if (
+            candidate.sequenceNumber < event.sequenceNumber &&
+            ((event.turnId && candidate.turnId === event.turnId) ||
+              (payload.inputId !== undefined &&
+                (candidate.payload as TurnStartedPayload).inputId === payload.inputId))
+          ) {
+            // 向后扫描中不断覆盖：最终留下的就是全序最后一个匹配，与旧 reverse().find 等价。
+            started = candidate;
+          }
+        }
+        if (page.length < pageSize) break;
+        afterSequenceNumber = page.at(-1)!.sequenceNumber;
+      }
+    }
     const startedPayload = started?.payload as TurnStartedPayload | undefined;
     const hasProductBoundary =
       startedPayload?.messageId !== undefined &&

@@ -123,9 +123,16 @@ export async function restoreWorkspaceCheckpointEntries(
     return;
   }
 
+  // 已存在 checkpoint id 集合窄查（清单 E3）：只取 CheckpointCreated 事件；
+  // 缺窄查能力时按空集合继续（与既有逐条 try/catch 降级口径一致），不回落整包。
+  const existingCheckpointEvents = runtime.eventStore.eventsByType
+    ? await runtime.eventStore.eventsByType({
+        sessionID: runtime.sessionId,
+        types: [SessionEventType.CheckpointCreated],
+      })
+    : [];
   const existingCheckpointIds = new Set(
-    (await runtime.eventStore.getEvents(runtime.sessionId)).flatMap((event) => {
-      if (event.type !== SessionEventType.CheckpointCreated) return [];
+    existingCheckpointEvents.flatMap((event) => {
       try {
         return [parseCheckpointCreatedPayload(event.payload).checkpointId];
       } catch {
@@ -194,9 +201,16 @@ export async function restoreWorkspaceFileRewindEntries(
     return;
   }
 
+  // 已存在 rewind id 集合窄查（清单 E3）：只取 RewindTriggered 事件；
+  // 缺窄查能力时按空集合继续（既有逐条降级口径），不回落整包。
+  const existingRewindEvents = runtime.eventStore.eventsByType
+    ? await runtime.eventStore.eventsByType({
+        sessionID: runtime.sessionId,
+        types: [SessionEventType.RewindTriggered],
+      })
+    : [];
   const existingRewindIds = new Set(
-    (await runtime.eventStore.getEvents(runtime.sessionId)).flatMap((event) => {
-      if (event.type !== SessionEventType.RewindTriggered) return [];
+    existingRewindEvents.flatMap((event) => {
       try {
         return [parseRewindTriggeredPayload(event.payload).rewindId];
       } catch {

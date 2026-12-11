@@ -244,7 +244,17 @@ export async function rewindWorkspaceToCheckpoint(
   },
 ): Promise<WorkspaceRewindResult> {
   const rewindId = `rewind_${crypto.randomUUID()}`;
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 定位窄查（清单 E3）：只需 CheckpointCreated 事件；查空走既有
+  // 「不可用」结果，缺窄查能力显式报错，禁止回落全量整包。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   const checkpoint = selectCheckpointForRewind(sessionEvents, options.targetCheckpointId);
 
   if (!checkpoint) {

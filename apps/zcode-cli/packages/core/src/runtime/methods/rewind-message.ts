@@ -132,7 +132,17 @@ export async function rewindWorkspaceToMessage(
     traceContext: TraceContext;
   },
 ): Promise<WorkspaceRewindResult> {
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 定位窄查（清单 E3）：只需 CheckpointCreated 事件；查空走既有
+  // 「不可用」结果，缺窄查能力显式报错，禁止回落全量整包。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   const checkpoint = selectCheckpointForMessage(sessionEvents, options.targetMessageId);
   if (!checkpoint) {
     return this.finishUnavailableRewind({
@@ -163,7 +173,17 @@ async function rewindWorkspaceCascadeToMessage(
     traceContext: TraceContext;
   },
 ): Promise<WorkspaceRewindResult> {
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 定位窄查（清单 E3）：同上，只取 CheckpointCreated 事件；
+  // 查空走既有「不可用」结果，缺窄查能力显式报错，禁止回落全量整包。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   // 超大会话治理（清单 #15）：workspace 级 cascade 只需活动后缀 id 集定
   // checkpoint 集合，不读整包消息（评估条目由 compactionParts 窄读构造）。
   const suffixMessageIds = await readActiveSuffixIdsForWorkspaceRewind.call(

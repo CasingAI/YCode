@@ -135,7 +135,17 @@ export async function forkWorkspaceAtMessage(
     branchIds,
     targetIndex,
   );
-  const sessionEvents = await this.eventStore.getEvents(this.sessionId);
+  // checkpoint 定位窄查（清单 E3）：只需 CheckpointCreated 事件集合定
+  // fork 点前后归属；缺窄查能力显式报错，禁止回落全量整包。
+  if (!this.eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  const sessionEvents = await this.eventStore.eventsByType({
+    sessionID: this.sessionId,
+    types: [SessionEventType.CheckpointCreated],
+  });
   // fork 点之后的 checkpoint 才需要撤销。目标回合自身的 checkpoint 属于已复制的历史，
   // 必须保留其产物；一个 checkpoint 可能同时挂在 assistant / tool 消息上，凡是命中
   // 历史前缀的都按"fork 点之前"处理，避免跨界 turn 被误回退。
