@@ -101,6 +101,8 @@ function makeGateway(input: {
   const sessionStore = {
     getSession: async (sessionId: SessionId) => (String(sessionId) === CHILD_ID ? child : null),
     messages: async () => [],
+    orderedMessageIds: async () => [],
+    messagesPage: async () => [],
     readTarget: async () => null,
     listSessions: async () => [],
     ...(input.withSessionEntries === false
@@ -244,7 +246,7 @@ test("冷恢复参数化两种 delivery 都用 execution_state 条目播种模�
       ...host,
       resumePersistedSession: async () => {
         resumeCalls += 1;
-        return { status: "resumed", persistedMessages: [] };
+        return { status: "resumed" };
       },
     });
     try {

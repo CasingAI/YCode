@@ -11,7 +11,11 @@ import {
   type SessionProjection,
   type ToolPart,
 } from "@zcode/contracts";
-import { projectSessionSubagents } from "../src/zcode-protocol/subagent-session-query.js";
+import {
+  createSubagentCandidateCollector,
+  projectSessionSubagents,
+  type SubagentCandidate,
+} from "../src/zcode-protocol/subagent-session-query.js";
 
 const parentSessionId = createSessionId();
 const childSessionId = createSessionId("subagent_legacy");
@@ -84,13 +88,19 @@ function legacyAsyncMessages(): MessageWithParts[] {
   ];
 }
 
+function candidatesFromMessages(messages: MessageWithParts[]): SubagentCandidate[] {
+  const collector = createSubagentCandidateCollector();
+  collector.addMessages(messages);
+  return collector.candidates();
+}
+
 function project(parentProjection?: SessionProjection) {
   return projectSessionSubagents({
     revision: 1,
     parentSession: session(parentSessionId, "interactive"),
-    messages: legacyAsyncMessages(),
+    candidates: candidatesFromMessages(legacyAsyncMessages()),
     childSessionsById: new Map([[childSessionId, session(childSessionId, "subagent_child")]]),
-    childMessagesById: new Map(),
+    childOutcomesById: new Map(),
     childProjectionsById: new Map(),
     ...(parentProjection ? { parentProjection } : {}),
   });
@@ -111,11 +121,11 @@ test("Fork branch alias resolves inherited Agent to its independent child sessio
   const projection = projectSessionSubagents({
     revision: 2,
     parentSession: session(parentSessionId, "interactive"),
-    messages: legacyAsyncMessages(),
+    candidates: candidatesFromMessages(legacyAsyncMessages()),
     childSessionsById: new Map([
       [forkedChildSessionId, session(forkedChildSessionId, "subagent_child")],
     ]),
-    childMessagesById: new Map(),
+    childOutcomesById: new Map(),
     childProjectionsById: new Map(),
     branchAliases: new Map([[agentId, {
       parentSessionId,

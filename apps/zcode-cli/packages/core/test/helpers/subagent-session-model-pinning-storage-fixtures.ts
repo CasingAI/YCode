@@ -287,6 +287,133 @@ export class InMemoryPinningSessionStore {
     });
   }
 
+  // 冷恢复分块窄读（docs/specs/cold-resume-material-dedup.md）：core resume 已删除
+  // 整包 store.messages 读取并对缺窄查能力 fail-closed，真实走 resumeFromStore 的
+  // 夹具必须按 __order 语义实现 orderedMessageIds/messagesPage，否则会被误伤。
+  async orderedMessageIds(input: { sessionID: SessionId }): Promise<string[]> {
+    return (await this.messages(input)).map((message) => String(message.info.id));
+  }
+
+  async messagesPage(input: {
+    sessionID: SessionId;
+    messageIds?: readonly string[];
+    afterMessageId?: string;
+    beforeMessageId?: string;
+    limit?: number;
+    tail?: boolean;
+  }): Promise<MessageWithParts[]> {
+    let messages = await this.messages(input);
+    if (input.messageIds !== undefined) {
+      const allowed = new Set(input.messageIds.map(String));
+      messages = messages.filter((message) => allowed.has(String(message.info.id)));
+    }
+    let start = 0;
+    let end = messages.length;
+    if (input.afterMessageId !== undefined) {
+      const index = messages.findIndex((message) => String(message.info.id) === input.afterMessageId);
+      start = index >= 0 ? index + 1 : 0;
+    }
+    if (input.beforeMessageId !== undefined) {
+      const index = messages.findIndex(
+        (message) => String(message.info.id) === input.beforeMessageId,
+      );
+      end = index >= 0 ? index : 0;
+    }
+    let selected = messages.slice(start, Math.max(start, end));
+    if (input.limit !== undefined) {
+      const limit = Math.max(0, Math.floor(input.limit));
+      selected =
+        input.tail === true
+          ? selected.slice(limit === 0 ? selected.length : -limit)
+          : selected.slice(0, limit);
+    }
+    return selected;
+  }
+
+  async sessionSnapshotDerivedFacts(input: {
+    sessionID: SessionId;
+    activeMessageIds?: readonly string[];
+  }): Promise<{
+    goalAssistantRows: never[];
+    todoWriteRows: never[];
+    rewindAckMessageIds: never[];
+    cacheUsage?: {
+      totalInputTokens: number;
+      totalCacheReadTokens: number;
+      totalCacheWriteTokens: number;
+      hitRateRequestCount: number;
+      latestInputTokens: number;
+      latestCacheReadTokens: number;
+      latestCacheWriteTokens: number;
+    };
+  }> {
+    // 冷恢复 cache 聚合成员集与生产仓储同口径：active 集内 assistant 非 summary、
+    // 三值任一为正才计入（见 docs/specs/cold-resume-material-dedup.md 断言口径）。
+    const messages = await this.messages(input);
+    const active = input.activeMessageIds
+      ? new Set(input.activeMessageIds.map(String))
+      : null;
+    let totalInputTokens = 0;
+    let totalCacheReadTokens = 0;
+    let totalCacheWriteTokens = 0;
+    let hitRateRequestCount = 0;
+    let latestInputTokens = 0;
+    let latestCacheReadTokens = 0;
+    let latestCacheWriteTokens = 0;
+    for (const message of messages) {
+      if (active && !active.has(String(message.info.id))) continue;
+      if (message.info.role !== "assistant" || message.info.summary) continue;
+      const tokens = message.info.tokens;
+      const inputTokens = typeof tokens?.input === "number" && tokens.input > 0 ? Math.trunc(tokens.input) : 0;
+      const readTokens =
+        typeof tokens?.cache?.read === "number" && tokens.cache.read > 0
+          ? Math.trunc(tokens.cache.read)
+          : 0;
+      const writeTokens =
+        typeof tokens?.cache?.write === "number" && tokens.cache.write > 0
+          ? Math.trunc(tokens.cache.write)
+          : 0;
+      if (inputTokens <= 0 && readTokens <= 0 && writeTokens <= 0) continue;
+      hitRateRequestCount += 1;
+      totalInputTokens += inputTokens;
+      totalCacheReadTokens += readTokens;
+      totalCacheWriteTokens += writeTokens;
+      latestInputTokens = inputTokens;
+      latestCacheReadTokens = readTokens;
+      latestCacheWriteTokens = writeTokens;
+    }
+    return {
+      goalAssistantRows: [],
+      todoWriteRows: [],
+      rewindAckMessageIds: [],
+      ...(hitRateRequestCount > 0
+        ? {
+            cacheUsage: {
+              totalInputTokens,
+              totalCacheReadTokens,
+              totalCacheWriteTokens,
+              hitRateRequestCount,
+              latestInputTokens,
+              latestCacheReadTokens,
+              latestCacheWriteTokens,
+            },
+          }
+        : {}),
+    };
+  }
+
+  async compactionParts(input: { sessionID: SessionId }): Promise<MessagePart[]> {
+    // 冷恢复中断 compact timeline 修复子集：按消息序收集 type=compaction 的 part。
+    const messages = await this.messages(input);
+    const parts: MessagePart[] = [];
+    for (const message of messages) {
+      for (const part of message.parts) {
+        if (part.type === "compaction") parts.push(part);
+      }
+    }
+    return parts;
+  }
+
   async sessionMessageCounts(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>> {
     return Object.fromEntries(
       input.sessionIDs.map((sessionId) => [

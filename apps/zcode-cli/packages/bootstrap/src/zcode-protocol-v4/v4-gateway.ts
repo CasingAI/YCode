@@ -31,7 +31,6 @@ import type {
   DynamicWorkflowRunWorkspaceNodeResult,
   DynamicWorkflowRunEvent,
   DynamicWorkflowRunSessionSummary,
-  MessageWithParts,
   SessionEvent,
   TargetChangedPayload,
   TurnId,
@@ -288,7 +287,6 @@ export interface V4GatewayHost {
    */
   getSessionUsageSeed?(
     sessionId: string,
-    persistedMessages?: MessageWithParts[],
   ): Promise<SessionUsageSeed | null> | SessionUsageSeed | null;
   /** sessions-index：某 workspace 下当前在册的会话 id（冷启动 snapshot 用）。 */
   listWorkspaceSessionIds?(workspaceId: string): string[];
@@ -353,6 +351,14 @@ export interface V4GatewayHost {
    * 新的占用/关闭/清理查询并中止在途扫描，退出不为等扫描延长。
    */
   disposeStorageWarningHost?(): void;
+  /**
+   * 会话运行时清理钩子（docs/specs/cold-resume-material-dedup.md）：网关在
+   * disposeSession/deactivateSession（cleanupSessionRuntime）时按会话回调删除
+   * bridge 的恢复材料作用域；gateway.dispose() 另经 disposeResumeMaterialScope
+   * 全量释放。未注册时保留既有成功消费删除语义（兼容测试夹具）。
+   */
+  disposeSessionMaterial?(sessionId: string): void;
+  disposeResumeMaterialScope?(): void;
   /** 执行 accepted 命令的副作用；返回值进 ACK.result（fork/createSession 带 sessionId）。 */
   executeCommand(
     envelope: CommandEnvelope,
@@ -491,10 +497,7 @@ export interface V4GatewayHost {
    * 建的）也要**重建**，否则历史不进投影。`synthesized=false`（完整事件日志）则保留
    * 已有 live publisher（流式不能被重建打断）。未实现（旧宿主）冷订阅退化为空投影。
    */
-  loadPersistedEvents?(
-    sessionId: string,
-    persistedMessages?: MessageWithParts[],
-  ): Promise<PersistedEventsLoadResult>;
+  loadPersistedEvents?(sessionId: string): Promise<PersistedEventsLoadResult>;
   /**
    * raw seq 缺口回填的轻量通道（docs/specs/cold-resume-material-dedup.md）：
    * 只取内存事件快照 + dwf/planFile 补充，不读 durable transcript、不算
@@ -1097,7 +1100,7 @@ export class ConversationV4Gateway {
       await this.hydrationInFlight.get(sessionId);
       this.hydratedSessions.delete(sessionId);
       this.synthesizedHydrations.delete(sessionId);
-      await this.hydratePublisher(sessionId, undefined, true);
+      await this.hydratePublisher(sessionId, true);
     }
     await this.waitForProjectionEventCommit(sessionId, eventId);
   }
@@ -3331,6 +3334,13 @@ export class ConversationV4Gateway {
     this.rawSequenceStates.delete(sessionId);
     if (options.clearCommandInbox) this.inbox.clearSession(sessionId);
     this.telemetryNormalizer.clearSession(sessionId);
+    // 恢复材料作用域随运行时释放删除（docs/specs/cold-resume-material-dedup.md）：
+    // 钩子回调失败不阻断清理，作用域本就是可重建的代次材料而非事实源。
+    try {
+      this.host.disposeSessionMaterial?.call(this.host, sessionId);
+    } catch (error) {
+      this.host.onError?.("v4.disposeSessionMaterial", error, { sessionId });
+    }
     this.detachedLiveSessions.delete(sessionId);
     this.projectionFaultedSessions.delete(sessionId);
     // detached child 归属清理：自己作为 child 从父表摘除；作为父则连带释放没有 record 的 child。
@@ -3399,6 +3409,11 @@ export class ConversationV4Gateway {
     // 存储扫描 host 的进程清理：停止接新查询并中止在途扫描（spec
     // 「通道与进程退出」），在既有清理预算内完成。
     this.host.disposeStorageWarningHost?.();
+    try {
+      this.host.disposeResumeMaterialScope?.call(this.host);
+    } catch (error) {
+      this.host.onError?.("v4.disposeResumeMaterialScope", error);
+    }
   }
 
   /** 测试探针：立即排空某订阅（绕过定时器）。 */
@@ -3475,12 +3490,8 @@ export class ConversationV4Gateway {
     if (existingFlight) return existingFlight;
     // 先登记同一个 READY，再开始所有耗时工作。
     const operation = Promise.resolve().then(async () => {
-      const persistedMessages = await this.coldResume.ensureResumed(
-        sessionId,
-        resumeThoughtLevel,
-        workspace,
-      );
-      return this.hydratePublisher(sessionId, persistedMessages);
+      await this.coldResume.ensureResumed(sessionId, resumeThoughtLevel, workspace);
+      return this.hydratePublisher(sessionId);
     });
     this.readyFlights.set(sessionId, operation);
     // 成功和失败都由同一清理函数释放；不创建会重复传播 rejection 的派生 promise。
@@ -3497,7 +3508,6 @@ export class ConversationV4Gateway {
    */
   private hydratePublisher(
     sessionId: string,
-    persistedMessages?: MessageWithParts[],
     forceRebuild = false,
   ): Promise<ConversationTopicPublisher> {
     const existing = this.publishers.get(sessionId);
@@ -3512,12 +3522,7 @@ export class ConversationV4Gateway {
       rawEvents: [],
     };
     this.hydrationBuffers.set(sessionId, buffer);
-    const hydration = this.performHydration(
-      sessionId,
-      buffer,
-      persistedMessages,
-      forceRebuild,
-    ).finally(() => {
+    const hydration = this.performHydration(sessionId, buffer, forceRebuild).finally(() => {
       if (this.hydrationBuffers.get(sessionId) === buffer) {
         this.hydrationBuffers.delete(sessionId);
       }
@@ -3532,7 +3537,6 @@ export class ConversationV4Gateway {
   private async performHydration(
     sessionId: string,
     buffer: HydrationBuffer,
-    persistedMessages?: MessageWithParts[],
     forceRebuild = false,
   ): Promise<ConversationTopicPublisher> {
     const existingAtStart = this.publishers.get(sessionId);
@@ -3540,17 +3544,15 @@ export class ConversationV4Gateway {
     const hydrationStartedAt = performance.now();
     this.host.onDebug?.(
       `v4 hydrate started session=${sessionId} liveSessionAtStart=${String(liveSessionAtStart)} ` +
-        `existingPublisherAtStart=${String(existingAtStart !== undefined)} ` +
-        `persistedMessages=${String(persistedMessages?.length ?? 0)}`,
+        `existingPublisherAtStart=${String(existingAtStart !== undefined)}`,
     );
     const loaded: PersistedEventsLoadResult = this.host.loadPersistedEvents
-      ? await this.host.loadPersistedEvents(sessionId, persistedMessages).catch((error) => {
+      ? await this.host.loadPersistedEvents(sessionId).catch((error) => {
           this.host.onError?.("v4.hydrate", error, {
             durationMs: Math.max(0, Math.round(performance.now() - hydrationStartedAt)),
             existingPublisherAtStart: existingAtStart !== undefined,
             liveSessionAtStart,
             phase: "loadPersistedEvents",
-            persistedMessages: persistedMessages?.length ?? 0,
             sessionId,
           });
           return { events: [] as SessionEvent[], synthesized: false, sourceEventSeq: 0 };
@@ -3587,12 +3589,7 @@ export class ConversationV4Gateway {
       if (loaded.sharedContextImport) {
         latestPublisher.seedSharedContextImport(loaded.sharedContextImport);
       }
-      await this.seedPublisherUsage(
-        sessionId,
-        latestPublisher,
-        persistedMessages,
-        loaded.usageSeed,
-      );
+      await this.seedPublisherUsage(sessionId, latestPublisher, loaded.usageSeed);
       this.hydratedSessions.add(sessionId);
       // 保留分支的前提是 !loaded.synthesized：事件日志完整，回填可信任内存事件。
       this.synthesizedHydrations.delete(sessionId);
@@ -3740,7 +3737,7 @@ export class ConversationV4Gateway {
     // 恢复后实例必死；以实例表当前值幂等刷新，无变化则不产 delta。
     await this.reconcileSandboxProjectionAfterHydration(sessionId);
     if (loaded.usageSeed === undefined) {
-      await this.seedPublisherUsage(sessionId, publisher, persistedMessages);
+      await this.seedPublisherUsage(sessionId, publisher);
     }
     for (const [routeKey, state] of this.flushStates) {
       if (state.sessionId !== sessionId) continue;
@@ -4166,7 +4163,6 @@ export class ConversationV4Gateway {
   private async seedPublisherUsage(
     sessionId: string,
     publisher: ConversationTopicPublisher,
-    persistedMessages?: MessageWithParts[],
     loadedSeed?: SessionUsageSeed | null,
   ): Promise<void> {
     if (loadedSeed !== undefined) {
@@ -4176,7 +4172,7 @@ export class ConversationV4Gateway {
     const getSeed = this.host.getSessionUsageSeed;
     if (!getSeed) return;
     try {
-      const seed = await getSeed.call(this.host, sessionId, persistedMessages);
+      const seed = await getSeed.call(this.host, sessionId);
       if (seed) publisher.seedUsage(seed);
     } catch (error) {
       this.host.onError?.("v4.usageSeed", error);

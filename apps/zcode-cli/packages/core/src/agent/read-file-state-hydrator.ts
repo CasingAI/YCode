@@ -35,7 +35,6 @@ export async function hydrateReadFileStateFromSession(input: {
   workingDirectory: string;
   workspaceRoot: string;
 }): Promise<ReadFileStateHydrationResult> {
-  input.readFileState.clear();
   const activeMessages = activeSessionMessages(input.messages, {
     branchCutAfterMessageId: input.branchCutAfterMessageId,
     includeCompactPreservedSegment: false,
@@ -43,6 +42,24 @@ export async function hydrateReadFileStateFromSession(input: {
     rewindKeptMessageIds: input.rewindKeptMessageIds,
     rewindTargetMessageId: input.rewindTargetMessageId,
   });
+  return hydrateReadFileStateMessages({
+    clear: true,
+    messages: activeMessages,
+    readFileState: input.readFileState,
+  });
+}
+
+/**
+ * 分块水合消费面（docs/specs/cold-resume-material-dedup.md）：逐条处理相互独立，
+ * 除计数器与「后写者胜」map 覆盖外无跨消息状态，故冷恢复可按页正序喂入同一
+ * 函数。clear=true 时先清空（整包入口同口径），分块喂入保持 false。
+ */
+export async function hydrateReadFileStateMessages(input: {
+  clear?: boolean;
+  messages: readonly MessageWithParts[];
+  readFileState: ReadFileStateMap;
+}): Promise<ReadFileStateHydrationResult> {
+  if (input.clear === true) input.readFileState.clear();
 
   const result: ReadFileStateHydrationResult = {
     restoredCount: 0,
@@ -50,7 +67,7 @@ export async function hydrateReadFileStateFromSession(input: {
     skippedUnreadableEditCount: 0,
   };
 
-  for (const message of activeMessages) {
+  for (const message of input.messages) {
     if (message.info.role !== "assistant") continue;
 
     for (const part of dedupeParts(message.parts)) {

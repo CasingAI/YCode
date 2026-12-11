@@ -298,8 +298,8 @@ export interface ResumeSessionOptions {
   /** 中止 cold-resume admission wait；不会伪造 Workspace Hook review decision。 */
   abortSignal?: AbortSignal;
   traceContext?: TraceContext;
-  /** 冷恢复调用方提供的调用级已物化结果；不进入生命周期缓存，修补后按返回值重新读取。 */
-  persistedMessages?: MessageWithParts[];
+  // 调用级整包材料已删除（docs/specs/cold-resume-material-dedup.md）：core 自行
+  // 按活动分支 id 集分块从 store 窄读，缺窄查能力 fail-closed，不回落整包。
   /**
    * 本次冷恢复要补投的孤儿用户输入（含历史幽灵行）。bootstrap 只负责选行与附件
    * 映射；升格由 core 在水合前统一执行，转录仍是唯一写入所有者。
@@ -820,8 +820,8 @@ export interface ResumeSessionResult extends SessionHistoryHydrationResult {
   directory: string;
   /** 当前恢复候选：允许仅有有效模型身份供界面补选档位，不代表 Runtime 已绑定。 */
   modelSelection?: ModelSelection;
-  /** resume 是否写回了当前 materialization 无法完整反映的 compact 修补事实。 */
-  persistedMessagesReloadRequired: boolean;
+  // 整包重读标记已删除：补投升格与 compact 修复后的最新事实由 core 窄读自行
+  // 消费，bootstrap 首帧投影改经代次有界读取器（见 cold-resume-material-dedup.md）。
   readFileStateRestoredCount: number;
   readFileStateSkippedRangeReadCount: number;
   readFileStateSkippedUnreadableEditCount: number;

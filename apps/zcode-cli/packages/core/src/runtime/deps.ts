@@ -123,8 +123,11 @@ export type {
   BackgroundTaskInfo,
   BackgroundTaskInfoStatus,
   CompactBoundaryPayload,
+  ActiveConversationBranchOptions,
+  SessionSnapshotDerivedFacts,
   CompactPreservedSegment,
   CompactTimelinePayload,
+  CompactionPart,
   MessageAnchorOrigin,
   MessageId,
   MessageWithParts,
@@ -258,11 +261,20 @@ export type { ToolCall, TurnAttachment, TurnState } from "../agent/turn-state.js
 export {
   activeSessionMessages,
   hydrateMessageHistoryFromSession,
+  hydrateSessionHistoryMessages,
 } from "../agent/session-history-hydrator.js";
 export type { SessionHistoryHydrationResult } from "../agent/session-history-hydrator.js";
-export { hydrateReadFileStateFromSession } from "../agent/read-file-state-hydrator.js";
+export {
+  hydrateReadFileStateFromSession,
+  hydrateReadFileStateMessages,
+} from "../agent/read-file-state-hydrator.js";
 export type { ReadFileStateHydrationResult } from "../agent/read-file-state-hydrator.js";
-export { countContextPrefixMessages, MessageHistoryImpl } from "../agent/message-history.js";
+export {
+  countContextPrefixMessages,
+  MessageHistoryImpl,
+  invalidateRuntimeTokenUsage,
+} from "../agent/message-history.js";
+export { isCompactPreservableSessionMessage } from "../agent/compact-session.js";
 export type { MessageHistory } from "../agent/message-history.js";
 export { TurnMachineImpl } from "../agent/turn-machine.js";
 export {

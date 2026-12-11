@@ -17,6 +17,7 @@ import type {
   BackgroundTaskInfoStatus,
   CompactBoundaryPayload,
   CompactTimelinePayload,
+  CompactionPart,
   MessageId,
   MessageWithParts,
   MessagePart,
@@ -383,7 +384,7 @@ export interface AgentRuntimeTurnMethods {
     traceContext: TraceContext;
   }): Promise<void>;
   recoverInterruptedCompactTimelines(
-    messages: MessageWithParts[],
+    compactionParts: readonly CompactionPart[],
     traceContext: TraceContext,
   ): Promise<number>;
   persistCompactSummary(

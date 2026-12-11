@@ -66,11 +66,28 @@ export async function hydrateMessageHistoryFromSession(input: {
     rewindKeptMessageIds: input.rewindKeptMessageIds,
     rewindTargetMessageId: input.rewindTargetMessageId,
   });
+  return hydrateSessionHistoryMessages({
+    artifactStore: input.artifactStore,
+    history: input.history,
+    messages: activeMessages,
+  });
+}
+
+/**
+ * 分块水合消费面（docs/specs/cold-resume-material-dedup.md）：逐条处理相互独立，
+ * 除计数器外无跨消息状态，故冷恢复可按页正序喂入同一函数，解码峰值不随历史增长。
+ * messageCount/partCount 口径与整包入口一致（本页 active 数与去重后 part 数）。
+ */
+export async function hydrateSessionHistoryMessages(input: {
+  artifactStore?: ToolArtifactStorePort;
+  history: MessageHistory;
+  messages: readonly MessageWithParts[];
+}): Promise<SessionHistoryHydrationResult> {
   let appliedMessageCount = 0,
     interruptedToolCount = 0,
     partCount = 0;
 
-  for (const message of activeMessages) {
+  for (const message of input.messages) {
     const parts = dedupeParts(message.parts);
     partCount += parts.length;
 
@@ -203,7 +220,7 @@ export async function hydrateMessageHistoryFromSession(input: {
   return {
     appliedMessageCount,
     interruptedToolCount,
-    messageCount: activeMessages.length,
+    messageCount: input.messages.length,
     partCount,
   };
 }

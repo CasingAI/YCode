@@ -73,6 +73,7 @@ import {
   SessionEventType,
   createEventId,
   createSessionId,
+  selectActiveConversationBranch,
 } from "@zcode/contracts";
 import type {
   CollaborationMode,
@@ -85,6 +86,7 @@ import type {
   ModelSelection,
   SessionEvent,
   SessionId,
+  SessionStorePort,
   StableForkGoalBoundaryMetadata,
   TraceId,
   TurnId,
@@ -139,6 +141,48 @@ function sessionUsageSeedFromRuntimeContextUsage(
       ...(contextUsage.breakdown ? { breakdown: contextUsage.breakdown } : {}),
     },
   };
+}
+
+/**
+ * 代次有界读取器（docs/specs/cold-resume-material-dedup.md）：先在存储层定活动分支
+ * 有序 id 集（selectActiveConversationBranch 在 id 集上复刻分支合成，不解码行），
+ * 再按冻结页大小正序分块 messagesPage 组装。分页跨批用同一次 orderedMessageIds 快照，
+ * 活动分支 id 集在组装期间冻结；块峰值不随历史增长，返回数组本身随后被 merge /
+ * 投影逐条消费。缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+ */
+export async function readActiveBranchMessagesBounded(
+  store: SessionStorePort | undefined,
+  sessionId: SessionId,
+): Promise<MessageWithParts[]> {
+  if (!store?.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded active branch read",
+    );
+  }
+  const messagesPage = store.messagesPage;
+  const orderedMessageIds = store.orderedMessageIds;
+  const session = await store.getSession(sessionId);
+  const allIds = await orderedMessageIds({ sessionID: sessionId });
+  const branchIds = selectActiveConversationBranch(
+    allIds.map((id) => ({ info: { id: id as MessageId } })),
+    {
+      branchCutAfterMessageId: session?.revert?.branchCutAfterMessageID,
+      rewindCreatedMessageId: session?.revert?.createdMessageID,
+      rewindKeptMessageIds: session?.revert?.keptMessageIDs,
+      rewindTargetMessageId: session?.revert?.targetMessageID,
+    },
+  ).map((message) => message.info.id);
+  const messages: MessageWithParts[] = [];
+  for (let offset = 0; offset < branchIds.length; offset += 32) {
+    const slice = branchIds.slice(offset, offset + 32);
+    const page = await messagesPage({
+      sessionID: sessionId,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    messages.push(...page);
+  }
+  return messages;
 }
 
 const STABLE_FORK_MODES = new Set<CollaborationMode>(["plan", "readonly", "yolo", "team"]);
@@ -814,13 +858,12 @@ export function createConversationV4Gateway(
     },
   });
   let nativeExecutor: V4CommandExecutor;
-  // 恢复材料作用域（docs/specs/cold-resume-material-dedup.md）：
-  // activateSessionForResume 读取的 persistedMessages 是该次恢复代次的权威
-  // transcript 材料。会话已 live 但首次 READY hydration 未收口时，subscribe 走
-  // hydrate 的 live 分支、不带消息参数——这里暂存 resume 的读取结果，hydrate
-  // 物化成功时消费（删除），失败保留供下次订阅重试。无 TTL、不跨恢复代次复用；
-  // 每次成功 resume 覆盖写入，保证 persistedMessagesReloadRequired 的重读生效。
-  const resumeMaterialScope = new Map<string, MessageWithParts[]>();
+  // 恢复材料作用域（docs/specs/cold-resume-material-dedup.md）：暂存本次恢复代次的
+  // 有界读取器（纯回调闭包，不持有整包）。会话已 live 但首次 READY hydration 未收口
+  // 时，live 分支从这里逐页取料、不重读。无 TTL、不跨恢复代次复用；每次成功 resume
+  // 覆盖写入。物化成功时消费删除，网关在 disposeSession/deactivateSession/dispose 时
+  // 另经宿主钩子回调删除（见下方 host 注册），保证失败路径也不泄漏驻留。
+  const resumeMaterialScope = new Map<string, () => Promise<MessageWithParts[]>>();
   const autoDrainRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const autoDrainV4QueueIfReady = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
     const head = context.v4Gateway?.getQueueHead(record.app.sessionId);
@@ -1784,6 +1827,15 @@ export function createConversationV4Gateway(
   return new ConversationV4Gateway({
     ...sessionStorageWarningHost,
     disposeStorageWarningHost: () => sessionStorageWarningHost.dispose(),
+    // 恢复材料作用域显式清理（docs/specs/cold-resume-material-dedup.md）：网关在
+    // disposeSession/deactivateSession 时按会话删除、dispose 时全量清空；
+    // 作用域只存读取器闭包，不存整包。
+    disposeSessionMaterial: (sessionId) => {
+      resumeMaterialScope.delete(sessionId);
+    },
+    disposeResumeMaterialScope: () => {
+      resumeMaterialScope.clear();
+    },
     cliVersion: context.deps.version,
     sessionExists: (sessionId) => context.sessions.has(sessionId),
     onDebug: (message) => log?.debug(message),
@@ -1827,16 +1879,16 @@ export function createConversationV4Gateway(
           ...(workspace ? { workspace } : {}),
           ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
         },
-        { reusePersistedMessages: true },
       );
-      if (activated.persistedMessages) {
-        // 首次 READY hydration 的 live 分支从这里取材料，不再重读父 transcript。
-        resumeMaterialScope.set(sessionId, activated.persistedMessages);
-      }
-      return {
-        status: "resumed",
-        persistedMessages: activated.persistedMessages,
-      };
+      void activated;
+      // 代次材料只登记有界读取器（订阅即唤起、唤起自最后一个有效 compact
+      // boundary 起分块读入由 core resume 执行；bridge 首帧投影经该读取器在
+      // id 集上拼活动分支后分页组装，峰值不随历史增长）。未注册钩子的旧宿主
+      // 保留成功消费删除语义；生产 bridge 注册 dispose 钩子（见 host 字段）。
+      resumeMaterialScope.set(sessionId, () =>
+        readActiveBranchMessagesBounded(context.deps.sessionStore, sessionId as SessionId),
+      );
+      return { status: "resumed" };
     },
     emitWireFrame: (wire) =>
       context.notify({
@@ -1898,10 +1950,10 @@ export function createConversationV4Gateway(
           : {}),
       };
     },
-    getSessionUsageSeed: async (sessionId, persistedMessages) => {
+    getSessionUsageSeed: async (sessionId) => {
       const record = context.sessions.get(sessionId);
       if (!record) return null;
-      const contextUsage = await readSessionContextUsage(context, sessionId, persistedMessages);
+      const contextUsage = await readSessionContextUsage(context, sessionId);
       // usage seed 会在 hydration 后再次覆盖首帧分母；必须与合成事件
       // 使用同一份当前模型 registry 真值，不能把旧 runtime projection 的窗口写回来。
       return sessionUsageSeedFromRuntimeContextUsage(
@@ -2171,19 +2223,19 @@ export function createConversationV4Gateway(
     // 冷订阅不再在 eventStore / transcript 之间 XOR。message/part
     // 是已完成正文权威，session_entry 只补 legacy goal，内存事件只补
     // 未持久 in-flight 和 queue/permission/control 等 ephemeral 状态。
-    loadPersistedEvents: async (sessionId, persistedMessages) => {
-      // 恢复材料作用域：显式参数优先（冷恢复路径由 ensureResumed 直传），
-      // 其次消费 resume 暂存（live-未-READY 路径），都没有才回退 store.messages
-      // 重读——兜底触发时留 debug 现场便于发现意外重读。
-      const scopedMessages = persistedMessages ?? resumeMaterialScope.get(sessionId);
-      const materialFromScope = persistedMessages === undefined && scopedMessages !== undefined;
-      if (persistedMessages === undefined && !materialFromScope) {
-        log?.debug("v4 hydrate falling back to store.messages re-read", {
-          event: "zcode_protocol.v4.hydrate_material_fallback",
-          module: "bootstrap.zcode_protocol",
-          sessionId,
-        });
-      }
+    loadPersistedEvents: async (sessionId) => {
+      // 恢复材料作用域：resume 已登记代次有界读取器时经其分块组装（live-未-READY
+      // 路径，与冷恢复共用同一管线与代次材料）；未登记（订阅即唤起的冷路径由
+      // ensureResumed 先行恢复并登记）时在当前调用内新建同口径读取器。整包材料
+      // 不再跨层直传，store.messages 兜底删除（docs/specs/cold-resume-material-dedup.md）。
+      const scopedReader = resumeMaterialScope.get(sessionId);
+      const materialFromScope = scopedReader !== undefined;
+      const scopedMessages = scopedReader
+        ? await scopedReader()
+        : await readActiveBranchMessagesBounded(
+            context.deps.sessionStore,
+            sessionId as SessionId,
+          );
       // dwf workflow actor / subagent 这类 detached live child 没有自己的 bootstrap
       // record：快照经 resolveConversationBackingRecord 落到父 record 借共享
       // event/artifact store，事件读取仍用 child 自己的 sessionId，sourceEventSeq
@@ -2219,13 +2271,12 @@ export function createConversationV4Gateway(
       }
       const source = await loadPersistedConversationMaterialization({
         memoryEvents: events,
-        persistedMessages: scopedMessages,
+        messages: scopedMessages,
         sessionId,
         ...(store
           ? {
               store: {
                 getSession: (id) => store.getSession(id),
-                messages: (input) => store.messages(input),
                 readTarget: (input) => store.readTarget(input),
                 ...(store.sessionEntries
                   ? {
@@ -2268,13 +2319,26 @@ export function createConversationV4Gateway(
       const fileChangeSummariesByMessageId = record.app.runWithArtifactReadScope
         ? await record.app.runWithArtifactReadScope(summarizeFileChanges)
         : await summarizeFileChanges();
+      // usage 冷路径 fail-closed（窄链缺能力显式报错，docs/specs/
+      // cold-resume-material-dedup.md）只影响 usage 种子本身：失败时记 warn 并
+      // 以空种子继续物化，绝不连带丢弃 mode/subagents/sharedContext 等其余
+      // 种子。无直属 record 的 detached child 同样走此隔离（usageSeed 为空）。
       // 冷恢复 transcript 不保存模型能力，旧 hydration 自行填 20 万；
       // provider registry 已在 resume 前同步完成，应按恢复/退避后的当前模型精确取值。
       const contextWindow = resolveSessionModelContextWindow(context, record);
-      const usageSeed = sessionUsageSeedFromRuntimeContextUsage(
-        await readSessionContextUsage(context, sessionId, source.messages),
-        contextWindow,
-      );
+      const usageSeed = await readSessionContextUsage(context, sessionId)
+        .then((contextUsage) =>
+          sessionUsageSeedFromRuntimeContextUsage(contextUsage, contextWindow),
+        )
+        .catch((error: unknown) => {
+          context.logger?.warn("v4 hydrate usage seed read failed", {
+            error: error instanceof Error ? error.message : String(error),
+            event: "zcode_protocol.v4.hydrate_usage_seed_failed",
+            module: "bootstrap.zcode_protocol",
+            sessionId,
+          });
+          return null;
+        });
       const merged = mergeColdConversationEvents({
         contextWindow,
         fileChangeSummariesByMessageId,
@@ -2306,15 +2370,10 @@ export function createConversationV4Gateway(
       // transcript 可恢复 Agent row，却不能证明 child session 已经落库。
       // 这里在 gateway 的 raw-event buffer 补回前生成校验种子，既排除旧幽灵引用，
       // 又避免异步查询覆盖 seed 之后新到达的 live spawn/stop。
-      // 用 source.messages（与投影同一条裁剪后分支）而非原始全量：rewind/revert
+      // 子代理种子走分块窄读收集器（与投影同一条活动分支口径）：rewind/revert
       // 裁掉的 Agent row 投影里没有，seed 收进它们反而会造出幽灵 child 引用；
-      // 原实现传原始 persistedMessages（live 分支为 undefined），会触发第三次
-      // 全量 transcript 读取。
-      const subagents = await listSessionSubagents(
-        context,
-        { sessionId, endedLimit: 1 },
-        source.messages,
-      );
+      // 一律经 readParentSubagentCandidates 分页收集，不再整包读取。
+      const subagents = await listSessionSubagents(context, { sessionId, endedLimit: 1 });
       // 物化成功即消费作用域材料；失败时保留，下次订阅重试仍可复用。
       if (materialFromScope) {
         resumeMaterialScope.delete(sessionId);

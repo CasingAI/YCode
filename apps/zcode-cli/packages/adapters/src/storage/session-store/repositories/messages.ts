@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  CompactionPart,
   HistoryTextPageFacts,
   MessageId,
   MessageInfo,
@@ -484,6 +485,26 @@ export async function messagesPage(
     });
   }
   return result;
+}
+
+/**
+ * compaction part 子集窄读（docs/specs/cold-resume-material-dedup.md）：只取
+ * `type='compaction'` 的 part 行并解码，不解码整消息与其余 part 类型。
+ * 过滤在 SQL 层以 json_extract 完成（与 sessionSnapshotDerivedFacts 同形），
+ * 返回顺序与全量 part 稳定序一致。
+ */
+export async function compactionParts(
+  db: DatabaseSync,
+  input: { sessionID: SessionId },
+): Promise<CompactionPart[]> {
+  const rows = db
+    .prepare(
+      `select * from part
+      where session_id = ? and json_extract(data, '$.type') = 'compaction'
+      order by ${PART_ORDER}`,
+    )
+    .all(input.sessionID) as unknown as PartRow[];
+  return rows.map((row) => decodePartRow(row) as CompactionPart);
 }
 
 const SEARCHABLE_TEXT_MAX_CHARS = 200_000;

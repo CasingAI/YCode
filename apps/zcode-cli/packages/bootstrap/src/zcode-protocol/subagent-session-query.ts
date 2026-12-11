@@ -4,10 +4,13 @@ import {
   SessionEventType,
   selectActiveConversationBranch,
   type BackgroundTaskInfo,
+  type MessageId,
   type MessageWithParts,
   type SessionEvent,
+  type SessionId,
   type SessionInfo,
   type SessionProjection,
+  type SessionStorePort,
   type SubagentForkAliasResolution,
   type ToolPart,
   STREAM_RECOVERY_DISCARDED_ERROR_NAME,
@@ -17,7 +20,7 @@ import type { ZCodeSessionEndedSubagent, ZCodeSessionRunningSubagent } from "@zc
 const SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task", "subagent"]);
 const CANCELLATION_PATTERN = /abort|cancel|interrupt|stop/i;
 
-interface SubagentCandidate {
+export interface SubagentCandidate {
   agentId?: string;
   childSessionId: string;
   runInBackground: boolean;
@@ -29,6 +32,12 @@ interface SubagentCandidate {
   stoppedAt?: number;
   stoppedStatus?: "success" | "failed" | "cancelled";
   title: string;
+}
+
+export interface SubagentChildOutcome {
+  endedAt?: number;
+  status?: "success" | "failed" | "cancelled";
+  summary?: string;
 }
 
 interface SubagentEventRelation {
@@ -51,9 +60,9 @@ interface SessionSubagentProjection {
 interface ProjectSessionSubagentsInput {
   revision: number;
   parentSession: SessionInfo;
-  messages: readonly MessageWithParts[];
+  candidates: readonly SubagentCandidate[];
   childSessionsById: ReadonlyMap<string, SessionInfo>;
-  childMessagesById: ReadonlyMap<string, readonly MessageWithParts[]>;
+  childOutcomesById: ReadonlyMap<string, SubagentChildOutcome>;
   childProjectionsById: ReadonlyMap<string, SessionProjection>;
   parentProjection?: SessionProjection;
   parentEvents?: readonly SessionEvent[];
@@ -146,16 +155,20 @@ function subagentEventRelations(
   return relations;
 }
 
-function activeBranchMessages(
-  session: SessionInfo,
-  messages: readonly MessageWithParts[],
-): MessageWithParts[] {
-  return selectActiveConversationBranch(messages, {
+function branchOptionsFromSession(session: SessionInfo) {
+  return {
     branchCutAfterMessageId: session.revert?.branchCutAfterMessageID,
     rewindCreatedMessageId: session.revert?.createdMessageID,
     rewindKeptMessageIds: session.revert?.keptMessageIDs,
     rewindTargetMessageId: session.revert?.targetMessageID,
-  });
+  };
+}
+
+function activeBranchMessages(
+  session: SessionInfo,
+  messages: readonly MessageWithParts[],
+): MessageWithParts[] {
+  return selectActiveConversationBranch(messages, branchOptionsFromSession(session));
 }
 
 function candidateFromToolPart(
@@ -214,21 +227,50 @@ function candidateFromToolPart(
   };
 }
 
-function collectCandidates(
-  session: SessionInfo,
+function addCandidatesFromMessages(
+  candidates: Map<string, SubagentCandidate>,
+  relations: ReadonlyMap<string, SubagentEventRelation>,
   messages: readonly MessageWithParts[],
-  parentEvents?: readonly SessionEvent[],
-): SubagentCandidate[] {
-  const candidates = new Map<string, SubagentCandidate>();
-  const relations = subagentEventRelations(parentEvents);
-  for (const message of activeBranchMessages(session, messages)) {
+): void {
+  for (const message of messages) {
     for (const part of message.parts) {
       if (part.type !== "tool") continue;
       const candidate = candidateFromToolPart(part, relations.get(part.callID));
       if (candidate) candidates.set(candidate.childSessionId, candidate);
     }
   }
+}
+
+function collectCandidates(
+  session: SessionInfo,
+  messages: readonly MessageWithParts[],
+  parentEvents?: readonly SessionEvent[],
+): SubagentCandidate[] {
+  const candidates = new Map<string, SubagentCandidate>();
+  addCandidatesFromMessages(
+    candidates,
+    subagentEventRelations(parentEvents),
+    activeBranchMessages(session, messages),
+  );
   return [...candidates.values()];
+}
+
+/**
+ * 分块收集器（docs/specs/cold-resume-material-dedup.md）：调用方按活动分支
+ * 有序 id 集逐页喂入已裁剪消息，只累积候选映射，单页峰值不随历史增长；
+ * 去重与后写覆盖口径与整包 collectCandidates 一致。
+ */
+export function createSubagentCandidateCollector(parentEvents?: readonly SessionEvent[]) {
+  const candidates = new Map<string, SubagentCandidate>();
+  const relations = subagentEventRelations(parentEvents);
+  return {
+    addMessages(messages: readonly MessageWithParts[]): void {
+      addCandidatesFromMessages(candidates, relations, messages);
+    },
+    candidates(): SubagentCandidate[] {
+      return [...candidates.values()];
+    },
+  };
 }
 
 export function collectSubagentAgentIds(
@@ -251,11 +293,78 @@ export function collectSubagentChildSessionIds(
   );
 }
 
-function lastChildOutcome(messages: readonly MessageWithParts[] | undefined): {
-  endedAt?: number;
-  status?: "success" | "failed" | "cancelled";
-  summary?: string;
-} {
+const SUBAGENT_READ_PAGE_SIZE = 32;
+
+/**
+ * 父会话候选分块窄读：先在存储层定活动分支有序 id 集，再逐页解码喂入收集器。
+ * 缺窄查能力时显式报错，禁止回落 store.messages 整包读
+ * （docs/specs/cold-resume-material-dedup.md 断言口径）。
+ */
+export async function readParentSubagentCandidates(
+  store: SessionStorePort,
+  parentSession: SessionInfo,
+  parentEvents?: readonly SessionEvent[],
+): Promise<SubagentCandidate[]> {
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded subagent read",
+    );
+  }
+  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage;
+  const allIds = await orderedMessageIds({ sessionID: parentSession.id });
+  const branchIds = selectActiveConversationBranch(
+    allIds.map((id) => ({ info: { id: id as MessageId } })),
+    branchOptionsFromSession(parentSession),
+  ).map((message) => String(message.info.id));
+  const collector = createSubagentCandidateCollector(parentEvents);
+  for (let start = 0; start < branchIds.length; start += SUBAGENT_READ_PAGE_SIZE) {
+    const slice = branchIds.slice(start, start + SUBAGENT_READ_PAGE_SIZE);
+    collector.addMessages(
+      await messagesPage({
+        sessionID: parentSession.id,
+        messageIds: slice,
+        limit: slice.length,
+      }),
+    );
+  }
+  return collector.candidates();
+}
+
+/**
+ * child 终态窄读：从尾逐页回溯找到最后一条 assistant 后即停，只解码尾部页，
+ * 不读取 child 整包转录；判定仍逐字复用 lastChildOutcome。
+ */
+export async function readChildSubagentOutcome(
+  store: SessionStorePort,
+  childSessionId: SessionId,
+): Promise<SubagentChildOutcome> {
+  if (!store.messagesPage) {
+    throw new Error(
+      "session store does not implement messagesPage; refusing unbounded subagent child read",
+    );
+  }
+  const messagesPage = store.messagesPage;
+  let beforeMessageId: string | undefined;
+  for (;;) {
+    const page = await messagesPage({
+      sessionID: childSessionId,
+      limit: SUBAGENT_READ_PAGE_SIZE,
+      tail: true,
+      ...(beforeMessageId ? { beforeMessageId } : {}),
+    });
+    for (let index = page.length - 1; index >= 0; index -= 1) {
+      const message = page[index]!;
+      if (message.info.role === "assistant") return lastChildOutcome([message]);
+    }
+    if (page.length < SUBAGENT_READ_PAGE_SIZE) return {};
+    beforeMessageId = String(page[0]!.info.id);
+  }
+}
+
+export function lastChildOutcome(
+  messages: readonly MessageWithParts[] | undefined,
+): SubagentChildOutcome {
   if (!messages || messages.length === 0) return {};
   const assistantMessages = messages.filter((message) => message.info.role === "assistant");
   const last = assistantMessages.at(-1);
@@ -304,7 +413,7 @@ function findBackgroundTask(
 function runningStatus(input: {
   background?: BackgroundTaskInfo;
   candidate: SubagentCandidate;
-  childOutcome: ReturnType<typeof lastChildOutcome>;
+  childOutcome: SubagentChildOutcome;
   childProjection?: SessionProjection;
   parentProjection?: SessionProjection;
 }): ZCodeSessionRunningSubagent["status"] | undefined {
@@ -354,7 +463,7 @@ function terminalBackgroundStatus(
 function endedStatus(input: {
   background?: BackgroundTaskInfo;
   candidate: SubagentCandidate;
-  childOutcome: ReturnType<typeof lastChildOutcome>;
+  childOutcome: SubagentChildOutcome;
   childProjection?: SessionProjection;
 }): ZCodeSessionEndedSubagent["status"] {
   const backgroundStatus = terminalBackgroundStatus(input.background);
@@ -387,11 +496,7 @@ export function projectSessionSubagents(
 ): SessionSubagentProjection {
   const running: ZCodeSessionRunningSubagent[] = [];
   const ended: ZCodeSessionEndedSubagent[] = [];
-  for (const sourceCandidate of collectCandidates(
-    input.parentSession,
-    input.messages,
-    input.parentEvents,
-  )) {
+  for (const sourceCandidate of input.candidates) {
     const alias = sourceCandidate.agentId
       ? input.branchAliases?.get(sourceCandidate.agentId)
       : undefined;
@@ -402,7 +507,7 @@ export function projectSessionSubagents(
     if (!childSession || childSession.taskType !== "subagent_child") continue;
     const childProjection = input.childProjectionsById.get(candidate.childSessionId);
     const background = findBackgroundTask(input.parentProjection, candidate);
-    const childOutcome = lastChildOutcome(input.childMessagesById.get(candidate.childSessionId));
+    const childOutcome = input.childOutcomesById.get(candidate.childSessionId) ?? {};
     const liveStatus = runningStatus({
       background,
       candidate,

@@ -16,10 +16,14 @@ import type {
 import { ConversationV4Gateway, type V4GatewayHost } from "../src/zcode-protocol-v4/v4-gateway.js";
 
 // 恢复读取去重（docs/specs/cold-resume-material-dedup.md 验收 1/7）：
-// 恢复链路对 durable transcript 只读一次——resume 直传的材料一路传到
-// 三源合并，hydrate 阶段不再经 store.messages 重读；raw seq 缺口回填走
-// loadConversationMemoryEvents 轻量通道，完全不触发 transcript 物化。
-// 无直传无暂存时才允许兜底重读，且恰好一次（subagent seed 复用物化产物）。
+// 整包材料不再跨层传递——bridge 在 id 集上拼活动分支有序集，按页分块
+// messagesPage 组装，store.messages 调用次数恒为 0；subagent seed 与
+// usage 经各自窄链（readParentSubagentCandidates 分块收集、
+// sessionSnapshotDerivedFacts 窄链）独立取数。订阅即唤起（恢复代次
+// 有界读取器登记后供 hydrate live 分支复用同一管线），代次材料缺失或
+// 窄查能力缺席显式报错（fail-closed），不回落全量整包。raw seq 缺口
+// 回填走 loadConversationMemoryEvents 轻量通道，完全不触发 transcript
+// 物化（既有断言保留）。
 
 const PARENT_ID = "sess-read-once-parent";
 const CHILD_ID = "sess-read-once-child";
@@ -94,6 +98,7 @@ function durableMessages(): MessageWithParts[] {
 function parentRecord(childEvents: readonly SessionEvent[]): ZCodeProtocolSessionRecord {
   return {
     app: {
+      sessionId: PARENT_ID,
       runtime: {
         listSessionPlanFileWrittenFacts: async () => [],
         getSessionModelSelection: () => undefined,
@@ -130,16 +135,40 @@ interface Harness {
   liveGateway: ConversationV4Gateway;
   host: V4GatewayHost;
   storeMessagesCalls(): number;
+  boundedCalls(): { orderedMessageIds: number; messagesPage: number };
 }
 
 function makeHarness(childEvents: readonly SessionEvent[] = []): Harness {
   let messagesCalls = 0;
+  let orderedMessageIdsCalls = 0;
+  let messagesPageCalls = 0;
   const sessionStore = {
     getSession: async (sessionId: SessionId) =>
       String(sessionId) === CHILD_ID ? childSession() : null,
     messages: async () => {
       messagesCalls += 1;
       return durableMessages();
+    },
+    orderedMessageIds: async () => {
+      orderedMessageIdsCalls += 1;
+      return durableMessages().map((message) => message.info.id);
+    },
+    messagesPage: async (input: {
+      sessionID: SessionId;
+      messageIds?: readonly string[];
+      limit?: number;
+      tail?: boolean;
+    }) => {
+      messagesPageCalls += 1;
+      const all = durableMessages();
+      const filtered = input.messageIds
+        ? all.filter((message) => input.messageIds!.includes(String(message.info.id)))
+        : all;
+      if (input.tail) {
+        const limit = input.limit ?? filtered.length;
+        return filtered.slice(-limit);
+      }
+      return input.limit === undefined ? filtered : filtered.slice(0, input.limit);
     },
     readTarget: async () => null,
     listSessions: async () => [],
@@ -171,17 +200,18 @@ function makeHarness(childEvents: readonly SessionEvent[] = []): Harness {
     liveGateway,
     host,
     storeMessagesCalls: () => messagesCalls,
+    boundedCalls: () => ({
+      orderedMessageIds: orderedMessageIdsCalls,
+      messagesPage: messagesPageCalls,
+    }),
   };
 }
 
-test("冷订阅直传恢复材料：hydrate 全程不重读 transcript", async () => {
+test("冷订阅经代次有界读取器：hydrate 全程零整包读", async () => {
   const harness = makeHarness();
   const coldGateway = new ConversationV4Gateway({
     ...harness.host,
-    resumePersistedSession: async () => ({
-      status: "resumed" as const,
-      persistedMessages: durableMessages(),
-    }),
+    resumePersistedSession: async () => ({ status: "resumed" as const }),
   });
   try {
     await coldGateway.subscribe({
@@ -190,19 +220,25 @@ test("冷订阅直传恢复材料：hydrate 全程不重读 transcript", async (
       clientMode: "desktop-continuous",
     });
 
-    assert.equal(harness.storeMessagesCalls(), 0, "直传材料在场时不得经 store.messages 重读");
+    assert.equal(harness.storeMessagesCalls(), 0, "订阅即唤起也不得经 store.messages 整包读");
+    const bounded = harness.boundedCalls();
+    assert.ok(bounded.orderedMessageIds >= 1, "应先在 id 集上定活动分支");
+    assert.ok(bounded.messagesPage >= 1, "应按页分块 messagesPage 组装");
   } finally {
     coldGateway.dispose();
     harness.liveGateway.dispose();
   }
 });
 
-test("loadPersistedEvents 显式直传：物化 durable transcript 且零重读", async () => {
+test("loadPersistedEvents 经有界读取器：物化 durable transcript 且零整包读", async () => {
   const harness = makeHarness();
   try {
-    const loaded = await harness.host.loadPersistedEvents!(CHILD_ID, durableMessages());
+    // 本 harness 只给 CHILD 构造了 durable 消息、未给 PARENT 构造 record 上的
+    // 直属会话：loadPersistedEvents 对 CHILD 走有界组装 + 三源合并，
+    // usage 种子因无直属 record 为空（fail-closed 隔离，不整包回落）。
+    const loaded = await harness.host.loadPersistedEvents!(CHILD_ID);
 
-    assert.equal(harness.storeMessagesCalls(), 0);
+    assert.equal(harness.storeMessagesCalls(), 0, "物化链路不得经 store.messages 兜底");
     assert.equal(loaded.synthesized, true, "durable transcript 在场应重物化投影");
     assert.ok(loaded.events.length > 0, "物化应产出事件");
   } finally {
@@ -210,15 +246,18 @@ test("loadPersistedEvents 显式直传：物化 durable transcript 且零重读"
   }
 });
 
-test("无直传无暂存：兜底重读恰好一次，subagent seed 复用物化产物", async () => {
+test("usage 窄链缺能力时显式报错（fail-closed），禁止回落全量整包", async () => {
   const harness = makeHarness();
+  // 本 harness 的 fake store 只实现 orderedMessageIds/messagesPage 分块组装，
+  // 未实现 sessionSnapshotDerivedFacts；对有直属 record 的 PARENT 会话调用
+  // getSessionUsageSeed 时，冷路径 usage 必须显式抛错，不得悄悄回落
+  // store.messages（docs/specs/cold-resume-material-dedup.md）。
   try {
-    const loaded = await harness.host.loadPersistedEvents!(CHILD_ID);
-
-    // 历史回归：listSessionSubagents 曾额外传原始全量消息触发第三次
-    // store.messages 读取；现在必须复用同一次物化产物。
-    assert.equal(harness.storeMessagesCalls(), 1);
-    assert.equal(loaded.synthesized, true);
+    await assert.rejects(
+      () => harness.host.getSessionUsageSeed!(PARENT_ID),
+      /sessionSnapshotDerivedFacts/,
+    );
+    assert.equal(harness.storeMessagesCalls(), 0, "fail-closed 路径不得整包回落");
   } finally {
     harness.liveGateway.dispose();
   }

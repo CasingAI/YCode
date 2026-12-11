@@ -22,7 +22,7 @@ interface PromotionCall {
 }
 
 function fakeRuntime(options: {
-  outcomes: Array<{ status: string } | Error>;
+  outcomes: Array<{ status: string; messageId?: string } | Error>;
 }): { runtime: AgentRuntimeInternal; calls: PromotionCall[] } {
   const calls: PromotionCall[] = [];
   const runtime = {
@@ -37,7 +37,10 @@ function fakeRuntime(options: {
       });
       const outcome = options.outcomes[index];
       if (outcome instanceof Error) throw outcome;
-      return { status: outcome.status } as never;
+      return {
+        status: outcome.status,
+        ...(outcome.messageId !== undefined ? { messageId: outcome.messageId } : {}),
+      } as never;
     },
     logger: undefined,
   } as unknown as AgentRuntimeInternal;
@@ -47,31 +50,31 @@ function fakeRuntime(options: {
 test("列表为空：不调原语，返回 0", async () => {
   const { runtime, calls } = fakeRuntime({ outcomes: [] });
 
-  const count = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
+  const result = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
     recoveredUserInputs: [],
     traceContext: TRACE,
   });
-  const countUndefined = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
+  const resultUndefined = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
     recoveredUserInputs: undefined,
     traceContext: TRACE,
   });
 
-  assert.equal(count, 0);
-  assert.equal(countUndefined, 0);
+  assert.deepEqual(result, { recoveredCount: 0, newMessageIds: [] });
+  assert.deepEqual(resultUndefined, { recoveredCount: 0, newMessageIds: [] });
   assert.deepEqual(calls, []);
 });
 
 test("promoted 与 duplicate 计入收口数；单条失败不拖死后续条目", async () => {
   const { runtime, calls } = fakeRuntime({
     outcomes: [
-      { status: "promoted" },
+      { status: "promoted", messageId: "msg-1" },
       new Error("store 临时不可用"),
-      { status: "duplicate" },
+      { status: "duplicate", messageId: "msg-2" },
       { status: "missing" },
     ],
   });
 
-  const count = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
+  const result = await promoteRecoveredUserInputsBeforeHydration.call(runtime, {
     recoveredUserInputs: [
       { sessionInputId: "queue-1", text: "第一条", createdAt: 1000 },
       { sessionInputId: "queue-2", text: "第二条", createdAt: 2000 },
@@ -81,8 +84,9 @@ test("promoted 与 duplicate 计入收口数；单条失败不拖死后续条目
     traceContext: TRACE,
   });
 
-  // 失败与 missing 不计，但不中断：四条都被尝试。
-  assert.equal(count, 2);
+  // 失败与 missing 不计，但不中断：四条都被尝试。新升格 id 只收 promoted，
+  // duplicate 不带新消息 id（转录本就已有该行）。
+  assert.deepEqual(result, { recoveredCount: 2, newMessageIds: ["msg-1"] });
   assert.deepEqual(
     calls.map((call) => call.sessionInputId),
     ["queue-1", "queue-2", "queue-3", "queue-4"],

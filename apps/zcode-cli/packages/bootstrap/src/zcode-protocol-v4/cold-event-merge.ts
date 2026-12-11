@@ -36,7 +36,6 @@ interface PersistedConversationMaterializationStore {
       targetMessageID?: import("@zcode/contracts").MessageId;
     };
   } | null>;
-  messages(input: { sessionID: import("@zcode/contracts").SessionId }): Promise<MessageWithParts[]>;
   readTarget(input: {
     sessionID: import("@zcode/contracts").SessionId;
   }): Promise<SessionGoal | null>;
@@ -55,8 +54,9 @@ interface PersistedConversationMaterializationStore {
  */
 export async function loadPersistedConversationMaterialization(input: {
   memoryEvents: readonly SessionEvent[];
-  persistedMessages?: MessageWithParts[];
   sessionId: string;
+  // 调用方已按活动分支有序 id 集顺序分块组装的代次材料（见有界读取器）。
+  messages: readonly MessageWithParts[];
   store?: PersistedConversationMaterializationStore;
 }): Promise<ConversationMaterializationSource> {
   if (!input.store) {
@@ -69,12 +69,12 @@ export async function loadPersistedConversationMaterialization(input: {
     };
   }
   const sessionID = input.sessionId as import("@zcode/contracts").SessionId;
-  const [session, allMessages, target, entries] = await Promise.all([
+  const [session, target, entries] = await Promise.all([
     input.store.getSession(sessionID),
-    input.persistedMessages ?? input.store.messages({ sessionID }),
     input.store.readTarget({ sessionID }),
     input.store.sessionEntries ? input.store.sessionEntries({ sessionID }) : Promise.resolve([]),
   ]);
+  const allMessages = input.messages;
   const messages = selectActiveConversationBranch(allMessages, {
     branchCutAfterMessageId: session?.revert?.branchCutAfterMessageID,
     rewindCreatedMessageId: session?.revert?.createdMessageID,

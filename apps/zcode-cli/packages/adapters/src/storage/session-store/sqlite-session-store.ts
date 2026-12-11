@@ -2,6 +2,7 @@ import * as permissionFullAccessRepository from "./repositories/permission-full-
 import { DatabaseSync } from "node:sqlite";
 import type {
   CollaborationMode,
+  CompactionPart,
   ClaimLegacySessionWorkspaceInput,
   RepairLegacyRemoteSessionWorkspaceInput,
   RepairRemoteSessionPathsInput,
@@ -1068,6 +1069,12 @@ export class SqliteSessionStore
     input: Parameters<NonNullable<SessionStorePort["sessionSnapshotDerivedFacts"]>>[0],
   ): Promise<SessionSnapshotDerivedFacts> {
     return messageRepository.sessionSnapshotDerivedFacts(this.db, input);
+  }
+
+  async compactionParts(
+    input: Parameters<NonNullable<SessionStorePort["compactionParts"]>>[0],
+  ): Promise<CompactionPart[]> {
+    return messageRepository.compactionParts(this.db, input);
   }
 
   async findUserMessageIdBySourceCommandId(

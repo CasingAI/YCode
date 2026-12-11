@@ -9,9 +9,10 @@ import type { AgentRuntime } from "@zcode/core";
 import type { ZCodeSessionSubagentsResult } from "@zcode/shared";
 import { projectSessionTranscript, type SessionTranscriptMessage } from "../session-transcript.js";
 import {
-  collectSubagentChildSessionIds,
   paginateEndedSubagents,
   projectSessionSubagents,
+  readChildSubagentOutcome,
+  readParentSubagentCandidates,
 } from "../zcode-protocol/subagent-session-query.js";
 
 export interface SubagentTranscriptSnapshot {
@@ -38,9 +39,13 @@ export function createSubagentObservation(deps: ObservationDeps) {
       const parentSession = await deps.sessionStore.getSession(deps.sessionId);
       if (!parentSession)
         return { revision: 0, childSessionIds: [], running: [], ended: { total: 0, items: [] } };
-      const messages = await deps.sessionStore.messages({ sessionID: deps.sessionId });
       const parentEvents = await eventStore.getEvents(deps.sessionId);
-      const ids = collectSubagentChildSessionIds(parentSession, messages, parentEvents);
+      const candidates = await readParentSubagentCandidates(
+        deps.sessionStore,
+        parentSession,
+        parentEvents,
+      );
+      const ids = [...new Set(candidates.map((candidate) => candidate.childSessionId))];
       const children = await Promise.all(
         ids.map(async (id) => {
           const sessionId = id as SessionId;
@@ -51,13 +56,13 @@ export function createSubagentObservation(deps: ObservationDeps) {
             session.taskType !== "subagent_child"
           )
             return null;
-          const [messages, events] = await Promise.all([
-            deps.sessionStore.messages({ sessionID: sessionId }),
+          const [childOutcome, events] = await Promise.all([
+            readChildSubagentOutcome(deps.sessionStore, sessionId),
             eventStore.getEvents(sessionId),
           ]);
           return {
             session,
-            messages,
+            childOutcome,
             projection: events.length ? new EventReducer().reduce(events) : undefined,
           };
         }),
@@ -66,11 +71,11 @@ export function createSubagentObservation(deps: ObservationDeps) {
       const projection = projectSessionSubagents({
         revision: await eventStore.getLatestSequenceNumber(deps.sessionId),
         parentSession,
-        messages,
+        candidates,
         parentEvents,
         parentProjection: await deps.runtime.getProjection(),
         childSessionsById: new Map(valid.map((child) => [child.session.id, child.session])),
-        childMessagesById: new Map(valid.map((child) => [child.session.id, child.messages])),
+        childOutcomesById: new Map(valid.map((child) => [child.session.id, child.childOutcome])),
         childProjectionsById: new Map(
           valid.flatMap((child) =>
             child.projection ? [[child.session.id, child.projection] as const] : [],

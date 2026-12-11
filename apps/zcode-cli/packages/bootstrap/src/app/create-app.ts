@@ -519,7 +519,6 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
           // 只传调用方原始 mode；项目/全局默认值不能伪装成 invocation override，
           // 否则交互式 resume 将无法恢复真正持久化的 session mode。
           modeOverride: options.runtimeConfig?.mode,
-          persistedMessages: resumeOptions?.persistedMessages,
           recoveredUserInputs: resumeOptions?.recoveredUserInputs,
           traceContext: resumeTraceContext,
         });

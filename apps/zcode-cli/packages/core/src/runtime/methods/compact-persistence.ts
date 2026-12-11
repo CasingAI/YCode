@@ -11,8 +11,8 @@ import {
 import type {
   CompactBoundaryPayload,
   CompactTimelinePayload,
+  CompactionPart,
   MessageId,
-  MessageWithParts,
   Model,
   PartId,
   SessionEvent,
@@ -197,82 +197,85 @@ export async function finishCompactTimelineFailure(
   }
 }
 
+/**
+ * 中断 compact timeline 修复（docs/specs/cold-resume-material-dedup.md）：入参只读
+ * compaction part 子集（store.compactionParts 窄读），不再扫整包消息。就地改写
+ * 仅作用于本次窄读的子集对象；调用方须在修复写回后才分块读取消息行，使水合读到
+ * 落库后的 timeline 状态，与旧整包形态「写回同源对象」的新鲜度等价。
+ */
 export async function recoverInterruptedCompactTimelines(
   this: AgentRuntimeInternal,
-  messages: MessageWithParts[],
+  compactionParts: readonly CompactionPart[],
   traceContext: TraceContext,
 ): Promise<number> {
   if (!this.sessionStore) return 0;
 
   const boundaryByOperationId = new Map<string, CompactBoundaryPayload>();
-  for (const message of messages) {
-    for (const part of message.parts) {
-      if (part.type !== "compaction" || !part.operationId || !part.compactBoundary) continue;
-      boundaryByOperationId.set(part.operationId, part.compactBoundary);
-    }
+  for (const part of compactionParts) {
+    if (!part.operationId || !part.compactBoundary) continue;
+    boundaryByOperationId.set(part.operationId, part.compactBoundary);
   }
 
   let recovered = 0;
-  for (const message of messages) {
-    for (const part of message.parts) {
-      if (
-        part.type !== "compaction" ||
-        !isRecoverableRunningCompactTimelineStatus(part.timelineStatus) ||
-        !part.operationId
-      ) {
-        continue;
-      }
-
-      const boundary = boundaryByOperationId.get(part.operationId);
-      const status = boundary ? CompactTimelineStatus.Completed : CompactTimelineStatus.Interrupted;
-      const timeline: CompactTimelineContext = {
-        operationId: part.operationId,
-        messageId: part.messageID,
-        partId: part.id,
-        trigger: part.trigger ?? CompactTrigger.Manual,
-        phase:
-          part.phase ??
-          boundary?.phase ??
-          defaultCompactPhaseForTrigger(part.trigger ?? CompactTrigger.Manual),
-        compactReason:
-          part.compactReason ??
-          boundary?.compactReason ??
-          defaultCompactReasonForTrigger(part.trigger ?? CompactTrigger.Manual),
-        startedAt: part.time?.start ?? message.info.time.created,
-        preCompactTokenCount: part.preCompactTokenCount,
-      };
-      const payload = this.buildCompactTimelinePayload(timeline, {
-        attempt: part.attempt,
-        boundaryId: boundary?.boundaryId,
-        endedAt: Date.now(),
-        maxAttempts: part.maxAttempts,
-        postCompactTokenCount: boundary?.postCompactTokenCount,
-        replace: true,
-        status,
-        summaryMessageId: boundary?.summaryMessageIds[0],
-        tailStartMessageId: boundary?.lastSummarizedMessageId,
-        truePostCompactTokenCount: boundary?.truePostCompactTokenCount,
-      });
-      await this.persistCompactTimeline(payload, traceContext);
-      Object.assign(part, {
-        timelineStatus: payload.status,
-        phase: payload.phase,
-        compactReason: payload.compactReason,
-        replace: payload.replace,
-        attempt: payload.attempt,
-        maxAttempts: payload.maxAttempts,
-        boundaryId: payload.boundaryId,
-        summaryMessageId: payload.summaryMessageId,
-        tail_start_id: payload.tailStartMessageId,
-        postCompactTokenCount: payload.postCompactTokenCount,
-        truePostCompactTokenCount: payload.truePostCompactTokenCount,
-        time: {
-          start: payload.startedAt,
-          end: payload.endedAt,
-        },
-      });
-      recovered += 1;
+  for (const part of compactionParts) {
+    if (
+      !isRecoverableRunningCompactTimelineStatus(part.timelineStatus) ||
+      !part.operationId
+    ) {
+      continue;
     }
+
+    const boundary = boundaryByOperationId.get(part.operationId);
+    const status = boundary ? CompactTimelineStatus.Completed : CompactTimelineStatus.Interrupted;
+    const timeline: CompactTimelineContext = {
+      operationId: part.operationId,
+      messageId: part.messageID,
+      partId: part.id,
+      trigger: part.trigger ?? CompactTrigger.Manual,
+      phase:
+        part.phase ??
+        boundary?.phase ??
+        defaultCompactPhaseForTrigger(part.trigger ?? CompactTrigger.Manual),
+      compactReason:
+        part.compactReason ??
+        boundary?.compactReason ??
+        defaultCompactReasonForTrigger(part.trigger ?? CompactTrigger.Manual),
+      // 子集窄读只带 part 行：时间列不在解码结果内，只能取 part.time.start；
+      // 缺失时回退到当前时间（与 codecs.partCreatedAt 的 fallback 同口径）。
+      startedAt: part.time?.start ?? Date.now(),
+      preCompactTokenCount: part.preCompactTokenCount,
+    };
+    const payload = this.buildCompactTimelinePayload(timeline, {
+      attempt: part.attempt,
+      boundaryId: boundary?.boundaryId,
+      endedAt: Date.now(),
+      maxAttempts: part.maxAttempts,
+      postCompactTokenCount: boundary?.postCompactTokenCount,
+      replace: true,
+      status,
+      summaryMessageId: boundary?.summaryMessageIds[0],
+      tailStartMessageId: boundary?.lastSummarizedMessageId,
+      truePostCompactTokenCount: boundary?.truePostCompactTokenCount,
+    });
+    await this.persistCompactTimeline(payload, traceContext);
+    Object.assign(part, {
+      timelineStatus: payload.status,
+      phase: payload.phase,
+      compactReason: payload.compactReason,
+      replace: payload.replace,
+      attempt: payload.attempt,
+      maxAttempts: payload.maxAttempts,
+      boundaryId: payload.boundaryId,
+      summaryMessageId: payload.summaryMessageId,
+      tail_start_id: payload.tailStartMessageId,
+      postCompactTokenCount: payload.postCompactTokenCount,
+      truePostCompactTokenCount: payload.truePostCompactTokenCount,
+      time: {
+        start: payload.startedAt,
+        end: payload.endedAt,
+      },
+    });
+    recovered += 1;
   }
 
   return recovered;

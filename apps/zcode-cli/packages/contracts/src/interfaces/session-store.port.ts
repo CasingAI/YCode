@@ -1510,6 +1510,13 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
   /** 只查 id 列按稳定序返回（与 `messages()` 的消息顺序逐字一致）。 */
   orderedMessageIds?(input: { sessionID: SessionId }): Promise<string[]>;
   /**
+   * compaction part 子集窄读（冷恢复中断 compact timeline 修复，见
+   * docs/specs/cold-resume-material-dedup.md）：只解码 `type='compaction'` 的
+   * part 行，按 part 稳定序返回，不解码整消息与其余 part 类型。修复写回后
+   * 调用方按 part id 点读刷新，不得持有这批对象的跨请求引用。
+   */
+  compactionParts?(input: { sessionID: SessionId }): Promise<CompactionPart[]>;
+  /**
    * 索引事实窄读：只在 `activeMessageIds`（缺省全会话）上计算，不得全量解码
    * parts。字段口径与全量 `messages()` 推导逐字一致（见实现注释指向的共享真源）。
    */

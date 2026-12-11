@@ -125,10 +125,10 @@ import { mapComputerUseOperationEvent } from "./computer-use-operation-event.js"
 import { protocolMcpServersToRuntimeMcpConfig } from "./protocol-mcp-config.js";
 import { projectIdFromDirectory } from "../app/paths.js";
 import {
-  collectSubagentAgentIds,
-  collectSubagentChildSessionIds,
   paginateEndedSubagents,
   projectSessionSubagents,
+  readChildSubagentOutcome,
+  readParentSubagentCandidates,
 } from "./subagent-session-query.js";
 import { runSessionModelConfigMutation } from "../zcode-protocol-v4/model-config-mutation.js";
 import { runWithSessionResidencyFinalization } from "./session-residency.js";
@@ -1500,8 +1500,8 @@ async function createSessionWithProjection<T>(
 interface ActivatedSessionForResume {
   record: ZCodeProtocolSessionRecord;
   knownSession?: SessionInfo;
-  /** 仅供启动本次 V4 hydration，不写入 record 或跨请求缓存。 */
-  persistedMessages?: MessageWithParts[];
+  /** 本次恢复的持久消息总数（仅日志口径；整包材料不再跨层传递）。 */
+  persistedMessageCount?: number;
 }
 
 /**
@@ -1514,7 +1514,6 @@ interface ActivatedSessionForResume {
 export async function activateSessionForResume(
   context: ZCodeProtocolAgentServerContext,
   params: ZCodeSessionResumeParams,
-  options: { reusePersistedMessages?: boolean } = {},
 ): Promise<ActivatedSessionForResume> {
   const resumeStartedAt = Date.now();
   const activeBeforeWait = context.sessions.has(params.sessionId);
@@ -1578,8 +1577,11 @@ export async function activateSessionForResume(
       workspacePath: workspace.workspacePath,
     });
   }
-  let persistedMessages = await readPersistedSessionMessages(context, params.sessionId);
-  const mode = derivePersistedSessionMode(persistedMessages);
+  const mode = await derivePersistedSessionMode(context, params.sessionId);
+  const persistedMessageCount =
+    (await context.deps.sessionStore?.orderedMessageIds?.({
+      sessionID: params.sessionId as SessionId,
+    }))?.length ?? 0;
   // shell 设置变更只对新 session 生效；冷恢复必须使用创建时落库的
   // Bash shell 快照。runtime.resumeFromStore 会读取快照；这里只负责不把
   // resume 请求里携带的当前 settings 重新注入老 session。
@@ -1630,17 +1632,12 @@ export async function activateSessionForResume(
       sessionId: params.sessionId,
     });
   }
-  const resumeResult = await runSessionModelConfigMutation(record.app, async () => {
-    const result = options.reusePersistedMessages
-      ? await record.app.resume({ persistedMessages, recoveredUserInputs })
-      : await record.app.resume({ recoveredUserInputs });
+  await runSessionModelConfigMutation(record.app, async () => {
+    const result = await record.app.resume({ recoveredUserInputs });
     // 仅用于首次投影种子，包含有效模型+空档位；它不是第二份可执行 Runtime 选择。
     record.restoredModelSelection = result.modelSelection;
     return result;
   });
-  if (options.reusePersistedMessages && resumeResult.persistedMessagesReloadRequired) {
-    persistedMessages = await readPersistedSessionMessages(context, params.sessionId);
-  }
   // 恢复期补发的投影种子事件（标题、恢复、hook 准入等）都在 isNonActivitySessionEvent
   // 分类名单内，不会把 record.updatedAt（= sessions-index lastActivityAt）冲成 Date.now()。
   // 侧栏时间线的分组排序只由真实用户活动推进，详见 docs/specs/task-index-activity-time.md。
@@ -1649,14 +1646,14 @@ export async function activateSessionForResume(
     durationMs: Math.max(0, Date.now() - resumeStartedAt),
     event: "zcode_protocol.session.resume_completed",
     module: "bootstrap.zcode_protocol",
-    persistedMessageCount: persistedMessages.length,
+    persistedMessageCount,
     sessionId: params.sessionId,
     traceId: record.traceContext.traceId,
   });
   return {
     knownSession: session,
     record,
-    ...(options.reusePersistedMessages ? { persistedMessages } : {}),
+    persistedMessageCount,
   };
 }
 
@@ -1817,7 +1814,6 @@ export async function listSessions(context: ZCodeProtocolAgentServerContext, raw
 export async function listSessionSubagents(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
-  persistedMessages?: MessageWithParts[],
 ) {
   const params = parseParams(zcodeSessionSubagentsParamsSchema, rawParams ?? {});
   const store = context.deps.sessionStore;
@@ -1848,11 +1844,15 @@ export async function listSessionSubagents(
       `Session not found: ${params.sessionId}`,
     );
   }
-  const messages = persistedMessages ?? (await store.messages({ sessionID: parentSession.id }));
+  // 父候选分块窄读 + child 尾巴窄读（docs/specs/cold-resume-material-dedup.md）：
+  // 不再整包读父转录与每个 child 转录；缺窄查能力 fail-closed。
   const parentEvents = liveParent
     ? await liveParent.eventStore.getEvents(parentSession.id).catch(() => [])
     : [];
-  const sourceAgentIds = collectSubagentAgentIds(parentSession, messages, parentEvents);
+  const candidates = await readParentSubagentCandidates(store, parentSession, parentEvents);
+  const sourceAgentIds = [...new Set(candidates.flatMap(
+    (candidate) => candidate.agentId ? [candidate.agentId] : [],
+  ))];
   const branchAliases = new Map(
     (await Promise.all(sourceAgentIds.map(async (agentId) => [
       agentId,
@@ -1860,21 +1860,19 @@ export async function listSessionSubagents(
     ] as const))).flatMap(([agentId, alias]) => alias ? [[agentId, alias] as const] : []),
   );
   const childSessionIds = [...new Set([
-    ...collectSubagentChildSessionIds(parentSession, messages, parentEvents),
+    ...candidates.map((candidate) => candidate.childSessionId),
     ...[...branchAliases.values()].map((alias) => alias.childSessionId),
   ])];
   const childEntries = await Promise.all(
     childSessionIds.map(async (childSessionId) => {
       const childSession = await store.getSession(childSessionId as SessionId);
       if (!childSession || childSession.taskType !== "subagent_child") return null;
-      const childMessages = await store.messages({
-        sessionID: childSession.id,
-      });
+      const childOutcome = await readChildSubagentOutcome(store, childSession.id);
       const liveChild = context.sessions.get(childSessionId);
       const childProjection = liveChild
         ? await liveChild.app.runtime.getProjection().catch(() => undefined)
         : undefined;
-      return { childMessages, childProjection, childSession, childSessionId };
+      return { childOutcome, childProjection, childSession, childSessionId };
     }),
   );
   const persistedChildren = childEntries.filter(
@@ -1886,12 +1884,12 @@ export async function listSessionSubagents(
   const projection = projectSessionSubagents({
     revision: liveParent?.stateRevision ?? parentSession.time.updated,
     parentSession,
-    messages,
+    candidates,
     childSessionsById: new Map(
       persistedChildren.map((entry) => [entry.childSessionId, entry.childSession]),
     ),
-    childMessagesById: new Map(
-      persistedChildren.map((entry) => [entry.childSessionId, entry.childMessages]),
+    childOutcomesById: new Map(
+      persistedChildren.map((entry) => [entry.childSessionId, entry.childOutcome]),
     ),
     childProjectionsById: new Map(
       persistedChildren.flatMap((entry) =>
@@ -2191,37 +2189,25 @@ async function readTailWindowMessages(
 export async function readSessionContextUsage(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
-  persistedMessages?: MessageWithParts[],
 ) {
   const record = context.sessions.get(sessionId);
   if (!record) return undefined;
-  const narrow = persistedMessages === undefined
-    ? await readSnapshotDerivedFactsChain(context, record)
-    : undefined;
-  const [resolvedPersistedMessages, session, events] = await Promise.all([
-    persistedMessages ??
-      (narrow ? [] : readSessionMessages(context, record)),
-    getPersistedSession(context, sessionId),
-    record.eventStore.getEvents(sessionId as SessionId),
-  ]);
+  // 冷路径 usage 走 sessionSnapshotDerivedFacts 窄链（不传整包）；
+  // 生产 store 均已实现窄查，缺能力显式报错 fail-closed，禁止回落全量整包
+  // （docs/specs/cold-resume-material-dedup.md）——与旧协议快照的能力缺席回落不同。
+  const narrow = await readSnapshotDerivedFactsChain(context, record);
+  if (!narrow) {
+    throw new Error(
+      "session store does not implement bounded usage reads (orderedMessageIds/messagesPage/sessionSnapshotDerivedFacts); refusing unbounded messages() read",
+    );
+  }
+  const events = await record.eventStore.getEvents(sessionId as SessionId);
   // 保持 legacy buildSessionSnapshot 的取数顺序：先固定持久事实，再读取 runtime
   // projection。运行中首订阅若恰逢 ModelComplete/rewind，不能因窄读把 projection
   // 提前到并行阶段而制造新的跨水位组合。
   const projection = await record.app.runtime.getProjection();
-  if (narrow) {
-    return resolveSessionContextUsage({
-      derivedFacts: narrow.facts,
-      persistedContextUsageBreakdownEvents: events,
-      projection,
-    });
-  }
-  const messages = projectActiveSessionMessages(
-    resolvedPersistedMessages,
-    session,
-    events.filter((event) => event.type === SessionEventType.RewindTriggered),
-  );
   return resolveSessionContextUsage({
-    messages,
+    derivedFacts: narrow.facts,
     persistedContextUsageBreakdownEvents: events,
     projection,
   });
@@ -3856,26 +3842,35 @@ async function createRecord(
   return record;
 }
 
-async function readPersistedSessionMessages(
+/**
+ * 从尾逐页回溯首个带 mode 的 assistant（全会话稳定序口径不变，每页有界解码）。
+ * store 缺 messagesPage 时无模式可恢复，返回 undefined，与旧「无消息」口径一致。
+ */
+async function derivePersistedSessionMode(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
-): Promise<MessageWithParts[]> {
-  return await (context.deps.sessionStore?.messages({
-    sessionID: sessionId as SessionId,
-  }) ?? []);
-}
-
-function derivePersistedSessionMode(
-  messages: readonly MessageWithParts[],
-): CollaborationMode | undefined {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const info = messages[index]?.info;
-    // 升级前的消息 mode 可能是 build / edit / auto，统一走全仓唯一迁移函数。
-    if (info?.role === "assistant" && info.mode !== undefined) {
-      return normalizeLegacyExecutionMode(info.mode);
+): Promise<CollaborationMode | undefined> {
+  const store = context.deps.sessionStore;
+  if (!store?.messagesPage) return undefined;
+  const messagesPage = store.messagesPage;
+  let beforeMessageId: string | undefined;
+  for (;;) {
+    const page = await messagesPage({
+      sessionID: sessionId as SessionId,
+      limit: 32,
+      tail: true,
+      ...(beforeMessageId ? { beforeMessageId } : {}),
+    });
+    for (let index = page.length - 1; index >= 0; index -= 1) {
+      const info = page[index]!.info;
+      // 升级前的消息 mode 可能是 build / edit / auto，统一走全仓唯一迁移函数。
+      if (info.role === "assistant" && info.mode !== undefined) {
+        return normalizeLegacyExecutionMode(info.mode);
+      }
     }
+    if (page.length < 32) return undefined;
+    beforeMessageId = String(page[0]!.info.id);
   }
-  return undefined;
 }
 
 function toRuntimeModelSelection(
