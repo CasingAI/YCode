@@ -143,25 +143,47 @@ export function serializeError(error: unknown): Record<string, unknown> {
   return { message: String(error) };
 }
 
+/** 分块页大小与全仓有界读取约定一致（32）。 */
+const STATS_READ_PAGE_SIZE = 32;
+
+/**
+ * 会话统计分块累加（入口清单 #27）：按有序 id 集逐页 messagesPage 累加，
+ * 归约逻辑与旧整包版逐字保留（含 total 缺省时用 input+output+reasoning 兜底、
+ * toolCalls 对全部消息计 tool part）。不改走 sessionSnapshotDerivedFacts
+ * 派生行：仓储 rawTokensOf 对缺失 token 字段默认化为 0，与旧版「缺省兜底」
+ * 语义不等价，会漂移统计结果，故保留分块读原始行累加。
+ * 缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+ */
 export async function collectScriptWorkflowSessionStats(
   sessionStore: SessionStorePort,
   sessionId: SessionId,
   createEmptyStats: () => ScriptWorkflowRunStats,
 ): Promise<ScriptWorkflowRunStats> {
-  const messages = await sessionStore.messages({ sessionID: sessionId });
+  if (!sessionStore.orderedMessageIds || !sessionStore.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded stats read",
+    );
+  }
+  const orderedMessageIds = sessionStore.orderedMessageIds;
+  const messagesPage = sessionStore.messagesPage;
+  const ids = await orderedMessageIds({ sessionID: sessionId });
   const stats = createEmptyStats();
   stats.agentCalls = 1;
-  for (const message of messages) {
-    stats.toolCalls += message.parts.filter((part) => part.type === "tool").length;
-    if (message.info.role !== "assistant") continue;
-    stats.tokens.cacheRead += message.info.tokens.cache.read;
-    stats.tokens.cacheWrite += message.info.tokens.cache.write;
-    stats.tokens.input += message.info.tokens.input;
-    stats.tokens.output += message.info.tokens.output;
-    stats.tokens.reasoning += message.info.tokens.reasoning;
-    stats.tokens.total +=
-      message.info.tokens.total ??
-      message.info.tokens.input + message.info.tokens.output + message.info.tokens.reasoning;
+  for (let offset = 0; offset < ids.length; offset += STATS_READ_PAGE_SIZE) {
+    const slice = ids.slice(offset, offset + STATS_READ_PAGE_SIZE);
+    const page = await messagesPage({ sessionID: sessionId, messageIds: slice, limit: slice.length });
+    for (const message of page) {
+      stats.toolCalls += message.parts.filter((part) => part.type === "tool").length;
+      if (message.info.role !== "assistant") continue;
+      stats.tokens.cacheRead += message.info.tokens.cache.read;
+      stats.tokens.cacheWrite += message.info.tokens.cache.write;
+      stats.tokens.input += message.info.tokens.input;
+      stats.tokens.output += message.info.tokens.output;
+      stats.tokens.reasoning += message.info.tokens.reasoning;
+      stats.tokens.total +=
+        message.info.tokens.total ??
+        message.info.tokens.input + message.info.tokens.output + message.info.tokens.reasoning;
+    }
   }
   return stats;
 }

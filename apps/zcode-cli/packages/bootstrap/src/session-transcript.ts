@@ -46,10 +46,45 @@ export async function loadSessionTranscriptFromStore(input: {
     return [];
   }
 
-  const messages = await input.sessionStore.messages({
+  return projectSessionTranscriptBounded({
     sessionID: input.sessionId,
+    sessionStore: input.sessionStore,
   });
-  return projectSessionTranscript(messages);
+}
+
+/** 分块页大小与全仓有界读取约定一致（core BOUNDED_READ_PAGE_SIZE=32）。 */
+const TRANSCRIPT_READ_PAGE_SIZE = 32;
+
+/**
+ * 转录分块入口（入口清单 #23）：先在存储层定有序 id 集，再按页
+ * messagesPage 逐页喂 projectSessionTranscript 纯函数拼装，输出与整包投影
+ * 逐条一致；解码峰值不随历史增长，返回数组本身仍是调用契约。
+ * 缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+ */
+export async function projectSessionTranscriptBounded(input: {
+  sessionID: SessionId;
+  sessionStore: SessionStorePort;
+}): Promise<SessionTranscriptMessage[]> {
+  const store = input.sessionStore;
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded transcript read",
+    );
+  }
+  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage;
+  const ids = await orderedMessageIds({ sessionID: input.sessionID });
+  const transcript: SessionTranscriptMessage[] = [];
+  for (let offset = 0; offset < ids.length; offset += TRANSCRIPT_READ_PAGE_SIZE) {
+    const slice = ids.slice(offset, offset + TRANSCRIPT_READ_PAGE_SIZE);
+    const page = await messagesPage({
+      sessionID: input.sessionID,
+      messageIds: slice,
+      limit: slice.length,
+    });
+    transcript.push(...projectSessionTranscript(page));
+  }
+  return transcript;
 }
 
 export function projectSessionTranscript(

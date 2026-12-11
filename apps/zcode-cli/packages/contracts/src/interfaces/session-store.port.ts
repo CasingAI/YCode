@@ -1409,6 +1409,16 @@ export interface SessionSnapshotDerivedFacts {
  * 并附全文段数/字符数与会话工具调用总数（会话级事实，与 role 过滤无关）。
  * `maxChars=0` 只表示逻辑读全文，单次仍按默认页预算有界返回并给出 nextOffset。
  */
+/**
+ * 命令事实双口径聚合结果（sourceCommandIdFacts 窄查返回）：
+ * timeline 口径为 part 表 timeline 片段的 sourceCommandId 集合，
+ * anchor 口径为 message.anchor.sourceCommandId 集合，均为稳定序首次出现去重数组。
+ */
+export interface SourceCommandIdFacts {
+  timelineSourceCommandIds: string[];
+  anchorSourceCommandIds: string[];
+}
+
 export interface HistoryTextPageFacts {
   content: string;
   totalSegments: number;
@@ -1562,6 +1572,15 @@ export interface SessionStorePort extends SubagentForkIsolationStorePort {
    * 调用方降级为省略 messageCount，不得把缺席当成 0 写进展示事实。
    */
   sessionMessageCounts?(input: { sessionIDs: SessionId[] }): Promise<Record<string, number>>;
+  /**
+   * 单会话命令事实双口径聚合（持久命令索引回源专用）：timeline 侧为 part 表中
+   * `type=timeline` 片段的 `sourceCommandId`，anchor 侧为 message 表中
+   * `anchor.sourceCommandId`，两列均按稳定序首次出现去重后的命令 id 数组。
+   * 与全量迭代逐字等价：timeline 全量以 Map 尾覆盖写入（值恒为 accepted/0），
+   * 首次出现序枚举成员集一致；anchor 全量首命中即止。宿主未实现时调用方
+   * 显式报错 fail-closed，不得回退全量整包读取。
+   */
+  sourceCommandIdFacts?(input: { sessionID: SessionId }): Promise<SourceCommandIdFacts>;
   /**
    * 跨会话搜索专用批量读（HistorySearch 的 SQL 下推读路径）。只返回带文本片段的
    * user/assistant 消息，parts 只含 text 类型片段；消息与片段的排序规则与

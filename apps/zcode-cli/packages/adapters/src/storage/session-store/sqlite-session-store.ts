@@ -1099,6 +1099,10 @@ export class SqliteSessionStore
     return messageRepository.sessionMessageCounts(this.db, input);
   }
 
+  async sourceCommandIdFacts(input: { sessionID: SessionId }) {
+    return messageRepository.sourceCommandIdFacts(this.db, input);
+  }
+
   async historyTextMessages(
     input: { sessionIDs: SessionId[] },
   ): Promise<Record<string, MessageWithParts[]>> {

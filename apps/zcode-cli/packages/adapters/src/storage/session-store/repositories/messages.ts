@@ -981,6 +981,52 @@ export async function findMessageIdByMetadataValue(
   return rows[0]?.id ?? null;
 }
 
+/**
+ * 命令事实双口径窄查（入口清单 #26）：timeline 侧取 part 表 timeline 片段的
+ * sourceCommandId，anchor 侧取 message 表 anchor.sourceCommandId，两列均按
+ * 稳定序首次出现去重。与全量迭代逐字等价：全量 timeline 以 Map 尾覆盖写入
+ * （值恒为 accepted/0），首次出现序枚举的成员集与键序一致；anchor 全量首命中
+ * 即止（后续重复跳过），首次出现去重一致。非字符串/空串在 SQL 侧 is not null
+ * 之外于 JS 再过滤，与全量对空 sourceCommandId 的跳过一致。
+ */
+export async function sourceCommandIdFacts(
+  db: DatabaseSync,
+  input: { sessionID: SessionId },
+): Promise<{ timelineSourceCommandIds: string[]; anchorSourceCommandIds: string[] }> {
+  const timelineRows = db
+    .prepare(
+      `select json_extract(data, '$.sourceCommandId') as cid from part
+      where session_id = ?
+        and json_extract(data, '$.type') = 'timeline'
+        and json_extract(data, '$.sourceCommandId') is not null
+      order by ${PART_ORDER}`,
+    )
+    .all(input.sessionID) as unknown as Array<{ cid: unknown }>;
+  const anchorRows = db
+    .prepare(
+      `select json_extract(data, '$.anchor.sourceCommandId') as cid from message
+      where session_id = ?
+        and json_extract(data, '$.anchor.sourceCommandId') is not null
+      order by ${MESSAGE_ORDER}`,
+    )
+    .all(input.sessionID) as unknown as Array<{ cid: unknown }>;
+  const dedupe = (rows: Array<{ cid: unknown }>): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const row of rows) {
+      if (typeof row.cid !== "string" || row.cid.length === 0) continue;
+      if (seen.has(row.cid)) continue;
+      seen.add(row.cid);
+      out.push(row.cid);
+    }
+    return out;
+  };
+  return {
+    timelineSourceCommandIds: dedupe(timelineRows),
+    anchorSourceCommandIds: dedupe(anchorRows),
+  };
+}
+
 // ── legacy 快照派生窄读（入口清单 #10/#29；见 long-conversation-performance.md
 // "旧协议快照有界口径"）──
 // 派生面与 wire 面分离时，mapper 的标题回退、context usage/cache、goal stats 与

@@ -1027,28 +1027,48 @@ function isImportedHistoryMessage(
   });
 }
 
+/** 分块页大小与全仓有界读取约定一致（32）；id 集在扫描开始时冻结，逐页判定逐条删除。 */
+const IMPORT_CLEANUP_PAGE_SIZE = 32;
+
 async function removePreviousImportedSessionHistory(params: {
   sessionStore: NonNullable<ZCodeProtocolAgentServerContext["deps"]["sessionStore"]>;
   sessionId: SessionId;
   source: NonNullable<ZCodeSessionCreateParams["importedHistory"]>["source"];
 }): Promise<number> {
-  const existingMessages = await params.sessionStore.messages({
-    sessionID: params.sessionId,
-  });
+  // 导入清理分块扫描（入口清单 #28）：先冻结有序 id 集，再按页 messagesPage
+  // 逐条判定删除；解码峰值不随历史增长。同文件 readSessionMessages 共同源
+  // （#10 缺省全量）仍登记残留，不在本批收窄。
+  const store = params.sessionStore;
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded import cleanup read",
+    );
+  }
+  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage;
+  const ids = await orderedMessageIds({ sessionID: params.sessionId });
   let removedCount = 0;
-  for (const message of existingMessages) {
-    if (!isImportedHistoryMessage(message, params.source)) {
-      continue;
-    }
-    // 旧导入版本复用了 msg_import_0/msg_import_1 这类全局固定 ID。
-    // 第二个导入 session 会通过 saveMessage 的 upsert 把前一个 session 的消息改绑过来，
-    // 并保留旧 time_created，最终导致会话串消息、顺序反转或恢复为空。重导入前只清理
-    // 当前 session 的迁移消息，保留用户后续在导入会话里继续聊出的真实消息。
-    await params.sessionStore.removeMessage({
+  for (let offset = 0; offset < ids.length; offset += IMPORT_CLEANUP_PAGE_SIZE) {
+    const slice = ids.slice(offset, offset + IMPORT_CLEANUP_PAGE_SIZE);
+    const page = await messagesPage({
       sessionID: params.sessionId,
-      messageID: message.info.id,
+      messageIds: slice,
+      limit: slice.length,
     });
-    removedCount += 1;
+    for (const message of page) {
+      if (!isImportedHistoryMessage(message, params.source)) {
+        continue;
+      }
+      // 旧导入版本复用了 msg_import_0/msg_import_1 这类全局固定 ID。
+      // 第二个导入 session 会通过 saveMessage 的 upsert 把前一个 session 的消息改绑过来，
+      // 并保留旧 time_created，最终导致会话串消息、顺序反转或恢复为空。重导入前只清理
+      // 当前 session 的迁移消息，保留用户后续在导入会话里继续聊出的真实消息。
+      await store.removeMessage({
+        sessionID: params.sessionId,
+        messageID: message.info.id,
+      });
+      removedCount += 1;
+    }
   }
   return removedCount;
 }

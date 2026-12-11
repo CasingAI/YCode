@@ -2,6 +2,7 @@ import {
   SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
   type MessageId,
   type MessageWithParts,
+  type SessionId,
   type SessionStorePort,
   type StableForkGoalBoundaryMetadata,
 } from "@zcode/contracts";
@@ -177,6 +178,169 @@ async function persistResolvedAnchor(
   );
   if (!boundary) return;
   await options.store.saveMessage({
+    ...boundary.info,
+    anchor: {
+      ...boundary.info.anchor,
+      productTurnId: target.productTurnId,
+      orderedMessageIds: target.orderedMessageIds as MessageId[],
+      boundaryMessageId: target.boundaryMessageId as MessageId,
+      goalBoundary,
+    },
+  });
+}
+
+/**
+ * stable fork 目标有界解析（入口清单 #32）：逐分支镜像整包纯函数
+ * {@link resolveStableForkTargetFromTranscript}，但只用点读 + id 集序位 +
+ * 区间分块读。整包版保留作差分预言机，不得删除。缺窄查能力显式报错
+ * （fail-closed），禁止回落全量整包。
+ */
+export async function resolveStableForkTargetBounded(options: {
+  candidate: StableForkCandidate;
+  sessionID: SessionId;
+  store: SessionStorePort;
+}): Promise<V4StableForkTargetResolution> {
+  const { candidate, sessionID, store } = options;
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded stable fork target read",
+    );
+  }
+  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage;
+  const ambiguous = (): V4StableForkTargetResolution => ({
+    ok: false,
+    reasonCode: "guard.forkTargetAmbiguous",
+  });
+
+  // 点读 boundary，判 persisted anchor（productTurnId/orderedMessageIds/
+  // boundaryMessageId 任一在场），与整包 persistedTarget 入口逐字一致。
+  const boundary = await store.messageWithParts({
+    sessionID,
+    messageID: candidate.boundaryMessageId as MessageId,
+  });
+  const anchor = boundary?.info.anchor;
+  const hasPersistedAnchor =
+    !!anchor && !!(anchor.productTurnId || anchor.orderedMessageIds || anchor.boundaryMessageId);
+
+  if (hasPersistedAnchor) {
+    if (
+      (anchor.productTurnId !== undefined && anchor.productTurnId !== candidate.productTurnId) ||
+      anchor.boundaryMessageId !== candidate.boundaryMessageId ||
+      !anchor.orderedMessageIds
+    ) {
+      return ambiguous();
+    }
+    // 在 id 集上校验序位：非空、末尾为 boundary、无重复、序位严格递增——
+    // 与整包 idsAreOrdered 在消息数组上的判定逐字等价（id 集即稳定序本身）。
+    const allIds = await orderedMessageIds({ sessionID });
+    const ordered = anchor.orderedMessageIds.map(String);
+    if (!idsAreOrderedInIdSet(allIds, ordered, candidate.boundaryMessageId)) {
+      return ambiguous();
+    }
+    const target: StableForkTarget = {
+      productTurnId: anchor.productTurnId ?? candidate.productTurnId,
+      transcriptTurnId: String(anchor.turnId ?? candidate.transcriptTurnId),
+      orderedMessageIds: ordered,
+      boundaryMessageId: anchor.boundaryMessageId,
+    };
+    let goalBoundary: StableForkGoalBoundaryMetadata | undefined = anchor.goalBoundary;
+    if (!goalBoundary) {
+      const legacy = await legacyGoalBoundaryBounded(store, boundary!);
+      if (!legacy) return ambiguous();
+      goalBoundary = legacy;
+    }
+    if (!anchor.goalBoundary || anchor.productTurnId === undefined) {
+      await persistResolvedAnchorBounded(store, boundary!, target, goalBoundary!);
+    }
+    return { ok: true, target, goalBoundary: goalBoundary! };
+  }
+
+  // fallback 分支：boundary 须为无 error 的 assistant。
+  if (!boundary || boundary.info.role !== "assistant" || boundary.info.error) {
+    return ambiguous();
+  }
+  const allIds = await orderedMessageIds({ sessionID });
+  const boundaryIndex = allIds.indexOf(candidate.boundaryMessageId);
+  if (boundaryIndex < 0) return ambiguous();
+  let startIndex = candidate.startMessageId ? allIds.indexOf(candidate.startMessageId) : -1;
+  if (startIndex < 0) {
+    startIndex = allIds.indexOf(String(boundary.info.parentID));
+  }
+  if (startIndex < 0 || startIndex > boundaryIndex) return ambiguous();
+  const start = await store.messageWithParts({
+    sessionID,
+    messageID: allIds[startIndex] as MessageId,
+  });
+  if (!start || start.info.role !== "user") return ambiguous();
+
+  // 区间 (start, boundary] 按 32 分块逐块判嵌套真实用户，与整包 slice.some 等价。
+  for (let offset = startIndex + 1; offset <= boundaryIndex; offset += 32) {
+    const slice = allIds.slice(offset, Math.min(offset + 32, boundaryIndex + 1));
+    const page = await messagesPage({ sessionID, messageIds: slice, limit: slice.length });
+    if (page.some((message) => isConversationRealUserTurnStarter(message))) {
+      return ambiguous();
+    }
+  }
+
+  const ordered = allIds.slice(startIndex, boundaryIndex + 1);
+  const target: StableForkTarget = {
+    productTurnId: candidate.productTurnId,
+    transcriptTurnId: String(boundary.info.anchor?.turnId ?? candidate.transcriptTurnId),
+    orderedMessageIds: ordered,
+    boundaryMessageId: candidate.boundaryMessageId,
+  };
+  const goalBoundary = await legacyGoalBoundaryBounded(store, boundary);
+  if (!goalBoundary) return ambiguous();
+  await persistResolvedAnchorBounded(store, boundary, target, goalBoundary);
+  return { ok: true, target, goalBoundary };
+}
+
+/** id 集序位校验：与整包 idsAreOrdered 等价（allIds 即稳定序，子集须严格递增）。 */
+function idsAreOrderedInIdSet(
+  allIds: readonly string[],
+  orderedMessageIds: readonly string[],
+  boundaryMessageId: string,
+): boolean {
+  if (
+    orderedMessageIds.length === 0 ||
+    orderedMessageIds.at(-1) !== boundaryMessageId ||
+    new Set(orderedMessageIds).size !== orderedMessageIds.length
+  ) {
+    return false;
+  }
+  const indexById = new Map(allIds.map((id, index) => [id, index]));
+  let previous = -1;
+  for (const messageId of orderedMessageIds) {
+    const index = indexById.get(messageId);
+    if (index === undefined || index <= previous) return false;
+    previous = index;
+  }
+  return true;
+}
+
+/** legacy goalBoundary 有界版：与整包版逐分支一致，只把 boundary 改为点读结果。 */
+async function legacyGoalBoundaryBounded(
+  store: SessionStorePort,
+  boundary: MessageWithParts,
+): Promise<StableForkGoalBoundaryMetadata | null> {
+  if (await store.readTarget({ sessionID: boundary.info.sessionID })) return null;
+  if (!store.sessionEntries) return { kind: "none" };
+  const entries = await store.sessionEntries({
+    sessionID: boundary.info.sessionID,
+    type: SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
+  });
+  return entries.length === 0 ? { kind: "none" } : null;
+}
+
+/** 锚点补写有界版：以点读到的 boundary.info 展开 saveMessage，与整包版等价。 */
+async function persistResolvedAnchorBounded(
+  store: SessionStorePort,
+  boundary: MessageWithParts,
+  target: StableForkTarget,
+  goalBoundary: StableForkGoalBoundaryMetadata,
+): Promise<void> {
+  await store.saveMessage({
     ...boundary.info,
     anchor: {
       ...boundary.info.anchor,

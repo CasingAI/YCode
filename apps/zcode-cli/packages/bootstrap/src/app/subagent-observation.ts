@@ -6,6 +6,7 @@ import {
   type SessionStorePort,
 } from "@zcode/contracts";
 import type { AgentRuntime } from "@zcode/core";
+import type { MessageWithParts } from "@zcode/contracts";
 import type { ZCodeSessionSubagentsResult } from "@zcode/shared";
 import { projectSessionTranscript, type SessionTranscriptMessage } from "../session-transcript.js";
 import {
@@ -28,6 +29,36 @@ type ObservationDeps = {
   sessionStore: SessionStorePort;
   runtime: AgentRuntime;
 };
+
+/** 分块页大小与全仓有界读取约定一致（32）。 */
+const CHILD_TRANSCRIPT_PAGE_SIZE = 32;
+
+/**
+ * 子代理历史分块迭代（入口清单 #30）：先在存储层定有序 id 集，再按页
+ * messagesPage 逐条交给消费回调，消费顺序与整包读时逐字一致。
+ * 缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+ */
+export async function forEachChildMessageBounded(
+  store: SessionStorePort,
+  sessionID: SessionId,
+  consume: (message: MessageWithParts) => void,
+): Promise<void> {
+  if (!store.orderedMessageIds || !store.messagesPage) {
+    throw new Error(
+      "session store does not implement orderedMessageIds/messagesPage; refusing unbounded child transcript read",
+    );
+  }
+  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage;
+  const ids = await orderedMessageIds({ sessionID });
+  for (let offset = 0; offset < ids.length; offset += CHILD_TRANSCRIPT_PAGE_SIZE) {
+    const slice = ids.slice(offset, offset + CHILD_TRANSCRIPT_PAGE_SIZE);
+    const page = await messagesPage({ sessionID, messageIds: slice, limit: slice.length });
+    for (const message of page) {
+      consume(message);
+    }
+  }
+}
 
 /** The app owns storage and lifecycle interpretation; the TUI receives a read model. */
 export function createSubagentObservation(deps: ObservationDeps) {
@@ -103,7 +134,8 @@ export function createSubagentObservation(deps: ObservationDeps) {
       // Read persisted history first, then the event tail. For messages with a
       // complete live stream, replay replaces persisted text instead of appending
       // it twice. Later events are admitted strictly after this watermark.
-      const persisted = await deps.sessionStore.messages({ sessionID: sessionId });
+      // 历史消息改分块逐条消费（入口清单 #30）：解码峰值不随历史增长；
+      // 事件面三处 getEvents 仍按 E5 登记残留，不在本批收窄。
       const events = await eventStore.getEvents(sessionId);
       const replayMessageIds = new Set<string>();
       for (const event of events) {
@@ -116,14 +148,16 @@ export function createSubagentObservation(deps: ObservationDeps) {
           replayMessageIds.add(payload.assistantMessageId);
         }
       }
-      const messages = persisted.flatMap((message) =>
-        replayMessageIds.has(message.info.id)
-          ? [{ id: message.info.id, content: "", role: "agent" as const }]
-          : projectSessionTranscript([message]).map((projected) => ({
-              ...projected,
-              id: message.info.id,
-            })),
-      );
+      const messages: Array<SessionTranscriptMessage & { id?: string }> = [];
+      await forEachChildMessageBounded(deps.sessionStore, sessionId, (message) => {
+        if (replayMessageIds.has(message.info.id)) {
+          messages.push({ id: message.info.id, content: "", role: "agent" });
+        } else {
+          for (const projected of projectSessionTranscript([message])) {
+            messages.push({ ...projected, id: message.info.id });
+          }
+        }
+      });
       return {
         sessionId,
         messages,

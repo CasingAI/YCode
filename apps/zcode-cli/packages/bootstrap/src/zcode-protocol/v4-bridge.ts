@@ -53,7 +53,7 @@ import type {
 } from "../zcode-protocol-v4/product-projection.js";
 import { PersistentCommandIndex } from "../zcode-protocol-v4/persistent-command-index.js";
 import { queueItemIdForCommand } from "../zcode-protocol-v4/command-inbox.js";
-import { resolveStableForkTargetFromTranscript } from "../zcode-protocol-v4/stable-fork-target.js";
+import { resolveStableForkTargetBounded } from "../zcode-protocol-v4/stable-fork-target.js";
 import { shouldAutoDrainV4QueueHead } from "../zcode-protocol-v4/queue-auto-drain.js";
 import { persistAssistantFeedback } from "../zcode-protocol-v4/assistant-feedback-persistence.js";
 import {
@@ -1263,10 +1263,11 @@ export function createConversationV4Gateway(
       if (!candidate.ok) return candidate;
       const store = context.deps.sessionStore;
       if (!store) return { ok: false, reasonCode: "guard.forkTargetAmbiguous" };
-      const messages = await store.messages({ sessionID: sessionId as SessionId });
-      return await resolveStableForkTargetFromTranscript({
+      // 有界解析（入口清单 #32）：点读 boundary/start + id 集序位校验，整包版
+      // 纯函数保留作差分预言机；事件面定位仍在同一入口内按 E3 登记。
+      return await resolveStableForkTargetBounded({
         candidate: candidate.candidate,
-        messages,
+        sessionID: sessionId as SessionId,
         store,
       });
     },
@@ -1285,19 +1286,31 @@ export function createConversationV4Gateway(
     resolveUserMessageIdForRow: async (sessionId, rowId) => {
       const turnId = context.v4Gateway?.getTurnIdForRow(sessionId, rowId) ?? null;
       const sessionStore = context.deps.sessionStore;
-      if (!turnId || !sessionStore) return null;
-      const messages = await sessionStore.messages({
-        sessionID: sessionId as SessionId,
-      });
-      const user = messages
-        .filter(
-          (message) =>
+      if (!turnId || !sessionStore || !sessionStore.messagesPage) return null;
+      // 自尾向前分块扫描（入口清单 #32 定位行）：找最后一个满足条件的真实
+      // 用户轮起始消息，命中即停；页大小与全仓有界读取约定一致（32）。
+      const messagesPage = sessionStore.messagesPage;
+      let beforeMessageId: string | undefined;
+      for (;;) {
+        const page = await messagesPage({
+          sessionID: sessionId as SessionId,
+          ...(beforeMessageId ? { beforeMessageId } : {}),
+          limit: 32,
+          tail: true,
+        });
+        for (let index = page.length - 1; index >= 0; index--) {
+          const message = page[index]!;
+          if (
             message.info.role === "user" &&
             String(message.info.anchor?.turnId ?? "") === turnId &&
-            isConversationRealUserTurnStarter(message),
-        )
-        .at(-1);
-      return user ? String(user.info.id) : null;
+            isConversationRealUserTurnStarter(message)
+          ) {
+            return String(message.info.id);
+          }
+        }
+        if (page.length < 32) return null;
+        beforeMessageId = String(page[0]!.info.id);
+      }
     },
     // retryTurn 原 prompt 解析：assistant messageId → parentID（user 消息）→ 文本。
     // 数据源 = core sessionStore（transcript 权威）；实现放 binder 只因 deps 注入点
@@ -1305,14 +1318,17 @@ export function createConversationV4Gateway(
     resolveTurnUserPrompt: async (sessionId, assistantMessageId) => {
       const sessionStore = context.deps.sessionStore;
       if (!sessionStore) return null;
-      const messages = await sessionStore.messages({
+      // 双点读（入口清单 #32 定位行）：assistant 按 id 点读取 parentID，
+      // 再点读其 user 父消息拼文本；text 片段按空串拼接，与旧整包版一致。
+      const assistant = await sessionStore.messageWithParts({
         sessionID: sessionId as SessionId,
+        messageID: assistantMessageId as MessageId,
       });
-      const assistantInfo = messages.find(
-        (message) => message.info.id === assistantMessageId,
-      )?.info;
-      if (assistantInfo?.role !== "assistant") return null;
-      const user = messages.find((message) => message.info.id === assistantInfo.parentID);
+      if (assistant?.info.role !== "assistant") return null;
+      const user = await sessionStore.messageWithParts({
+        sessionID: sessionId as SessionId,
+        messageID: assistant.info.parentID as MessageId,
+      });
       if (!user || user.info.role !== "user") return null;
       const text = user.parts
         .filter(
@@ -1499,10 +1515,11 @@ export function createConversationV4Gateway(
       if (!record) throw new Error("proto.sessionNotFound");
       const store = context.deps.sessionStore;
       if (!store) throw new Error("fault.command.stableForkStoreUnavailable");
-      const messages = await store.messages({ sessionID: sessionId as SessionId });
-      const boundary = messages.find(
-        (message) => String(message.info.id) === target.boundaryMessageId,
-      );
+      // boundary 定位点读（入口清单 #32）：只需该条 assistant 的模型/档位字段。
+      const boundary = await store.messageWithParts({
+        sessionID: sessionId as SessionId,
+        messageID: target.boundaryMessageId as MessageId,
+      });
       if (boundary?.info.role !== "assistant") {
         throw new Error("guard.forkTargetAmbiguous");
       }
@@ -1548,12 +1565,11 @@ export function createConversationV4Gateway(
       if (!record) throw new Error("proto.sessionNotFound");
       const store = context.deps.sessionStore;
       if (!store) throw new Error("fault.command.stableForkStoreUnavailable");
-      const messages = await store.messages({
+      // 目标定位点读（入口清单 #32）：只需该条 user 的模型选择与 anchor。
+      const targetMessage = await store.messageWithParts({
         sessionID: sessionId as SessionId,
+        messageID: editTarget.transcriptMessageId as MessageId,
       });
-      const targetMessage = messages.find(
-        (message) => String(message.info.id) === editTarget.transcriptMessageId,
-      );
       if (targetMessage?.info.role !== "user") {
         throw new Error("guard.latestQueryEditOnly");
       }
@@ -1619,11 +1635,37 @@ export function createConversationV4Gateway(
         };
       }
       if (!goalBoundary) {
-        const targetIndex = messages.indexOf(targetMessage);
-        const previousAssistant = messages
-          .slice(0, targetIndex)
-          .reverse()
-          .find((message) => message.info.role === "assistant");
+        // 无事件面先验时的回退（入口清单 #32）：在目标之前自尾向前分块找最近
+        // assistant，取其 anchor.goalBoundary，与旧整包 slice+reverse 语义一致。
+        // 事件面（TurnStarted 前最后一个 TargetChanged）仍按 E3 登记，不在本批。
+        if (!store.orderedMessageIds || !store.messagesPage) {
+          throw new Error("guard.forkTargetAmbiguous");
+        }
+        const orderedMessageIds = store.orderedMessageIds;
+        const messagesPage = store.messagesPage;
+        const allIds = await orderedMessageIds({ sessionID: sessionId as SessionId });
+        const targetIndex = allIds.indexOf(String(targetMessage.info.id));
+        if (targetIndex < 0) throw new Error("guard.forkTargetAmbiguous");
+        let previousAssistant: MessageWithParts | null = null;
+        for (
+          let end = targetIndex;
+          end > 0 && previousAssistant === null;
+        ) {
+          const start = Math.max(0, end - 32);
+          const slice = allIds.slice(start, end);
+          const page = await messagesPage({
+            sessionID: sessionId as SessionId,
+            messageIds: slice,
+            limit: slice.length,
+          });
+          for (let index = page.length - 1; index >= 0; index--) {
+            if (page[index]!.info.role === "assistant") {
+              previousAssistant = page[index]!;
+              break;
+            }
+          }
+          end = start;
+        }
         goalBoundary = previousAssistant?.info.anchor?.goalBoundary ?? null;
         if (!previousAssistant) goalBoundary = { kind: "none" };
       }

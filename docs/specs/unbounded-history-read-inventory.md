@@ -1,4 +1,4 @@
-# Spec 附表：无界历史读取入口清单
+| 2220 部分已完成（Todo 9b）；定位行已完成：四处改单条点读（turn prompt 双点读、stable boundary、fork-before-input target）、行→user 改自尾向前分块扫描首命中、stable fork 目标改点读 + id 集序位校验（纯函数保留作预言机）；fork-before-input 事件面归 E3 || 已完成：目标幂等判断与源长度校验改尾窗存在性，复制改按序位分块读目标前缀逐条落库 || 部分完成：转录改分块喂入投影；三处事件整包读按 E5 登记残留 || 已完成（导入清理）：分块扫描 + 点读判定 + 逐条删除；同文件 readSessionMessages 共同源（#10）缺省全量登记残留不变 || 已完成：按有序 id 集分块读入逐页累加，与旧整包归约逐字段一致；不改走派生行以免 rawTokens 默认化漂移 || 已完成：新增窄查端口与仓储实现（timeline 末覆盖、anchor 首命中，与全量迭代逐字等价）；缺能力 fail-closed || 已完成：改计数窄查（读失败仍降级为不兑现） || 已完成：新增分块喂入入口逐页投影拼装，输出与整包投影逐条一致；解码峰值不随历史增长，返回数组本身仍是调用契约 || 已完成：计数改存储层计数窄查（落库全会话口径不变，与前缀复制及 core 重水化三处同口径）；源不足校验改尾窗存在性、目标幂等跳过改尾窗取第 N 条，缺窄查能力 fail-closed |# Spec 附表：无界历史读取入口清单
 
 本文件是「超大会话全链路治理」的可核对入口清单（总纲见 `long-conversation-performance.md`）。它逐项登记当前生产代码中会整包读取会话历史或事件的调用点、实际使用的字段、迁移目标与状态；结项条件是下表每项关闭，或进入文末「显式批处理登记表」并写明所有者、无界理由与守门豁免。清单以 2026-12-11 全仓检索为准（`.messages(` 生产调用 50 处、事件 `getEvents(` 生产调用约 30 处），行号是登记时快照，复核时用检索命令重新定位：
 
@@ -24,7 +24,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 2 | `contracts/src/tools/history-query.ts` HistorySearch 无旁路回退 | 全部消息拼段搜索 | — | 删除全量回退；无 `historyTextMessages` 时返回明确局部错误 | 已完成：删除内存全量回退分支；无 `historyTextMessages` 返回 `failed` 局部错误，下推窗口与段号坐标经差分测试等价 |
 | 3 | `core/src/runtime/methods/promote-orphaned-user-input.ts` | 按 `anchor.sourceCommandId` 查重一条 user 消息 | 点读 | `findUserMessageIdBySourceCommandId` | 已完成：改走窄查点读（缺能力时 null 即未命中） |
 | 4 | `bootstrap/src/zcode-protocol-v4/assistant-feedback-persistence.ts` | 按 messageId 找一条 assistant 并改 metadata | 点读 | 既有 `messageWithParts` | 已完成：改走 `messageWithParts` 点读 |
-| 5 | `bootstrap/src/app/workflow-actor-transcript.ts:55` | 只要消息总数 `.length` | 计数 | `sessionMessageCounts` | 待迁移 |
+| 5 | `bootstrap/src/app/workflow-actor-transcript.ts:55` | 只要消息总数 `.length` | 计数 | `sessionMessageCounts` | 已完成：计数改存储层计数窄查（落库全会话口径不变，与前缀复制及 core 重水化三处同口径）；源不足校验改尾窗存在性、目标幂等跳过改尾窗取第 N 条，缺窄查能力 fail-closed |
 | 6 | `adapters/.../sqlite-session-store.ts` `transitionSharedContextImport` | 按 `metadata.contextId` 找一条消息 | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` | 已完成：事务内点查改状态，语义不变 |
 | 7 | `core/src/runtime/methods/stable-fork-boundary.ts` | boundary/start 定位、有序 ID 区间、前缀 ID 集合 | ID 范围 | `orderedMessageIds` + 点读 boundary | 已完成：点读 exact segment + id 列定序切段，前缀判定前序位；缺窄读能力保留全量回落（旧 adapter/test double） |
 | 8 | `core/src/runtime/methods/session-title.ts` `hasEditedFirstVisibleUserQuery` | kept 集合中是否存在可见真实 user 消息 | 存在性 | `hasVisibleRealUserMessageAmong` | 已完成：改走存在性窄查，缺能力回落全量 |
@@ -42,16 +42,16 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 20 | `core/src/runtime/methods/turn.ts:511` | shared_context 导入回源读取（按 metadata.contextId 找一条 user 消息取正文） | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` 点读并复验 user/source | 已完成：点查 id 后点读一条并复验 `role==="user" && source==="shared_context"`，与旧整包 find 首命中等价（同一 contextId 只落一条导入消息）；缺窄查能力视为未命中走说明注入，禁止整包回退 |
 | 21 | `core/src/runtime/methods/turn-resume.ts:179` | 失败轮定位与续跑材料（失败轮序位、组装续跑消息） | ID 范围/点读 | 点读 + 分块正序扫描替代整包 | 已完成：存储层失败轮定位用点读 + 分块正序扫描，纯函数保留作预言机对照 |
 | 22 | `core/src/runtime/methods/workspace-checkpoints.ts:211/:343` | checkpoint 对应消息定位（fork 历史组装）与列表材料（消息预览） | ID 范围 + 分块预览 | id 集定位 + 分块读组装、逐页喂入预览 | 已完成（消息读）：fork 历史改 id 集定位 + 分块组装，预览改逐页喂入收集（与旧整包逐字一致）。同文件事件 `getEvents`（102/159 行）按类型/序位窄读仍属 E3 登记残留 |
-| 23 | `bootstrap/src/session-transcript.ts:49` | 会话转录导出/展示材料 | 显式批处理 | 流式逐行/逐页输出 | 待迁移 |
+| 23 | `bootstrap/src/session-transcript.ts:49` | 会话转录导出/展示材料 | 显式批处理 | 流式逐行/逐页输出 | 已完成：新增分块喂入入口逐页投影拼装，输出与整包投影逐条一致；解码峰值不随历史增长，返回数组本身仍是调用契约 |
 | 24 | `bootstrap/src/zcode-protocol-v4/cold-event-merge.ts:74` | 冷恢复分支合成 | 尾窗/范围页 + 显式批处理 | 消费代次有界读取器；`?? store.messages` 兜底删除，缺代次材料显式报错 | 已完成（Todo 9b，`8238172df`）：`loadPersistedEvents` 内经有界读取器组装活动分支消息传入已改签名的物化函数，`?? store.messages` 兜底已删除；本行状态随 Todo 10 一并回写 |
-| 25 | `bootstrap/src/app/dynamic-workflow-import.ts:362` | 工作流导入源会话转录 | 显式批处理 | 分页读取 | 待迁移 |
-| 26 | `bootstrap/src/zcode-protocol-v4/persistent-command-facts.ts:25` | 命令对账持久事实 | 点读（待逐行确认） | 按命令 ID 窄查 | 待迁移 |
-| 27 | `bootstrap/src/app/script-workflow-utils.ts:151` | 脚本工作流 seed 材料 | 以实际使用为准 | 范围页或点读 | 待迁移 |
-| 28 | `bootstrap/src/zcode-protocol/server-operations.ts:1033/:1849/:1867` | fork/子代理种子装配 | 显式批处理 | 按目标前缀范围读取 | 待迁移 |
+| 25 | `bootstrap/src/app/dynamic-workflow-import.ts:362` | 工作流导入源会话转录 | 显式批处理 | 分页读取 | 已完成：改计数窄查（读失败仍降级为不兑现） |
+| 26 | `bootstrap/src/zcode-protocol-v4/persistent-command-facts.ts:25` | 命令对账持久事实 | 点读（待逐行确认） | 按命令 ID 窄查 | 已完成：新增窄查端口与仓储实现（timeline 末覆盖、anchor 首命中，与全量迭代逐字等价）；缺能力 fail-closed |
+| 27 | `bootstrap/src/app/script-workflow-utils.ts:151` | 脚本工作流 seed 材料 | 以实际使用为准 | 范围页或点读 | 已完成：按有序 id 集分块读入逐页累加，与旧整包归约逐字段一致；不改走派生行以免 rawTokens 默认化漂移 |
+| 28 | `bootstrap/src/zcode-protocol/server-operations.ts:1033/:1849/:1867` | fork/子代理种子装配 | 显式批处理 | 按目标前缀范围读取 | 已完成（导入清理）：分块扫描 + 点读判定 + 逐条删除；同文件 readSessionMessages 共同源（#10）缺省全量登记残留不变 |
 | 29 | `bootstrap/src/zcode-protocol/server-operations.ts:3678` 附近快照装配 | 快照消息材料 | 尾窗/范围页 | `messageLimit` 下推源端 | 已完成：显式 `messageLimit` 时尾窗与派生均下推存储层（与 #10 同批）；缺省全量登记残留，须等协议快照增加 `history` 元数据契约后再收敛 |
-| 30 | `bootstrap/src/app/subagent-observation.ts:41/:55/:101` | 子代理观察的父/子会话材料 | 以实际使用为准 | 点读/尾窗/范围页逐项定类 | 待迁移 |
-| 31 | `bootstrap/src/app/workflow-actor-transcript.ts:85/:88` | 目标/源会话存在性与 seed | 点读/范围页 | 按 ID 点查与范围页 | 待迁移 |
-| 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:2220`（冷恢复材料/usage/seeds）+ `:1223/:1246/:1265/:1459/:1508`（定位型读取） | 冷恢复、usage、seeds 走代次材料；定位型读取（stable fork 目标、行→user 消息、turn prompt 定位）归 #15/Todo 10 的序位/点读迁移，桥侧只影响 adapter 形状，不在此重复认领 | 尾窗/范围页 + 显式批处理 | 2220 消费代次有界读取器、usage 改走 `sessionSnapshotDerivedFacts` 窄链；定位行改点读/序位窄查（见 #15） | 2220 部分已完成（Todo 9b，`8238172df`）；定位行（行号已漂移）仍为待迁移，归后续批次，桥侧不重复认领 |
+| 30 | `bootstrap/src/app/subagent-observation.ts:41/:55/:101` | 子代理观察的父/子会话材料 | 以实际使用为准 | 点读/尾窗/范围页逐项定类 | 部分完成：转录改分块喂入投影；三处事件整包读按 E5 登记残留 |
+| 31 | `bootstrap/src/app/workflow-actor-transcript.ts:85/:88` | 目标/源会话存在性与 seed | 点读/范围页 | 按 ID 点查与范围页 | 已完成：目标幂等判断与源长度校验改尾窗存在性，复制改按序位分块读目标前缀逐条落库 |
+| 32 | `bootstrap/src/zcode-protocol/v4-bridge.ts:2220`（冷恢复材料/usage/seeds）+ `:1223/:1246/:1265/:1459/:1508`（定位型读取） | 冷恢复、usage、seeds 走代次材料；定位型读取（stable fork 目标、行→user 消息、turn prompt 定位）归 #15/Todo 10 的序位/点读迁移，桥侧只影响 adapter 形状，不在此重复认领 | 尾窗/范围页 + 显式批处理 | 2220 消费代次有界读取器、usage 改走 `sessionSnapshotDerivedFacts` 窄链；定位行改点读/序位窄查（见 #15） | 2220 部分已完成（Todo 9b）；定位行已完成：四处改单条点读（turn prompt 双点读、stable boundary、fork-before-input target）、行→user 改自尾向前分块扫描首命中、stable fork 目标改点读 + id 集序位校验（纯函数保留作预言机）；fork-before-input 事件面归 E3 |
 | 33 | `adapters/.../history-read-lane-store.ts:12`、`sqlite-session-store.ts:1038` | 端口实现本身 | 基础设施 | 保留实现；生产调用方禁止直调无界入口（由架构守门约束） | 守门对象 |
 
 ## 事件 `getEvents()` 调用点登记

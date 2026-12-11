@@ -1,4 +1,4 @@
-import type { MessageWithParts, SessionId, SessionStorePort } from "@zcode/contracts";
+import type { SessionId, SessionStorePort } from "@zcode/contracts";
 import type { CommandAck } from "@zcode/shared/zcode-protocol-v4";
 import type { PersistentCommandFactSource } from "./persistent-command-index.js";
 import { isRecoverableUserInputRecord, sourceCommandIdOfSessionInput } from "./session-input-facts.js";
@@ -21,8 +21,17 @@ export async function loadPersistentCommandFacts(
   sessionId: SessionId,
   options: { discardAdmittedOnLoad?: boolean } = {},
 ): Promise<Partial<Record<PersistentCommandFactSource, CommandAck[]>>> {
-  const [messages, entries, discardedInputs] = await Promise.all([
-    store.messages({ sessionID: sessionId }),
+  // 命令事实双口径窄查（入口清单 #26）：timeline/anchor 两列均由存储层按稳定序
+  // 首次出现去重返回，与旧全量迭代逐字等价；缺能力显式报错（fail-closed），
+  // 禁止回落全量整包读取。
+  if (!store.sourceCommandIdFacts) {
+    throw new Error(
+      "session store does not implement sourceCommandIdFacts; refusing unbounded command facts read",
+    );
+  }
+  const sourceCommandIdFacts = store.sourceCommandIdFacts;
+  const [commandFacts, entries, discardedInputs] = await Promise.all([
+    sourceCommandIdFacts({ sessionID: sessionId }),
     store.sessionEntries?.({ sessionID: sessionId, type: V4_COMMAND_FACT_SESSION_ENTRY }) ?? [],
     options.discardAdmittedOnLoad
       ? (store.listSessionInputs?.({ sessionID: sessionId }) ?? [])
@@ -40,19 +49,19 @@ export async function loadPersistentCommandFacts(
     discarded: new Map(),
   };
 
-  for (const message of messages as MessageWithParts[]) {
-    for (const part of message.parts) {
-      if (part.type !== "timeline" || !part.sourceCommandId) continue;
-      facts.timeline.set(part.sourceCommandId, {
-        commandId: part.sourceCommandId,
-        status: "accepted",
-        revisionAtDecision: 0,
-      });
-    }
-    const sourceCommandId = message.info.anchor?.sourceCommandId;
-    if (!sourceCommandId || facts.transcript.has(sourceCommandId)) continue;
-    facts.transcript.set(sourceCommandId, {
-      commandId: sourceCommandId,
+  // timeline 侧：窄查已按首次出现去重；值恒为 accepted/0，与全量 Map 尾覆盖等价。
+  // anchor 侧：窄查已首命中去重；保留 has 跳过守卫，与全量首命中语义一致。
+  for (const commandId of commandFacts.timelineSourceCommandIds) {
+    facts.timeline.set(commandId, {
+      commandId,
+      status: "accepted",
+      revisionAtDecision: 0,
+    });
+  }
+  for (const commandId of commandFacts.anchorSourceCommandIds) {
+    if (facts.transcript.has(commandId)) continue;
+    facts.transcript.set(commandId, {
+      commandId,
       status: "accepted",
       revisionAtDecision: 0,
     });

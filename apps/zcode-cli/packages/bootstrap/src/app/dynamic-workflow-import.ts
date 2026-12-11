@@ -359,8 +359,13 @@ async function honorsBoundary(
   boundary: number,
 ): Promise<boolean> {
   try {
-    const messages = await transcripts.messages({ sessionID: sessionId as SessionId });
-    return messages.length >= boundary;
+    // 计数窄查（入口清单 #25）：只需落库总数是否达标，不读任何消息行。
+    // 缺计数能力与读失败同等降级为「兑现不了」（返回 false），既有降级语义不变。
+    if (!transcripts.sessionMessageCounts) return false;
+    const counts = await transcripts.sessionMessageCounts({
+      sessionIDs: [sessionId as SessionId],
+    });
+    return (counts[String(sessionId)] ?? 0) >= boundary;
   } catch {
     return false;
   }
