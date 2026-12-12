@@ -166,13 +166,34 @@ export function buildToolOutput(result: ToolResultPayload, toolCallId: string): 
   const display = result.display?.kind === "node_repl_images" ? undefined : result.display;
   const headBytes = PROTOCOL_V4_LIMITS.toolOutputFinalHeadBytes;
   const tailBytes = PROTOCOL_V4_LIMITS.toolOutputFinalTailBytes;
+  // UTF-16 码元数 × 3 是 UTF-8 字节数的严格上界（BMP 每码元最多 3 字节，代理对
+  // 2 码元 4 字节）：短输出直接放行，不为字节度量扫描全文。大会话折叠时这里
+  // 曾对每条工具输出全量编码+计量，是冷订阅投影窗口的物理热点。
+  if (text.length * 3 <= headBytes + tailBytes) {
+    return { text, ...(display ? { display } : {}) };
+  }
   const totalBytes = Buffer.byteLength(text, "utf8");
   if (totalBytes <= headBytes + tailBytes) {
     return { text, ...(display ? { display } : {}) };
   }
-  const buffer = Buffer.from(text, "utf8");
-  const head = buffer.subarray(0, headBytes).toString("utf8");
-  const tail = buffer.subarray(buffer.length - tailBytes).toString("utf8");
+  // 截断只需要头尾各 32K 字节：UTF-8 编码逐字符前缀/后缀保持，完整码元片段的
+  // 编码字节与全文编码的头尾完全一致，无需全文编码。切片必须落在代理对边界上，
+  // 孤立半对会被编码成替换符、改变字节序列，导致输出与全文编码路径不一致。
+  let headUnits = headBytes;
+  if (headUnits < text.length) {
+    const last = text.charCodeAt(headUnits - 1);
+    if (last >= 0xd800 && last <= 0xdbff) headUnits -= 1;
+  }
+  const head = Buffer.from(text.slice(0, headUnits), "utf8")
+    .subarray(0, headBytes)
+    .toString("utf8");
+  let tailUnits = tailBytes;
+  if (tailUnits < text.length) {
+    const first = text.charCodeAt(text.length - tailUnits);
+    if (first >= 0xdc00 && first <= 0xdfff) tailUnits += 1;
+  }
+  const tailBuffer = Buffer.from(text.slice(-tailUnits), "utf8");
+  const tail = tailBuffer.subarray(tailBuffer.length - tailBytes).toString("utf8");
   return {
     text: `${head}\n…\n${tail}`,
     ...(display ? { display } : {}),

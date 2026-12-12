@@ -153,6 +153,10 @@ const PROJECTION_TERMINAL_RESERVE_BYTES = 64 * 1024;
 // 不会让 payload 上界低估。
 const HYDRATION_ACTION_BYTES_PER_WIRE_ROW = 128;
 const HYDRATION_EVENT_WIRE_OVERHEAD_BYTES = 64;
+// 抽样计量步长：真实序列化每 8 个非测量事件一次，其余按近期样本均值外推增长。
+// 中途估算只决定何时触发精确重测，超限判定始终以精确测量为准，末条事件必然
+// 精确测量收口，估算偏差只影响重测频率，不改变 fail-closed 语义。
+const HYDRATION_MEASURE_SAMPLE_STRIDE = 8;
 // logical snapshot frame 中 sequence number 同时出现在 frame.toSeq 与 snapshot.seq。
 const HYDRATION_SEQUENCE_NUMBER_OCCURRENCES = 2;
 
@@ -813,6 +817,8 @@ export class ConversationTopicPublisher {
       this.projection.getSnapshot().seq,
     );
     let encodedGrowthSinceMeasurement = 0;
+    let sampledHydrationEventBytes = 0;
+    let hydrationSampleStrideCursor = 0;
 
     for (let index = 0; index < events.length; index += 1) {
       const event = events[index]!;
@@ -844,9 +850,23 @@ export class ConversationTopicPublisher {
           return wireRowIds.has(rowId);
         });
         if (wireDeltas.length > 0) {
-          encodedGrowthSinceMeasurement +=
-            coldHydrationJsonByteLength({ kind: "deltas", deltas: wireDeltas }) +
-            HYDRATION_EVENT_WIRE_OVERHEAD_BYTES;
+          if (hydrationSampleStrideCursor > 0) {
+            // 非抽样事件：按近期样本均值外推增长（见抽样计量步长常量说明）。
+            encodedGrowthSinceMeasurement +=
+              sampledHydrationEventBytes + HYDRATION_EVENT_WIRE_OVERHEAD_BYTES;
+            hydrationSampleStrideCursor -= 1;
+          } else {
+            const exactBytes =
+              coldHydrationJsonByteLength({ kind: "deltas", deltas: wireDeltas }) +
+              HYDRATION_EVENT_WIRE_OVERHEAD_BYTES;
+            encodedGrowthSinceMeasurement += exactBytes;
+            // 指数滑动均值偏向近期事件，事件尺寸漂移时外推不至于滞后过久。
+            sampledHydrationEventBytes =
+              sampledHydrationEventBytes === 0
+                ? exactBytes
+                : (sampledHydrationEventBytes * 3 + exactBytes) / 4;
+            hydrationSampleStrideCursor = HYDRATION_MEASURE_SAMPLE_STRIDE - 1;
+          }
         }
       }
 
