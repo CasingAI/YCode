@@ -287,6 +287,12 @@ function makeHarness({ messages, events }) {
       getEventsCalls += 1;
       return realStore.getEvents(sessionId);
     },
+    // 与生产 eventsByType 同口径的内存等价实现（过滤后返回全序子集），仅供 bench fixture。
+    eventsByType: async (sessionId, types) => {
+      const wanted = new Set(types);
+      const all = await realStore.getEvents(sessionId);
+      return all.filter((event) => wanted.has(event.type));
+    },
   };
 
   const record = {
@@ -311,6 +317,65 @@ function makeHarness({ messages, events }) {
     readTarget: async () => GOAL,
     listSessions: async () => [],
     sessionEntries: async () => [],
+    orderedMessageIds: async () => messages.map((message) => message.info.id),
+    // 与仓储 sessionIndexFacts 同口径的内存等价实现（隔离基准只测生产入口耗时，
+    // 派生正确性由 sessionIndexSnapshotLightRead.test.ts 钉死）；仅供 bench fixture。
+    sessionIndexFacts: async ({ activeMessageIds } = {}) => {
+      const allowed = activeMessageIds ? new Set(activeMessageIds) : undefined;
+      const scoped = allowed ? messages.filter((m) => allowed.has(m.info.id)) : messages;
+      let latestModel;
+      let hasUserVisibleContent = false;
+      let hasCompletedVisibleAssistantTurn = false;
+      let derivedTitleText;
+      let firstUserMessage;
+      const searchableParts = [];
+      for (const message of scoped) {
+        const info = message.info;
+        if (info.role === "assistant" && info.providerId && info.modelId) {
+          latestModel = { providerId: info.providerId, modelId: info.modelId };
+        }
+        const text = message.parts
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
+        if (!text) continue;
+        hasUserVisibleContent = true;
+        if (firstUserMessage === undefined && info.role === "user") {
+          firstUserMessage = { createdAt: info.time.created, text };
+          if (derivedTitleText === undefined) derivedTitleText = text;
+        }
+        if (info.role === "assistant" && info.finish === "stop") {
+          hasCompletedVisibleAssistantTurn = true;
+        }
+        const textParts = message.parts.filter((part) => part.type === "text");
+        searchableParts.push(
+          ...(info.role === "assistant" ? textParts.slice(-1) : textParts).map((part) =>
+            part.text.trim(),
+          ),
+        );
+      }
+      // 与 searchableTextFromMessages 同算法（含 20 万上限口径），保证两路逐字可比。
+      let searchableText = "";
+      {
+        const parts = [];
+        let total = 0;
+        for (const content of searchableParts) {
+          if (!content) continue;
+          parts.push(content);
+          total += content.length;
+          if (total >= 200_000) break;
+        }
+        searchableText = parts.join("\n").slice(0, 200_000);
+      }
+      return {
+        ...(latestModel ? { latestModel } : {}),
+        hasUserVisibleContent,
+        hasCompletedVisibleAssistantTurn,
+        ...(derivedTitleText !== undefined ? { derivedTitleText } : {}),
+        ...(firstUserMessage ? { firstUserMessage } : {}),
+        searchableText,
+      };
+    },
   };
   const slowLogger = { warn: () => {}, info: () => {}, debug: () => {}, error: () => {} };
   const context = {
@@ -626,9 +691,10 @@ async function improvedFullRead(harness) {
 }
 async function improvedIndexResync(harness) {
   const light = await readSessionIndexSnapshot(harness.context, { sessionId: SESSION_ID });
-  const searchable = searchableTextFromMessages(light.messages, light.projection.target);
-  const parsed = light;
-  return { light: parsed, searchable };
+  // 轻量契约不再内嵌 messages（见 buildSessionIndexSnapshot）：搜索正文由存储窄查
+  // 派生后经 indexFacts.searchableText 承载，与基线同算法结果逐字对比即等价证明。
+  const searchable = light.indexFacts.searchableText;
+  return { light, searchable };
 }
 
 // ── 编辑预览 fixture（注入慢 IO 假端口；无改造前后之分，只测当前成本）────
@@ -684,7 +750,14 @@ function makePreviewHarness() {
     workspaceRoot: wsRoot,
     rootTraceContext: { traceId: "trace-preview-bench", turnId: "turn-preview-bench" },
     logger: { info: () => {}, warn: () => {}, error: () => {} },
-    eventStore: { getEvents: async () => events },
+    eventStore: {
+      getEvents: async () => events,
+      // 与生产 eventsByType 同口径的内存等价实现，仅供 bench fixture。
+      eventsByType: async (_sessionId, types) => {
+        const wanted = new Set(types);
+        return events.filter((event) => wanted.has(event.type));
+      },
+    },
     artifactStore: {
       readToolResultArtifact: async ({ uri }) => {
         await delay(PREVIEW_IO_DELAY_MS);
