@@ -4128,17 +4128,36 @@ async function snapshotWithDiagnostics(
       phaseDurationsMs[phase] = Date.now() - phaseStartedAt;
     }
   };
-  // 同次装配内三路派生共用一份事件材料：只发起一次 getEvents，并行阶段 await 同一个
-  // promise；各自仍从同一数组过滤/分配序号，输出与逐次读取路径逐字段一致。
-  const sharedEventsPromise = record.eventStore.getEvents(record.app.sessionId as SessionId);
+  // 快照事件材料（清单 E1）：协议序号路必须按 append 全序分块喂入既有投影状态机，
+  // 不得用 raw seq 或类型子集代替；rewind 与 usage 两路只消费单类事件，各走
+  // `eventsByType` 窄查。v4 冷路径缺窄查能力已在上层 fail-closed；旧
+  // adapter/test double 缺能力时保留单次全量材料回落（只读一次，不形成跨请求缓存），
+  // 与 `readProtocolSessionEvents` 的缺页能力回落同一兼容口径。
+  const hasEventNarrowReads = Boolean(record.eventStore.eventsByType);
+  const hasEventPageRead = Boolean(record.eventStore.eventsPage);
+  let sharedEventsPromise: Promise<SessionEvent[]> | undefined;
+  const readSharedEventsOnce = (): Promise<SessionEvent[]> => {
+    sharedEventsPromise ??= record.eventStore.getEvents(record.app.sessionId as SessionId);
+    return sharedEventsPromise;
+  };
   const deriveEventSeq = async (): Promise<number> => {
-    const events = await sharedEventsPromise;
+    // 序号路优先全序分块（`getProtocolEventSeq` 内部页间不重置投影状态）；缺分页
+    // 能力时才消费同次装配已取的单份全量材料，输出仍与逐次读取逐字段一致。
+    if (hasEventPageRead) {
+      await readProtocolSessionEvents(context, record, record.deliveryKind);
+      return getProtocolEventSequenceState(record, record.deliveryKind).lastSeq;
+    }
+    const events = await readSharedEventsOnce();
     return deriveProtocolEventSeqFromEvents(context, record, record.deliveryKind, events);
   };
   const deriveRewindEvents = async (): Promise<SessionEvent[]> =>
-    deriveRewindEventsFromEvents(await sharedEventsPromise);
+    hasEventNarrowReads
+      ? readSessionRewindEvents(record)
+      : deriveRewindEventsFromEvents(await readSharedEventsOnce());
   const deriveContextUsageBreakdownEvents = async (): Promise<SessionEvent[]> =>
-    deriveContextUsageBreakdownEventsFromEvents(await sharedEventsPromise);
+    hasEventNarrowReads
+      ? readSessionContextUsageBreakdownEvents(record)
+      : deriveContextUsageBreakdownEventsFromEvents(await readSharedEventsOnce());
   const explicitLimit = options.messageLimit;
   // 缺省有界（docs/specs/long-conversation-performance.md「旧协议快照有界口径」）：
   // 未传 messageLimit 时按缺省上限源端取尾窗并回填 history；显式上限仍按既有口径。

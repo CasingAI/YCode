@@ -26,11 +26,47 @@ function buildEvents(): SessionEvent[] {
     traceId: "trace-event-reuse",
   };
   return [
-    { ...base, id: "evt-1", type: SessionEventType.SessionCreated, sequenceNumber: 1, payload: { contextWindow: 200_000 } },
-    { ...base, id: "evt-2", type: SessionEventType.ModelComplete, sequenceNumber: 2, payload: { usage: { inputTokens: 10, outputTokens: 5 } } },
-    { ...base, id: "evt-3", type: SessionEventType.RewindTriggered, sequenceNumber: 3, payload: { rewindId: "rewind-event-reuse", scope: "conversation", strategy: "active_chain", targetMessageId: "msg-user-1", createdMessageId: "msg-user-2" } },
-    { ...base, id: "evt-4", type: SessionEventType.ModelComplete, sequenceNumber: 4, payload: { usage: { inputTokens: 20, outputTokens: 7 } } },
-    { ...base, id: "evt-5", type: "model_network_status", sequenceNumber: 5, payload: { querySource: "session_title" } },
+    {
+      ...base,
+      id: "evt-1",
+      type: SessionEventType.SessionCreated,
+      sequenceNumber: 1,
+      payload: { contextWindow: 200_000 },
+    },
+    {
+      ...base,
+      id: "evt-2",
+      type: SessionEventType.ModelComplete,
+      sequenceNumber: 2,
+      payload: { usage: { inputTokens: 10, outputTokens: 5 } },
+    },
+    {
+      ...base,
+      id: "evt-3",
+      type: SessionEventType.RewindTriggered,
+      sequenceNumber: 3,
+      payload: {
+        rewindId: "rewind-event-reuse",
+        scope: "conversation",
+        strategy: "active_chain",
+        targetMessageId: "msg-user-1",
+        createdMessageId: "msg-user-2",
+      },
+    },
+    {
+      ...base,
+      id: "evt-4",
+      type: SessionEventType.ModelComplete,
+      sequenceNumber: 4,
+      payload: { usage: { inputTokens: 20, outputTokens: 7 } },
+    },
+    {
+      ...base,
+      id: "evt-5",
+      type: "model_network_status",
+      sequenceNumber: 5,
+      payload: { querySource: "session_title" },
+    },
   ] as unknown as SessionEvent[];
 }
 
@@ -115,11 +151,15 @@ function buildProjection(): SessionProjection {
 interface Harness {
   context: ZCodeProtocolAgentServerContext;
   getEventsCalls(): number;
+  eventsPageCalls(): number;
+  eventsByTypeCalls(): number;
   resetCounters(): void;
 }
 
-function makeHarness(events: readonly SessionEvent[]): Harness {
+function makeHarness(events: readonly SessionEvent[], withNarrowEventReads = false): Harness {
   let getEventsCalls = 0;
+  let eventsPageCalls = 0;
+  let eventsByTypeCalls = 0;
   const app = {
     sessionId: SESSION_ID,
     traceId: "trace-event-reuse",
@@ -138,19 +178,43 @@ function makeHarness(events: readonly SessionEvent[]): Harness {
       getSessionModelSelection: () => undefined,
     },
   };
+  const eventStore: Record<string, unknown> = {
+    getEvents: async () => {
+      getEventsCalls += 1;
+      return [...events];
+    },
+    getLatestSequenceNumber: async () =>
+      events.reduce((maximum, event) => Math.max(maximum, event.sequenceNumber), 0),
+  };
+  if (withNarrowEventReads) {
+    // 生产形态替身：分页按 append 序切片，类型窄查按 types 过滤；两者均计数，
+    // 用来证明快照装配在能力齐备时不再调用整包 getEvents。
+    eventStore.eventsPage = async (input: {
+      afterAppendedCount?: number;
+      types?: readonly SessionEvent["type"][];
+      limit: number;
+    }) => {
+      eventsPageCalls += 1;
+      const matched = input.types?.length
+        ? events.filter((event) => input.types?.includes(event.type))
+        : [...events];
+      const start = input.afterAppendedCount ?? 0;
+      return matched.slice(start, start + input.limit);
+    };
+    eventStore.eventsByType = async (input: { types: readonly SessionEvent["type"][] }) => {
+      eventsByTypeCalls += 1;
+      return events.filter((event) => input.types.includes(event.type));
+    };
+  }
   const record = {
     app,
-    eventStore: {
-      getEvents: async () => {
-        getEventsCalls += 1;
-        return [...events];
-      },
-      getLatestSequenceNumber: async () =>
-        events.reduce((maximum, event) => Math.max(maximum, event.sequenceNumber), 0),
-    },
+    eventStore,
     taskType: "interactive",
     persistence: "immediate",
-    workspace: { workspacePath: "C:/ws/test/__event_reuse_fixture__", workspaceKey: "ws-event-reuse" },
+    workspace: {
+      workspacePath: "C:/ws/test/__event_reuse_fixture__",
+      workspaceKey: "ws-event-reuse",
+    },
     createdAt: T0,
     updatedAt: T0 + 6_000,
     stateRevision: 1,
@@ -189,8 +253,12 @@ function makeHarness(events: readonly SessionEvent[]): Harness {
   return {
     context: context as unknown as ZCodeProtocolAgentServerContext,
     getEventsCalls: () => getEventsCalls,
+    eventsPageCalls: () => eventsPageCalls,
+    eventsByTypeCalls: () => eventsByTypeCalls,
     resetCounters: () => {
       getEventsCalls = 0;
+      eventsPageCalls = 0;
+      eventsByTypeCalls = 0;
     },
   };
 }
@@ -224,4 +292,26 @@ test("同次快照只读一次事件材料，序号与活动分支与逐次读�
   };
   assert.equal(harness.getEventsCalls(), 1, "第二次装配仍只读一次，且不是跨请求缓存命中");
   assert.equal(second.runtime.eventSeq, first.runtime.eventSeq, "两次装配协议序号必须一致");
+});
+
+test("窄查能力齐备时快照走分块与类型窄查且不读整包事件", async () => {
+  const events = buildEvents();
+  const narrowHarness = makeHarness(events, true);
+  const narrowSnapshot = (await readSession(narrowHarness.context, {
+    sessionId: SESSION_ID,
+  })) as {
+    runtime: { eventSeq: number };
+    messages: Array<{ info: { role: string }; parts: Array<{ text?: string }> }>;
+  };
+  assert.equal(narrowHarness.getEventsCalls(), 0, "能力齐备时快照装配不得调用整包 getEvents");
+  assert.ok(narrowHarness.eventsPageCalls() > 0, "协议序号路必须走 append 全序分块读取");
+  assert.ok(narrowHarness.eventsByTypeCalls() > 0, "rewind 与 usage 两路必须走类型窄查");
+  assert.equal(narrowSnapshot.runtime.eventSeq, 4, "分块序号结果必须与旧整包路径一致");
+  assert.deepEqual(
+    narrowSnapshot.messages.flatMap((message) =>
+      message.parts.flatMap((part) => (typeof part.text === "string" ? [part.text] : [])),
+    ),
+    ["回滚后的新问题"],
+    "类型窄查的 rewind 事件必须与旧整包过滤结果一致",
+  );
 });
