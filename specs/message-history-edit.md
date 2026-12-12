@@ -36,14 +36,13 @@
    - token 后无目标正文 → `emptyObjective`。
      拒绝时经 `cancelInputCommand` 取消队列项，以 `editUserQuery { disposition: "blocked", reasonCode }` 返回，编辑卡保持打开、行内展示原因（空目标键 `chat.edit.goalEmptyObjective`，其余复用 `chat.goal.*` 文案），**不发生任何截断、不写目标、不改档位**。通过时：目标正文取 token 之后的解析结果（`parseGoalObjectiveFromCommandText`，strip "replace " 前缀），`applyGoalCommand` 以 `delivery: "immediate"` 执行（落档 → setTarget → 续跑，落档档位即门禁解析出的同一档位——缺 delivery 会让受限判定读会话旧档、在 rewind 之后才拒绝，违反本条拒绝前置）。UI 侧：编辑卡在受限档下从斜杠面板排除 goal/target（与主 composer 同规则），但发送按钮保持可点，反馈一律走提交时门禁（不灰按钮——禁用态拿不到 hover/touch 事件，Web/手机端无处可见原因）。
 
-44. **编辑卡支持选择模型组**（2026-10-22 增补）：编辑卡复用主 composer 的模型控件簇，组条目与具体模型条目同在一个菜单里。选中组后卡片显示组名、档位控件隐藏（组意图不带档位），提交时随 `editUserQuery` 携带组意图。修复前编辑卡只传 `onSelectModel`、不传 `onSelectModelGroup`，工具条对组值走可选调用静默失败——菜单照常关闭但既没选中也没切换（死可供性）。
+10. **编辑卡支持选择模型组**（2026-10-22 增补）：编辑卡复用主 composer 的模型控件簇，组条目与具体模型条目同在一个菜单里。选中组后卡片显示组名、档位控件隐藏（组意图不带档位），提交时随 `editUserQuery` 携带组意图。修复前编辑卡只传 `onSelectModel`、不传 `onSelectModelGroup`，工具条对组值走可选调用静默失败——菜单照常关闭但既没选中也没切换（死可供性）。
     - **协议层**：`editUserQuery` payload 增加可选 `modelGroupIntent`（组 ID + 组名快照），与 `modelSelection` 互斥（superRefine 校验，与 `sendText` 同写法）。旧客户端不发该字段时 CLI 行为与之前完全一致。
     - **组身份的行投影**：提交意图带组意图（`TurnInputIntentMetadata.modelGroupIntent`），行投影带 `userInput.admissionModelGroupIntent`。编辑卡据此回填该轮当年的组身份——未显式改模型的重发沿用该轮的组（按组当前可用名单重钉），不降级为组内某个成员模型。
     - **CLI 裁决**：编辑重发走与发送同源的组裁决面（沿用 / 钉死 / 重钉 / 拒绝）。组不可用时在 **rewind 之前**拒绝：`editUserQuery` 返回 `disposition: "blocked"`、`reasonCode` 为 `modelGroup.deleted` / `modelGroup.noMembers`，历史不被截断、编辑卡保持打开，组失败文案复用 `chat.modelGroup.sendFailedDeleted` / `chat.modelGroup.sendFailedNoMembers`（与主 composer 发送失败同款）。
     - **落库与退出**：编辑重发选中的组写入该会话组钉死（与 Composer 选组同口径），胶囊显示组名、横幅记实际成员模型；编辑卡从组切到具体模型即退出组意图，提交只带具体模型并由 CLI 清掉会话组钉死。
 
 ### 编辑卡附件
-
 
 41. **编辑卡支持新增/删除附件**（2026-10-10 增补）：编辑卡除删除该轮原附件外，提供与主 composer 同源的新增附件入口（文件选择器、粘贴、外部文件拖放），复用 `useComposerAttachments` 行级实例（scope=`edit:<rowId>`，与主 composer 草稿 scope 隔离；不消费 add-to-chat 事件，不覆盖 E2E scope owner——`exposeE2EScopeKey: false`）。语义：
     - 上传依赖（`attachmentSessionId`/`attachmentPut`/runtime 生命周期）由宿主经 `ConversationRowRenderContext.editCardAttachments` 注入，编辑目标行所在会话即上传目标会话；注入缺席时编辑卡退回现状（只能删除原附件）。
@@ -89,7 +88,7 @@ Fork 对子代理历史的继承不沿用下方 workspace checkpoint 的引用�
 16. 弹窗确认前，完整时间线（含弱化预览）仍在视野内，此为唯一的反悔窗口；确认后不再有二级反悔。
 17. 文案（i18n）：动作与确认按钮使用「Undo + Send」表述（zh-CN：「撤销并重发」；具体键名实现时定，沿用 `chat.edit.*` 命名空间）。
 18. **编辑卡预填形态**（2026-10-07 增补）：开卡回填时命令 token 的呈现权威是行 `commandKind`，与气泡同一判定源——`sendGoalCommand` 行把首个 goal/target token 还原成命令芯片（id `prefill-slash:<命令名>`，图标与面板选中同源；芯片 `markdown` 存原始 token 切片，整框 getMarkdown 与原文逐字一致，提交重判链不受影响，整框最多一枚），正文照常染色；`sendText` 行与旧 snapshot 维持纯文本回填 + 文本匹配染色（编辑器是草稿面，染色表达「提交后将成为什么」）。细目见 `goal-command-scope-and-decoration.md`「编辑卡预填形态」。
-42. **编辑期间冻结时间线跟随**（2026-10-13 增补）：编辑卡打开期间时间线暂停自动跟随吸底，新消息只增长内容、不抢占视口，使编辑行留在虚拟化渲染窗口内不被卸载。语义：
+19. **编辑期间冻结时间线跟随**（2026-10-13 增补）：编辑卡打开期间时间线暂停自动跟随吸底，新消息只增长内容、不抢占视口，使编辑行留在虚拟化渲染窗口内不被卸载。语义：
     - 冻结条件：宿主 `editingRowId` 从 `null` 变为某个 rowId 即进入冻结；回到 `null` 即退出。冻结节流只在开卡/关卡两个时刻变化，不新增高频变化的 rowContext 字段。
     - 被抑制的自动滚动源：内容 commit 后的底部锚定贴底（`totalSize`/`rows` 变化的 layout effect）、live 尾高度变化的内容锚点动作、宽度 resize settle 后的吸底——三者最终都收敛到同一 `scrollToBottom` 入口，在冻结期间一律不执行。折叠锚点原有的抑制（`toggleAnchorRef`）保持不变，两者是并列的抑制源。
     - 不被拦截的：用户主动滚动（含滚轮/触摸/键盘/滚动条拖拽）与显式点击「回到底部」按钮（`handleBackToBottom`/`handleBackToLatest`）——前者经 scroll 事件照常改写跟随态，后者直接调用贴底，不受冻结影响。
@@ -97,11 +96,11 @@ Fork 对子代理历史的继承不沿用下方 workspace checkpoint 的引用�
     - 编辑中及编辑重发后的持续输出期间，测高校正只补偿同一稳定 turn 的 measurement 起点变化，不得撤销用户手动滚动。用户滚动与测高、内容提交、scroll 回调交错时仍保留用户净位移，具体规则见 `docs/specs/conversation-timeline-user-scroll-anchor.md`。
     - 冻结期间内容增长时视口不跳动；新消息堆积在视口下方时既有「回到底部」按钮（`shouldShowBackToBottom`：解除跟随即展示）照常提示，不新增按钮语义。
     - 已知边界：本规则只覆盖「跟随吸底把编辑行挤出渲染窗口」的丢失；流式结束导致末轮从 live 尾迁入虚拟历史区的跨容器重挂不在本规则内，另行处理。
-43. **确认在途期间草稿必须留在编辑器里**（2026-10-19 增补）：编辑提交是**延迟提交**——↑ 或 Enter 先弹撤销确认（规则 15 / `docs/specs/conversation-edit-undo-confirm.md`），用户确认后才真正发 `editUserQuery`。确认在途期间编辑卡保持打开，**编辑器内容一字不动**：
+20. **确认在途期间草稿必须留在编辑器里**（2026-10-19 增补）：编辑提交是**延迟提交**——↑ 或 Enter 先弹撤销确认（规则 15 / `docs/specs/conversation-edit-undo-confirm.md`），用户确认后才真正发 `editUserQuery`。确认在途期间编辑卡保持打开，**编辑器内容一字不动**：
     - 提交入口必须按「延迟/拒绝」语义返回（`ChatPromptEditor.onSubmit` 返回 `false`），让 Lexical 不自行 reset 编辑器；编辑器只在提交成功时清空，而成功路径会 `setEditing(false)` 卸载编辑卡。修复前提交入口返回 `undefined`，`shouldResetLexicalEditorAfterSubmit` 判定为「要清空」：提交瞬间草稿就被抹掉，用户点遮罩关掉确认框后只剩一个空输入框（`draft` 状态同步被清空，提交被拒的兜底路径还会因此发出空文本）。
     - 确认被取消 / 点遮罩 / 按 Esc 关闭时，编辑卡保持打开、文本与附件原样保留，用户可以改完再发；只有「显式取消（×）」与「提交成功」才是丢弃语义（规则 39 的停靠口径不变）。
     - 确认在途期间禁掉第二次提交（`pendingSubmit` 非空即禁用发送键与 Enter），避免同一份草稿走两条写入路径：确认框是全局单例，第二次请求会被 store 直接判为 `dismiss`，反手清掉待提交暂存。
-44. **预览等待反馈与迟到结果隔离**（2026-12-10 增补）：点击 ↑ / Enter 后、确认框出现前为本次提交尝试的 `previewing` 阶段：发送键必须显示加载指示，不得只置灰；同一尝试只能发起一次预览与确认。编辑卡显式取消、失焦关闭、被其他单卡顶掉、切换编辑目标或组件卸载时，本次尝试先失效，已发出的预览结果不得继续弹窗、置位冲突状态或进入提交，旧尝试的异常与 finally 不得清理新尝试。失效只丢弃 UI 结果，不宣称服务端计算已取消，提交仍以 CLI 的版本与文件复检为最终裁决；细则见 `docs/specs/conversation-edit-undo-confirm.md` 规则 9-10。
+21. **预览等待反馈与迟到结果隔离**（2026-12-10 增补）：点击 ↑ / Enter 后、确认框出现前为本次提交尝试的 `previewing` 阶段：发送键必须显示加载指示，不得只置灰；同一尝试只能发起一次预览与确认。编辑卡显式取消、失焦关闭、被其他单卡顶掉、切换编辑目标或组件卸载时，本次尝试先失效，已发出的预览结果不得继续弹窗、置位冲突状态或进入提交，旧尝试的异常与 finally 不得清理新尝试。失效只丢弃 UI 结果，不宣称服务端计算已取消，提交仍以 CLI 的版本与文件复检为最终裁决；细则见 `docs/specs/conversation-edit-undo-confirm.md` 规则 9-10。
 
 ### 提交确认弹窗的三态（2026-10-05 增补，竞品对照结论）
 
@@ -120,10 +119,12 @@ Fork 对子代理历史的继承不沿用下方 workspace checkpoint 的引用�
 ### 运行中与并发
 
 18. 编辑目标轮之后存在 running turn 时，沿用现有 `preemptActiveTurnAndWait` 停止后再截断。**内部抢占语义修订（2026-10-07 增补，真机 bug 修复）**：
-   - **内部抢占 ≠ 用户 Stop**：`editUserQuery` 的抢占必须传 `preserveQueueAutoDrainOnCancel: true`（与 `sendText` 立即发送 `session-flow.ts`、`sendQueuedNow` `queue.ts` 同源），被中止 turn 按 cancelled 收口时**不得**翻转 `queue.autoDrain` / 写入 `pauseReason:"stopped"`——否则重发输入一旦因 busy 尾巴入队，就会与「由于你中断了当前响应，队列已暂停」横幅叠加成需要用户手动恢复的死队列。
-   - **重发必须直接启动，不得落队**：抢占后的重发输入以 promotion lease（`acquireForegroundPromotionLease`，leaseId 形如 `edit-resend:<commandId>`，mode `after-current`）占住空闲位，`startPromptTurn` 带 `requireIdle: true`（sendText 立即发送同款）；lease 冲突在 rewind **之前**以 `V4InputAdmissionRejectedError` 拒绝，不留半程状态。配合此语义，`waitForSessionIdle` 的 idle 轮询必须覆盖 Core `hasActiveOrQueuedTurnWork()` 的全部 busy 信号（drain 活动、命令队列、activeTurn、reservation），仅排除编辑自身持有的 lease——只轮询 `activeAbortController` + `activeForegroundExecutionId` 会在旧 turn 收尾窗口误判 idle，把重发输入推进队列。
-   - **goal 语义与 send-now 一致**：抢占时 goal 照旧置 paused（`edit_user_query_goal_paused` 同源），不新增自动恢复；普通文本重发轮照常运行。
-   - **静态编辑路径不变**：无运行中 turn（无 `activeAbortController` 且无 Core 前台执行）的编辑不取 lease、不抢占，行为与既有语义完全一致。
+
+- **内部抢占 ≠ 用户 Stop**：`editUserQuery` 的抢占必须传 `preserveQueueAutoDrainOnCancel: true`（与 `sendText` 立即发送 `session-flow.ts`、`sendQueuedNow` `queue.ts` 同源），被中止 turn 按 cancelled 收口时**不得**翻转 `queue.autoDrain` / 写入 `pauseReason:"stopped"`——否则重发输入一旦因 busy 尾巴入队，就会与「由于你中断了当前响应，队列已暂停」横幅叠加成需要用户手动恢复的死队列。
+- **重发必须直接启动，不得落队**：抢占后的重发输入以 promotion lease（`acquireForegroundPromotionLease`，leaseId 形如 `edit-resend:<commandId>`，mode `after-current`）占住空闲位，`startPromptTurn` 带 `requireIdle: true`（sendText 立即发送同款）；lease 冲突在 rewind **之前**以 `V4InputAdmissionRejectedError` 拒绝，不留半程状态。配合此语义，`waitForSessionIdle` 的 idle 轮询必须覆盖 Core `hasActiveOrQueuedTurnWork()` 的全部 busy 信号（drain 活动、命令队列、activeTurn、reservation），仅排除编辑自身持有的 lease——只轮询 `activeAbortController` + `activeForegroundExecutionId` 会在旧 turn 收尾窗口误判 idle，把重发输入推进队列。
+- **goal 语义与 send-now 一致**：抢占时 goal 照旧置 paused（`edit_user_query_goal_paused` 同源），不新增自动恢复；普通文本重发轮照常运行。
+- **静态编辑路径不变**：无运行中 turn（无 `activeAbortController` 且无 Core 前台执行）的编辑不取 lease、不抢占，行为与既有语义完全一致。
+
 19. 队列中已 admit 的输入所属轮被剪除时，按现有 admission 语义清理/取消，不悬挂。
 20. `guard.latestQueryEditOnly` 错误码保留，语义收窄为**并发竞态防护**（提交时目标已不是可编辑目标，如另一端已发送新消息或已完成编辑），正常路径不再触发。
 
@@ -175,16 +176,16 @@ Fork 对子代理历史的继承不沿用下方 workspace checkpoint 的引用�
 18. **运行中编辑直接重跑**（规则 18 修订）：流式输出中编辑当前轮（或其后有 running 轮的）消息并发送 → 输出停止、历史截断、编辑后的输入**立即重新开跑**；全程无排队项出现、无「队列已暂停」横幅、无需手动再点发送。
 19. **运行中编辑不影响既有队列**：队列里已有排队项时运行中编辑重发 → 排队项保留且队列不被置成 stopped 暂停（autoDrain 保持），重发轮直接启动，队列项随后按 FIFO 继续。
 20. **静态编辑回归**：无运行中 turn 的会话编辑提交 → 行为与修订前一致（不取 lease、不抢占、直接 rewind + 重发）。
-18. **副屏回归**：副屏会话仍然没有任何文件回滚入口。
-19. **compact-edit 继承边界**：编辑历史产生的子会话只继承编辑点之前被复制的那一段历史的 checkpoint；编辑点之后的轮不产生继承条目。
-20. **编辑成 /goal 生效**（规则 8/42）：Agent 档下把普通消息编辑成 `/goal 修复登录` 提交 → 该轮截断、目标落为「修复登录」（不含 token）、自主续跑启动，行为与直接发送 /goal 一致。
-21. **编辑成 /goal 被拒**（规则 42）：Plan/Ask 档或带附件或裸 `/goal` 提交 → 编辑卡保持打开并行内展示原因，历史不截断、目标不变；随后取消编辑，原对话完整。
-22. **goal 行编辑回归**：goal 行删掉 token 提交 → 回归普通文本重发（不碰目标）；goal 行改 token 后正文 → 目标更新为新正文；对 goal 行 retry → 按原目标重发。
-23. **goal 行编辑卡形态**（规则 18，2026-10-07 增补）：打开 `/goal 完成计划` 这类行的编辑卡 → `/goal` 显示为带图标的命令芯片、「完成计划」染蓝，与气泡和命令面板同形态；不改字直接提交 → 行为与直接发送一致（目标正文不含 token）。sendText 行与旧 snapshot 开卡维持纯文本，原文含 `/goal` 字样时正文照旧染蓝。
-24. **goal 重发落库形态**（规则 8 落库形态，2026-10-07 增补）：普通消息编辑成 `/goal 修复登录` 提交 → 新落库行的可见文本为编辑原文（含 token），目标仍为「修复登录」；对 goal 行 retry → 新行可见文本为 `/goal <原目标>`；两者的气泡都画出 goal 芯片与作用域染色（不再出现「目标设置成功但标志消失」）。
-25. **编辑卡新增附件**（规则 41）：编辑带附件的历史消息 → 编辑卡 `+` 菜单出现附件项，经选择器/粘贴/外部拖放新增文件 → 新增件出现在编辑卡预览区并完成上传；保留原附件并新增一件提交 → 重发轮同时携带两者；删除全部原附件且不新增提交 → 重发轮无附件（显式 `[]` 语义不变）；新增件未上传完成时发送键禁用；编辑成 `/goal` 且带新增附件提交 → 被门禁拒绝（`guard.goalAttachmentsBlocked`），与直接发送同文案。
-26. **弹窗文件清单不溢出**（规则 31）：冲突弹窗列出超长绝对路径的文件（路径长度超过弹窗宽度）→ 路径以省略号截断、原因文案（如「当前文件已被外部修改」）完整显示在行内右侧；行宽不超过弹窗内容区，弹窗无横向滚动条，底部动作按钮始终可见。
-27. **编辑卡选组**（规则 44）：编辑历史消息 → 打开模型菜单 → 点「模型组」下的组 → 组条目呈选中态、卡片显示组名、档位控件隐藏 → 提交 → 该轮按组执行、会话组钉死写为该组；组已删或组内无可用成员时提交被拒（`modelGroup.deleted` / `modelGroup.noMembers`）、历史不被截断、编辑卡行内展示原因。
+21. **副屏回归**：副屏会话仍然没有任何文件回滚入口。
+22. **compact-edit 继承边界**：编辑历史产生的子会话只继承编辑点之前被复制的那一段历史的 checkpoint；编辑点之后的轮不产生继承条目。
+23. **编辑成 /goal 生效**（规则 8/42）：Agent 档下把普通消息编辑成 `/goal 修复登录` 提交 → 该轮截断、目标落为「修复登录」（不含 token）、自主续跑启动，行为与直接发送 /goal 一致。
+24. **编辑成 /goal 被拒**（规则 42）：Plan/Ask 档或带附件或裸 `/goal` 提交 → 编辑卡保持打开并行内展示原因，历史不截断、目标不变；随后取消编辑，原对话完整。
+25. **goal 行编辑回归**：goal 行删掉 token 提交 → 回归普通文本重发（不碰目标）；goal 行改 token 后正文 → 目标更新为新正文；对 goal 行 retry → 按原目标重发。
+26. **goal 行编辑卡形态**（规则 18，2026-10-07 增补）：打开 `/goal 完成计划` 这类行的编辑卡 → `/goal` 显示为带图标的命令芯片、「完成计划」染蓝，与气泡和命令面板同形态；不改字直接提交 → 行为与直接发送一致（目标正文不含 token）。sendText 行与旧 snapshot 开卡维持纯文本，原文含 `/goal` 字样时正文照旧染蓝。
+27. **goal 重发落库形态**（规则 8 落库形态，2026-10-07 增补）：普通消息编辑成 `/goal 修复登录` 提交 → 新落库行的可见文本为编辑原文（含 token），目标仍为「修复登录」；对 goal 行 retry → 新行可见文本为 `/goal <原目标>`；两者的气泡都画出 goal 芯片与作用域染色（不再出现「目标设置成功但标志消失」）。
+28. **编辑卡新增附件**（规则 41）：编辑带附件的历史消息 → 编辑卡 `+` 菜单出现附件项，经选择器/粘贴/外部拖放新增文件 → 新增件出现在编辑卡预览区并完成上传；保留原附件并新增一件提交 → 重发轮同时携带两者；删除全部原附件且不新增提交 → 重发轮无附件（显式 `[]` 语义不变）；新增件未上传完成时发送键禁用；编辑成 `/goal` 且带新增附件提交 → 被门禁拒绝（`guard.goalAttachmentsBlocked`），与直接发送同文案。
+29. **弹窗文件清单不溢出**（规则 31）：冲突弹窗列出超长绝对路径的文件（路径长度超过弹窗宽度）→ 路径以省略号截断、原因文案（如「当前文件已被外部修改」）完整显示在行内右侧；行宽不超过弹窗内容区，弹窗无横向滚动条，底部动作按钮始终可见。
+30. **编辑卡选组**（规则 44）：编辑历史消息 → 打开模型菜单 → 点「模型组」下的组 → 组条目呈选中态、卡片显示组名、档位控件隐藏 → 提交 → 该轮按组执行、会话组钉死写为该组；组已删或组内无可用成员时提交被拒（`modelGroup.deleted` / `modelGroup.noMembers`）、历史不被截断、编辑卡行内展示原因。
 
 ## 待定区（记录，不实现）
 
