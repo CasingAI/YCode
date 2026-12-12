@@ -391,7 +391,8 @@ type SessionResumeCompatField =
   | "toolDenylist"
   | "offPeakToolEnabled"
   | "automationEnabled"
-  | "dynamicWorkflowEnabled";
+  | "dynamicWorkflowEnabled"
+  | "messageLimit";
 type SessionSendCompatField =
   | "browserAmbientContext"
   | "automationId"
@@ -425,6 +426,9 @@ const SESSION_RESUME_OPTIONAL_COMPAT_FIELDS = new Set<SessionResumeCompatField>(
   "offPeakToolEnabled",
   "automationEnabled",
   "dynamicWorkflowEnabled",
+  // wire 上限下推：旧 app-server 不认时省略重试（回退缺省上限口径由新服务端承担），
+  // 不让只读 settings 快速路径因版本差硬失败。
+  "messageLimit",
 ]);
 const SESSION_SEND_OPTIONAL_COMPAT_FIELDS = new Set<SessionSendCompatField>([
   "browserAmbientContext",
@@ -757,6 +761,10 @@ function buildSessionResumeParams(
     // 同因：resume 不带该 flag 会让冷恢复丢掉 Cron 工具面。
     ...(params.automationEnabled === true && !omittedFields.has("automationEnabled")
       ? { automationEnabled: true }
+      : {}),
+    // wire 上限随 resume 下推源端取尾窗（只读 settings 路径传 1）；旧服务端不认时降级重试。
+    ...(params.messageLimit !== undefined && !omittedFields.has("messageLimit")
+      ? { messageLimit: params.messageLimit }
       : {}),
   };
 }

@@ -1096,6 +1096,15 @@ export const zcodeSessionStateSnapshotSchema = z
     projection: zcodeSessionProjectionSchema,
     runtime: zcodeSessionRuntimeStateSchema,
     messages: z.array(zcodeMessageWithPartsSchema),
+    // 历史窗口元数据（docs/specs/long-conversation-performance.md「旧协议快照有界口径」）：
+    // 与任务层 ZCodeTaskSnapshotHistory 同口径。缺省有界尾窗时回填；全量返回时缺席。
+    history: z
+      .object({
+        truncatedBefore: z.boolean(),
+        totalMessages: z.number().int().nonnegative(),
+      })
+      .strict()
+      .optional(),
     goalStats: zcodeSessionGoalStatsSchema.optional(),
     todos: z.array(zcodeSessionTodoItemSchema).optional(),
     todoGroups: z.array(zcodeSessionTodoGroupSchema).optional(),
@@ -1570,6 +1579,9 @@ export const zcodeSessionSubscribeParamsSchema = z
     deliveryKind: zcodeDeliveryKindSchema,
     afterSeq: z.number().int().nonnegative().optional(),
     includeSnapshot: z.boolean().default(false),
+    // 含快照时的 wire 消息上限（可选）：缺省按缺省上限源端取尾窗并回填 history，
+    // 与 read/resume 同口径（docs/specs/long-conversation-performance.md）。
+    messageLimit: z.number().int().positive().optional(),
   })
   .strict();
 export type ZCodeSessionSubscribeParams = z.infer<typeof zcodeSessionSubscribeParamsSchema>;
@@ -1658,6 +1670,10 @@ export const zcodeSessionResumeParamsSchema = z
     workspace: zcodeWorkspaceRefSchema.optional(),
     // 旧 session 尚无 runtime/model_selection entry 时，由同 task 的索引元数据提供迁移 hint。
     thoughtLevel: nonEmptyString.optional(),
+    // wire 消息上限（可选）：缺省按旧协议快照缺省上限源端取尾窗并回填 history
+    // （docs/specs/long-conversation-performance.md「旧协议快照有界口径」），
+    // 只读 settings 的调用方显式传 1。冷恢复代次材料不受此参数影响。
+    messageLimit: z.number().int().positive().optional(),
     mcpServers: z.array(zcodeProtocolMcpServerSchema).optional(),
     // 冷恢复重建 runtime 时必须沿用 create 的工具面约束（否则会绕过 allow/deny，尤其 CUA 会话）。
     toolAllowlist: z.array(nonEmptyString).optional(),

@@ -170,6 +170,8 @@ export interface ZCodeAgentSessionArtifactCleanupResult {
 export interface ZCodeAgentResumeSessionParams extends ZCodeAgentSessionTarget {
   model?: ModelSelection;
   thoughtLevel?: string;
+  // wire 消息上限：缺省由 CLI 按缺省上限源端取尾窗；只读 settings 路径显式传 1。
+  messageLimit?: number;
   mcpServers?: ZCodeAgentMcpServer[];
   // 冷恢复会重建 runtime，工具面隔离必须和 create 保持同一安全边界（CUA 只放行 zcode-cua 工具、
   // 禁 Bash 等）。否则 resume 后模型可见工具面/执行权限会比创建时更宽。

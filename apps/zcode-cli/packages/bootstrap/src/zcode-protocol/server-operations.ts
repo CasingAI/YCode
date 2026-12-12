@@ -1725,7 +1725,9 @@ export async function activateSessionForResume(
 export async function resumeSession(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionResumeParamsSchema, rawParams);
   const activated = await activateSessionForResume(context, params);
-  return await snapshot(context, activated.record, activated.knownSession);
+  return await snapshot(context, activated.record, activated.knownSession, {
+    ...(params.messageLimit ? { messageLimit: params.messageLimit } : {}),
+  });
 }
 
 async function repairLegacyRemoteSessionWorkspaceForResume(
@@ -2353,6 +2355,7 @@ export async function subscribeSession(
     sessionId: params.sessionId,
     snapshot: params.includeSnapshot
       ? await snapshot(context, record, undefined, {
+          ...(params.messageLimit ? { messageLimit: params.messageLimit } : {}),
           modelAvailability: "current",
         })
       : undefined,
@@ -4137,7 +4140,14 @@ async function snapshotWithDiagnostics(
   const deriveContextUsageBreakdownEvents = async (): Promise<SessionEvent[]> =>
     deriveContextUsageBreakdownEventsFromEvents(await sharedEventsPromise);
   const explicitLimit = options.messageLimit;
-  const wantsNarrow = explicitLimit !== undefined && explicitLimit > 0;
+  // 缺省有界（docs/specs/long-conversation-performance.md「旧协议快照有界口径」）：
+  // 未传 messageLimit 时按缺省上限源端取尾窗并回填 history；显式上限仍按既有口径。
+  // 能力缺席（旧 adapter/test double）时回落全量投影后内存切尾，history 同样回填。
+  const effectiveLimit =
+    explicitLimit !== undefined && explicitLimit > 0
+      ? explicitLimit
+      : DEFAULT_SNAPSHOT_MESSAGE_LIMIT;
+  const wantsNarrow = effectiveLimit > 0;
   // 窄查命中时 persistedMessages 置空、链结果在此捕获供装配后取尾窗；能力缺席回落全量。
   let narrowChainForSnapshot: SnapshotDerivedFactsChain | undefined;
   const readMessagesPhase = async (): Promise<MessageWithParts[]> => {
@@ -4182,11 +4192,16 @@ async function snapshotWithDiagnostics(
     : projectActiveSessionMessages(persistedMessages, session, rewindEvents);
   const activeBranchProjectionMs = Date.now() - activeBranchStartedAt;
   const partCount = messages.reduce((sum, message) => sum + message.parts.length, 0);
-  // 显式上限且窄查命中时，派生面走窄查、wire 面走源端尾窗；能力缺席回落全量投影切片。
+  // 上限（显式或缺省）且窄查命中时，派生面走窄查、wire 面走源端尾窗；能力缺席回落全量投影切片。
   const narrowChain = narrowChainForSnapshot;
   const wireMessages = narrowChain
-    ? await readTailWindowMessages(context, record, narrowChain, { limit: explicitLimit! })
-    : limitMessages(messages, explicitLimit);
+    ? await readTailWindowMessages(context, record, narrowChain, { limit: effectiveLimit })
+    : limitMessages(messages, effectiveLimit);
+  // history 口径：总数为活动分支 wire 口径条数（排除 ack 后），与 wireMessages 同源。
+  const snapshotHistory = buildSnapshotHistoryForWire(
+    narrowChain ? countWireMessagesExcludingAcks(narrowChain) : messages.length,
+    wireMessages.length,
+  );
   const slowLogMessageCount = narrowChain ? wireMessages.length : messages.length;
   const slowLogPartCount = narrowChain
     ? wireMessages.reduce((sum, message) => sum + message.parts.length, 0)
@@ -4204,6 +4219,7 @@ async function snapshotWithDiagnostics(
     app: record.app,
     deliveryKind: record.deliveryKind,
     ...(narrowChain ? { derivedFacts: narrowChain.facts } : {}),
+    ...(snapshotHistory ? { history: snapshotHistory } : {}),
     diagnostics: buildDiagnostics,
     eventSeq,
     fallbackCreatedAt: record.createdAt,
@@ -4415,6 +4431,33 @@ function asGoalCompletionVerification(
 
 function limitMessages<T>(messages: T[], limit?: number): T[] {
   return limit && limit > 0 ? messages.slice(-limit) : messages;
+}
+
+/**
+ * legacy 快照缺省 wire 上限（docs/specs/long-conversation-performance.md
+ * 「旧协议快照有界口径」）：未传 messageLimit 时源端取尾窗的条数上限，
+ * 与 history 元数据同口径回填。只读 settings 路径显式传 1，不走此缺省。
+ */
+const DEFAULT_SNAPSHOT_MESSAGE_LIMIT = 200;
+
+/** 活动分支 wire 口径总数：active id 集排除 rewind ack 后的条数。 */
+function countWireMessagesExcludingAcks(chain: SnapshotDerivedFactsChain): number {
+  const ackSet = new Set(chain.facts.rewindAckMessageIds.map(String));
+  return ackSet.size > 0
+    ? chain.activeMessageIds.filter((id) => !ackSet.has(id)).length
+    : chain.activeMessageIds.length;
+}
+
+/**
+ * history 回填口径：实际截断（返回条数小于总数）时回填；未截断时返回 undefined
+ * 保持全量快照形状（旧客户端无感）。总数为 wire 口径（排除 ack 后）。
+ */
+function buildSnapshotHistoryForWire(
+  totalMessages: number,
+  returnedMessages: number,
+): { truncatedBefore: boolean; totalMessages: number } | undefined {
+  if (returnedMessages >= totalMessages) return undefined;
+  return { truncatedBefore: true, totalMessages };
 }
 
 async function readSessionMessages(

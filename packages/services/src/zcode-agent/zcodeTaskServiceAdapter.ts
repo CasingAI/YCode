@@ -205,6 +205,8 @@ interface TaskTargetWithMcpServers extends TaskTarget {
   thoughtLevel?: string;
   mcpServers?: ZCodeAgentMcpServer[];
   toolDenylist?: string[];
+  // wire 上限下推到 resume（缺省不传时 CLI 按缺省上限取尾窗）。
+  messageLimit?: number;
 }
 
 type WorkspaceEventInput = string | ZCodeWorkspaceEventSubscriptionParams;
@@ -1171,6 +1173,7 @@ export function createZCodeTaskServiceAdapter(
       // replayable 手机端恢复仍经 task adapter，但 stale model guard 在
       // session resume 内执行；这里带上当前 UI 模型，避免只保护 desktop continuous 主链路。
       model: params.model ? parseModelPickerValue(params.model) : undefined,
+      ...(params.messageLimit ? { messageLimit: params.messageLimit } : {}),
       ...(thoughtLevel ? { thoughtLevel } : {}),
       ...(mcpServers ? { mcpServers } : {}),
       ...(params.toolDenylist ? { toolDenylist: params.toolDenylist } : {}),
@@ -1585,6 +1588,10 @@ export function createZCodeTaskServiceAdapter(
     return {
       meta,
       messages,
+      // 协议 history 透传（docs/specs/long-conversation-performance.md「旧协议快照有界口径」）：
+      // CLI 源端尾窗已截断时 UI 据此知道还有更早历史；Host 本地再截断由
+      // limitTaskSnapshotMessages 按同一字段口径续算，不二次猜测。
+      ...(snapshot.history ? { history: snapshot.history } : {}),
       fileChanges: [],
       configOptions: settingsToConfigOptions(snapshot.settings),
       // agent 协议 snapshot 含有 `/compact` 等命令；task facade 投影时必须保留，
@@ -2622,7 +2629,8 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async getTaskConfigOptions(params): Promise<ZCodeConfigOption[]> {
-      const snapshot = await resumeSnapshot(getTaskTarget(params.taskId));
+      // 只读 settings，显式尾窗 1 条走源端窄读（resume 已支持 messageLimit 下推）。
+      const snapshot = await resumeSnapshot({ ...getTaskTarget(params.taskId), messageLimit: 1 });
       return settingsToConfigOptions(snapshot.settings);
     },
 
@@ -3359,7 +3367,10 @@ function limitTaskSnapshotMessages(
   if (!limit) {
     return snapshot;
   }
-  const history = buildSnapshotHistory(snapshot.messages.length, limit);
+  // 协议已源端截断（snapshot.history.totalMessages 为 wire 总数）时，
+  // Host 再截断只能在该总数口径上续算，不得用本地条数覆盖总数。
+  const totalMessages = snapshot.history?.totalMessages ?? snapshot.messages.length;
+  const history = buildSnapshotHistory(totalMessages, limit);
   return {
     ...snapshot,
     messages: history.truncatedBefore ? snapshot.messages.slice(-limit) : snapshot.messages,

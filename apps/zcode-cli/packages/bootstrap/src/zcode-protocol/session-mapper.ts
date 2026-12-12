@@ -100,6 +100,11 @@ export async function buildSessionSnapshot(input: {
    * 缺席时保持全量路径（与派生面消费 input.messages 逐字一致）。
    */
   derivedFacts?: SessionSnapshotDerivedFacts;
+  /**
+   * 历史窗口元数据（缺省有界尾窗时由装配层传入）：透传到协议快照的 history 字段，
+   * 与任务层 ZCodeTaskSnapshotHistory 同口径。全量返回时缺席，旧客户端忽略。
+   */
+  history?: { truncatedBefore: boolean; totalMessages: number };
   slashCommandOptions?: ListProtocolSlashCommandsOptions;
   target?: SessionGoal | null;
   todos?: TodoItem[];
@@ -159,6 +164,7 @@ export async function buildSessionSnapshot(input: {
   }
   return {
     messages,
+    ...(input.history ? { history: input.history } : {}),
     projection: mapSessionProjection(projection),
     protocol: {
       name: ZCODE_PROTOCOL_NAME,
