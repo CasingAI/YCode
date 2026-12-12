@@ -2302,23 +2302,25 @@ export async function readSessionContextUsage(
 export async function readMessages(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionMessagesParamsSchema, rawParams);
   const record = requireSession(context, params.sessionId);
-  if (params.limit) {
-    const narrow = await readSnapshotDerivedFactsChain(context, record);
-    if (narrow) {
-      const messages = await readTailWindowMessages(context, record, narrow, {
-        afterMessageId: params.afterMessageId,
-        limit: params.limit,
-      });
-      return { messages };
-    }
+  // 缺省有界：无 limit 时按与快照相同的缺省上限（200 条 wire 消息）源端取尾窗，
+  // 与显式 limit 共用同一尾窗实现；确需全量必须显式传 limit 或走显式批处理通道。
+  const effectiveLimit = params.limit ?? DEFAULT_SNAPSHOT_MESSAGE_LIMIT;
+  const narrow = await readSnapshotDerivedFactsChain(context, record);
+  if (narrow) {
+    const messages = await readTailWindowMessages(context, record, narrow, {
+      afterMessageId: params.afterMessageId,
+      limit: effectiveLimit,
+    });
+    return { messages };
   }
+  // 能力缺席回落（旧 adapter/test double）：全量读活动分支投影后内存切尾，与能力齐备时等价。
   const allMessages = await readActiveSessionMessages(context, record);
   const afterMessageIndex = params.afterMessageId
     ? allMessages.findIndex((message) => String(message.info.id) === params.afterMessageId)
     : -1;
   const messages = afterMessageIndex >= 0 ? allMessages.slice(afterMessageIndex + 1) : allMessages;
   return {
-    messages: params.limit ? messages.slice(-params.limit) : messages,
+    messages: messages.slice(-effectiveLimit),
   };
 }
 

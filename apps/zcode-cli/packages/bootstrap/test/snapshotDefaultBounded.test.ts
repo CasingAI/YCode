@@ -7,7 +7,7 @@ import type {
   SessionProjection,
 } from "@zcode/contracts";
 import { SessionEventType } from "@zcode/contracts";
-import { readSession } from "../src/zcode-protocol/server-operations.js";
+import { readMessages, readSession } from "../src/zcode-protocol/server-operations.js";
 import type { ZCodeProtocolAgentServerContext } from "../src/zcode-protocol/server-types.js";
 
 // 旧协议快照缺省有界（docs/specs/long-conversation-performance.md「旧协议快照
@@ -251,4 +251,32 @@ test("历史总量不超过缺省上限时返回全量且不回填 history", asy
   } finally {
     context.deps.sessionStore.messages = original;
   }
+});
+
+// session/messages 缺省有界（docs/specs/long-conversation-performance.md
+// 「旧协议快照有界口径」）：未传 limit 时按与快照相同的缺省上限（200 条 wire
+// 消息）源端取尾窗；显式 limit 优先。确需全量必须显式传 limit。
+test("session/messages 缺省未传 limit 时只回尾窗 200 条（窄查与全量回落一致）", async () => {
+  for (const withNarrowReads of [true, false]) {
+    const harness = makeHarness(withNarrowReads);
+    const result = await readMessages(harness.context, { sessionId: SESSION_ID });
+    assert.equal(result.messages.length, 200, "缺省应只返回尾部 200 条 wire 消息");
+    assert.equal(
+      String(result.messages[0]!.info.id),
+      `msg-${MESSAGE_COUNT - 200}`,
+      "尾窗应从总数-200 处开始",
+    );
+    assert.equal(
+      String(result.messages.at(-1)!.info.id),
+      `msg-${MESSAGE_COUNT - 1}`,
+      "尾窗应以最新一条结束",
+    );
+  }
+});
+
+test("session/messages 显式 limit 优先于缺省上限", async () => {
+  const harness = makeHarness(true);
+  const result = await readMessages(harness.context, { sessionId: SESSION_ID, limit: 5 });
+  assert.equal(result.messages.length, 5);
+  assert.equal(String(result.messages[0]!.info.id), `msg-${MESSAGE_COUNT - 5}`);
 });
