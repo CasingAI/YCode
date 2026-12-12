@@ -2,7 +2,9 @@ import {
   EventReducer,
   SessionEventType,
   type SessionEvent,
+  type SessionEventStorePort,
   type SessionId,
+  type SessionProjection,
   type SessionStorePort,
 } from "@zcode/contracts";
 import type { AgentRuntime } from "@zcode/core";
@@ -32,6 +34,108 @@ type ObservationDeps = {
 
 /** 分块页大小与全仓有界读取约定一致（32）。 */
 const CHILD_TRANSCRIPT_PAGE_SIZE = 32;
+
+/**
+ * 父子关系事件窄读（入口清单 E5）：观察面只消费 `SubagentSpawned` /
+ * `SubagentStopped` 两类关系事件（`subagentEventRelations` 逐条过滤其余类型），
+ * 改走 `eventsByType` 源端窄查，输出与旧「整包读后过滤」逐条一致。
+ * 缺窄查能力显式报错（fail-closed），禁止回落全量整包。
+ */
+async function readSubagentRelationEventsBounded(
+  eventStore: SessionEventStorePort,
+  sessionID: SessionId,
+): Promise<SessionEvent[]> {
+  if (!eventStore.eventsByType) {
+    throw new Error(
+      "session event store does not implement eventsByType; refusing unbounded getEvents read",
+    );
+  }
+  // 真实 InMemorySessionEventStore 依赖实例 this（this.sessions），解构出的裸函数
+  // 丢 this 会在运行时崩溃；统一 bind 后再当局部别名使用。
+  const eventsByType = eventStore.eventsByType.bind(eventStore);
+  return eventsByType({
+    sessionID,
+    types: [SessionEventType.SubagentSpawned, SessionEventType.SubagentStopped],
+  });
+}
+
+/**
+ * 子会话终态分块归约（入口清单 E5）：投影只读归约后的 `status` 三类取值，
+ * 按 append 序分块喂入同一 `EventReducer.apply` 状态机，基点取空事件集的
+ * `reduce([])`，与旧 `reduce(getEvents())` 对每条事件逐个 `apply` 等价。
+ * 无事件返回 undefined，与旧 `events.length ? reduce(events) : undefined` 一致。
+ * 缺分页能力显式报错（fail-closed），禁止回落全量整包。
+ */
+async function projectChildSessionBounded(
+  eventStore: SessionEventStorePort,
+  sessionID: SessionId,
+): Promise<SessionProjection | undefined> {
+  if (!eventStore.eventsPage) {
+    throw new Error(
+      "session event store does not implement eventsPage; refusing unbounded getEvents read",
+    );
+  }
+  // 真实 store 方法依赖实例 this，解构出的裸函数丢 this 会在运行时崩溃。
+  const eventsPage = eventStore.eventsPage.bind(eventStore);
+  const reducer = new EventReducer();
+  let projection = reducer.reduce([]);
+  let appendedCount = 0;
+  let seen = 0;
+  for (;;) {
+    const page = await eventsPage({ sessionID, afterAppendedCount: appendedCount, limit: 256 });
+    if (page.length === 0) break;
+    appendedCount += page.length;
+    seen += page.length;
+    for (const event of page) {
+      projection = reducer.apply(projection, event);
+    }
+    if (page.length < 256) break;
+  }
+  return seen > 0 ? projection : undefined;
+}
+
+/**
+ * 子会话转录事件分块收集（入口清单 E5）：事件数组本身是 TUI 返回契约，仍返回
+ * 全量事件，但改走 `eventsPage` 按 append 序分块收集，解码峰值不随历史增长，
+ * 拼接结果与整包读取逐条一致；同次收集 `ModelStreaming(kind=start)` 的
+ * assistantMessageId，供转录替换判定。`sequenceNumber` 取最后一页末条，
+ * 与旧 `events.at(-1)?.sequenceNumber ?? 0` 一致（无事件为 0）。
+ * 缺分页能力显式报错（fail-closed），禁止回落全量整包。
+ */
+async function collectChildTranscriptEventsBounded(
+  eventStore: SessionEventStorePort,
+  sessionID: SessionId,
+): Promise<{ events: SessionEvent[]; replayMessageIds: Set<string>; sequenceNumber: number }> {
+  if (!eventStore.eventsPage) {
+    throw new Error(
+      "session event store does not implement eventsPage; refusing unbounded getEvents read",
+    );
+  }
+  const eventsPage = eventStore.eventsPage.bind(eventStore);
+  const events: SessionEvent[] = [];
+  const replayMessageIds = new Set<string>();
+  let appendedCount = 0;
+  let sequenceNumber = 0;
+  for (;;) {
+    const page = await eventsPage({ sessionID, afterAppendedCount: appendedCount, limit: 256 });
+    if (page.length === 0) break;
+    appendedCount += page.length;
+    for (const event of page) {
+      events.push(event);
+      sequenceNumber = event.sequenceNumber;
+      const payload = event.payload as Record<string, unknown>;
+      if (
+        event.type === SessionEventType.ModelStreaming &&
+        payload.kind === "start" &&
+        typeof payload.assistantMessageId === "string"
+      ) {
+        replayMessageIds.add(payload.assistantMessageId);
+      }
+    }
+    if (page.length < 256) break;
+  }
+  return { events, replayMessageIds, sequenceNumber };
+}
 
 /**
  * 子代理历史分块迭代（入口清单 #30）：先在存储层定有序 id 集，再按页
@@ -72,7 +176,7 @@ export function createSubagentObservation(deps: ObservationDeps) {
       const parentSession = await deps.sessionStore.getSession(deps.sessionId);
       if (!parentSession)
         return { revision: 0, childSessionIds: [], running: [], ended: { total: 0, items: [] } };
-      const parentEvents = await eventStore.getEvents(deps.sessionId);
+      const parentEvents = await readSubagentRelationEventsBounded(eventStore, deps.sessionId);
       const candidates = await readParentSubagentCandidates(
         deps.sessionStore,
         parentSession,
@@ -89,14 +193,14 @@ export function createSubagentObservation(deps: ObservationDeps) {
             session.taskType !== "subagent_child"
           )
             return null;
-          const [childOutcome, events] = await Promise.all([
+          const [childOutcome, projection] = await Promise.all([
             readChildSubagentOutcome(deps.sessionStore, sessionId),
-            eventStore.getEvents(sessionId),
+            projectChildSessionBounded(eventStore, sessionId),
           ]);
           return {
             session,
             childOutcome,
-            projection: events.length ? new EventReducer().reduce(events) : undefined,
+            projection,
           };
         }),
       );
@@ -136,20 +240,10 @@ export function createSubagentObservation(deps: ObservationDeps) {
       // Read persisted history first, then the event tail. For messages with a
       // complete live stream, replay replaces persisted text instead of appending
       // it twice. Later events are admitted strictly after this watermark.
-      // 历史消息改分块逐条消费（入口清单 #30）：解码峰值不随历史增长；
-      // 事件面三处 getEvents 仍按 E5 登记残留，不在本批收窄。
-      const events = await eventStore.getEvents(sessionId);
-      const replayMessageIds = new Set<string>();
-      for (const event of events) {
-        const payload = event.payload as Record<string, unknown>;
-        if (
-          event.type === SessionEventType.ModelStreaming &&
-          payload.kind === "start" &&
-          typeof payload.assistantMessageId === "string"
-        ) {
-          replayMessageIds.add(payload.assistantMessageId);
-        }
-      }
+      // 历史消息改分块逐条消费（入口清单 #30），事件面改分块收集（清单 E5）：
+      // 解码峰值不随历史增长；事件数组仍是返回契约，拼接与整包读取逐条一致。
+      const { events, replayMessageIds, sequenceNumber } =
+        await collectChildTranscriptEventsBounded(eventStore, sessionId);
       const messages: Array<SessionTranscriptMessage & { id?: string }> = [];
       await forEachChildMessageBounded(deps.sessionStore, sessionId, (message) => {
         if (replayMessageIds.has(message.info.id)) {
@@ -165,7 +259,7 @@ export function createSubagentObservation(deps: ObservationDeps) {
         messages,
         events,
         replayMessageIds: [...replayMessageIds],
-        sequenceNumber: events.at(-1)?.sequenceNumber ?? 0,
+        sequenceNumber,
       };
     },
   };

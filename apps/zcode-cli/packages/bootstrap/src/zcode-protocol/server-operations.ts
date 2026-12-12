@@ -1913,9 +1913,17 @@ export async function listSessionSubagents(
   }
   // 父候选分块窄读 + child 尾巴窄读（docs/specs/cold-resume-material-dedup.md）：
   // 不再整包读父转录与每个 child 转录；缺窄查能力 fail-closed。
-  const parentEvents = liveParent
-    ? await liveParent.eventStore.getEvents(parentSession.id).catch(() => [])
-    : [];
+  // 父关系事件只消费 SubagentSpawned/SubagentStopped 两类（清单 E5），改走
+  // eventsByType 源端窄查；缺能力或读取失败按既有降级语义返回空集，不回落整包。
+  const parentEvents =
+    liveParent && liveParent.eventStore.eventsByType
+      ? await liveParent.eventStore
+          .eventsByType({
+            sessionID: parentSession.id,
+            types: [SessionEventType.SubagentSpawned, SessionEventType.SubagentStopped],
+          })
+          .catch(() => [])
+      : [];
   const candidates = await readParentSubagentCandidates(store, parentSession, parentEvents);
   const sourceAgentIds = [
     ...new Set(candidates.flatMap((candidate) => (candidate.agentId ? [candidate.agentId] : []))),

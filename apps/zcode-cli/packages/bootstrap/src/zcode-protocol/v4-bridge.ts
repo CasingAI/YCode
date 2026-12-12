@@ -370,7 +370,17 @@ async function readConversationFileChanges(
   messageIds: readonly string[],
   targetTurnId?: TurnId | null,
 ): Promise<V4ConversationFileChangesResult> {
-  const events = await record.eventStore.getEvents(sessionId as SessionId);
+  // 文件变更只消费 CheckpointCreated 与 ModelComplete 两类事件（清单 E5）：
+  // 改走 eventsByType 源端窄查，与旧「整包读后按类型过滤」逐条一致；
+  // 缺窄查能力或读取失败按既有降级语义返回空结果，不回落全量整包。
+  const events = record.eventStore.eventsByType
+    ? await record.eventStore
+        .eventsByType({
+          sessionID: sessionId as SessionId,
+          types: [SessionEventType.CheckpointCreated, SessionEventType.ModelComplete],
+        })
+        .catch(() => [])
+    : [];
   return readConversationFileChangesFromEvents({
     events,
     messageIds,

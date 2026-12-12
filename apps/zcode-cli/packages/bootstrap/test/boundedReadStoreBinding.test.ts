@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createEventId,
   createMessageId,
   createPartId,
   createSessionId,
   createToolCallId,
+  createTraceId,
   createTurnId,
+  EventReducer,
+  InMemorySessionEventStore,
+  SessionEventType,
   type MessageId,
   type MessageWithParts,
+  type SessionEvent,
   type SessionId,
   type SessionInfo,
   type SessionStorePort,
@@ -17,7 +23,7 @@ import {
 import type { ScriptWorkflowRunStats } from "@zcode/contracts";
 import { projectSessionTranscriptBounded } from "../src/session-transcript.js";
 import { collectScriptWorkflowSessionStats } from "../src/app/script-workflow-utils.js";
-import { forEachChildMessageBounded } from "../src/app/subagent-observation.js";
+import { createSubagentObservation, forEachChildMessageBounded } from "../src/app/subagent-observation.js";
 import {
   readChildSubagentOutcome,
   readParentSubagentCandidates,
@@ -130,9 +136,10 @@ class OrderedMemoryStore {
     return this;
   }
 
-  async getSession(input: { sessionID: SessionId }): Promise<SessionInfo | null> {
+  async getSession(input: SessionId | { sessionID: SessionId }): Promise<SessionInfo | null> {
     this.assertBound();
-    return this.sessionById.get(input.sessionID) ?? null;
+    const sessionID = typeof input === "string" ? input : input.sessionID;
+    return this.sessionById.get(sessionID) ?? null;
   }
 
   async orderedMessageIds(input: { sessionID: SessionId }): Promise<string[]> {
@@ -339,4 +346,170 @@ test("readActiveBranchMessagesBounded 在类形态 store 上返回活动分支�
     messages.map((message) => String(message.info.id)),
     ["b_u_0", "b_a_0"],
   );
+});
+
+function sessionEvent(
+  sessionId: SessionId,
+  type: SessionEvent["type"],
+  sequenceNumber: number,
+  payload: Record<string, unknown>,
+  turnId?: string,
+): SessionEvent {
+  return {
+    id: createEventId(),
+    sessionId,
+    type,
+    sequenceNumber,
+    timestamp: new Date(1_700_000_000_000 + sequenceNumber * 1000),
+    traceId: createTraceId(),
+    payload,
+    ...(turnId ? { turnId: turnId as SessionEvent["turnId"] } : {}),
+  } as SessionEvent;
+}
+
+function childSessionInfo(id: SessionId, parentId: SessionId): SessionInfo {
+  return {
+    ...session(id, "subagent_child"),
+    parentID: parentId,
+  } as SessionInfo;
+}
+
+class CountingEventStore extends InMemorySessionEventStore {
+  getEventsCalls = 0;
+  eventsPageCalls = 0;
+  eventsByTypeCalls = 0;
+
+  override async getEvents(sessionId: SessionId): Promise<SessionEvent[]> {
+    this.getEventsCalls += 1;
+    return super.getEvents(sessionId);
+  }
+
+  override async eventsPage(input: {
+    sessionID: SessionId;
+    afterAppendedCount?: number;
+    types?: readonly SessionEvent["type"][];
+    limit: number;
+  }): Promise<SessionEvent[]> {
+    this.eventsPageCalls += 1;
+    return super.eventsPage(input);
+  }
+
+  override async eventsByType(input: {
+    sessionID: SessionId;
+    types: readonly SessionEvent["type"][];
+  }): Promise<SessionEvent[]> {
+    this.eventsByTypeCalls += 1;
+    return super.eventsByType(input);
+  }
+}
+
+test("readSubagents 走分块归约与两类窄查，不再整包读事件", async () => {
+  const parentId = createSessionId();
+  const childId = createSessionId("subagent_child");
+  const childRows = [
+    userMessage(childId, "c_u_0", "child 输入"),
+    assistantMessage(childId, "c_a_0", "child done"),
+  ];
+  const parentRows = [
+    assistantMessage(parentId, "p_a_0", "派发子代理", {
+      toolPart: legacyAgentToolPart(parentId, "p_a_0" as MessageId, childId),
+    }),
+  ];
+  const store = new OrderedMemoryStore()
+    .register(session(parentId, "interactive"), parentRows)
+    .register(childSessionInfo(childId, parentId), childRows);
+
+  const eventStore = new CountingEventStore();
+  await eventStore.append(
+    sessionEvent(parentId, SessionEventType.SubagentSpawned, 1, {
+      parentToolCallId: "call_parent",
+      childSessionId: childId,
+      agentId: "agent_e5",
+      description: "E5 观察",
+    }),
+  );
+  await eventStore.append(
+    sessionEvent(parentId, SessionEventType.TurnComplete, 2, { tokenCount: 12 }),
+  );
+  await eventStore.append(
+    sessionEvent(childId, SessionEventType.SessionCreated, 1, {
+      mode: "build",
+      contextWindow: 200_000,
+    }),
+  );
+  // 大量非瞬态事件撑分页（ModelStreaming 属瞬态会被保留策略淘汰，不用来凑页数）。
+  for (let index = 0; index < 300; index += 1) {
+    await eventStore.append(
+      sessionEvent(childId, SessionEventType.TurnComplete, 2 + index, { tokenCount: 1 }),
+    );
+  }
+  await eventStore.append(
+    sessionEvent(childId, SessionEventType.TurnError, 302, {
+      error: { type: "test", message: "boom" },
+    }),
+  );
+
+  const observation = createSubagentObservation({
+    sessionId: parentId,
+    sessionStore: store as unknown as SessionStorePort,
+    runtime: {
+      getSessionEventStore: () => eventStore,
+      getProjection: async () => undefined,
+    } as never,
+  });
+  const result = await observation.readSubagents({ endedLimit: 20 });
+
+  assert.equal(eventStore.getEventsCalls, 0, "观察面不得再整包读事件");
+  assert.ok(eventStore.eventsByTypeCalls >= 1, "父关系事件应走 eventsByType 窄查");
+  assert.ok(eventStore.eventsPageCalls >= 2, "子投影应跨页分块归约（302 条跨 2 页以上）");
+  assert.deepEqual(result.childSessionIds, [childId]);
+  assert.equal(result.ended.total, 1);
+  assert.equal(result.ended.items[0]?.status, "failed");
+  assert.equal(result.ended.items[0]?.title, "legacy async");
+});
+
+test("readSubagentTranscript 分块收集事件且水位与拼接全序一致", async () => {
+  const parentId = createSessionId();
+  const childId = createSessionId("subagent_child");
+  const childRows = [
+    userMessage(childId, "c_u_0", "child 输入"),
+    assistantMessage(childId, "c_a_0", "child 输出"),
+  ];
+  const store = new OrderedMemoryStore()
+    .register(session(parentId, "interactive"), [])
+    .register(childSessionInfo(childId, parentId), childRows);
+
+  const eventStore = new CountingEventStore();
+  await eventStore.append(
+    sessionEvent(childId, SessionEventType.ModelStreaming, 1, {
+      kind: "start",
+      assistantMessageId: "c_a_0",
+    }),
+  );
+  // 大量非瞬态事件撑分页（ModelStreaming 属瞬态会被保留策略淘汰，不用来凑页数）。
+  for (let index = 0; index < 300; index += 1) {
+    await eventStore.append(
+      sessionEvent(childId, SessionEventType.TurnComplete, 2 + index, { tokenCount: 1 }),
+    );
+  }
+
+  const observation = createSubagentObservation({
+    sessionId: parentId,
+    sessionStore: store as unknown as SessionStorePort,
+    runtime: {
+      getSessionEventStore: () => eventStore,
+      getProjection: async () => undefined,
+    } as never,
+  });
+  const snapshot = await observation.readSubagentTranscript(childId);
+
+  assert.equal(eventStore.getEventsCalls, 0, "转录不得再整包读事件");
+  assert.ok(eventStore.eventsPageCalls >= 2, "转录事件应跨页分块收集");
+  assert.equal(snapshot.events.length, 301);
+  assert.equal(snapshot.sequenceNumber, 301);
+  assert.deepEqual(snapshot.replayMessageIds, ["c_a_0"]);
+  const expected = new EventReducer().reduce(snapshot.events);
+  assert.equal(expected.status, "idle");
+  assert.equal(snapshot.messages.length, 2);
+  assert.equal(snapshot.messages[1]?.content, "");
 });
