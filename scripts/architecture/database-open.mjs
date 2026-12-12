@@ -1,3 +1,4 @@
+import { excessHistoryReads } from "./unbounded-history-read.mjs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { posix } from "./policy.mjs";
@@ -24,9 +25,23 @@ export async function databaseOpenViolations({ cwd, files, modulesByFile, violat
       /(^|\/)(test|tests|__tests__|dist|dist-server|dist-browser)\//.test(`${relative}/`) ||
       /\.test\.[a-z]+$/.test(relative) ||
       /\.spec\.[a-z]+$/.test(relative);
-    if (excluded || DATABASE_OPEN_REGISTERED.has(relative)) continue;
+    if (excluded) continue;
     const source = await fs.readFile(file, "utf8");
-    if (!source.includes("new DatabaseSync")) continue;
+    const cli = relative.match(/^apps\/zcode-cli\/packages\/([^/]+\/src\/.+)$/);
+    if (cli && excessHistoryReads(cli[1], source)) {
+      violations.push(
+        violation({
+          rule: "unbounded-history-read",
+          file,
+          detail: "messages()",
+          module: modulesByFile.get(file),
+          message:
+            "新增无界历史读取；请使用窄查询或分页，参见 docs/specs/unbounded-history-read-inventory.md",
+          global: true,
+        }),
+      );
+    }
+    if (DATABASE_OPEN_REGISTERED.has(relative) || !source.includes("new DatabaseSync")) continue;
     violations.push(
       violation({
         rule: "database-open",

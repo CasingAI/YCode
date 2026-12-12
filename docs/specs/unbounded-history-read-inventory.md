@@ -89,3 +89,5 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 - 架构检查新增「生产侧无界历史读取」规则（`scripts/architecture/`，与 `databaseOpenViolations` 同风格独立全文件扫描）：生产代码出现 `.messages(` 调用且文件不在本清单登记的豁免集合（端口实现、历史旁路实现、`SessionStorePort.messages` 定义所在文件）内即违规；新增调用点必须先登记本表并写明分类、目标能力与迁移状态。
 - `SessionStorePort.messages` 本身不删除（显式批处理与测试夹具仍需），但新增生产调用一律禁止；存量调用逐项迁移后从豁免集合移除。
 - 本表状态在每次迁移完成后同步更新；结项审计逐行核对：状态为「待迁移」的行必须有明确的未完成理由登记，不得静默遗留。
+
+- `unbounded-history-read` 用 TypeScript 语法树检查 CLI 包 `src` 内的直接调用（含可选链、字符串下标），不计注释和字符串。过渡期按文件限制存量调用数：第 7、8、9、10、13 项各一处，第 33 项两个端口实现各一处。同文件超额也失败；移除旧调用时同步下调上限。
