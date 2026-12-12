@@ -700,7 +700,30 @@ async function readProtocolSessionEvents(
   deliveryKind?: ZCodeDeliveryKind,
   options: { afterSeq?: number; limit?: number } = {},
 ): Promise<ZCodeSessionEvent[]> {
-  const events = await record.eventStore.getEvents(record.app.sessionId as SessionId);
+  const sessionId = record.app.sessionId as SessionId;
+  // 事件分块投影（清单 E1）：按 append 序逐页喂入同一投影状态机，页间不重置
+  // delta 合并与协议序号分配状态，输出与整包投影逐字段等价；源端只按页解码。
+  // 协议 seq 仍由映射时按首现顺序分配，afterSeq/limit 在投影后裁剪，语义不变。
+  // store 缺 eventsPage 能力时回落全量读取（旧 adapter/test double 兼容）。
+  if (record.eventStore.eventsPage) {
+    const projector = createProtocolSessionEventProjector(context, record, deliveryKind, options);
+    let scanned = 0;
+    for (;;) {
+      const page = await record.eventStore.eventsPage({
+        sessionID: sessionId,
+        afterAppendedCount: scanned,
+        limit: PROTOCOL_EVENTS_PAGE_SIZE,
+      });
+      if (page.length === 0) break;
+      scanned += page.length;
+      for (const event of page) {
+        projector.consume(event);
+      }
+      if (page.length < PROTOCOL_EVENTS_PAGE_SIZE) break;
+    }
+    return projector.finish();
+  }
+  const events = await record.eventStore.getEvents(sessionId);
   return projectProtocolSessionEvents(context, record, deliveryKind, events, options);
 }
 
@@ -711,6 +734,19 @@ async function projectProtocolSessionEvents(
   events: readonly SessionEvent[],
   options: { afterSeq?: number; limit?: number } = {},
 ): Promise<ZCodeSessionEvent[]> {
+  const projector = createProtocolSessionEventProjector(context, record, deliveryKind, options);
+  for (const event of events) {
+    projector.consume(event);
+  }
+  return projector.finish();
+}
+
+function createProtocolSessionEventProjector(
+  context: ZCodeProtocolAgentServerContext,
+  record: ZCodeProtocolSessionRecord,
+  deliveryKind: ZCodeDeliveryKind | undefined,
+  options: { afterSeq?: number; limit?: number } = {},
+) {
   const visibleEvents: ZCodeSessionEvent[] = [];
   const toolInputTransmissions: ZCodeProtocolToolInputTransmissionState = {
     streamedToolCallIdsWithInput: new Set(),
@@ -739,14 +775,14 @@ async function projectProtocolSessionEvents(
     flushedFirstDeltaBatchKeys.clear();
     lastFlushAtByBatchKey.clear();
   };
-  for (const event of events) {
+  const consume = (event: SessionEvent): void => {
     if (
       shouldHideProtocolSessionEvent(record, event) ||
       !shouldExposeSessionEventToProtocol(event)
     ) {
       resetPendingStreamingDeltaBatch();
       pushMappedEvent(event);
-      continue;
+      return;
     }
     const deltaInfo = readStreamingDeltaBatchableEvent(event);
     if (deltaInfo) {
@@ -764,7 +800,7 @@ async function projectProtocolSessionEvents(
       if (deltaInfo.shouldFlushFirstDelta && !flushedFirstDeltaBatchKeys.has(deltaInfo.batchKey)) {
         flushPendingStreamingDeltaBatch();
         flushedFirstDeltaBatchKeys.add(deltaInfo.batchKey);
-        continue;
+        return;
       }
       if (
         pendingStreamingDeltaBatch.delta.length >= pendingStreamingDeltaBatch.maxChars ||
@@ -775,14 +811,20 @@ async function projectProtocolSessionEvents(
       ) {
         flushPendingStreamingDeltaBatch();
       }
-      continue;
+      return;
     }
     resetPendingStreamingDeltaBatch();
     pushMappedEvent(event);
-  }
-  flushPendingStreamingDeltaBatch();
-  return options.limit ? visibleEvents.slice(-options.limit) : visibleEvents;
+  };
+  const finish = (): ZCodeSessionEvent[] => {
+    flushPendingStreamingDeltaBatch();
+    return options.limit ? visibleEvents.slice(-options.limit) : visibleEvents;
+  };
+  return { consume, finish };
 }
+
+/** 协议事件分块投影的页大小：与全仓有界读取约定一致（32 起步，事件行远小于消息行）。 */
+const PROTOCOL_EVENTS_PAGE_SIZE = 64;
 
 async function getProtocolEventSeq(
   context: ZCodeProtocolAgentServerContext,
@@ -1341,11 +1383,7 @@ export async function createAiHistorySearchRecordForV4(
     {
       persistence: "deferred",
       taskType: "ai_history_search",
-      toolAllowlist: [
-        HISTORY_LIST_TOOL_NAME,
-        HISTORY_READ_TOOL_NAME,
-        HISTORY_SEARCH_TOOL_NAME,
-      ],
+      toolAllowlist: [HISTORY_LIST_TOOL_NAME, HISTORY_READ_TOOL_NAME, HISTORY_SEARCH_TOOL_NAME],
       titleGenerationEnabled: false,
       workspace: input.workspace,
       // 模型钉在 runtimeConfig.modelSelection：createRecord 经 runtime-config
@@ -1586,7 +1624,10 @@ export async function activateSessionForResume(
   // 无需在 session entry 里另存第二真值。命中则把执行根与隔离状态一起回放；
   // 未命中（草稿期已拆树 / 用户手动删除）按普通会话恢复，不报错。
   let agentWorktree: ZCodeSessionRecordParams["agentWorktree"];
-  const agentWorktreeCandidatePath = agentWorktreePathFor(workspace.workspacePath, params.sessionId);
+  const agentWorktreeCandidatePath = agentWorktreePathFor(
+    workspace.workspacePath,
+    params.sessionId,
+  );
   const detectedAgentWorktree = await detectAgentWorktree(agentWorktreeCandidatePath);
   if (detectedAgentWorktree) {
     agentWorktree = { branch: detectedAgentWorktree.branch, path: agentWorktreeCandidatePath };
@@ -1601,9 +1642,11 @@ export async function activateSessionForResume(
   }
   const mode = await derivePersistedSessionMode(context, params.sessionId);
   const persistedMessageCount =
-    (await context.deps.sessionStore?.orderedMessageIds?.({
-      sessionID: params.sessionId as SessionId,
-    }))?.length ?? 0;
+    (
+      await context.deps.sessionStore?.orderedMessageIds?.({
+        sessionID: params.sessionId as SessionId,
+      })
+    )?.length ?? 0;
   // shell 设置变更只对新 session 生效；冷恢复必须使用创建时落库的
   // Bash shell 快照。runtime.resumeFromStore 会读取快照；这里只负责不把
   // resume 请求里携带的当前 settings 重新注入老 session。
@@ -1872,19 +1915,25 @@ export async function listSessionSubagents(
     ? await liveParent.eventStore.getEvents(parentSession.id).catch(() => [])
     : [];
   const candidates = await readParentSubagentCandidates(store, parentSession, parentEvents);
-  const sourceAgentIds = [...new Set(candidates.flatMap(
-    (candidate) => candidate.agentId ? [candidate.agentId] : [],
-  ))];
+  const sourceAgentIds = [
+    ...new Set(candidates.flatMap((candidate) => (candidate.agentId ? [candidate.agentId] : []))),
+  ];
   const branchAliases = new Map(
-    (await Promise.all(sourceAgentIds.map(async (agentId) => [
-      agentId,
-      await store.resolveSubagentForkAlias?.(params.sessionId, agentId),
-    ] as const))).flatMap(([agentId, alias]) => alias ? [[agentId, alias] as const] : []),
+    (
+      await Promise.all(
+        sourceAgentIds.map(
+          async (agentId) =>
+            [agentId, await store.resolveSubagentForkAlias?.(params.sessionId, agentId)] as const,
+        ),
+      )
+    ).flatMap(([agentId, alias]) => (alias ? [[agentId, alias] as const] : [])),
   );
-  const childSessionIds = [...new Set([
-    ...candidates.map((candidate) => candidate.childSessionId),
-    ...[...branchAliases.values()].map((alias) => alias.childSessionId),
-  ])];
+  const childSessionIds = [
+    ...new Set([
+      ...candidates.map((candidate) => candidate.childSessionId),
+      ...[...branchAliases.values()].map((alias) => alias.childSessionId),
+    ]),
+  ];
   const childEntries = await Promise.all(
     childSessionIds.map(async (childSessionId) => {
       const childSession = await store.getSession(childSessionId as SessionId);
@@ -2054,7 +2103,9 @@ async function readSessionIndexFacts(
 ): Promise<SessionIndexFacts> {
   const store = context.deps.sessionStore;
   if (!store?.sessionIndexFacts) {
-    throw new Error("session store does not implement sessionIndexFacts; refusing unbounded index read");
+    throw new Error(
+      "session store does not implement sessionIndexFacts; refusing unbounded index read",
+    );
   }
   const sessionID = record.app.sessionId as SessionId;
   const session = await getPersistedSession(context, record.app.sessionId);
@@ -3284,29 +3335,77 @@ async function resolveTurnMessageId(
   turnIndex: number,
   role: "assistant" | "user",
 ): Promise<MessageId> {
+  // 窄读分块扫描（入口清单 #10）：活动分支 id 集先定序（只查 id 列），
+  // 再按页 messagesPage 逐条判可见性与轮次；解码峰值不随历史增长，
+  // 命中即返回不扫尾。生产 store 均已实现窄查；缺能力沿用快照回落口径
+  // 走全量活动投影（旧 adapter/test double 兼容），与整包扫描逐条等价。
+  const store = context.deps.sessionStore;
+  if (store?.orderedMessageIds && store.messagesPage) {
+    const sessionID = record.app.sessionId as SessionId;
+    const [session, rewindEvents] = await Promise.all([
+      getPersistedSession(context, record.app.sessionId),
+      readSessionRewindEvents(record),
+    ]);
+    const allIds = await store.orderedMessageIds.bind(store)({ sessionID });
+    let activeIds = activeBranchMessageIds(allIds, session, rewindEvents);
+    // ack 排除与旧全量投影（filterRewindCommandAckMessages）同口径：存储层按
+    // rewindAckTargets 精确判定后从 id 集剔除，保证 turn 计数与目标轮选择不变。
+    if (store.sessionSnapshotDerivedFacts) {
+      const rewindAckTargets = collectRewindAckTargets(session, rewindEvents);
+      if (rewindAckTargets.length > 0) {
+        const facts = await store.sessionSnapshotDerivedFacts.bind(store)({
+          sessionID,
+          activeMessageIds: activeIds,
+          rewindAckTargets,
+        });
+        const ackSet = new Set(facts.rewindAckMessageIds.map(String));
+        if (ackSet.size > 0) {
+          activeIds = activeIds.filter((id) => !ackSet.has(id));
+        }
+      }
+    }
+    const messagesPage = store.messagesPage.bind(store);
+    let currentTurn = -1;
+    let lastAssistantForTargetTurn: MessageId | undefined;
+    for (let offset = 0; offset < activeIds.length; offset += TURN_RESOLVE_PAGE_SIZE) {
+      const slice = activeIds.slice(offset, offset + TURN_RESOLVE_PAGE_SIZE);
+      const page = await messagesPage({ sessionID, messageIds: slice, limit: slice.length });
+      for (const message of page) {
+        if (!isUserVisibleSessionMessage(message)) continue;
+        const next = advanceTurnResolution(message, {
+          role,
+          turnIndex,
+          currentTurn,
+          lastAssistantForTargetTurn,
+        });
+        if (next.found) return next.found;
+        currentTurn = next.currentTurn;
+        lastAssistantForTargetTurn = next.lastAssistantForTargetTurn;
+      }
+    }
+    if (role === "assistant" && lastAssistantForTargetTurn) {
+      return lastAssistantForTargetTurn;
+    }
+    throw new ProtocolRequestError(
+      zcodeProtocolErrorCodes.sessionUnavailable,
+      `Cannot resolve ${role} message for turnIndex=${turnIndex}`,
+    );
+  }
   const messages = (await readActiveSessionMessages(context, record)).filter(
     isUserVisibleSessionMessage,
   );
   let currentTurn = -1;
   let lastAssistantForTargetTurn: MessageId | undefined;
   for (const message of messages) {
-    if (message.info.role === "user") {
-      if (role === "assistant" && currentTurn === turnIndex && lastAssistantForTargetTurn) {
-        // fork/rewind 的 legacy turn target 是“目标轮次的 assistant”，
-        // 不是“扫描到历史末尾时仍然处于目标轮次”。遇到下一条 user 就清空已找到的
-        // assistant，导致只有最后一轮能 fork；compact summary 和 fork notice 这类 synthetic
-        // user 又会把最后一轮变成非最后一轮。离开目标轮次前直接返回稳定目标。
-        return lastAssistantForTargetTurn;
-      }
-      currentTurn += 1;
-      if (role === "user" && currentTurn === turnIndex) {
-        return message.info.id as MessageId;
-      }
-      continue;
-    }
-    if (message.info.role === "assistant" && currentTurn === turnIndex) {
-      lastAssistantForTargetTurn = message.info.id as MessageId;
-    }
+    const next = advanceTurnResolution(message, {
+      role,
+      turnIndex,
+      currentTurn,
+      lastAssistantForTargetTurn,
+    });
+    if (next.found) return next.found;
+    currentTurn = next.currentTurn;
+    lastAssistantForTargetTurn = next.lastAssistantForTargetTurn;
   }
   if (role === "assistant" && lastAssistantForTargetTurn) {
     return lastAssistantForTargetTurn;
@@ -3315,6 +3414,47 @@ async function resolveTurnMessageId(
     zcodeProtocolErrorCodes.sessionUnavailable,
     `Cannot resolve ${role} message for turnIndex=${turnIndex}`,
   );
+}
+
+/** turn 定位分块页大小，与全仓有界读取约定一致（32）。 */
+const TURN_RESOLVE_PAGE_SIZE = 32;
+
+/**
+ * 单条消息推进 turn 定位状态机（整包扫描与分块扫描共用，保证逐条等价）。
+ * fork/rewind 的 legacy turn target 是“目标轮次的 assistant”，不是“扫描到历史
+ * 末尾时仍然处于目标轮次”：遇到下一条 user 时先返回已找到的目标轮 assistant，
+ * 避免只有最后一轮能 fork（compact summary / fork notice 等 synthetic user
+ * 会把最后一轮误切）；离开目标轮次前返回稳定目标，语义与旧整包扫描一致。
+ */
+function advanceTurnResolution(
+  message: MessageWithParts,
+  state: {
+    role: "assistant" | "user";
+    turnIndex: number;
+    currentTurn: number;
+    lastAssistantForTargetTurn: MessageId | undefined;
+  },
+): {
+  found?: MessageId;
+  currentTurn: number;
+  lastAssistantForTargetTurn: MessageId | undefined;
+} {
+  const { role, turnIndex } = state;
+  let { currentTurn, lastAssistantForTargetTurn } = state;
+  if (message.info.role === "user") {
+    if (role === "assistant" && currentTurn === turnIndex && lastAssistantForTargetTurn) {
+      return { found: lastAssistantForTargetTurn, currentTurn, lastAssistantForTargetTurn };
+    }
+    currentTurn += 1;
+    if (role === "user" && currentTurn === turnIndex) {
+      return { found: message.info.id as MessageId, currentTurn, lastAssistantForTargetTurn };
+    }
+    return { currentTurn, lastAssistantForTargetTurn };
+  }
+  if (message.info.role === "assistant" && currentTurn === turnIndex) {
+    lastAssistantForTargetTurn = message.info.id as MessageId;
+  }
+  return { currentTurn, lastAssistantForTargetTurn };
 }
 
 export async function getTaskTokenUsage(
