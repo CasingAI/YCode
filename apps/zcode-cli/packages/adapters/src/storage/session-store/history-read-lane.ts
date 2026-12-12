@@ -230,13 +230,12 @@ export class HistoryReadLane {
         finish(() => rejectPromise(historyLaneAbortError(queued.signal)));
         return;
       }
-      if (code !== 0) {
-        finish(() =>
-          rejectPromise(new Error(`History read lane worker exited with code ${code}`)),
-        );
-      }
+      // 即使退出码为 0，没有终态消息也不能让队列永久等待。正常终态由 finish 去重。
+      finish(() =>
+        rejectPromise(new Error(`History read lane worker exited before replying (code ${code})`)),
+      );
     });
-    worker.unref();
+    // Promise 不会维持独立 CLI 的事件循环。在收到终态前必须保持线程引用。
     if (queued.signal.aborted) abort();
     return { promise, worker, abort };
   }
