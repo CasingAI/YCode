@@ -71,13 +71,14 @@ export interface AgentRuntimeInternal
   eventStore: SessionEventStorePort;
   /**
    * 增量投影缓存（docs/specs/unbounded-history-read-inventory.md #17）：
-   * 已折叠投影 + 已折叠到的事件序号；`rebuildProjection` 在已知 base 上增量
-   * 折叠尾部事件，序号不连续或缓存缺席时回退全量重折叠，保证与
-   * `reduce(getEvents())` 逐事件等价。所有者是 runtime 本身，外部不得改写。
+   * 已折叠投影 + 已折叠到的事件序号 + 已消费的追加序位；`rebuildProjection`
+   * 按追加位置分页增量折叠尾部事件，seq 不连续或缓存缺席时回退全量重折叠，
+   * 保证与 `reduce(getEvents())` 逐事件等价。所有者是 runtime 本身，外部不得改写。
    */
   cachedProjection?: {
     projection: import("../runtime/deps.js").SessionProjection;
     foldedSequenceNumber: number;
+    appendedCount: number;
   };
   rootTraceContext: TraceContext;
   appVersion: string;

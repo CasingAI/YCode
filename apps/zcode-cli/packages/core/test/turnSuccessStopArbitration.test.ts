@@ -214,6 +214,11 @@ function createTurnHarness(): TurnHarness {
         }
         return stored;
       },
+      // 成功终态提交判定（清单 E4）已改 findEventById 点查，缺该能力按未提交
+      // 处理；这里按真实内存语义补齐点查，让「已写入 store 后拒绝」的
+      // 部分提交场景能走 committed 分支，而不是被当成能力缺席降级。
+      findEventById: async (input: { eventID: string }) =>
+        stored.find((event) => String(event.id) === input.eventID) ?? null,
     },
     sessionStore: {
       messages: async () => [],

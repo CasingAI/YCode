@@ -18,6 +18,12 @@ export interface InMemorySessionEventStoreOptions {
 
 interface SessionEventState {
   events: SessionEvent[];
+  /**
+   * 按类型维护的 append 序事件引用列表（与 events 数组同一批对象，不复制正文）。
+   * 唯一写入点是 append 与 evictTransientEvents；eventsPage 单类型分页用它做
+   * 切片跳页，避免每页从头重扫全会话前缀（多类型仍回退全序扫描）。
+   */
+  typeIndex: Map<SessionEvent["type"], SessionEvent[]>;
   latestSequenceNumber: number;
   policy: SessionEventRetentionPolicy;
   evictedEvents: number;
@@ -49,6 +55,7 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
     if (!state) {
       state = {
         events: [],
+        typeIndex: new Map(),
         latestSequenceNumber: 0,
         policy: this.createPolicy(),
         evictedEvents: 0,
@@ -66,6 +73,12 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
     state.latestSequenceNumber = Math.max(state.latestSequenceNumber, sequenceNumber);
     const storedEvent = { ...event, sequenceNumber };
     state.events.push(storedEvent);
+    let typed = state.typeIndex.get(storedEvent.type);
+    if (!typed) {
+      typed = [];
+      state.typeIndex.set(storedEvent.type, typed);
+    }
+    typed.push(storedEvent);
     const evictTurnIds = state.policy.onAppend(storedEvent, this.now());
     if (evictTurnIds.length > 0) {
       this.evictTransientEvents(state, new Set(evictTurnIds));
@@ -95,15 +108,33 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
   }
 
   private evictTransientEvents(state: SessionEventState, turnIds: ReadonlySet<string>): void {
+    const isEvicted = (event: SessionEvent): boolean =>
+      isTransientSessionEvent(event) && !!event.turnId && turnIds.has(event.turnId);
     const retained: SessionEvent[] = [];
     for (const event of state.events) {
-      if (isTransientSessionEvent(event) && event.turnId && turnIds.has(event.turnId)) {
+      if (isEvicted(event)) {
         state.evictedEvents += 1;
         continue;
       }
       retained.push(event);
     }
     state.events = retained;
+    // 类型索引与主数组保持同一裁剪，否则淘汰后 eventsPage 单类型分页会读到
+    // 已淘汰事件或错位的游标。
+    for (const [type, list] of state.typeIndex) {
+      let write = 0;
+      let removed = false;
+      for (const event of list) {
+        if (isEvicted(event)) {
+          removed = true;
+          continue;
+        }
+        list[write] = event;
+        write += 1;
+      }
+      if (removed) list.length = write;
+      if (list.length === 0) state.typeIndex.delete(type);
+    }
   }
 
   async getEvents(sessionId: SessionId): Promise<SessionEvent[]> {
@@ -117,7 +148,7 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
   }
 
   /**
-   * 按类型窄读：单次线性扫描收集匹配引用，不拷贝整会话事件数组；
+   * 按类型窄读：单类型走 typeIndex 切片跳页，多类型回退全序扫描；
    * 输出顺序与旧「getEvents 后 filter」逐条一致（append 序保留）。
    */
   async eventsByType(input: {
@@ -125,9 +156,13 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
     types: readonly SessionEvent["type"][];
   }): Promise<SessionEvent[]> {
     const wanted = new Set(input.types);
-    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    const state = this.sessions.get(input.sessionID);
+    if (!state) return [];
+    if (wanted.size === 1) {
+      return [...(state.typeIndex.get(wanted.values().next().value!) ?? [])];
+    }
     const out: SessionEvent[] = [];
-    for (const event of events) {
+    for (const event of state.events) {
       if (wanted.has(event.type)) out.push(event);
     }
     return out;
@@ -135,8 +170,7 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
 
   /**
    * 按 append 序位分页窄读：跳过已扫描的 afterAppendedCount 条类型匹配事件后，
-   * 收集紧随其后的前 limit 条；满足页后立即停止扫描，返回数组长度有界，
-   * 不拷贝整会话事件数组。limit <= 0 返回空页。
+   * 收集紧随其后的前 limit 条；limit <= 0 返回空页。
    *
    * 游标不用 sequenceNumber：append 允许预分配序号（可低于当前水位、可与
    * 已分配序号重复，见 assistant-feedback / fork-child-error 两处注入点），
@@ -144,6 +178,11 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
    * 重扫已返回事件或漏掉低 seq 的后续事件，破坏「分页拼接 = 过滤全序」。
    * 已扫描匹配条数与 append 位置单调对应，拼接恒等价于一次全量过滤，
    * 与 eventsByType 的 append 序输出逐条一致。
+   *
+   * 跳页实现：无筛选按主数组切片、单类型按 typeIndex 切片，均为 O(limit)，
+   * 连续分页不重复扫描前缀（淘汰裁剪在 evictTransientEvents 同步维护）。
+   * 多类型筛选缺少跨类型 append 位次索引，仍按主数组顺序扫描（当前无
+   * 分页消费方）；扫描从 skip 条匹配开始计数，语义与切片路径一致。
    */
   async eventsPage(input: {
     sessionID: SessionId;
@@ -154,11 +193,19 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
     if (input.limit <= 0) return [];
     const wanted = input.types ? new Set(input.types) : null;
     const skip = Math.max(0, Math.floor(input.afterAppendedCount ?? 0));
-    const events = this.sessions.get(input.sessionID)?.events ?? [];
+    const state = this.sessions.get(input.sessionID);
+    if (!state) return [];
+    if (!wanted) {
+      return state.events.slice(skip, skip + input.limit);
+    }
+    if (wanted.size === 1) {
+      const list = state.typeIndex.get(wanted.values().next().value!) ?? [];
+      return list.slice(skip, skip + input.limit);
+    }
     const out: SessionEvent[] = [];
     let skipped = 0;
-    for (const event of events) {
-      if (wanted && !wanted.has(event.type)) continue;
+    for (const event of state.events) {
+      if (!wanted.has(event.type)) continue;
       if (skipped < skip) {
         skipped += 1;
         continue;

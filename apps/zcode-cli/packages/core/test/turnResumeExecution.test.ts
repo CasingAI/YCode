@@ -161,6 +161,18 @@ function observableRuntime(options: {
     activeForegroundExecution: options.execution,
     sessionStore: {
       messages: async () => transcriptWithFailedTurn(),
+      // 失败轮定位走有界读取（resolveFailedTurnFromStore，fail-closed）：
+      // 按真实语义补齐窄查能力，内容与 messages() 一致。
+      orderedMessageIds: async () =>
+        transcriptWithFailedTurn().map((message) => String(message.info.id)),
+      messagesPage: async (input: { messageIds?: readonly string[]; limit?: number }) => {
+        let rows = transcriptWithFailedTurn();
+        if (input.messageIds) {
+          const wanted = new Set(input.messageIds);
+          rows = rows.filter((message) => wanted.has(String(message.info.id)));
+        }
+        return rows.slice(0, input.limit ?? rows.length);
+      },
     } as unknown as SessionStorePort,
     // 任何输入侧写入都会被抓到 —— 这是「模型无感」的可观测形式。
     persistUserPrompt: async () => {

@@ -55,6 +55,17 @@ test("错误消息持久化失败时仍抛出原始模型错误", async () => {
     rootTraceContext: TRACE,
     sessionStore: {
       messages: async () => failedTranscript(),
+      // 失败轮续跑走有界读取（requireBoundedMessageReader，fail-closed）：
+      // 按真实语义补齐窄查能力，内容与 messages() 一致。
+      orderedMessageIds: async () => failedTranscript().map((message) => String(message.info.id)),
+      messagesPage: async (input: { messageIds?: readonly string[]; limit?: number }) => {
+        let rows = failedTranscript();
+        if (input.messageIds) {
+          const wanted = new Set(input.messageIds);
+          rows = rows.filter((message) => wanted.has(String(message.info.id)));
+        }
+        return rows.slice(0, input.limit ?? rows.length);
+      },
     } as unknown as SessionStorePort,
     messageHistory: {
       borrowReadOnlyRuntimeEntries: () => [

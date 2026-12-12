@@ -226,3 +226,114 @@ test("eventsPage limit<=0 返回空页，afterAppendedCount 越界返回空页",
     [],
   );
 });
+
+test("eventsPage 单类型分页在大量不匹配事件交错下与全量过滤一致", async () => {
+  // typeIndex 切片跳页路径：每条匹配事件之间插入 3 条不匹配事件拉开数组距离，
+  // 逐页拼接必须仍与 append 序全量过滤逐条一致。
+  const store = new InMemorySessionEventStore({ retention: "unbounded" });
+  const sessionID = createSessionId("sess_page_interleaved");
+  const matchedIds: string[] = [];
+  for (let index = 0; index < 12; index++) {
+    const matched = await store.append(
+      createSessionEvent(SessionEventType.TurnStarted, sessionID, {
+        turnNumber: index + 1,
+        input: "x",
+      }),
+    );
+    matchedIds.push(String(matched.id));
+    for (let filler = 0; filler < 3; filler++) {
+      await store.append(createSessionEvent(SessionEventType.ModelComplete, sessionID, {}));
+    }
+  }
+
+  const paged: string[] = [];
+  let scanned = 0;
+  for (;;) {
+    const page = await store.eventsPage!({
+      sessionID,
+      afterAppendedCount: scanned,
+      types: [SessionEventType.TurnStarted],
+      limit: 5,
+    });
+    if (page.length === 0) break;
+    paged.push(...idsOf(page));
+    scanned += page.length;
+    if (page.length < 5) break;
+  }
+  assert.deepEqual(paged, matchedIds);
+});
+
+test("瞬态淘汰同步裁剪类型索引：分页与窄查不再返回已淘汰事件", async () => {
+  // turn 窗口策略：TurnComplete(A) 密封 turn A，TurnStarted(B) 触发淘汰 A 的瞬态事件。
+  // 类型索引若不同步裁剪，eventsPage 单类型分页会读到已淘汰事件或错位游标。
+  const store = new InMemorySessionEventStore({ retention: "turn-window" });
+  const sessionID = createSessionId("sess_page_eviction");
+  const turnA = "turn_evict_a" as never;
+  const turnB = "turn_evict_b" as never;
+  const modeChanged = await store.append({
+    ...createSessionEvent(SessionEventType.SessionModeChanged, sessionID, {}),
+    turnId: turnA,
+  });
+  const streamingA = await store.append({
+    ...createSessionEvent(SessionEventType.ModelStreaming, sessionID, {}),
+    turnId: turnA,
+  });
+  await store.append({
+    ...createSessionEvent(SessionEventType.TurnStarted, sessionID, { turnNumber: 1, input: "a" }),
+    turnId: turnA,
+  });
+  await store.append({
+    ...createSessionEvent(SessionEventType.TurnComplete, sessionID, {
+      response: "a",
+      tokenCount: 0,
+      toolCallCount: 0,
+      duration: 1,
+      resultType: "success",
+    }),
+    turnId: turnA,
+  });
+  await store.append({
+    ...createSessionEvent(SessionEventType.TurnStarted, sessionID, { turnNumber: 2, input: "b" }),
+    turnId: turnB,
+  });
+  const streamingB = await store.append({
+    ...createSessionEvent(SessionEventType.ModelStreaming, sessionID, {}),
+    turnId: turnB,
+  });
+
+  // turn A 的瞬态事件已被淘汰；非瞬态与 turn B 事件保留。
+  const all = await store.getEvents(sessionID);
+  assert.equal(
+    all.some((event) => String(event.id) === String(streamingA.id)),
+    false,
+    "turn A 的 ModelStreaming 应被淘汰",
+  );
+  assert.ok(all.some((event) => String(event.id) === String(modeChanged.id)));
+
+  const pagedStreaming: string[] = [];
+  let scanned = 0;
+  for (;;) {
+    const page = await store.eventsPage!({
+      sessionID,
+      afterAppendedCount: scanned,
+      types: [SessionEventType.ModelStreaming],
+      limit: 2,
+    });
+    if (page.length === 0) break;
+    pagedStreaming.push(...idsOf(page));
+    scanned += page.length;
+    if (page.length < 2) break;
+  }
+  assert.deepEqual(pagedStreaming, [String(streamingB.id)]);
+  assert.deepEqual(
+    idsOf(await store.eventsByType!({ sessionID, types: [SessionEventType.ModelStreaming] })),
+    [String(streamingB.id)],
+  );
+  const modePage = await store.eventsPage!({
+    sessionID,
+    afterAppendedCount: 0,
+    types: [SessionEventType.SessionModeChanged],
+    limit: 4,
+  });
+  assert.deepEqual(idsOf(modePage), [String(modeChanged.id)]);
+});

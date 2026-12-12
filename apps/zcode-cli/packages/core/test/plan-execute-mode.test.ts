@@ -214,7 +214,12 @@ function createFullAccessRuntime(): FullAccessHarness {
     },
     rebuildProjection: async () => ({ pendingSteerInputs: [] }),
     createEvent: (type: unknown, data: unknown) => ({ id: "event-1", type, payload: data }),
-    eventStore: { getEvents: async () => [] },
+    // 全访问授权的终态存在性判定（清单 E4）走 findEventById 点查，缺能力
+    // fail-closed；这里按真实语义补齐（事件面为空集 → 未提交）。
+    eventStore: {
+      getEvents: async () => [],
+      findEventById: async () => null,
+    },
     appendEvent: async (event: unknown) => {
       harness.events.push(event);
     },

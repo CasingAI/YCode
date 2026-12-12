@@ -422,12 +422,16 @@ function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):
 }
 
 /**
- * 增量投影（入口清单 #17）：缓存「已折叠投影 + 已折叠序号」，每轮只折叠
- * `getEventsAfter(cachedSeq)` 的尾部新事件，不再每轮至少两次全量折叠。
+ * 增量投影（入口清单 #17）：缓存「已折叠投影 + 已折叠序号 + 已消费追加序位」，
+ * 每轮只按追加位置分页折叠尾部新事件，不再每轮至少两次全量折叠。
  * 等价口径：`EventReducer.apply` 是纯函数（只读 payload、不回写），逐个增量
  * `apply` 与 `reduce(getEvents())` 全量折叠结果一致。安全边界：
- * - 增量序号必须连续（cachedSeq+1 起逐个命中）；出现缺口（瞬态淘汰在缓存
- *   建立后删掉了尚未折叠的段）即整段回退全量重折叠并刷新缓存；
+ * - 尾部消费按 eventsPage 无筛选切片分页（追加序位），不用 getEventsAfter 的
+ *   seq 过滤取尾：append 允许预分配低序/重复序号（seq 不是 append 全序），
+ *   seq 过滤会把这类后追加事件永久漏在增量之外；位置分页不漏任何追加事件；
+ * - raw seq 只作连续性校验（cachedSeq+1 起逐个命中）：出现缺口（瞬态淘汰移动
+ *   了追加位置、或交错 append 的乱序 seq）即整段回退全量重折叠并刷新缓存；
+ *   store 缺 eventsPage 能力时同样回退全量；
  * - 已折叠的 `StreamingToolLedgerUpdated` 台账事实随缓存保留——源事件被
  *   淘汰不回退投影（该类型无终态清理，与全量折叠在「事件仍在 store」时的
  *   结果一致；淘汰后全量折叠会丢台账，增量缓存不丢，这是刻意保留的正确
@@ -437,29 +441,40 @@ function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):
 export async function rebuildProjection(this: AgentRuntimeInternal): Promise<SessionProjection> {
   const cached = this.cachedProjection;
   if (cached) {
-    const tail = await this.eventStore.getEventsAfter(this.sessionId, cached.foldedSequenceNumber);
-    let expected = cached.foldedSequenceNumber + 1;
-    let continuous = true;
-    for (const event of tail) {
-      if (event.sequenceNumber !== expected) {
-        continuous = false;
-        break;
-      }
-      expected += 1;
-    }
-    if (continuous) {
+    if (this.eventStore.eventsPage) {
+      const PAGE_SIZE = 256;
+      let appendedCount = cached.appendedCount;
+      let expected = cached.foldedSequenceNumber + 1;
       let projection = cached.projection;
-      for (const event of tail) {
-        projection = this.eventReducer.apply(projection, event);
+      let continuous = true;
+      for (;;) {
+        const page = await this.eventStore.eventsPage({
+          sessionID: this.sessionId,
+          afterAppendedCount: appendedCount,
+          limit: PAGE_SIZE,
+        });
+        if (page.length === 0) break;
+        appendedCount += page.length;
+        for (const event of page) {
+          if (event.sequenceNumber !== expected) {
+            continuous = false;
+            break;
+          }
+          expected += 1;
+          projection = this.eventReducer.apply(projection, event);
+        }
+        if (!continuous || page.length < PAGE_SIZE) break;
       }
-      // 与全量折叠对齐 updatedAt：尾部无新事件时等价于最后一折事件时间戳。
-      this.cachedProjection = {
-        projection,
-        foldedSequenceNumber: cached.foldedSequenceNumber + tail.length,
-      };
-      return projection;
+      if (continuous) {
+        this.cachedProjection = {
+          projection,
+          foldedSequenceNumber: expected - 1,
+          appendedCount,
+        };
+        return projection;
+      }
     }
-    // 序号缺口（淘汰或并发 append 交错）：丢弃缓存整段重折叠。
+    // 序号缺口（淘汰或并发 append 交错）或 store 缺分页能力：丢弃缓存整段重折叠。
     this.cachedProjection = undefined;
   }
 
@@ -469,6 +484,7 @@ export async function rebuildProjection(this: AgentRuntimeInternal): Promise<Ses
   this.cachedProjection = {
     projection,
     foldedSequenceNumber: last?.sequenceNumber ?? 0,
+    appendedCount: events.length,
   };
   return projection;
 }
