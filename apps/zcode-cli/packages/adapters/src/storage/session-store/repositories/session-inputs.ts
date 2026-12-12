@@ -33,7 +33,7 @@ interface SessionInputRow {
   time_updated: number;
 }
 
-export async function saveSessionInput(
+export function saveSessionInput(
   db: DatabaseSync,
   input: {
     id: string;
@@ -42,7 +42,7 @@ export async function saveSessionInput(
     delivery: SessionInputDelivery;
     payload: { text: string; [key: string]: unknown };
   },
-): Promise<void> {
+): void {
   const now = Date.now();
   // admitted_sequence 按 session 内账本单调分配；同 id 重入会用 runtime 的实际
   // kind/delivery/payload 修正执行前预 admission，同时保留原序与状态（幂等）。

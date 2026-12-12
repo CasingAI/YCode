@@ -45,11 +45,11 @@ const PART_DATA_UPDATE = preserveLegacyMembers("part", ["fromModel", "toModel", 
 // 会把 NULL 历史行（迁移遗漏/旧版本二进制写入）在任何一次再保存时重排到队尾（excluded=max+1），
 // assistant 完成后的二次 save 就足以触发，造成时间线漂移；NULL 由 0015 backfill 统一修复。
 // 跨 scope 改绑（id 冲突但 session/message 不同，仅导入 upsert 场景）才取 excluded 的新 scope 队尾。
-export async function saveMessage(
+export function saveMessage(
   db: DatabaseSync,
   input: MessageInfo,
   copyFrom?: Parameters<SessionStorePort["saveMessage"]>[1],
-): Promise<void> {
+): void {
   const { id, sessionID, ...data } = input;
   // 冻结旧版协议 mapper 无条件读取 user.model；缺少整个对象会让正文也无法打开。
   // 只补必需对象；旧行的原 model 仍由冲突更新/复制逻辑保留，新版 Reader 不使用它。
@@ -118,11 +118,11 @@ export async function removeMessage(
   );
 }
 
-export async function savePart(
+export function savePart(
   db: DatabaseSync,
   input: MessagePart,
   copyFrom?: Parameters<SessionStorePort["savePart"]>[1],
-): Promise<void> {
+): void {
   const { id, sessionID, messageID, ...data } = input;
   let storedData: Record<string, unknown> = data;
   if (input.type === "timeline" && input.timelineType === "model_change") {
@@ -230,6 +230,7 @@ export async function messages(
   db: DatabaseSync,
   input: { sessionID: SessionId },
 ): Promise<MessageWithParts[]> {
+  if (!sessionExists(db, input.sessionID)) return [];
   // 大 data JSON 列不进 sorter：先按小排序键定序（message 排序走覆盖索引、
   // part 排序只处理 id+message_id），再无序取全行按 id 组装。临时 fixture 库
   // 基准（3000 消息 / 12000 part / 4KB 行）：现状 268ms → 142ms，输出 JSON
@@ -376,6 +377,15 @@ type OrderedKeyRow = {
   rowid: number;
 };
 
+/**
+ * 发布开关：会话行是分叉副本的原子发布点（docs/specs/subagent-fork-isolation.md
+ * 「大前缀复制与发布边界」）。消息/part/检查点载荷先于会话行分批落库，会话行缺席
+ * （未发布副本或崩溃残留）时一切按会话键的消息读取必须为空，不得暴露部分副本。
+ */
+function sessionExists(db: DatabaseSync, sessionID: SessionId): boolean {
+  return db.prepare("select id from session where id = ?").get(sessionID) !== undefined;
+}
+
 function readOrderedKeys(db: DatabaseSync, sessionID: SessionId): OrderedKeyRow[] {
   return db
     .prepare(
@@ -442,6 +452,7 @@ export async function orderedMessageIds(
   db: DatabaseSync,
   input: { sessionID: SessionId },
 ): Promise<string[]> {
+  if (!sessionExists(db, input.sessionID)) return [];
   return readOrderedKeys(db, input.sessionID).map((key) => key.id);
 }
 
@@ -463,6 +474,7 @@ export async function messagesPage(
     tail?: boolean;
   },
 ): Promise<MessageWithParts[]> {
+  if (!sessionExists(db, input.sessionID)) return [];
   // 提供 messageIds 时键查询直接限定成员集（未知 id 经 SQL 静默缺席），
   // 不再先扫全会话键再内存过滤；锚点仍在成员集内定位，语义不变。
   let keys =
@@ -739,7 +751,9 @@ function isGoalContinuationReminderText(text: string): boolean {
 
 function isGoalStateReminderText(text: string): boolean {
   const normalized = text.trimStart();
-  return normalized.startsWith("<system-reminder>") && normalized.includes("Current session goal state");
+  return (
+    normalized.startsWith("<system-reminder>") && normalized.includes("Current session goal state")
+  );
 }
 
 function isGoalContinuationReminderMessage(
@@ -822,7 +836,11 @@ export async function sessionIndexFacts(
     orderedKeys = keys.filter((key) => allowed.has(key.id));
   }
   if (orderedKeys.length === 0) {
-    return { hasUserVisibleContent: false, hasCompletedVisibleAssistantTurn: false, searchableText: "" };
+    return {
+      hasUserVisibleContent: false,
+      hasCompletedVisibleAssistantTurn: false,
+      searchableText: "",
+    };
   }
   const ids = orderedKeys.map((key) => key.id);
   const placeholders = ids.map(() => "?").join(", ");
@@ -909,7 +927,8 @@ export async function sessionIndexFacts(
       }
     }
 
-    const isVisible = !isModelOnlySyntheticUserMessage(info, parts) && !isCompactSummaryMessage(info, parts);
+    const isVisible =
+      !isModelOnlySyntheticUserMessage(info, parts) && !isCompactSummaryMessage(info, parts);
     if (isVisible && searchableTotal < SEARCHABLE_TEXT_MAX_CHARS) {
       const texts = textPartsOf(parts);
       if (texts.length > 0) {
@@ -941,9 +960,7 @@ export async function sessionIndexFacts(
   const firstKey = firstUserKeys[0];
   if (firstKey) {
     const parts = partsByMessage.get(firstKey.id) ?? [];
-    const text = parts
-      .map((part) => (part.type === "text" ? partTextOf(part) : ""))
-      .join("\n");
+    const text = parts.map((part) => (part.type === "text" ? partTextOf(part) : "")).join("\n");
     firstUserMessage = {
       createdAt: createdAtById.get(firstKey.id) ?? firstKey.time_created,
       text,
@@ -959,7 +976,8 @@ export async function sessionIndexFacts(
     if (isModelOnlySyntheticUserMessage(info, parts) || isCompactSummaryMessage(info, parts)) {
       continue;
     }
-    const finish = typeof info.finish === "string" ? info.finish.trim().toLowerCase().replace(/_/g, "-") : "";
+    const finish =
+      typeof info.finish === "string" ? info.finish.trim().toLowerCase().replace(/_/g, "-") : "";
     const time = (info.time ?? {}) as Record<string, unknown>;
     hasCompletedVisibleAssistantTurn =
       info.role === "assistant" && finish !== "tool-calls" && typeof time.completed === "number";
@@ -1153,7 +1171,11 @@ export async function sessionSnapshotDerivedFacts(
       order by ${MESSAGE_ORDER}`,
     )
     .all(input.sessionID, ...ids) as unknown as SnapshotDerivedMessageRow[];
-  const orderedMessageRows: Array<{ id: string; time_created: number; info: Record<string, unknown> }> = [];
+  const orderedMessageRows: Array<{
+    id: string;
+    time_created: number;
+    info: Record<string, unknown>;
+  }> = [];
   const rowById = new Map(messageRows.map((row) => [row.id, row] as const));
   for (const key of orderedKeys) {
     const row = rowById.get(key.id);
@@ -1273,8 +1295,7 @@ export async function sessionSnapshotDerivedFacts(
           // 与全量路径同口径：true ?? post 先按空值合并选值（0/非整数present 时
           // 不回落 post），再经 positiveInteger 判定；不可用时继续向尾扫描，
           // 不能在此停住，否则会把压缩前水位误当终点并越过其后的可用候选。
-          const rawTokens =
-            boundary.truePostCompactTokenCount ?? boundary.postCompactTokenCount;
+          const rawTokens = boundary.truePostCompactTokenCount ?? boundary.postCompactTokenCount;
           const tokens = typeof rawTokens === "number" ? rawTokens : null;
           if (tokens !== null && snapshotPositiveInteger(tokens) !== undefined) {
             contextUsageCandidate = { kind: "compactionBoundary", tokens };
@@ -1317,7 +1338,9 @@ export async function sessionSnapshotDerivedFacts(
   for (const row of orderedMessageRows) {
     if (row.info.role !== "assistant") continue;
     const time = asRecord(row.info.time) ?? {};
-    const createdAt = (typeof time.created === "number" ? time.created : row.time_created) as number;
+    const createdAt = (
+      typeof time.created === "number" ? time.created : row.time_created
+    ) as number;
     for (const part of toolByMessage.get(row.id) ?? []) {
       const tool = typeof part.tool === "string" ? part.tool : "";
       if (tool.toLowerCase().replace(/[_\s-]/g, "") !== "todowrite") continue;
@@ -1413,7 +1436,6 @@ export async function messageWithParts(
   };
 }
 
-
 // ── HistoryRead 有界文本页（入口清单 #1，见 docs/specs/session-history-tools.md）──
 // 与旧 buildTurns + renderTurnsPage 全量路径逐字等价：段头 `[序号] 时间 role`、
 // 段间 "\n\n"、文本片段过滤（trim 为空丢弃、原样 join("\n")、空串再滤）、
@@ -1470,7 +1492,8 @@ export async function historyTextPage(
     maxChars?: number;
   },
 ): Promise<HistoryTextPageFacts> {
-  const keys = readOrderedKeys(db, input.sessionID);
+  // 发布开关：未发布副本（会话行缺席）不得经文本页暴露暂存行。
+  const keys = sessionExists(db, input.sessionID) ? readOrderedKeys(db, input.sessionID) : [];
   const toolRow = db
     .prepare(
       "select count(*) as n from part where session_id = ? and json_extract(data, '$.type') = 'tool'",
@@ -1602,7 +1625,12 @@ export async function historyTextPage(
         const sepEnd = Math.min(blockStart, endOffset);
         if (sepEnd > startOffset && sepStart < endOffset) {
           const take = Math.min(sepEnd - Math.max(sepStart, startOffset), remaining);
-          pieces.push("\n\n".slice(Math.max(sepStart, startOffset) - sepStart, Math.max(sepStart, startOffset) - sepStart + take));
+          pieces.push(
+            "\n\n".slice(
+              Math.max(sepStart, startOffset) - sepStart,
+              Math.max(sepStart, startOffset) - sepStart + take,
+            ),
+          );
           remaining -= take;
         }
         if (remaining <= 0) break;

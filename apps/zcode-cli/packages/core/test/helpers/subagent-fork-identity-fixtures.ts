@@ -77,9 +77,48 @@ export function createHarness(options: {
   checkpointGraph: () => unknown;
 }) {
   const commits: any[] = [];
+  const transcript = () => parentTranscript(options.parentId, options.parentPrefix);
+  // forkStableConversationAtMessage 经 requireBoundedMessageReader 守卫，只接受
+  // messagesPage/orderedMessageIds 窄读；这里按生产语义（成员集过滤 + 锚点切片 +
+  // limit/tail）在夹具上复刻，禁止回退 store.messages() 全量读。
   const store = {
     getSession: async (id: string) => sessionFixture(id),
-    messages: async () => parentTranscript(options.parentId, options.parentPrefix),
+    messages: async () => transcript(),
+    orderedMessageIds: async () => transcript().map((row) => String(row.info.id)),
+    messagesPage: async (input: {
+      sessionID: string;
+      messageIds?: readonly string[];
+      afterMessageId?: string;
+      beforeMessageId?: string;
+      limit?: number;
+      tail?: boolean;
+    }) => {
+      let rows = transcript();
+      if (input.messageIds !== undefined) {
+        const allowed = new Set(input.messageIds.map((id) => String(id)));
+        rows = rows.filter((row) => allowed.has(String(row.info.id)));
+      }
+      const indexOf = (id: string) => rows.findIndex((row) => String(row.info.id) === id);
+      let start = 0;
+      let end = rows.length;
+      if (input.afterMessageId !== undefined) {
+        const index = indexOf(String(input.afterMessageId));
+        start = index >= 0 ? index + 1 : 0;
+      }
+      if (input.beforeMessageId !== undefined) {
+        const index = indexOf(String(input.beforeMessageId));
+        end = index >= 0 ? index : 0;
+      }
+      let selected = rows.slice(start, Math.max(start, end));
+      if (input.limit !== undefined) {
+        const limit = Math.max(0, Math.floor(input.limit));
+        selected =
+          input.tail === true
+            ? selected.slice(limit === 0 ? selected.length : -limit)
+            : selected.slice(0, limit);
+      }
+      return selected;
+    },
     sessionEntries: async () => [],
     listSessions: async () => [],
     saveSessionEntry: async () => {},

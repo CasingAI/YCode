@@ -49,6 +49,46 @@ export function createStore(
         return { info: clone(entry.info), parts: entry.parts.map(clone) };
       });
     },
+    // forkStableConversationAtMessage 经 requireBoundedMessageReader 守卫，
+    // 只接受窄读；按生产语义（成员集过滤 + 锚点切片 + limit/tail）在内存序上复刻。
+    async orderedMessageIds() {
+      return [...order];
+    },
+    async messagesPage(input: {
+      messageIds?: readonly string[];
+      afterMessageId?: string;
+      beforeMessageId?: string;
+      limit?: number;
+      tail?: boolean;
+    }) {
+      let ids =
+        input.messageIds !== undefined
+          ? order.filter((id) => new Set(input.messageIds!.map(String)).has(id))
+          : [...order];
+      const indexOf = (id: string) => ids.indexOf(id);
+      let start = 0;
+      let end = ids.length;
+      if (input.afterMessageId !== undefined) {
+        const index = indexOf(String(input.afterMessageId));
+        start = index >= 0 ? index + 1 : 0;
+      }
+      if (input.beforeMessageId !== undefined) {
+        const index = indexOf(String(input.beforeMessageId));
+        end = index >= 0 ? index : 0;
+      }
+      let selected = ids.slice(start, Math.max(start, end));
+      if (input.limit !== undefined) {
+        const limit = Math.max(0, Math.floor(input.limit));
+        selected =
+          input.tail === true
+            ? selected.slice(limit === 0 ? selected.length : -limit)
+            : selected.slice(0, limit);
+      }
+      return selected.map((id) => {
+        const entry = byId.get(id)!;
+        return { info: clone(entry.info), parts: entry.parts.map(clone) };
+      });
+    },
     async sessionEntries() {
       return [];
     },

@@ -950,6 +950,11 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     id: "0027_session_timeline_activity",
     sql: SESSION_TIMELINE_ACTIVITY_MIGRATION_SQL,
   },
+  {
+    appVersion: "0.16.332",
+    id: "0028_fork_copy_job",
+    sql: FORK_COPY_JOB_MIGRATION_SQL,
+  },
 ];
 import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "./migrations/0021-official-glm-selection.js";
 import { BACKFILLED_SESSION_REASONING_MIGRATION_SQL } from "./migrations/0022-backfilled-session-reasoning.js";
@@ -958,3 +963,4 @@ import { SUBAGENT_FORK_ISOLATION_MIGRATION_SQL } from "./migrations/0024-subagen
 import { SESSION_LAST_TURN_PLAN_CARD_MIGRATION_SQL } from "./migrations/0025-session-last-turn-plan-card.js";
 import { HISTORY_TEXT_PART_INDEX_MIGRATION_SQL } from "./migrations/0026-history-text-part-index.js";
 import { SESSION_TIMELINE_ACTIVITY_MIGRATION_SQL } from "./migrations/0027-session-timeline-activity.js";
+import { FORK_COPY_JOB_MIGRATION_SQL } from "./migrations/0028-fork-copy-job.js";

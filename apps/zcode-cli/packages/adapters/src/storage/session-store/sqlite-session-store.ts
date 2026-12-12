@@ -1,4 +1,5 @@
 import * as permissionFullAccessRepository from "./repositories/permission-full-access.js";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
   CollaborationMode,
@@ -102,6 +103,7 @@ import {
 } from "./migration-runner.js";
 import type {
   ForkCommitFaultStage,
+  ForkCopyBatchEvent,
   SessionStoreDebugCounts,
   SqliteSessionStoreOptions,
 } from "./options.js";
@@ -109,6 +111,7 @@ import { ensureParentDir, getDefaultSessionDbPath } from "./paths.js";
 import { maybeThrowStorageFsFault } from "../fs-fault-injection.js";
 import * as debugRepository from "./repositories/debug.js";
 import { createDwfJournalStore } from "./repositories/dwf-journal.js";
+import * as forkCopyJobRepository from "./repositories/fork-copy-jobs.js";
 import * as inputHistoryRepository from "./repositories/input-history.js";
 import * as localSettingsRepository from "./repositories/local-settings.js";
 import * as messageRepository from "./repositories/messages.js";
@@ -242,6 +245,12 @@ function assertForkBundleChildLocal(bundle: ForkCommitBundle): void {
 
 const deferredStartup = Symbol("deferredSqliteStartup");
 
+/** 活跃分叉复制作业的宽限期：期内同命令后到方被拒绝，超期视为死作业可接管。 */
+const FORK_COPY_JOB_DEFAULT_TTL_MS = 10 * 60_000;
+/** 暂存批预算：超过任一阈值即切批；超预算单行独占一批，不截断。 */
+const FORK_COPY_BATCH_MAX_BYTES = 4 * 1024 * 1024;
+const FORK_COPY_BATCH_MAX_ROWS = 500;
+
 export class SqliteSessionStore
   implements
     SessionStorePort,
@@ -253,12 +262,16 @@ export class SqliteSessionStore
   private readonly db: DatabaseSync;
   private readonly dbPath: string;
   private readonly forkCommitFaultAt?: ForkCommitFaultStage;
+  private readonly forkCopyJobTtlMs: number;
+  private readonly onForkCopyBatch?: (event: ForkCopyBatchEvent) => void | Promise<void>;
   private readonly historyReadLane: HistoryReadLane;
   private dwfJournalStore?: JournalStorePort;
 
   constructor(options: SqliteSessionStoreOptions = {}, startupToken?: symbol) {
     this.dbPath = options.dbPath ?? getDefaultSessionDbPath();
     this.forkCommitFaultAt = options.forkCommitFaultAt;
+    this.forkCopyJobTtlMs = options.forkCopyJobTtlMs ?? FORK_COPY_JOB_DEFAULT_TTL_MS;
+    this.onForkCopyBatch = options.onForkCopyBatch;
     const startupLockTimeoutMs =
       options.startupLockTimeoutMs ?? DEFAULT_SQLITE_STARTUP_LOCK_TIMEOUT_MS;
     this.historyReadLane = createHistoryReadLane({
@@ -602,6 +615,19 @@ export class SqliteSessionStore
       throw new Error("Fork commit bundle identity is invalid");
     }
     const entryId = `v4_command_fact:child:${commandFact.parentSessionId}:${commandFact.sourceCommandId}`;
+    // 守卫已证明 parentID 存在；闭包捕获用窄化后的局部量（TS 属性收窄不进闭包）。
+    const parentID = child.parentID;
+    const jobHandle = {
+      sourceCommandId: commandFact.sourceCommandId,
+      ownerToken: randomUUID(),
+    };
+
+    // ── 阶段 A（短写事务）：按命令事实判重并打开复制作业 ──
+    // 已发布的事实直接走幂等重放；同命令未过期的异令牌作业说明另一进程正在复制，
+    // 后到方拒绝。竞争在发布事务还会复验一次。
+    let replayFact:
+      | Awaited<ReturnType<typeof sessionEntryRepository.sessionEntries>>[number]
+      | undefined;
     this.db.exec("begin immediate");
     try {
       const existing = sessionEntryRepository
@@ -611,88 +637,194 @@ export class SqliteSessionStore
         })
         .find((entry) => entry.id === entryId);
       if (existing) {
-        const existingChildId = forkChildSessionId(existing);
-        if (!existingChildId) throw new Error(`Fork bundle command fact is corrupt: ${entryId}`);
-        const existingChild = sessionRepository.getSession(this.db, existingChildId);
-        if (!existingChild) throw new Error(`Fork bundle command fact is corrupt: ${entryId}`);
-        const existingForks = Array.isArray(bundle.subagentForks) ? bundle.subagentForks : [];
-        for (const fork of existingForks) {
-          const persisted = this.db
-            .prepare(
-              "select child_session_id, agent_id from subagent_fork_checkpoint where checkpoint_id = ?",
-            )
-            .get(`fork:${commandFact.sourceCommandId}:${fork.checkpointId}`) as
-            | { child_session_id: string; agent_id: string }
-            | undefined;
-          const persistedAliases = persisted
-            ? (this.db
-                .prepare(
-                  "select historical_agent_id, child_session_id from subagent_fork_alias where parent_session_id = ? and physical_agent_id = ?",
-                )
-                .all(String(existingChildId), fork.agentId) as unknown as {
-                historical_agent_id: string;
-                child_session_id: string;
-              }[])
-            : [];
-          const expectedAliases = new Set([fork.sourceAgentId, ...(fork.aliases ?? [])]);
-          if (
-            !persisted ||
-            persisted.child_session_id !== String(fork.child.id) ||
-            persisted.agent_id !== fork.agentId ||
-            [...expectedAliases].some(
-              (alias) =>
-                !persistedAliases.some(
-                  (row) =>
-                    row.historical_agent_id === alias &&
-                    row.child_session_id === persisted.child_session_id,
-                ),
-            )
-          ) {
-            throw new Error(
-              `Fork bundle idempotent replay has a conflicting subagent tree: ${fork.sourceAgentId}`,
-            );
-          }
-        }
-        this.db.exec("commit");
-        return existingChild;
-      }
-
-      assertForkBundleChildLocal(bundle);
-      const persistedChild = sessionRepository.createSession(this.db, child);
-      this.maybeThrowForkCommitFault("afterChild");
-      for (const message of bundle.messages) {
-        const messageSource = bundle.copySources?.messages[message.info.id];
-        await messageRepository.saveMessage(
-          this.db,
-          message.info,
-          messageSource ? { sessionID: child.parentID, id: messageSource } : undefined,
-        );
-        for (const part of message.parts) {
-          const partSource = bundle.copySources?.parts[part.id];
-          await messageRepository.savePart(
-            this.db,
-            part,
-            partSource ? { sessionID: child.parentID, id: partSource } : undefined,
+        replayFact = existing;
+      } else {
+        const opened = forkCopyJobRepository.openForkCopyJob(this.db, {
+          sourceCommandId: jobHandle.sourceCommandId,
+          ownerToken: jobHandle.ownerToken,
+          parentSessionId: String(child.parentID),
+          childSessionId: String(child.id),
+          now: Date.now(),
+          ttlMs: this.forkCopyJobTtlMs,
+        });
+        if (opened.kind === "refused") {
+          throw new Error(
+            `Another fork copy job is active for command ${commandFact.sourceCommandId}`,
           );
         }
       }
+      this.db.exec("commit");
+    } catch (error) {
+      this.db.exec("rollback");
+      throw error;
+    }
+    if (replayFact) {
+      return this.verifyPublishedForkBundle(
+        bundle,
+        entryId,
+        commandFact.sourceCommandId,
+        replayFact,
+      );
+    }
+
+    // ── 阶段 B：按行数与字节预算分批暂存（每批一个短写事务，批间释放同库写锁）──
+    // 暂存落点就是最终 message/part/checkpoint 行：身份映射归 Core，键即最终身份；
+    // 会话行尚未发布，列表、按 ID、搜索与命令对账都以会话集或事实条目为入口，
+    // 暂存期间副本不可见，也不覆盖任何源行（身份重映射保证写入均为新行）。
+    type ForkCopyBatchPlan = {
+      sessionIds: string[];
+      ops: (() => void)[];
+      hasMessages: boolean;
+      hasCheckpoints: boolean;
+    };
+    const plans: ForkCopyBatchPlan[] = [];
+    let current: ForkCopyBatchPlan = {
+      sessionIds: [],
+      ops: [],
+      hasMessages: false,
+      hasCheckpoints: false,
+    };
+    let currentRows = 0;
+    let currentBytes = 0;
+    const pushItem = (item: {
+      sessionId: string;
+      bytes: number;
+      rows: number;
+      isCheckpoint: boolean;
+      op: () => void;
+    }): void => {
+      if (
+        current.ops.length > 0 &&
+        (currentRows + item.rows > FORK_COPY_BATCH_MAX_ROWS ||
+          currentBytes + item.bytes > FORK_COPY_BATCH_MAX_BYTES)
+      ) {
+        plans.push(current);
+        current = { sessionIds: [], ops: [], hasMessages: false, hasCheckpoints: false };
+        currentRows = 0;
+        currentBytes = 0;
+      }
+      if (item.isCheckpoint) current.hasCheckpoints = true;
+      else current.hasMessages = true;
+      current.sessionIds.push(item.sessionId);
+      currentRows += item.rows;
+      currentBytes += item.bytes;
+      current.ops.push(item.op);
+    };
+
+    const estimateItemBytes = (item: ForkCommitBundle["messages"][number]): number =>
+      Buffer.byteLength(JSON.stringify(item.info)) +
+      item.parts.reduce((sum, part) => sum + Buffer.byteLength(JSON.stringify(part)), 0);
+    // 旧单事务里 saveMessage 写入会 touchSession 推进会话 time_updated；暂存时
+    // 会话行未发布，发布事务按这里的最大值补一次 touch，保持对外时间戳一致。
+    const lastTouched = new Map<string, number>();
+    const enqueueMessageItem = (
+      item: ForkCommitBundle["messages"][number],
+      copySources?: { messages?: Record<string, string>; parts?: Record<string, string> },
+    ): void => {
+      const sessionId = String(item.info.sessionID);
+      pushItem({
+        sessionId,
+        bytes: estimateItemBytes(item),
+        rows: 1 + item.parts.length,
+        isCheckpoint: false,
+        op: () => {
+          const messageSource = copySources?.messages?.[String(item.info.id)];
+          // 常规保存允许跨会话更新同名行，分叉只能插入新身份，否则会移走源消息。
+          if (this.db.prepare("select 1 from message where id = ?").get(item.info.id))
+            throw new Error("Fork message identity collision");
+          messageRepository.saveMessage(
+            this.db,
+            item.info,
+            messageSource ? { sessionID: parentID, id: messageSource } : undefined,
+          );
+          for (const part of item.parts) {
+            const partSource = copySources?.parts?.[String(part.id)];
+            if (
+              part.sessionID !== item.info.sessionID ||
+              part.messageID !== item.info.id ||
+              this.db.prepare("select 1 from part where id = ?").get(part.id)
+            )
+              throw new Error("Fork part identity collision");
+            messageRepository.savePart(
+              this.db,
+              part,
+              partSource ? { sessionID: parentID, id: partSource } : undefined,
+            );
+          }
+          const touched =
+            item.info.role === "assistant"
+              ? (item.info.time.completed ?? Date.now())
+              : item.info.time.created;
+          lastTouched.set(sessionId, Math.max(lastTouched.get(sessionId) ?? 0, touched));
+        },
+      });
+    };
+    const plannedCopies: {
+      copy: NonNullable<ForkCommitBundle["subagentForks"]>[number];
+      parentSessionId: string;
+      checkpointPayload: string;
+      childTime: number;
+    }[] = [];
+    const copiedChildren = new Set<string>();
+
+    try {
+      this.maybeThrowForkCommitFault("afterChild");
+      // 主分支消息分批暂存（与旧写入顺序一致，逐会话 sequence 因此不变）。
+      for (const message of bundle.messages) {
+        if (message.info.sessionID !== child.id) throw new Error("Invalid fork message owner");
+        enqueueMessageItem(message, bundle.copySources);
+      }
+      let batchIndex = 0;
+      const writeStagingPlans = async (): Promise<void> => {
+        // 主消息和子代理分两轮提交；移交尾批时必须同时清空游标，避免重写上一轮。
+        if (current.ops.length > 0) plans.push(current);
+        current = { sessionIds: [], ops: [], hasMessages: false, hasCheckpoints: false };
+        currentBytes = currentRows = 0;
+        for (const plan of plans) {
+          // 子行先于会话行暂存，仅同步事务内豁免外键，交还连接前恢复。
+          this.db.exec("pragma foreign_keys = off");
+          try {
+            this.db.exec("begin immediate");
+            for (const id of new Set(plan.sessionIds)) {
+              if (this.db.prepare("select 1 from session where id = ?").get(id))
+                throw new Error("Fork session identity collision");
+            }
+            for (const op of plan.ops) op();
+            forkCopyJobRepository.appendForkCopyStagedSessions(this.db, {
+              sourceCommandId: jobHandle.sourceCommandId,
+              ownerToken: jobHandle.ownerToken,
+              sessionIds: plan.sessionIds,
+              now: Date.now(),
+            });
+            this.db.exec("commit");
+          } catch (error) {
+            if (this.db.isTransaction) this.db.exec("rollback");
+            throw error;
+          } finally {
+            this.db.exec("pragma foreign_keys = on");
+          }
+          // 每批提交后立即释放同库写锁；测试观察点在锁外暂停复制，
+          // 此时其他会话可正常读写，副本因会话行未发布而不可见。
+          if (this.onForkCopyBatch) {
+            await this.onForkCopyBatch({
+              index: batchIndex,
+              kind: plan.hasCheckpoints && !plan.hasMessages ? "checkpoint" : "messages",
+              sessionIds: plan.sessionIds,
+            });
+          }
+          batchIndex += 1;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        plans.length = 0;
+      };
+      await writeStagingPlans();
       this.maybeThrowForkCommitFault("afterMessages");
-      if (bundle.goal) {
-        cloneSessionTargetForFork(this.db, {
-          source: bundle.goal.source,
-          sessionID: child.id,
-          status: bundle.goal.status,
-        });
-      }
-      this.maybeThrowForkCommitFault("afterGoal");
-      for (const entry of bundle.entries) {
-        sessionEntryRepository.saveSessionEntry(this.db, entry);
-      }
-      const copiedChildren = new Set<string>();
-      const persistSubagentFork = async (
+
+      // 子代理副本：结构与来源证明校验（只读）在前，历史与检查点载荷随后暂存。
+      const planSubagentFork = (
         copy: NonNullable<ForkCommitBundle["subagentForks"]>[number],
         parentSessionId: string,
-      ): Promise<void> => {
+      ): void => {
         const physicalChildId = String(copy.child.id);
         if (physicalChildId === copy.sourceChildSessionId || copiedChildren.has(physicalChildId)) {
           throw new Error(
@@ -706,6 +838,7 @@ export class SqliteSessionStore
         ) {
           throw new Error(`Fork subagent ownership is invalid: ${copy.sourceAgentId}`);
         }
+        // 占用校验只读预检；发布事务内复验，防止阶段间隙被并发绑定。
         const existingAgent = this.db
           .prepare("select child_session_id from subagent_identity where agent_id = ?")
           .get(copy.agentId) as { child_session_id: string } | undefined;
@@ -718,19 +851,11 @@ export class SqliteSessionStore
         if (!sourceIdentity || sourceIdentity.child_session_id !== copy.sourceChildSessionId) {
           throw new Error(`Fork source agent ownership cannot be proven: ${copy.sourceAgentId}`);
         }
-        const persisted = sessionRepository.createSession(this.db, copy.child);
         for (const item of copy.history) {
           if (String(item.info.sessionID) !== physicalChildId) {
             throw new Error(`Fork subagent snapshot is not child-local: ${copy.sourceAgentId}`);
           }
-          await messageRepository.saveMessage(this.db, item.info);
-          for (const part of item.parts) await messageRepository.savePart(this.db, part);
-        }
-        for (const entry of copy.entries) {
-          if (String(entry.sessionID) !== physicalChildId) {
-            throw new Error(`Fork subagent entry is not child-local: ${copy.sourceAgentId}`);
-          }
-          sessionEntryRepository.saveSessionEntry(this.db, entry);
+          enqueueMessageItem(item);
         }
         const sourceCheckpointRow = this.db
           .prepare(
@@ -761,17 +886,6 @@ export class SqliteSessionStore
             `Fork source checkpoint is outside the historical boundary: ${copy.sourceAgentId}`,
           );
         }
-        const childTime = copy.child.time?.created ?? Date.now();
-        const identity: SubagentIdentityBinding = {
-          agentId: copy.agentId,
-          childSessionId: physicalChildId,
-          agentType: copy.agentType,
-          profile: copy.profile,
-          workspaceIdentity: copy.child.workspaceID ? String(copy.child.workspaceID) : undefined,
-          workspaceRoot: copy.child.directory,
-          contextResetGeneration: 0,
-        };
-        subagentIdentityRepository.saveSubagentIdentity(this.db, identity);
         const checkpointPayload = JSON.stringify({
           agentType: copy.agentType,
           profile: copy.profile,
@@ -779,65 +893,225 @@ export class SqliteSessionStore
           aliases: copy.aliases ?? [],
           history: copy.history,
         });
-        this.db
-          .prepare(
-            `insert into subagent_fork_checkpoint
-            (checkpoint_id,parent_session_id,agent_id,child_session_id,parent_tool_call_id,boundary_message_id,payload_json,message_ids_json,time_created)
-            values (?,?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            `fork:${commandFact.sourceCommandId}:${copy.checkpointId}`,
-            parentSessionId,
-            copy.agentId,
-            physicalChildId,
-            copy.parentToolCallId,
-            copy.boundaryMessageId,
-            checkpointPayload,
-            JSON.stringify(copy.history.map((item) => String(item.info.id))),
-            childTime,
-          );
-        for (const alias of new Set([copy.sourceAgentId, ...(copy.aliases ?? [])])) {
-          subagentForkIsolationRepository.saveAlias(
-            this.db,
-            parentSessionId,
-            alias,
-            copy.agentId,
-            physicalChildId,
-            copy.checkpointId,
-          );
-        }
-        for (const nested of copy.children ?? [])
-          await persistSubagentFork(nested, physicalChildId);
-        void persisted;
+        pushItem({
+          sessionId: physicalChildId,
+          bytes: Buffer.byteLength(checkpointPayload),
+          rows: 1,
+          isCheckpoint: true,
+          op: () => {
+            this.db
+              .prepare(
+                `insert into subagent_fork_checkpoint
+                (checkpoint_id,parent_session_id,agent_id,child_session_id,parent_tool_call_id,boundary_message_id,payload_json,message_ids_json,time_created)
+                values (?,?,?,?,?,?,?,?,?)`,
+              )
+              .run(
+                `fork:${commandFact.sourceCommandId}:${copy.checkpointId}`,
+                parentSessionId,
+                copy.agentId,
+                physicalChildId,
+                copy.parentToolCallId,
+                copy.boundaryMessageId,
+                checkpointPayload,
+                JSON.stringify(copy.history.map((item) => String(item.info.id))),
+                copy.child.time?.created ?? Date.now(),
+              );
+          },
+        });
+        plannedCopies.push({
+          copy,
+          parentSessionId,
+          checkpointPayload,
+          childTime: copy.child.time?.created ?? Date.now(),
+        });
+        for (const nested of copy.children ?? []) planSubagentFork(nested, physicalChildId);
       };
       for (const copy of bundle.subagentForks ?? []) {
-        await persistSubagentFork(copy, String(child.id));
+        planSubagentFork(copy, String(child.id));
       }
+      await writeStagingPlans();
       this.maybeThrowForkCommitFault("afterEntries");
-      if (initialInput) {
-        await sessionInputRepository.saveSessionInput(this.db, initialInput);
+
+      // ── 阶段 C（最终短写事务）：复验命令事实并原子发布整图 ──
+      // 发布只写会话行、条目、身份/别名、目标克隆、输入与命令事实这些小行；
+      // 载荷已在阶段 B 落库，本事务不得重新搬运整份正文。
+      let loserFact: Awaited<ReturnType<typeof sessionEntryRepository.sessionEntries>>[number];
+      this.db.exec("begin immediate");
+      try {
+        const publishedFact = sessionEntryRepository
+          .sessionEntries(this.db, {
+            sessionID: child.parentID,
+            type: "v4/command_fact",
+          })
+          .find((entry) => entry.id === entryId);
+        if (publishedFact) {
+          // 竞争失败方：获胜副本已发布，自身暂存行在事务外清理后返回获胜副本。
+          loserFact = publishedFact;
+          this.db.exec("commit");
+        } else {
+          const persistedChild = sessionRepository.createSession(this.db, child);
+          if (bundle.goal) {
+            cloneSessionTargetForFork(this.db, {
+              source: bundle.goal.source,
+              sessionID: child.id,
+              status: bundle.goal.status,
+            });
+          }
+          this.maybeThrowForkCommitFault("afterGoal");
+          for (const entry of bundle.entries) {
+            sessionEntryRepository.saveSessionEntry(this.db, entry);
+          }
+          for (const planned of plannedCopies) {
+            const copy = planned.copy;
+            const physicalChildId = String(copy.child.id);
+            const existingAgent = this.db
+              .prepare("select child_session_id from subagent_identity where agent_id = ?")
+              .get(copy.agentId) as { child_session_id: string } | undefined;
+            if (existingAgent && existingAgent.child_session_id !== physicalChildId) {
+              throw new Error(`Fork subagent identity is already bound: ${copy.agentId}`);
+            }
+            sessionRepository.createSession(this.db, copy.child);
+            const identity: SubagentIdentityBinding = {
+              agentId: copy.agentId,
+              childSessionId: physicalChildId,
+              agentType: copy.agentType,
+              profile: copy.profile,
+              workspaceIdentity: copy.child.workspaceID
+                ? String(copy.child.workspaceID)
+                : undefined,
+              workspaceRoot: copy.child.directory,
+              contextResetGeneration: 0,
+            };
+            subagentIdentityRepository.saveSubagentIdentity(this.db, identity);
+            for (const alias of new Set([copy.sourceAgentId, ...(copy.aliases ?? [])])) {
+              subagentForkIsolationRepository.saveAlias(
+                this.db,
+                planned.parentSessionId,
+                alias,
+                copy.agentId,
+                physicalChildId,
+                copy.checkpointId,
+              );
+            }
+          }
+          for (const [sessionId, touched] of lastTouched) {
+            sessionRepository.touchSession(this.db, sessionId as SessionId, touched);
+          }
+          if (initialInput) {
+            sessionInputRepository.saveSessionInput(this.db, initialInput);
+          }
+          this.maybeThrowForkCommitFault("afterInput");
+          const now = Date.now();
+          sessionEntryRepository.saveSessionEntry(this.db, {
+            id: entryId,
+            sessionID: child.parentID,
+            type: "v4/command_fact",
+            time: { created: now, updated: now },
+            data: {
+              source: "child",
+              ack: commandFact.ack,
+              metadata: commandFact.metadata,
+            },
+          });
+          this.maybeThrowForkCommitFault("afterCommandFact");
+          this.maybeThrowForkCommitFault("beforeCommit");
+          forkCopyJobRepository.finishForkCopyJob(this.db, jobHandle);
+          this.db.exec("commit");
+          return persistedChild;
+        }
+      } catch (error) {
+        this.db.exec("rollback");
+        throw error;
       }
-      this.maybeThrowForkCommitFault("afterInput");
-      const now = Date.now();
-      sessionEntryRepository.saveSessionEntry(this.db, {
-        id: entryId,
-        sessionID: child.parentID,
-        type: "v4/command_fact",
-        time: { created: now, updated: now },
-        data: {
-          source: "child",
-          ack: commandFact.ack,
-          metadata: commandFact.metadata,
-        },
-      });
-      this.maybeThrowForkCommitFault("afterCommandFact");
-      this.maybeThrowForkCommitFault("beforeCommit");
+      try {
+        this.abortForkCopyJobOrThrow(jobHandle);
+      } catch {
+        // 竞争失败方的作业可能已被 TTL 接管方清走；残留由接管方按清单负责。
+      }
+      return this.verifyPublishedForkBundle(
+        bundle,
+        entryId,
+        commandFact.sourceCommandId,
+        loserFact,
+      );
+    } catch (error) {
+      // 任何阶段失败都不留下可访问半成品：清空本作业全部暂存行与账本行。
+      // 作业已被接管（TTL 过期）时容忍清理失败——接管方已按清单清走本方暂存行，
+      // 保留原始错误向上传递。
+      try {
+        this.abortForkCopyJobOrThrow(jobHandle);
+      } catch {
+        /* 作业已归接管方所有，残留由接管方清理。 */
+      }
+      throw error;
+    }
+  }
+
+  /** 在独立短事务里清理本作业的暂存残留；这是失败路径的唯一收尾出口。 */
+  private abortForkCopyJobOrThrow(jobHandle: {
+    sourceCommandId: string;
+    ownerToken: string;
+  }): void {
+    this.db.exec("begin immediate");
+    try {
+      forkCopyJobRepository.abortForkCopyJob(this.db, jobHandle);
       this.db.exec("commit");
-      return persistedChild;
     } catch (error) {
       this.db.exec("rollback");
       throw error;
     }
+  }
+
+  /** 幂等重放/竞争失败共用：校验已发布事实的子代理树与请求一致，返回获胜副本。 */
+  private verifyPublishedForkBundle(
+    bundle: ForkCommitBundle,
+    entryId: string,
+    sourceCommandId: string,
+    fact: Awaited<ReturnType<typeof sessionEntryRepository.sessionEntries>>[number],
+  ): SessionInfo {
+    const existingChildId = forkChildSessionId(fact);
+    if (!existingChildId) throw new Error(`Fork bundle command fact is corrupt: ${entryId}`);
+    const existingChild = sessionRepository.getSession(this.db, existingChildId);
+    if (!existingChild) throw new Error(`Fork bundle command fact is corrupt: ${entryId}`);
+    const existingForks = Array.isArray(bundle.subagentForks) ? bundle.subagentForks : [];
+    for (const fork of existingForks) {
+      const persisted = this.db
+        .prepare(
+          "select child_session_id, agent_id from subagent_fork_checkpoint where checkpoint_id = ?",
+        )
+        .get(`fork:${sourceCommandId}:${fork.checkpointId}`) as
+        | { child_session_id: string; agent_id: string }
+        | undefined;
+      const persistedAliases = persisted
+        ? (this.db
+            .prepare(
+              "select historical_agent_id, child_session_id from subagent_fork_alias where parent_session_id = ? and physical_agent_id = ?",
+            )
+            .all(String(existingChildId), fork.agentId) as unknown as {
+            historical_agent_id: string;
+            child_session_id: string;
+          }[])
+        : [];
+      const expectedAliases = new Set([fork.sourceAgentId, ...(fork.aliases ?? [])]);
+      if (
+        !persisted ||
+        persisted.child_session_id !== String(fork.child.id) ||
+        persisted.agent_id !== fork.agentId ||
+        [...expectedAliases].some(
+          (alias) =>
+            !persistedAliases.some(
+              (row) =>
+                row.historical_agent_id === alias &&
+                row.child_session_id === persisted.child_session_id,
+            ),
+        )
+      ) {
+        throw new Error(
+          `Fork bundle idempotent replay has a conflicting subagent tree: ${fork.sourceAgentId}`,
+        );
+      }
+    }
+    return existingChild;
   }
 
   async commitSharedContextImportBundle(
@@ -1103,9 +1377,9 @@ export class SqliteSessionStore
     return messageRepository.sourceCommandIdFacts(this.db, input);
   }
 
-  async historyTextMessages(
-    input: { sessionIDs: SessionId[] },
-  ): Promise<Record<string, MessageWithParts[]>> {
+  async historyTextMessages(input: {
+    sessionIDs: SessionId[];
+  }): Promise<Record<string, MessageWithParts[]>> {
     // 跨会话正文批量读登记经只读旁路：全量取文本片段的同步扫描此前直接
     // 压在主连接上；内存库回落主连接。见 docs/specs/database-execution-governance.md（首批独立读）。
     if (!canOpenHistoryReadLane(this.dbPath)) {
