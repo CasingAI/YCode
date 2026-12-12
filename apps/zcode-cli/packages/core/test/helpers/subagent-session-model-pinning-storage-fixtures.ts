@@ -37,6 +37,12 @@ export class InMemoryPinningSessionStore {
   failEntryWrite?: (entry: SessionEntryInfo) => boolean;
   /** 返回 true 时该 entry 的读取被拒绝，用于验证读取失败拒绝启动。 */
   failEntryRead?: (input: { sessionID: SessionId; type?: string }) => boolean;
+  /**
+   * messagesPage 实际返回消息的解码次数（按 message id 计数）。
+   * 冷恢复「同一代次每条消息只解码一遍」验收用：无持久变更的冷恢复后，
+   * 每个 id 的计数必须 ≤1；订阅投影复用登记材料不得再触发 messagesPage。
+   */
+  readonly decodeCounts = new Map<string, number>();
 
   readonly port: SessionStorePort;
 
@@ -326,6 +332,10 @@ export class InMemoryPinningSessionStore {
         input.tail === true
           ? selected.slice(limit === 0 ? selected.length : -limit)
           : selected.slice(0, limit);
+    }
+    for (const message of selected) {
+      const key = String(message.info.id);
+      this.decodeCounts.set(key, (this.decodeCounts.get(key) ?? 0) + 1);
     }
     return selected;
   }

@@ -425,10 +425,30 @@ test("冷恢复通过真实 resumeFromStore 还原锁，不自动解锁", async 
     },
   );
   t.after(() => resumed.beginShutdown());
-  await resumed.resumeFromStore();
+  // 冷恢复同一代次只解码一遍（docs/specs/cold-resume-material-dedup.md）：
+  // 先清空计数，恢复后每个 message id 的实际解码次数必须 ≤1——读文件状态与
+  // provider 历史水合共用同一遍已解码页面，不得各自再读一遍；同时已解码
+  // 活动分支经回调交付同代次后续消费者，内容与恢复口径一致。
+  harness.store.decodeCounts.clear();
+  let decodedBranch: unknown[] | undefined;
+  await resumed.resumeFromStore({
+    onDecodedActiveBranch: (messages) => {
+      decodedBranch = messages;
+    },
+  });
 
   assert.equal((resumed as unknown as AgentRuntimeInternal).unattendedExecutionLocked, true);
   assert.deepEqual(harness.store.lockValues(), [true]);
+  assert.ok(harness.store.decodeCounts.size > 0, "冷恢复应实际解码活动分支消息");
+  for (const [messageId, count] of harness.store.decodeCounts) {
+    assert.ok(count <= 1, `消息 ${messageId} 在同一恢复代次内解码了 ${count} 次，必须 ≤1`);
+  }
+  assert.ok(Array.isArray(decodedBranch), "同代次应交付已解码活动分支");
+  assert.equal(
+    (decodedBranch as unknown[]).length,
+    harness.store.decodeCounts.size,
+    "交付的活动分支应与实际解码集一致（一遍解码全量交付）",
+  );
 });
 
 test("队列提升与内部续跑不携带人工标记时保持锁", async (t) => {

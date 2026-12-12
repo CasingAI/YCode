@@ -71,6 +71,7 @@ import type {
   LoggerFactory,
   McpPort,
   McpServerStatus,
+  MessageWithParts,
   ModelSelection,
   PermissionBrokerPort,
   PluginLoadOutcome,
@@ -296,6 +297,12 @@ export interface ResumeOptions {
   abortSignal?: AbortSignal;
   traceContext?: TraceContext;
   onEvent?: (event: SessionEvent) => void | Promise<void>;
+  /**
+   * 本次恢复已解码活动分支的同代次共享回调（docs/specs/cold-resume-material-dedup.md）：
+   * core 每条消息只解码一遍后把活动分支数组交给调用方登记代次材料；旧调用方不传时
+   * 保持现状自行分块窄读，不回落整包。
+   */
+  onDecodedActiveBranch?: (messages: MessageWithParts[]) => void;
   /**
    * 本次冷恢复要补投的孤儿用户输入（含历史幽灵行）。bootstrap 只选行与映射附件；
    * 升格由 core 在水合前统一执行（见 web-remote-command-recovery.md）。

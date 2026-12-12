@@ -16,6 +16,7 @@ import type {
   ModelSelection,
   PluginReferenceCatalog,
   ResolvedUserInstructions,
+  SessionSnapshotDerivedFacts,
   StableForkGoalBoundaryMetadata,
   StableForkTargetMetadata,
   SubagentExecutionFence,
@@ -300,6 +301,10 @@ export interface ResumeSessionOptions {
   traceContext?: TraceContext;
   // 调用级整包材料已删除（docs/specs/cold-resume-material-dedup.md）：core 自行
   // 按活动分支 id 集分块从 store 窄读，缺窄查能力 fail-closed，不回落整包。
+  // onDecodedActiveBranch 只把本次恢复已解码的活动分支交给同代次的后续消费者
+  // （订阅首帧投影等），不得当作跨恢复代次缓存；回调抛错必须被调用方隔离，
+  // 不能中断恢复本身。
+  onDecodedActiveBranch?: (messages: MessageWithParts[]) => void;
   /**
    * 本次冷恢复要补投的孤儿用户输入（含历史幽灵行）。bootstrap 只负责选行与附件
    * 映射；升格由 core 在水合前统一执行，转录仍是唯一写入所有者。
@@ -818,6 +823,13 @@ export interface CompactTimelineContext {
 
 export interface ResumeSessionResult extends SessionHistoryHydrationResult {
   directory: string;
+  /**
+   * 本次恢复 cache 聚合已算出的派生事实（同代次交付）：成员集与恢复时活动
+   * 分支 id 集口径一致，桥接层组装 usage 种子时直接消费，不得再算第二遍
+   * （docs/specs/cold-resume-material-dedup.md「派生事实只算一遍」）。
+   * store 缺窄查能力时缺席，调用方按既有口径整段回落窄链自算。
+   */
+  derivedFacts?: SessionSnapshotDerivedFacts;
   /** 当前恢复候选：允许仅有有效模型身份供界面补选档位，不代表 Runtime 已绑定。 */
   modelSelection?: ModelSelection;
   // 整包重读标记已删除：补投升格与 compact 修复后的最新事实由 core 窄读自行

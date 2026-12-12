@@ -86,6 +86,7 @@ import type {
   ModelSelection,
   SessionEvent,
   SessionId,
+  SessionSnapshotDerivedFacts,
   SessionStorePort,
   StableForkGoalBoundaryMetadata,
   TraceId,
@@ -874,6 +875,11 @@ export function createConversationV4Gateway(
   // 覆盖写入。物化成功时消费删除，网关在 disposeSession/deactivateSession/dispose 时
   // 另经宿主钩子回调删除（见下方 host 注册），保证失败路径也不泄漏驻留。
   const resumeMaterialScope = new Map<string, () => Promise<MessageWithParts[]>>();
+  // 同代次派生事实（cold-resume-material-dedup.md「派生事实只算一遍」）：恢复段 cache
+  // 聚合已算出的 sessionSnapshotDerivedFacts 在此登记，桥接段组装 usage 种子时直接
+  // 消费，不得再算第二遍；与消息材料作用域同一套失效条件——成功消费、dispose 钩子
+  // 回调删除，缺席（旧调用方）时桥接段整段回落窄链自算，不留跨代次残留。
+  const resumeDerivedFactsScope = new Map<string, SessionSnapshotDerivedFacts>();
   const autoDrainRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const autoDrainV4QueueIfReady = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
     const head = context.v4Gateway?.getQueueHead(record.app.sessionId);
@@ -1893,9 +1899,11 @@ export function createConversationV4Gateway(
     // 作用域只存读取器闭包，不存整包。
     disposeSessionMaterial: (sessionId) => {
       resumeMaterialScope.delete(sessionId);
+      resumeDerivedFactsScope.delete(sessionId);
     },
     disposeResumeMaterialScope: () => {
       resumeMaterialScope.clear();
+      resumeDerivedFactsScope.clear();
     },
     cliVersion: context.deps.version,
     sessionExists: (sessionId) => context.sessions.has(sessionId),
@@ -1941,14 +1949,24 @@ export function createConversationV4Gateway(
           ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
         },
       );
-      void activated;
-      // 代次材料只登记有界读取器（订阅即唤起、唤起自最后一个有效 compact
-      // boundary 起分块读入由 core resume 执行；bridge 首帧投影经该读取器在
-      // id 集上拼活动分支后分页组装，峰值不随历史增长）。未注册钩子的旧宿主
-      // 保留成功消费删除语义；生产 bridge 注册 dispose 钩子（见 host 字段）。
-      resumeMaterialScope.set(sessionId, () =>
-        readActiveBranchMessagesBounded(context.deps.sessionStore, sessionId as SessionId),
-      );
+      // 代次材料登记本次恢复已解码的活动分支（docs/specs/cold-resume-material-dedup.md：
+      // 同一恢复代次每条消息只解码一遍）：core 恢复已解码过同一活动分支，bridge 首帧
+      // 投影直接消费登记材料，不再启动第二遍整包解码；未拿到已解码材料的旧调用方
+      // 回落同口径有界读取器（仍为分块 id 集组装，禁止回落 store.messages 整包）。
+      // 未注册钩子的旧宿主保留成功消费删除语义；生产 bridge 注册 dispose 钩子（见 host 字段）。
+      const decodedBranch = activated.decodedActiveBranch;
+      if (activated.derivedFacts) {
+        resumeDerivedFactsScope.set(sessionId, activated.derivedFacts);
+      } else {
+        resumeDerivedFactsScope.delete(sessionId);
+      }
+      if (decodedBranch) {
+        resumeMaterialScope.set(sessionId, async () => decodedBranch);
+      } else {
+        resumeMaterialScope.set(sessionId, () =>
+          readActiveBranchMessagesBounded(context.deps.sessionStore, sessionId as SessionId),
+        );
+      }
       return { status: "resumed" };
     },
     emitWireFrame: (wire) =>
@@ -2387,7 +2405,14 @@ export function createConversationV4Gateway(
       // 冷恢复 transcript 不保存模型能力，旧 hydration 自行填 20 万；
       // provider registry 已在 resume 前同步完成，应按恢复/退避后的当前模型精确取值。
       const contextWindow = resolveSessionModelContextWindow(context, record);
-      const usageSeed = await readSessionContextUsage(context, sessionId)
+      // 同代次派生事实在场时直接消费（恢复段已算过同一批，冷恢复派生事实只算一遍）；
+      // 缺席时回落 readSessionContextUsage 既有窄链自算，口径不变。
+      const scopedDerivedFacts = resumeDerivedFactsScope.get(sessionId);
+      const usageSeed = await readSessionContextUsage(
+        context,
+        sessionId,
+        scopedDerivedFacts ? { derivedFacts: scopedDerivedFacts } : undefined,
+      )
         .then((contextUsage) =>
           sessionUsageSeedFromRuntimeContextUsage(contextUsage, contextWindow),
         )
@@ -2434,10 +2459,19 @@ export function createConversationV4Gateway(
       // 子代理种子走分块窄读收集器（与投影同一条活动分支口径）：rewind/revert
       // 裁掉的 Agent row 投影里没有，seed 收进它们反而会造出幽灵 child 引用；
       // 一律经 readParentSubagentCandidates 分页收集，不再整包读取。
-      const subagents = await listSessionSubagents(context, { sessionId, endedLimit: 1 });
+      // 同代次已解码活动分支在场时直接在内存归约（source.messages 已是同一
+      // 活动分支视图，与 readParentSubagentCandidates 的存储分块读同口径），
+      // 不再为种子启动第三遍整包解码（docs/specs/cold-resume-material-dedup.md）。
+      const subagents = await listSessionSubagents(
+        context,
+        { sessionId, endedLimit: 1 },
+        { decodedParentMessages: source.messages },
+      );
       // 物化成功即消费作用域材料；失败时保留，下次订阅重试仍可复用。
+      // 同代次派生事实同生命周期：成功消费一并删除，不得跨代次留存。
       if (materialFromScope) {
         resumeMaterialScope.delete(sessionId);
+        resumeDerivedFactsScope.delete(sessionId);
       }
       return {
         events: merged.events,

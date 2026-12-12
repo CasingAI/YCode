@@ -352,52 +352,13 @@ export async function resumeFromStore(
       partCount: hydration.partCount + part.partCount,
     };
   };
-  const feedPage = async (page: MessageWithParts[]) => {
-    for (const message of page) {
-      if (!persistedEnvInfo && message.info.role === "user") {
-        const envInfo = message.info.contextSnapshot?.envInfo;
-        if (envInfo) persistedEnvInfo = envInfo;
-      }
-      if (message.info.role === "user" && !message.info.summary) {
-        turnNumber += 1;
-      }
-      if (message.info.role === "assistant") {
-        latestAssistant = message;
-      }
-      if (message.info.role === "user" || message.info.role === "assistant") {
-        latestTimeline = message;
-      }
-    }
-    accrueHydration(
-      await hydrateSessionHistoryMessages({
-        artifactStore: this.artifactStore,
-        history: this.messageHistory,
-        messages: page,
-      }),
-    );
-  };
-  const feedReadFilePage = async (page: MessageWithParts[]) => {
-    sumReadFileState(
-      await hydrateReadFileStateMessages({
-        messages: page,
-        readFileState: this.readFileState,
-      }),
-    );
-  };
-  const readProviderPages = async (ids: readonly MessageId[]) => {
-    for (let offset = 0; offset < ids.length; offset += pageSize) {
-      const slice = ids.slice(offset, offset + pageSize);
-      const page = await messagesPage({
-        sessionID: this.sessionId,
-        messageIds: slice,
-        limit: slice.length,
-      });
-      await feedPage(page);
-      if (page.length < slice.length) break;
-    }
-  };
-  // 保留段在 provider 顺序中的插入位置：anchor 之后（缺 anchor 时 index 1），
-  // 与 compactActiveSessionMessages 同口径。anchor 缺席时仍按 index 1 插入。
+  // 同一恢复代次只解码一遍（docs/specs/cold-resume-material-dedup.md）：readFileState
+  // 旧口径为 timeline 活动集（不含保留段）且必须在 ensureContextInitialized 之前完成，
+  // provider 历史水合必须在初始化之后——顺序 constraint 只约束「何时喂入」，不要求
+  // 重复解码：同一页正序解码后同时喂读文件状态（仅 main 部分）、provider 顺序归约
+  // （turnNumber/latest 锚点）与历史水合的页序登记；初始化后按登记顺序回放水合。
+  // 历史水合的逐条处理除计数器外无跨消息状态，按页回放与整包喂入结果逐条等价；
+  // 页序登记只保留页数组引用，初始化完成后立即释放，不形成第二份对象图。
   const preservedSegment = boundaryPart?.compactBoundary?.preservedSegment;
   let preservedIds: MessageId[] = [];
   if (preservedSegment && boundaryPart) {
@@ -412,12 +373,48 @@ export async function resumeFromStore(
   }
   const preservedIdSet = new Set<string>(preservedIds);
   const mainIds = activeIds.filter((id) => !preservedIdSet.has(id));
-  // readFileState 旧口径为 timeline 活动集（不含保留段）且在 ensureContextInitialized
-  // 之前完成：先清空、逐页喂 timeline 主段、再初始化上下文、最后水合 provider 全集。
-  // envInfo 首命中先在 timeline 分块中抽取，活动集外更早命中由全序补扫兜底。
+  // 保留段在 provider 顺序中的插入位置：anchor 之后（缺 anchor 时 index 1），
+  // 与 compactActiveSessionMessages 同口径。anchor 缺席时仍按 index 1 插入。
+  const anchorId = preservedSegment?.anchorMessageId;
+  const anchorIndexInMain = anchorId ? mainIds.indexOf(anchorId) : -1;
+  const insertAfterIndex = anchorIndexInMain >= 0 ? anchorIndexInMain : 0;
+  // provider 全序（已解码材料口径）：headIds（含 anchor）→ 保留段（克隆过滤后）
+  // → tailIds。本轮只按此序登记页序与归约计数器，真正的水合在初始化后回放。
+  const hydrationPages: MessageWithParts[][] = [];
+  const decodedActiveBranch: MessageWithParts[] = [];
+  let preservedClonedPage: MessageWithParts[] | undefined;
+  // preserved 原始页（克隆清零 tokens 之前）：cache 聚合与 usage 尾候选按持久原始
+  // tokens 计（与仓储 sessionSnapshotDerivedFacts 成员口径一致），内存计算时用本页
+  // 补回 preserved 段的原始 tokens，克隆数组只作 provider 投影材料。
+  let preservedRawPage: MessageWithParts[] | undefined;
+  const accrueProviderMessage = (message: MessageWithParts) => {
+    if (!persistedEnvInfo && message.info.role === "user") {
+      const envInfo = message.info.contextSnapshot?.envInfo;
+      if (envInfo) persistedEnvInfo = envInfo;
+    }
+    if (message.info.role === "user" && !message.info.summary) {
+      turnNumber += 1;
+    }
+    if (message.info.role === "assistant") {
+      latestAssistant = message;
+    }
+    if (message.info.role === "user" || message.info.role === "assistant") {
+      latestTimeline = message;
+    }
+  };
+  // 主段正序一遍解码：同一页同时满足读文件状态（timeline 口径，不含保留段）、
+  // provider 归约与首帧投影材料；保留段单独读后按插入点合入 provider 全集。
   this.readFileState.clear();
   {
-    let firstPage = true;
+    let preservedHydrated = false;
+    const feedPreservedPage = () => {
+      if (!preservedSegment || preservedIds.length === 0 || preservedHydrated) return;
+      preservedHydrated = true;
+      if (preservedClonedPage && preservedClonedPage.length > 0) {
+        hydrationPages.push(preservedClonedPage);
+        decodedActiveBranch.push(...preservedClonedPage);
+      }
+    };
     for (let offset = 0; offset < mainIds.length; offset += pageSize) {
       const slice = mainIds.slice(offset, offset + pageSize);
       const page = await messagesPage({
@@ -425,20 +422,103 @@ export async function resumeFromStore(
         messageIds: slice,
         limit: slice.length,
       });
-      if (firstPage) {
-        await feedReadFilePage(page);
-        firstPage = false;
+      if (page.length === 0) break;
+      sumReadFileState(
+        await hydrateReadFileStateMessages({
+          messages: page,
+          readFileState: this.readFileState,
+        }),
+      );
+      if (!persistedEnvInfo) {
         persistedEnvInfo = extractPersistedEnvInfo(page);
-      } else {
-        await feedReadFilePage(page);
-        if (!persistedEnvInfo) {
-          persistedEnvInfo = extractPersistedEnvInfo(page);
+      }
+      for (const message of page) {
+        accrueProviderMessage(message);
+      }
+      hydrationPages.push(page);
+      decodedActiveBranch.push(...page);
+      // provider 全序在 anchor 之后插入保留段：anchor 落在本页后立即登记保留段页，
+      // 使后续回放顺序与 compactActiveSessionMessages 一致。
+      if (
+        !preservedHydrated &&
+        insertAfterIndex >= offset &&
+        insertAfterIndex < offset + page.length &&
+        preservedIds.length > 0
+      ) {
+        const preservedPage = await messagesPage({
+          sessionID: this.sessionId,
+          messageIds: preservedIds,
+          limit: preservedIds.length,
+        });
+        preservedRawPage = preservedPage;
+        preservedClonedPage = preservedPage
+          .filter(isCompactPreservableSessionMessage)
+          .map((message) =>
+            message.info.role === "assistant"
+              ? {
+                  ...message,
+                  info: {
+                    ...message.info,
+                    tokens: invalidateRuntimeTokenUsage(message.info.tokens),
+                  },
+                }
+              : message,
+          );
+        for (const message of preservedClonedPage) {
+          if (message.info.role === "user" && !message.info.summary) {
+            turnNumber += 1;
+          }
         }
+        feedPreservedPage();
       }
       if (page.length < slice.length) break;
     }
+    // anchor 不在主段（缺席）时保留段按 index 1 插入：解码后补登记在主段页序中，
+    // 位置与旧口径一致（主段第一页之后）。主段为空时保留段页序即全部 provider 材料。
+    if (preservedIds.length > 0 && !preservedHydrated) {
+      const preservedPage = await messagesPage({
+        sessionID: this.sessionId,
+        messageIds: preservedIds,
+        limit: preservedIds.length,
+      });
+      preservedRawPage = preservedPage;
+      preservedClonedPage = preservedPage
+        .filter(isCompactPreservableSessionMessage)
+        .map((message) =>
+          message.info.role === "assistant"
+            ? {
+                ...message,
+                info: {
+                  ...message.info,
+                  tokens: invalidateRuntimeTokenUsage(message.info.tokens),
+                },
+              }
+            : message,
+        );
+      for (const message of preservedClonedPage) {
+        if (message.info.role === "user" && !message.info.summary) {
+          turnNumber += 1;
+        }
+      }
+      if (hydrationPages.length > 0) {
+        hydrationPages.splice(1, 0, preservedClonedPage);
+        decodedActiveBranch.splice(
+          Math.min(pageSize, decodedActiveBranch.length),
+          0,
+          ...preservedClonedPage,
+        );
+      } else {
+        hydrationPages.push(preservedClonedPage);
+        decodedActiveBranch.push(...preservedClonedPage);
+      }
+      preservedHydrated = true;
+    }
     if (mainIds.length === 0 && !persistedEnvInfo) {
-      for (let offset = 0; offset < orderedIdsForEnv.length && !persistedEnvInfo; offset += pageSize) {
+      for (
+        let offset = 0;
+        offset < orderedIdsForEnv.length && !persistedEnvInfo;
+        offset += pageSize
+      ) {
         const slice = orderedIdsForEnv.slice(offset, offset + pageSize);
         const page = await messagesPage({
           sessionID: this.sessionId,
@@ -449,48 +529,39 @@ export async function resumeFromStore(
       }
     }
   }
+  // 同代次后续消费者（订阅首帧投影、子代理种子）复用本轮已解码活动分支，
+  // 不得再启动第二遍整包解码；回调抛错隔离，恢复本身不因此中断。
+  if (options?.onDecodedActiveBranch) {
+    try {
+      options.onDecodedActiveBranch(decodedActiveBranch);
+    } catch (error) {
+      this.logger?.warn("Cold resume decoded-branch callback failed; continuing resume", {
+        ...traceContextToLogContext(traceContext),
+        errorMessage: error instanceof Error ? error.message : String(error),
+        event: "session.resume.decoded_branch_callback_failed",
+        module: "core.runtime",
+        sessionId: this.sessionId,
+      });
+    }
+  }
   if (persistedEnvInfo) {
     this.config.envInfo = persistedEnvInfo;
   }
   await this.ensureContextInitialized(traceContext);
-  // provider 水合（含保留段克隆）：保留段在主段插入点之后水合，turnNumber 含保留段
-  // user（旧 activeMessages 口径），latest 锚点排除保留段（timeline 口径）。
-  const anchorId = preservedSegment?.anchorMessageId;
-  const anchorIndexInMain = anchorId ? mainIds.indexOf(anchorId) : -1;
-  const insertAfterIndex = anchorIndexInMain >= 0 ? anchorIndexInMain : 0;
-  const headIds = mainIds.slice(0, insertAfterIndex + 1);
-  const tailIds = mainIds.slice(insertAfterIndex + 1);
-  await readProviderPages(headIds);
-  if (preservedIds.length > 0) {
-    const preservedPage = await messagesPage({
-      sessionID: this.sessionId,
-      messageIds: preservedIds,
-      limit: preservedIds.length,
-    });
-    const filtered = preservedPage
-      .filter(isCompactPreservableSessionMessage)
-      .map((message) =>
-        message.info.role === "assistant"
-          ? {
-              ...message,
-              info: { ...message.info, tokens: invalidateRuntimeTokenUsage(message.info.tokens) },
-            }
-          : message,
-      );
-    for (const message of filtered) {
-      if (message.info.role === "user" && !message.info.summary) {
-        turnNumber += 1;
-      }
-    }
+  // 初始化完成后再按 provider 页序回放历史水合；回放结束立即释放页序登记
+  // 与已解码活动分支引用（同代次消费者已各自登记自身需要的归约结果）。
+  for (const page of hydrationPages) {
     accrueHydration(
       await hydrateSessionHistoryMessages({
         artifactStore: this.artifactStore,
         history: this.messageHistory,
-        messages: filtered,
+        messages: page,
       }),
     );
   }
-  await readProviderPages(tailIds);
+  hydrationPages.length = 0;
+  // decodedActiveBranch 已经回调移交同代次消费者所有权：此处只丢弃本地引用，
+  // 不得回写清空已交付数组，否则订阅首帧投影会拿到被清零的空材料。
   announceSessionShellEnvironmentNoticeAfterResume(this, {
     persistedEnvInfo,
     restore: shellRestore,
@@ -562,21 +633,138 @@ export async function resumeFromStore(
 
   await restorePermissionGrantMarker(this, traceContext);
 
-  // cache 聚合走窄链：仓储 cacheUsage 与旧整包口径逐字段等价，成员集为
-  // provider 活动视图 id 集（含保留段克隆 id），不传整包。
+  // cache 聚合与 usage 尾候选在已解码内存材料上计算（cold-resume-material-dedup.md
+  // 「派生事实只算一遍」）：成员集为 provider 活动视图 id 集（activeIds，与仓储
+  // sessionSnapshotDerivedFacts 入参口径一致），tokens 取持久原始值——preserved
+  // 段在 decodedActiveBranch 中是清零克隆，须用 preservedRawPage 补回原始 tokens；
+  // 其余消息行在两份材料中同源同值。内存材料不可用（无已解码活动分支）时回落仓储
+  // 窄链自算，口径不变。本轮算出的 derivedFacts 经恢复结果交付桥接层组装 usage
+  // 种子，桥接层不得再算第二遍。
+  let restoredDerivedFacts: SessionSnapshotDerivedFacts | undefined;
   {
-    const derivedFacts: SessionSnapshotDerivedFacts =
-      await store.sessionSnapshotDerivedFacts({
+    const nonNegativeInt = (value: number | undefined): number => {
+      if (value === undefined || !Number.isFinite(value)) return 0;
+      const integer = Math.floor(value);
+      return integer >= 0 ? integer : 0;
+    };
+    const positiveInt = (value: number | undefined): number | undefined => {
+      if (value === undefined || !Number.isFinite(value)) return undefined;
+      const integer = Math.floor(value);
+      return integer > 0 ? integer : undefined;
+    };
+    // 消息索引：主段取 decodedActiveBranch，preserved 段用原始页覆盖同 id
+    // （原始 tokens 与未被克隆改写的 parts 均以原始页为准）。
+    const messageById = new Map<string, MessageWithParts>();
+    for (const message of decodedActiveBranch) {
+      messageById.set(String(message.info.id), message);
+    }
+    if (preservedRawPage) {
+      for (const message of preservedRawPage) {
+        messageById.set(String(message.info.id), message);
+      }
+    }
+    // 迭代序与仓储窄链一致：稳定序（activeIds 即有序 id 集序）正序累计 cache，
+    // 尾候选从尾向前扫描首个可用 assistant / boundary。
+    let cacheUsage: SessionSnapshotDerivedFacts["cacheUsage"];
+    {
+      let inputTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
+      let requestCount = 0;
+      let latestInputTokens = 0;
+      let latestCacheReadTokens = 0;
+      let latestCacheWriteTokens = 0;
+      for (const id of activeIds) {
+        const message = messageById.get(String(id));
+        if (!message || message.info.role !== "assistant" || message.info.summary) continue;
+        const tokens = message.info.tokens;
+        const input = nonNegativeInt(tokens.input);
+        const read = nonNegativeInt(tokens.cache.read);
+        const write = nonNegativeInt(tokens.cache.write);
+        if (input <= 0 && read <= 0 && write <= 0) continue;
+        requestCount += 1;
+        inputTokens += input;
+        cacheReadTokens += read;
+        cacheWriteTokens += write;
+        latestInputTokens = input;
+        latestCacheReadTokens = read;
+        latestCacheWriteTokens = write;
+      }
+      if (requestCount > 0) {
+        cacheUsage = {
+          totalInputTokens: inputTokens,
+          totalCacheReadTokens: cacheReadTokens,
+          totalCacheWriteTokens: cacheWriteTokens,
+          hitRateRequestCount: requestCount,
+          latestInputTokens,
+          latestCacheReadTokens,
+          latestCacheWriteTokens,
+        };
+      }
+    }
+    // 尾候选：从尾向前找首个带可用 tokens 的非 summary assistant；命中
+    // compactionBoundary 的 user summary 行按 boundary 原始 token 回填（与仓储
+    // 口径一致：载荷存原始数值/null，正整数判定留给 mapper；assistantTokens
+    // 载荷为该行原始整份 tokens）。
+    let contextUsageCandidate: SessionSnapshotDerivedFacts["contextUsageCandidate"];
+    {
+      for (let index = activeIds.length - 1; index >= 0; index -= 1) {
+        const id = activeIds[index]!;
+        const message = messageById.get(String(id));
+        if (!message) continue;
+        if (message.info.role === "user" && message.info.summary) {
+          const compactPart = message.parts.find(
+            (part) => part.type === "compaction" && part.compactBoundary,
+          );
+          if (compactPart?.type === "compaction" && compactPart.compactBoundary) {
+            const rawTokens =
+              compactPart.compactBoundary.truePostCompactTokenCount ??
+              compactPart.compactBoundary.postCompactTokenCount;
+            const tokens = typeof rawTokens === "number" ? rawTokens : null;
+            if (tokens !== null && positiveInt(tokens) !== undefined) {
+              contextUsageCandidate = { kind: "compactionBoundary", tokens };
+              break;
+            }
+            continue;
+          }
+        }
+        if (message.info.role !== "assistant" || message.info.summary) continue;
+        const tokens = message.info.tokens;
+        const total = positiveInt(tokens.total);
+        const used =
+          total !== undefined
+            ? total
+            : (() => {
+                const input = positiveInt(tokens.input);
+                return input !== undefined ? input + nonNegativeInt(tokens.output) : undefined;
+              })();
+        if (used === undefined) continue;
+        contextUsageCandidate = { kind: "assistantTokens", tokens };
+        break;
+      }
+    }
+    restoredDerivedFacts = {
+      goalAssistantRows: [],
+      todoWriteRows: [],
+      rewindAckMessageIds: [],
+      ...(contextUsageCandidate ? { contextUsageCandidate } : {}),
+      ...(cacheUsage ? { cacheUsage } : {}),
+    };
+    // 内存材料不可用（活动分支为空）时回落仓储窄链自算：成员集仍为 activeIds，
+    // 与内存口径逐字段等价，避免空材料时派生事实缺席与旧口径漂移。
+    if (decodedActiveBranch.length === 0 && activeIds.length > 0) {
+      restoredDerivedFacts = await store.sessionSnapshotDerivedFacts({
         sessionID: this.sessionId,
         activeMessageIds: activeIds,
       });
-    const cacheUsage = derivedFacts.cacheUsage;
-    this.sessionCacheHitAggregate = cacheUsage
+    }
+    const effectiveCacheUsage = restoredDerivedFacts.cacheUsage;
+    this.sessionCacheHitAggregate = effectiveCacheUsage
       ? {
-          requestCount: cacheUsage.hitRateRequestCount,
-          totalInputTokens: cacheUsage.totalInputTokens,
-          totalCacheReadTokens: cacheUsage.totalCacheReadTokens,
-          totalCacheWriteTokens: cacheUsage.totalCacheWriteTokens,
+          requestCount: effectiveCacheUsage.hitRateRequestCount,
+          totalInputTokens: effectiveCacheUsage.totalInputTokens,
+          totalCacheReadTokens: effectiveCacheUsage.totalCacheReadTokens,
+          totalCacheWriteTokens: effectiveCacheUsage.totalCacheWriteTokens,
         }
       : {
           requestCount: 0,
@@ -687,6 +875,7 @@ export async function resumeFromStore(
   return {
     ...hydration,
     directory: session.directory,
+    ...(restoredDerivedFacts ? { derivedFacts: restoredDerivedFacts } : {}),
     readFileStateRestoredCount: readFileStateHydration.restoredCount,
     readFileStateSkippedRangeReadCount: readFileStateHydration.skippedRangeReadCount,
     readFileStateSkippedUnreadableEditCount: readFileStateHydration.skippedUnreadableEditCount,

@@ -125,6 +125,7 @@ import { mapComputerUseOperationEvent } from "./computer-use-operation-event.js"
 import { protocolMcpServersToRuntimeMcpConfig } from "./protocol-mcp-config.js";
 import { projectIdFromDirectory } from "../app/paths.js";
 import {
+  createSubagentCandidateCollector,
   paginateEndedSubagents,
   projectSessionSubagents,
   readChildSubagentOutcome,
@@ -1562,6 +1563,19 @@ interface ActivatedSessionForResume {
   knownSession?: SessionInfo;
   /** 本次恢复的持久消息总数（仅日志口径；整包材料不再跨层传递）。 */
   persistedMessageCount?: number;
+  /**
+   * 本次恢复已解码的活动分支材料（同代次共享，docs/specs/cold-resume-material-dedup.md）：
+   * core 每条消息只解码一遍后经回调交付，订阅首帧投影与子代理种子直接复用，
+   * 不得再启动第二遍整包解码。未传回调的旧调用方保持现状自行分块窄读。
+   */
+  decodedActiveBranch?: MessageWithParts[];
+  /**
+   * 本次恢复 cache 聚合已算出的派生事实（同代次共享，与已解码分支同一套失效条件）：
+   * 桥接层组装 usage 种子时直接消费，不得再算第二遍 sessionSnapshotDerivedFacts
+   * （docs/specs/cold-resume-material-dedup.md「派生事实只算一遍」）。
+   * store 缺窄查能力时缺席，调用方按既有窄链口径自算。
+   */
+  derivedFacts?: SessionSnapshotDerivedFacts;
 }
 
 /**
@@ -1697,8 +1711,18 @@ export async function activateSessionForResume(
       sessionId: params.sessionId,
     });
   }
+  // 同代次活动分支经回调交付（冷恢复每条消息只解码一遍）：订阅首帧投影与
+  // 子代理种子复用同一已解码材料，不再各自整读；旧调用方不传回调时保持现状。
+  let decodedActiveBranch: MessageWithParts[] | undefined;
+  let restoredDerivedFacts: SessionSnapshotDerivedFacts | undefined;
   await runSessionModelConfigMutation(record.app, async () => {
-    const result = await record.app.resume({ recoveredUserInputs });
+    const result = await record.app.resume({
+      recoveredUserInputs,
+      onDecodedActiveBranch: (messages) => {
+        decodedActiveBranch = messages;
+      },
+    });
+    restoredDerivedFacts = result.derivedFacts;
     // 仅用于首次投影种子，包含有效模型+空档位；它不是第二份可执行 Runtime 选择。
     record.restoredModelSelection = result.modelSelection;
     return result;
@@ -1719,6 +1743,8 @@ export async function activateSessionForResume(
     knownSession: session,
     record,
     persistedMessageCount,
+    ...(decodedActiveBranch ? { decodedActiveBranch } : {}),
+    ...(restoredDerivedFacts ? { derivedFacts: restoredDerivedFacts } : {}),
   };
 }
 
@@ -1878,9 +1904,18 @@ export async function listSessions(context: ZCodeProtocolAgentServerContext, raw
   return { sessions };
 }
 
+interface ListSessionSubagentsOptions {
+  /**
+   * 调用方同一恢复代次已解码的活动分支材料（已按活动分支口径裁剪）：
+   * 在场时父候选直接在内存归约，不再按页回读存储；缺省走存储分块窄读。
+   */
+  decodedParentMessages?: readonly MessageWithParts[];
+}
+
 export async function listSessionSubagents(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
+  options?: ListSessionSubagentsOptions,
 ) {
   const params = parseParams(zcodeSessionSubagentsParamsSchema, rawParams ?? {});
   const store = context.deps.sessionStore;
@@ -1924,7 +1959,17 @@ export async function listSessionSubagents(
           })
           .catch(() => [])
       : [];
-  const candidates = await readParentSubagentCandidates(store, parentSession, parentEvents);
+  // 同代次已解码活动分支在场时直接在内存归约父候选（每条消息只解码一遍，
+  // collectCandidates 与 readParentSubagentCandidates 共用同一活动分支口径：
+  // 已解码材料已是活动分支视图，collectCandidates 的分支合成只做同口径复核）。
+  const decodedParentMessages = options?.decodedParentMessages;
+  const candidates = decodedParentMessages
+    ? (() => {
+        const collector = createSubagentCandidateCollector(parentEvents);
+        collector.addMessages(decodedParentMessages);
+        return collector.candidates();
+      })()
+    : await readParentSubagentCandidates(store, parentSession, parentEvents);
   const sourceAgentIds = [
     ...new Set(candidates.flatMap((candidate) => (candidate.agentId ? [candidate.agentId] : []))),
   ];
@@ -2272,14 +2317,17 @@ async function readTailWindowMessages(
 export async function readSessionContextUsage(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
+  options?: { derivedFacts?: SessionSnapshotDerivedFacts },
 ) {
   const record = context.sessions.get(sessionId);
   if (!record) return undefined;
   // 冷路径 usage 走 sessionSnapshotDerivedFacts 窄链（不传整包）；
   // 生产 store 均已实现窄查，缺能力显式报错 fail-closed，禁止回落全量整包
   // （docs/specs/cold-resume-material-dedup.md）——与旧协议快照的能力缺席回落不同。
-  const narrow = await readSnapshotDerivedFactsChain(context, record);
-  if (!narrow) {
+  // 同代次派生事实在场时直接消费（恢复段 cache 聚合已算过同一批事实，派生事实
+  // 只算一遍），不得再启第二遍窄链；缺席时整段回落既有窄链自算，口径不变。
+  const derivedFacts = options?.derivedFacts ?? (await readSnapshotDerivedFactsChain(context, record))?.facts;
+  if (!derivedFacts) {
     throw new Error(
       "session store does not implement bounded usage reads (orderedMessageIds/messagesPage/sessionSnapshotDerivedFacts); refusing unbounded messages() read",
     );
@@ -2301,7 +2349,7 @@ export async function readSessionContextUsage(
   // 提前到并行阶段而制造新的跨水位组合。
   const projection = await record.app.runtime.getProjection();
   return resolveSessionContextUsage({
-    derivedFacts: narrow.facts,
+    derivedFacts,
     persistedContextUsageBreakdownEvents: events,
     projection,
   });
