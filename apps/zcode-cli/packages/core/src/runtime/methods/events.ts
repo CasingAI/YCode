@@ -589,23 +589,28 @@ export async function persistTimelineActivityForTurnComplete(
   try {
     // 时间线活动定位窄查（清单 E2）：只需 TurnStarted 事件找同轮最近一条。
     // 旧实现是「整包读 → reverse → find」，即全序最后一个匹配；用 eventsPage
-    // 按序位分页向后扫描可保留等价语义而不整包驻留：扫完全部页、页内与页间
+    // 按 append 序位分页向后扫描可保留等价语义而不整包驻留：扫完全部页、页内与页间
     // 都保留最后一个匹配（命中不提前停，直到确认没有更晚的匹配）。
     // 缺窄查能力按未找到开始轮处理（既有降级：直接 return 不更新活动时间），
     // 不回落全量整包。
     let started: SessionEvent | undefined;
     if (this.eventStore.eventsPage) {
-      const eventsPage = this.eventStore.eventsPage;
-      let afterSequenceNumber = 0;
       const pageSize = 64;
+      // 页间游标只推进已扫描计数（append 口径），不得用页尾 sequenceNumber：
+      // 预分配序号可低于已分配水位甚至重复，seq 不是 append 全序（见
+      // InMemorySessionEventStore.eventsPage 契约）。计数游标在本轮扫描内
+      // 单调推进、不重不漏；扫描期间新 append 的尾部事件至多多看，
+      // seq < 当前事件序号的过滤仍保证不越过目标终态。
+      let scannedTurnStartedCount = 0;
       for (;;) {
-        const page = await eventsPage({
+        const page = await this.eventStore.eventsPage({
           sessionID: this.sessionId,
-          afterSequenceNumber,
+          afterAppendedCount: scannedTurnStartedCount,
           types: [SessionEventType.TurnStarted],
           limit: pageSize,
         });
         if (page.length === 0) break;
+        scannedTurnStartedCount += page.length;
         for (const candidate of page) {
           if (
             candidate.sequenceNumber < event.sequenceNumber &&
@@ -618,7 +623,6 @@ export async function persistTimelineActivityForTurnComplete(
           }
         }
         if (page.length < pageSize) break;
-        afterSequenceNumber = page.at(-1)!.sequenceNumber;
       }
     }
     const startedPayload = started?.payload as TurnStartedPayload | undefined;

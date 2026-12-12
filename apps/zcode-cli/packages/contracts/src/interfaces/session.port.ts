@@ -72,13 +72,16 @@ export interface SessionEventStorePort {
     types: readonly SessionEvent["type"][];
   }): Promise<SessionEvent[]>;
   /**
-   * 按序位分页窄读（清单 E1/E5）：只返回 sequenceNumber 大于 afterSequenceNumber
-   * 且类型匹配的一页，单页条数不超过 limit。源端分页，返回数组长度有界。
-   * 可选方法，缺席语义同 eventsByType。
+   * 按 append 序位分页窄读（清单 E1/E5）：跳过已扫描的 afterAppendedCount 条
+   * 类型匹配事件，返回紧随其后的一页，单页条数不超过 limit（limit <= 0 返回空页）。
+   * 游标是已扫描匹配条数而非 sequenceNumber：append 允许调用方预分配序号
+   * （可低于水位、可重复），seq 不是 append 全序，用 seq 作页间游标会重扫
+   * 或漏扫；计数游标与 append 顺序一一对应，分页拼接恒等于过滤全序。
+   * 源端分页，返回数组长度有界。可选方法，缺席语义同 eventsByType。
    */
   eventsPage?(input: {
     sessionID: SessionId;
-    afterSequenceNumber?: number;
+    afterAppendedCount?: number;
     types?: readonly SessionEvent["type"][];
     limit: number;
   }): Promise<SessionEvent[]>;

@@ -1044,8 +1044,10 @@ async function removePreviousImportedSessionHistory(params: {
       "session store does not implement orderedMessageIds/messagesPage; refusing unbounded import cleanup read",
     );
   }
-  const orderedMessageIds = store.orderedMessageIds;
-  const messagesPage = store.messagesPage;
+  // 真实 SqliteSessionStore 依赖实例 this（this.db），解构出的裸函数丢 this
+  // 会在运行时崩溃；统一 bind 后再当局部别名使用。
+  const orderedMessageIds = store.orderedMessageIds.bind(store);
+  const messagesPage = store.messagesPage.bind(store);
   const ids = await orderedMessageIds({ sessionID: params.sessionId });
   let removedCount = 0;
   for (let offset = 0; offset < ids.length; offset += IMPORT_CLEANUP_PAGE_SIZE) {
@@ -3883,7 +3885,7 @@ async function derivePersistedSessionMode(
 ): Promise<CollaborationMode | undefined> {
   const store = context.deps.sessionStore;
   if (!store?.messagesPage) return undefined;
-  const messagesPage = store.messagesPage;
+  const messagesPage = store.messagesPage.bind(store);
   let beforeMessageId: string | undefined;
   for (;;) {
     const page = await messagesPage({

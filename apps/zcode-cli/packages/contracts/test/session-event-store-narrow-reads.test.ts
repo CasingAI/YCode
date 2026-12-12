@@ -57,19 +57,20 @@ test("eventsPage 分页拼接与全量一致（单类型与无类型）", async 
   const all = await store.getEvents(sessionID);
 
   // 按 TurnStarted 分页逐页拼接，应与全量过滤逐条一致。
+  // 游标是已扫描匹配条数（append 口径），不是页尾 sequenceNumber。
   const paged: string[] = [];
-  let after = 0;
+  let scanned = 0;
   for (;;) {
     const page = await store.eventsPage!({
       sessionID,
-      afterSequenceNumber: after,
+      afterAppendedCount: scanned,
       types: [SessionEventType.TurnStarted],
       limit: 2,
     });
     if (page.length === 0) break;
     paged.push(...idsOf(page));
+    scanned += page.length;
     if (page.length < 2) break;
-    after = page.at(-1)!.sequenceNumber;
   }
   assert.deepEqual(
     paged,
@@ -141,23 +142,87 @@ test("时间线活动分页语义：向后扫描保留最后一个匹配（旧 r
 
   // 按 events.ts 的向后扫描逐页保留最后一个匹配。
   let startedId: string | undefined;
-  let afterSequenceNumber = 0;
+  let scannedCount = 0;
   for (;;) {
     const page = await seeded.eventsPage!({
       sessionID,
-      afterSequenceNumber,
+      afterAppendedCount: scannedCount,
       types: [SessionEventType.TurnStarted],
       limit: 2,
     });
     if (page.length === 0) break;
+    scannedCount += page.length;
     for (const candidate of page) {
       if (candidate.sequenceNumber < storedComplete.sequenceNumber && candidate.turnId === turnId) {
         startedId = String(candidate.id);
       }
     }
     if (page.length < 2) break;
-    afterSequenceNumber = page.at(-1)!.sequenceNumber;
   }
   // 最后一个匹配（第三条）胜出，与旧 reverse().find 一致。
   assert.equal(startedId, ids.at(-1));
+});
+
+test("eventsPage 预分配序号乱序时按 append 序拼接不重不漏（seq 非全序）", async () => {
+  // append 允许预分配 sequenceNumber（可低于水位、可重复）：数组序即 append 序，
+  // 与 seq 升序无关。用页尾 seq 作游标会重扫高 seq 页尾之后的低 seq 事件并漏掉
+  // 重复 seq 的尾条；计数游标必须与 eventsByType 的 append 序输出逐条一致。
+  const store = new InMemorySessionEventStore({ retention: "unbounded" });
+  const sessionID = createSessionId("sess_page_preassigned");
+  const turnId = "turn_preassigned_page" as never;
+  const plan: Array<{ type: SessionEventType; sequenceNumber?: number }> = [
+    { type: SessionEventType.TurnStarted, sequenceNumber: 10 },
+    { type: SessionEventType.ModelComplete },
+    { type: SessionEventType.TurnStarted, sequenceNumber: 5 },
+    { type: SessionEventType.TurnStarted },
+    { type: SessionEventType.TurnStarted, sequenceNumber: 11 },
+  ];
+  const appendedIds: string[] = [];
+  for (const item of plan) {
+    const event = createSessionEvent(item.type, sessionID, {});
+    const stamped =
+      item.sequenceNumber !== undefined
+        ? { ...event, turnId, sequenceNumber: item.sequenceNumber }
+        : { ...event, turnId };
+    const stored = await store.append(stamped);
+    if (item.type === SessionEventType.TurnStarted) appendedIds.push(String(stored.id));
+  }
+
+  const paged: string[] = [];
+  let scanned = 0;
+  for (;;) {
+    const page = await store.eventsPage!({
+      sessionID,
+      afterAppendedCount: scanned,
+      types: [SessionEventType.TurnStarted],
+      limit: 2,
+    });
+    if (page.length === 0) break;
+    paged.push(...idsOf(page));
+    scanned += page.length;
+    if (page.length < 2) break;
+  }
+  assert.deepEqual(paged, appendedIds);
+  assert.deepEqual(
+    paged,
+    idsOf(
+      await store.eventsByType!({
+        sessionID,
+        types: [SessionEventType.TurnStarted],
+      }),
+    ),
+  );
+
+  // 时间线扫描等价：向后保留最后一个 append 序匹配（不是 seq 最大者）。
+  assert.equal(paged.at(-1), appendedIds.at(-1));
+});
+
+test("eventsPage limit<=0 返回空页，afterAppendedCount 越界返回空页", async () => {
+  const { store, sessionID } = await buildStore();
+  assert.deepEqual(await store.eventsPage!({ sessionID, limit: 0 }), []);
+  assert.deepEqual(await store.eventsPage!({ sessionID, limit: -1 }), []);
+  assert.deepEqual(
+    await store.eventsPage!({ sessionID, afterAppendedCount: 999, limit: 2 }),
+    [],
+  );
 });

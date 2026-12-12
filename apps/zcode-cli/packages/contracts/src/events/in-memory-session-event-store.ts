@@ -134,22 +134,35 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
   }
 
   /**
-   * 按序位分页窄读：只收集 afterSequenceNumber 之后、类型匹配的前 limit 条，
-   * 满足页后立即停止扫描；返回数组长度有界，不拷贝整会话事件数组。
+   * 按 append 序位分页窄读：跳过已扫描的 afterAppendedCount 条类型匹配事件后，
+   * 收集紧随其后的前 limit 条；满足页后立即停止扫描，返回数组长度有界，
+   * 不拷贝整会话事件数组。limit <= 0 返回空页。
+   *
+   * 游标不用 sequenceNumber：append 允许预分配序号（可低于当前水位、可与
+   * 已分配序号重复，见 assistant-feedback / fork-child-error 两处注入点），
+   * 因此数组顺序（append 序）与 seq 顺序不一致。用页尾 seq 作下一页游标会
+   * 重扫已返回事件或漏掉低 seq 的后续事件，破坏「分页拼接 = 过滤全序」。
+   * 已扫描匹配条数与 append 位置单调对应，拼接恒等价于一次全量过滤，
+   * 与 eventsByType 的 append 序输出逐条一致。
    */
   async eventsPage(input: {
     sessionID: SessionId;
-    afterSequenceNumber?: number;
+    afterAppendedCount?: number;
     types?: readonly SessionEvent["type"][];
     limit: number;
   }): Promise<SessionEvent[]> {
+    if (input.limit <= 0) return [];
     const wanted = input.types ? new Set(input.types) : null;
-    const after = input.afterSequenceNumber ?? 0;
+    const skip = Math.max(0, Math.floor(input.afterAppendedCount ?? 0));
     const events = this.sessions.get(input.sessionID)?.events ?? [];
     const out: SessionEvent[] = [];
+    let skipped = 0;
     for (const event of events) {
-      if (event.sequenceNumber <= after) continue;
       if (wanted && !wanted.has(event.type)) continue;
+      if (skipped < skip) {
+        skipped += 1;
+        continue;
+      }
       out.push(event);
       if (out.length >= input.limit) break;
     }

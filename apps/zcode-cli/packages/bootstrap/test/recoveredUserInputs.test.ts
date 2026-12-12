@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
-  MessageWithParts,
   SessionId,
   SessionInputRecord,
   SessionStorePort,
@@ -80,7 +79,7 @@ function inputRecord(options: {
 
 function fakeStore(state: LedgerState): SessionStorePort {
   return {
-    messages: async () => [] as MessageWithParts[],
+    sourceCommandIdFacts: async () => ({ timelineSourceCommandIds: [], anchorSourceCommandIds: [] }),
     listSessionInputs: async (input: { sessionID: SessionId; status?: string }) => {
       if (input.sessionID !== SESSION_ID) return [];
       return [...state.inputs.values()].filter(
@@ -135,6 +134,42 @@ test("查询期不结算可补投的已受理行；排队与非用户发送仍�
   );
   // 非用户发送（compact）：仍按重启清扫结算。
   assert.equal(state.inputs.get("queue_compact")?.status, "discarded");
+});
+
+test("loadPersistentCommandFacts 保留 sourceCommandIdFacts 的 this 绑定", async () => {
+  // 实现可能是类方法并依赖 this（如 SqliteSessionStore 读 this.db）；
+  // 解构裸调用会让 this 丢失并直接抛错。成员调用必须把完整 store 绑定透传。
+  class BoundStore {
+    readonly marker = "bound-store";
+    async sourceCommandIdFacts(input: { sessionID: SessionId }) {
+      assert.equal(this.marker, "bound-store");
+      assert.equal(input.sessionID, SESSION_ID);
+      return {
+        timelineSourceCommandIds: ["cmd-timeline-bound"],
+        anchorSourceCommandIds: ["cmd-anchor-bound"],
+      };
+    }
+    async sessionEntries() {
+      assert.equal(this.marker, "bound-store");
+      return [];
+    }
+    async listSessionInputs() {
+      assert.equal(this.marker, "bound-store");
+      return [];
+    }
+  }
+  const facts = await loadPersistentCommandFacts(
+    new BoundStore() as unknown as SessionStorePort,
+    SESSION_ID,
+  );
+  assert.deepEqual(
+    facts.timeline?.map((ack) => ack.commandId),
+    ["cmd-timeline-bound"],
+  );
+  assert.deepEqual(
+    facts.transcript?.map((ack) => ack.commandId),
+    ["cmd-anchor-bound"],
+  );
 });
 
 test("createSession 首条输入可补投时查询为未知；排队仍结算为失败", async () => {

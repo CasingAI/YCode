@@ -29,9 +29,10 @@ export async function loadPersistentCommandFacts(
       "session store does not implement sourceCommandIdFacts; refusing unbounded command facts read",
     );
   }
-  const sourceCommandIdFacts = store.sourceCommandIdFacts;
   const [commandFacts, entries, discardedInputs] = await Promise.all([
-    sourceCommandIdFacts({ sessionID: sessionId }),
+    // 必须以成员调用形态执行：实现可能是类方法并依赖 this（如 SqliteSessionStore
+    // 读 this.db），解构裸调用会丢失 this 绑定。guard 已确认方法存在。
+    store.sourceCommandIdFacts({ sessionID: sessionId }),
     store.sessionEntries?.({ sessionID: sessionId, type: V4_COMMAND_FACT_SESSION_ENTRY }) ?? [],
     options.discardAdmittedOnLoad
       ? (store.listSessionInputs?.({ sessionID: sessionId }) ?? [])

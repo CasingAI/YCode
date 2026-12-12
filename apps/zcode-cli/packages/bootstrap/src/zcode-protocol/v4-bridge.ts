@@ -159,8 +159,8 @@ export async function readActiveBranchMessagesBounded(
       "session store does not implement orderedMessageIds/messagesPage; refusing unbounded active branch read",
     );
   }
-  const messagesPage = store.messagesPage;
-  const orderedMessageIds = store.orderedMessageIds;
+  const messagesPage = store.messagesPage.bind(store);
+  const orderedMessageIds = store.orderedMessageIds.bind(store);
   const session = await store.getSession(sessionId);
   const allIds = await orderedMessageIds({ sessionID: sessionId });
   const branchIds = selectActiveConversationBranch(
@@ -1289,7 +1289,7 @@ export function createConversationV4Gateway(
       if (!turnId || !sessionStore || !sessionStore.messagesPage) return null;
       // 自尾向前分块扫描（入口清单 #32 定位行）：找最后一个满足条件的真实
       // 用户轮起始消息，命中即停；页大小与全仓有界读取约定一致（32）。
-      const messagesPage = sessionStore.messagesPage;
+      const messagesPage = sessionStore.messagesPage.bind(sessionStore);
       let beforeMessageId: string | undefined;
       for (;;) {
         const page = await messagesPage({
@@ -1650,8 +1650,8 @@ export function createConversationV4Gateway(
         if (!store.orderedMessageIds || !store.messagesPage) {
           throw new Error("guard.forkTargetAmbiguous");
         }
-        const orderedMessageIds = store.orderedMessageIds;
-        const messagesPage = store.messagesPage;
+        const orderedMessageIds = store.orderedMessageIds.bind(store);
+        const messagesPage = store.messagesPage.bind(store);
         const allIds = await orderedMessageIds({ sessionID: sessionId as SessionId });
         const targetIndex = allIds.indexOf(String(targetMessage.info.id));
         if (targetIndex < 0) throw new Error("guard.forkTargetAmbiguous");

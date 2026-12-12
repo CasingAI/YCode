@@ -164,8 +164,10 @@ export async function collectScriptWorkflowSessionStats(
       "session store does not implement orderedMessageIds/messagesPage; refusing unbounded stats read",
     );
   }
-  const orderedMessageIds = sessionStore.orderedMessageIds;
-  const messagesPage = sessionStore.messagesPage;
+  // 真实 SqliteSessionStore 依赖实例 this（this.db），解构出的裸函数丢 this
+  // 会在运行时崩溃；统一 bind 后再当局部别名使用。
+  const orderedMessageIds = sessionStore.orderedMessageIds.bind(sessionStore);
+  const messagesPage = sessionStore.messagesPage.bind(sessionStore);
   const ids = await orderedMessageIds({ sessionID: sessionId });
   const stats = createEmptyStats();
   stats.agentCalls = 1;

@@ -310,8 +310,10 @@ export async function readParentSubagentCandidates(
       "session store does not implement orderedMessageIds/messagesPage; refusing unbounded subagent read",
     );
   }
-  const orderedMessageIds = store.orderedMessageIds;
-  const messagesPage = store.messagesPage;
+  // 真实 SqliteSessionStore 依赖实例 this（this.db），解构出的裸函数丢 this
+  // 会在运行时崩溃；统一 bind 后再当局部别名使用。
+  const orderedMessageIds = store.orderedMessageIds.bind(store);
+  const messagesPage = store.messagesPage.bind(store);
   const allIds = await orderedMessageIds({ sessionID: parentSession.id });
   const branchIds = selectActiveConversationBranch(
     allIds.map((id) => ({ info: { id: id as MessageId } })),
@@ -344,7 +346,7 @@ export async function readChildSubagentOutcome(
       "session store does not implement messagesPage; refusing unbounded subagent child read",
     );
   }
-  const messagesPage = store.messagesPage;
+  const messagesPage = store.messagesPage.bind(store);
   let beforeMessageId: string | undefined;
   for (;;) {
     const page = await messagesPage({
