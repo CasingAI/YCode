@@ -80,8 +80,8 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 操作 | 所有者 | 批次与取消 | 状态 |
 |---|---|---|---|
 | 会话分叉拷贝（session/workspace fork） | Core 映射身份，存储层发布 | 按行数和字节分批，超大单行独占一批，取消不得发布 | 已完成（主分支流水线）：见 #18/#19；短写锁、批间让出与整图原子发布已落地并有分叉回归覆盖，规则见 `subagent-fork-isolation.md`。Todo 4 进程内隔离证据：存储车道 120/300 MiB 交替基准负载 P95 均 <0.3ms、事件循环最长 <25ms（门槛 500ms/<100ms）；transport 屏障测试覆盖挂起时旁路完成、背压与 1 MiB 帧上限。独立进程真实 stdio E2E 与冷打开 35% 门槛仍待补测，见总纲「存储层隔离验收」；子代理检查点历史属检查点恢复路径登记项 |
-| 旧数据修复 / 完整导入 | runtime/store 所有者 | 分批读写，可取消，失败不留半会话 | 待迁移 |
-| 全会话分享 / 导出 | 分享服务所有者 | 逐页投影、背压写文件/上传（部分分享已下推筛选，见 `conversationShareService` 既有实现） | 部分完成 |
+| 旧数据修复 / 完整导入 | runtime/store 所有者 | 源文件逐行流读（512 MiB 总量 / 16 MiB 单行字节守门）；归约后消息数组为协议 `importedHistory` 契约本身（`zcodeSessionImportHistorySchema.messages` 整包数组），长落库逐条写入且失败清理半初始化 record，不留可见半会话；无用户级中途取消语义 | 部分完成（解析驻留已收窄）：`parseClaudeNativeSessionRecords` 改逐行喂入归约器，不再整文件记录数组驻留；源端双上限、单条消息内容与归约后数组仍随历史线性增长，属协议整包契约（见 Todo 3 判定），完整流式落库须先改协议，保留登记 |
+| 全会话分享 / 导出 | 分享服务所有者 | 分页拉取（`conversationRowsRangeV4`，页长上限 20000）逐页投影；部分分享已下推筛选（`loadAllRows`/`forEachRowsPage`）；确认载荷（`buildConversationShareConfirmRequest` 整包 JSON）与制品字节（`Uint8Array`）受服务端 `max_payload_bytes`/`max_rows`/`max_artifact_bytes`/`max_total_artifact_bytes`/`max_artifact_count` 上限约束，超限在发送前拒绝；无独立背压写文件通道 | 部分完成（分页侧已收窄）：选区下推与水位一致性守门已落地（见 `conversationShareRowsFilter.test.ts`）；逐页输出落盘/流式上传须改服务端确认契约，保留登记 |
 | 冷恢复物化（activation/resume） | resume 协调器（`ColdSessionResumeCoordinator`） | 代次单飞 + 有界读取器；订阅即唤起，模型上下文自最后一个有效 compact boundary 起分块读入（保留段例外回读） | 已完成（Todo 9b，`8238172df`）：代次材料不再跨层整包传递，分块窄读 + dispose 显式清理；本行状态随 Todo 10 一并回写 |
 
 ## 守门规则

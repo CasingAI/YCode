@@ -93,3 +93,46 @@ export function readJsonLinesFileHead(
 ): Promise<JsonLineRecord[]> {
   return readJsonLines(filePath, maxLines);
 }
+
+/**
+ * 逐行回调读：与 `readJsonLines` 同一套 stat 守门、单行字节守门、空行跳过与错误信息，
+ * 但不把全量记录攒成数组——完整导入只需按行归约时用它，避免整文件原始记录与
+ * 归约后消息数组双份驻留。行号仍是文件物理行号，解析失败立即抛错并销毁流。
+ */
+export async function forEachJsonLineFile(
+  filePath: string,
+  visit: (record: JsonLineRecord) => void,
+): Promise<void> {
+  const fileStat = await stat(filePath);
+  if (fileStat.size > MAX_JSONL_FILE_BYTES) {
+    throw new Error(
+      `[claude-native] JSONL 文件超过大小上限 ${filePath}: ${fileStat.size} bytes > ${MAX_JSONL_FILE_BYTES}`,
+    );
+  }
+
+  const stream = createReadStream(filePath, { encoding: "utf-8" });
+  const reader = createInterface({
+    input: stream,
+    crlfDelay: Infinity,
+  });
+
+  let lineNumber = 0;
+  try {
+    for await (const line of reader) {
+      lineNumber += 1;
+      if (line.trim().length === 0) {
+        continue;
+      }
+      const lineBytes = Buffer.byteLength(line, "utf-8");
+      if (lineBytes > MAX_JSONL_LINE_BYTES) {
+        throw new Error(
+          `[claude-native] JSONL 单行超过大小上限 ${filePath}:${lineNumber} ${lineBytes} bytes > ${MAX_JSONL_LINE_BYTES}`,
+        );
+      }
+      visit(parseJsonLine(filePath, line, lineNumber));
+    }
+  } finally {
+    reader.close();
+    stream.destroy();
+  }
+}

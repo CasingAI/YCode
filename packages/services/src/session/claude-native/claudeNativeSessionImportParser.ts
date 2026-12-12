@@ -1,7 +1,7 @@
 /* oxlint-disable eslint(max-lines) -- Claude 原生日志解析需要集中维护用户轮次、assistant 自愈和 system warning 归因，拆分会让同一日志语义分散。 */
 import { stat } from "node:fs/promises";
 import type { JsonLineRecord } from "#src/session/claude-native/jsonLineRecord.js";
-import { readJsonLinesFile } from "#src/session/claude-native/sessionHistoryJsonl.js";
+import { forEachJsonLineFile } from "#src/session/claude-native/sessionHistoryJsonl.js";
 import { deriveSessionTitle } from "#src/session/sessionTitle.js";
 import { isObjectRecord, readTrimmedString } from "#src/session/claude-native/jsonLineRecord.js";
 import type { ClaudeNativeImportedSessionSource } from "#src/session/claude-native/claudeNativeImportedSessionTypes.js";
@@ -244,14 +244,16 @@ export function extractClaudeNativeSessionHeadInfo(entries: readonly JsonLineRec
   return { workspacePath };
 }
 
-function parseClaudeNativeSessionRecords(params: {
-  records: readonly JsonLineRecord[];
+function createClaudeNativeSessionReducer(params: {
   workspacePath: string;
   sessionId: string;
   sourcePath: string;
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
-}): ClaudeNativeImportedSessionSource {
+}): {
+  visit(entry: JsonLineRecord): void;
+  finish(): ClaudeNativeImportedSessionSource;
+} {
   const messages: ClaudeNativeImportedSessionSource["messages"] = [];
   let detectedWorkspacePath: string | undefined;
   let firstVisibleUserTimestamp: number | undefined;
@@ -283,7 +285,7 @@ function parseClaudeNativeSessionRecords(params: {
     pendingAssistantTimestamp = undefined;
   };
 
-  for (const entry of params.records) {
+  const visit = (entry: JsonLineRecord) => {
     const userText = extractClaudeUserText(entry);
     if (!detectedWorkspacePath && userText) {
       detectedWorkspacePath = readEntryWorkspacePath(entry);
@@ -302,7 +304,7 @@ function parseClaudeNativeSessionRecords(params: {
         timestamp,
         turnIndex: currentTurnIndex,
       });
-      continue;
+      return;
     }
 
     const assistantText = extractClaudeAssistantText(entry);
@@ -310,7 +312,7 @@ function parseClaudeNativeSessionRecords(params: {
       detectedWorkspacePath = readEntryWorkspacePath(entry);
     }
     if (!assistantText || currentTurnIndex < 0) {
-      continue;
+      return;
     }
 
     // synthetic/API error assistant 会被正文过滤，但它也可能带
@@ -320,29 +322,48 @@ function parseClaudeNativeSessionRecords(params: {
     pendingAssistantContent += assistantText;
     pendingAssistantTimestamp = readEntryTimestamp(entry) ?? pendingAssistantTimestamp ?? updatedAt;
     updatedAt = pendingAssistantTimestamp ?? updatedAt;
-  }
-
-  flushPendingAssistant();
-
-  if (messages.length === 0) {
-    throw new Error(`[claude-native] Claude 原生 session ${params.sessionId} 没有可导入的可见消息`);
-  }
-
-  return {
-    provider: "claude",
-    sessionId: params.sessionId,
-    workspacePath: detectedWorkspacePath ?? params.workspacePath,
-    sourcePath: params.sourcePath,
-    createdAt: firstVisibleUserTimestamp ?? params.fallbackCreatedAt ?? updatedAt ?? Date.now(),
-    updatedAt: updatedAt ?? firstVisibleUserTimestamp ?? params.fallbackCreatedAt ?? Date.now(),
-    title: deriveSessionTitle(messages.find((item) => item.role === "user")?.content ?? "", []),
-    // 关键业务逻辑：provider=claude 只能说明任务最终由 Claude 续接，
-    // 不能区分它是 zcode 内新建的 Claude 任务，还是从 Claude Code 原生历史迁移来的任务。
-    // 这里单独写 migrationSource，后续任务列表/统计才能稳定识别迁移来源。
-    migrationSource: "claudeCode",
-    ...(model ? { model } : {}),
-    messages,
   };
+
+  const finish = (): ClaudeNativeImportedSessionSource => {
+    flushPendingAssistant();
+
+    if (messages.length === 0) {
+      throw new Error(`[claude-native] Claude 原生 session ${params.sessionId} 没有可导入的可见消息`);
+    }
+
+    return {
+      provider: "claude",
+      sessionId: params.sessionId,
+      workspacePath: detectedWorkspacePath ?? params.workspacePath,
+      sourcePath: params.sourcePath,
+      createdAt: firstVisibleUserTimestamp ?? params.fallbackCreatedAt ?? updatedAt ?? Date.now(),
+      updatedAt: updatedAt ?? firstVisibleUserTimestamp ?? params.fallbackCreatedAt ?? Date.now(),
+      title: deriveSessionTitle(messages.find((item) => item.role === "user")?.content ?? "", []),
+      // 关键业务逻辑：provider=claude 只能说明任务最终由 Claude 续接，
+      // 不能区分它是 zcode 内新建的 Claude 任务，还是从 Claude Code 原生历史迁移来的任务。
+      // 这里单独写 migrationSource，后续任务列表/统计才能稳定识别迁移来源。
+      migrationSource: "claudeCode",
+      ...(model ? { model } : {}),
+      messages,
+    };
+  };
+
+  return { visit, finish };
+}
+
+function parseClaudeNativeSessionRecords(params: {
+  records: readonly JsonLineRecord[];
+  workspacePath: string;
+  sessionId: string;
+  sourcePath: string;
+  fallbackCreatedAt?: number;
+  fallbackUpdatedAt?: number;
+}): ClaudeNativeImportedSessionSource {
+  const reducer = createClaudeNativeSessionReducer(params);
+  for (const entry of params.records) {
+    reducer.visit(entry);
+  }
+  return reducer.finish();
 }
 
 export async function parseClaudeNativeSessionFile(params: {
@@ -353,17 +374,21 @@ export async function parseClaudeNativeSessionFile(params: {
   fallbackCreatedAt?: number;
   fallbackUpdatedAt?: number;
 }): Promise<ClaudeNativeImportedSessionSource> {
-  const [records, sourceStat] = await Promise.all([
-    readJsonLinesFile(params.filePath),
+  const [sourceStat] = await Promise.all([
     stat(params.filePath),
   ]);
 
-  return parseClaudeNativeSessionRecords({
-    records,
+  const reducer = createClaudeNativeSessionReducer({
     workspacePath: params.workspacePath,
     sessionId: params.sessionId,
     sourcePath: params.sourcePath ?? params.filePath,
     fallbackCreatedAt: params.fallbackCreatedAt ?? Math.trunc(sourceStat.birthtimeMs),
     fallbackUpdatedAt: params.fallbackUpdatedAt ?? Math.trunc(sourceStat.mtimeMs),
   });
+
+  // 逐行喂入归约器：不再先把整文件记录攒成数组再归约，避免原始记录与归约后
+  // 消息数组双份驻留；守门、空行跳过与行号错误口径由 forEachJsonLineFile 统一保证。
+  await forEachJsonLineFile(params.filePath, (entry) => reducer.visit(entry));
+
+  return reducer.finish();
 }

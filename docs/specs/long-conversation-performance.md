@@ -68,6 +68,7 @@
 - 等价不变量：窄查派生事实（标题回退首条 user、context usage used/cache、四项 goal 桶原始行、TodoWrite 行）与全量 `messages()` 经同一组 mapper 纯函数推导逐字段一致；显式尾窗 wire 与旧「全量投影含 ack 过滤后切尾」逐条一致（含 ack 落在尾窗内时向前补位）。仓储只传原始 JSON 值（tokens/boundary/state 原样），取整与合法性二次判定仍在 mapper 的既有纯函数中完成。
 - 文件回退预览的 checkpoint artifact 读取与当前文件状态读取采用有界并发（上限 8）、单次计划内同 URI／同路径只读一次；结果按 checkpoint 与 operations 原顺序回填，unsafe／ignored 分类、冲突判定与 apply 复检语义不变；不按 revision 缓存预览结果，执行时文件状态复检保留。
 - 恢复读取是短生命周期派生材料，不是第二份会话状态；重放、owner/lease、stale run、raw seq 水位与分支裁剪的所有者不变。
+- 显式批处理（导入/修复与全会话分享）：导入源文件逐行流读并逐行喂入同一归约器（`parseClaudeNativeSessionRecords` 逐行归约），不再整文件记录数组驻留；源端双上限（总量与单行字节）保持不变，空行跳过、物理行号与错误信息口径不变，归约结果与整包归约逐条一致。归约后消息数组是协议 `importedHistory` 整包契约本身，长落库逐条写入、失败清理半初始化 record 不留可见半会话；完整流式落库须先改协议契约，继续按清单显式批处理登记执行。分享侧分页拉取与选区下推已收窄（页长上限 20000、水位一致性守门），确认载荷与制品字节整包驻留受服务端能力上限约束、超限在发送前拒绝；逐页输出落盘或流式上传须改确认契约，继续登记。各源端上限与协议边界见 `unbounded-history-read-inventory.md` 显式批处理登记表。
 
 ## 存储层隔离验收
 
