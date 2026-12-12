@@ -8,6 +8,9 @@ import {
   InMemorySessionEventStore,
   SESSION_ENTRY_UNATTENDED_EXECUTION_LOCK,
   SessionEventType,
+  createMessageId,
+  createPartId,
+  type CompactionPart,
   createModelId,
   createModelProviderId,
   createSessionId,
@@ -469,4 +472,46 @@ test("队列提升与内部续跑不携带人工标记时保持锁", async (t) =
 
   assert.equal(harness.internal.unattendedExecutionLocked, true);
   assert.deepEqual(harness.store.lockValues(), [true]);
+});
+
+test("跨页保留段在摘要之后、后续输入之前恢复，消息只解码一次", async (t) => {
+  const h = await createHarness(t);
+  await startAutomationTurn(h).then(({ completion }) => completion);
+  const seed = (await h.store.messages({ sessionID: SESSION_ID }))[0]!;
+  const ids = Array.from({ length: 36 }, () => createMessageId());
+  for (const [index, id] of ids.entries()) {
+    await h.store.saveMessage({ ...seed.info, id });
+    await h.store.savePart({
+      id: createPartId(),
+      sessionID: SESSION_ID,
+      messageID: id,
+      type: "text",
+      text: `marker-${index}-end`,
+    });
+  }
+  const anchor = ids[34]!;
+  await h.store.savePart({
+    id: createPartId(),
+    sessionID: SESSION_ID,
+    messageID: anchor,
+    type: "compaction",
+    auto: false,
+    compactBoundary: {
+      boundaryId: "fixture",
+      preservedSegment: { headMessageId: ids[0], tailMessageId: ids[33], anchorMessageId: anchor },
+    },
+  } as CompactionPart);
+  const sizes: number[] = [];
+  const read = h.store.messagesPage.bind(h.store);
+  h.store.messagesPage = async (input) => {
+    sizes.push(input.messageIds?.length ?? 0);
+    return read(input);
+  };
+  h.store.decodeCounts.clear();
+  await h.runtime.resumeFromStore();
+  const text = JSON.stringify(h.internal.messageHistory.toRuntimeEntries());
+  assert.match(text, /marker-34-end.*marker-0-end.*marker-33-end.*marker-35-end/);
+  assert.ok(Math.max(...sizes) <= 32);
+  assert.equal(h.store.decodeCounts.size, 36);
+  assert.ok([...h.store.decodeCounts.values()].every((n) => n === 1));
 });

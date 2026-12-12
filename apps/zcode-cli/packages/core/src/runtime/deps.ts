@@ -274,7 +274,10 @@ export {
   MessageHistoryImpl,
   invalidateRuntimeTokenUsage,
 } from "../agent/message-history.js";
-export { isCompactPreservableSessionMessage } from "../agent/compact-session.js";
+export {
+  compactActiveSessionMessages,
+  isCompactPreservableSessionMessage,
+} from "../agent/compact-session.js";
 export type { MessageHistory } from "../agent/message-history.js";
 export { TurnMachineImpl } from "../agent/turn-machine.js";
 export {

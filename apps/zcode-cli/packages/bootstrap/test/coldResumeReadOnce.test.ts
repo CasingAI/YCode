@@ -8,7 +8,10 @@ import {
 } from "@zcode/contracts";
 import type { MessageWithParts } from "@zcode/contracts";
 import { conversationTopic } from "@zcode/shared/zcode-protocol-v4";
-import { createConversationV4Gateway } from "../src/zcode-protocol/v4-bridge.js";
+import {
+  readActiveBranchMessagesBounded,
+  createConversationV4Gateway,
+} from "../src/zcode-protocol/v4-bridge.js";
 import type {
   ZCodeProtocolAgentServerContext,
   ZCodeProtocolSessionRecord,
@@ -138,20 +141,33 @@ interface Harness {
   boundedCalls(): { orderedMessageIds: number; messagesPage: number };
 }
 
-function makeHarness(childEvents: readonly SessionEvent[] = []): Harness {
+function makeHarness(childEvents: readonly SessionEvent[] = [], rewind = false): Harness {
+  const child = childSession();
+  const rows = durableMessages();
+  if (rewind) {
+    const cut = structuredClone(rows[0]!);
+    cut.info.id = "discarded" as typeof cut.info.id;
+    rows.splice(1, 0, cut);
+    Object.assign(child, {
+      revert: {
+        keptMessageIDs: [rows[0]!.info.id],
+        targetMessageID: cut.info.id,
+        branchCutAfterMessageID: cut.info.id,
+      },
+    });
+  }
   let messagesCalls = 0;
   let orderedMessageIdsCalls = 0;
   let messagesPageCalls = 0;
   const sessionStore = {
-    getSession: async (sessionId: SessionId) =>
-      String(sessionId) === CHILD_ID ? childSession() : null,
+    getSession: async (sessionId: SessionId) => (String(sessionId) === CHILD_ID ? child : null),
     messages: async () => {
       messagesCalls += 1;
       return durableMessages();
     },
     orderedMessageIds: async () => {
       orderedMessageIdsCalls += 1;
-      return durableMessages().map((message) => message.info.id);
+      return rows.map((message) => message.info.id);
     },
     messagesPage: async (input: {
       sessionID: SessionId;
@@ -160,7 +176,7 @@ function makeHarness(childEvents: readonly SessionEvent[] = []): Harness {
       tail?: boolean;
     }) => {
       messagesPageCalls += 1;
-      const all = durableMessages();
+      const all = rows;
       const filtered = input.messageIds
         ? all.filter((message) => input.messageIds!.includes(String(message.info.id)))
         : all;
@@ -277,5 +293,48 @@ test("raw 回填轻量通道：只回内存事件快照，零 transcript 成本"
     );
   } finally {
     harness.liveGateway.dispose();
+  }
+});
+
+for (const clientMode of ["desktop-continuous", "web-remote-replayable"] as const) {
+  test(`${clientMode} 回退后重新打开仍能看到追加的回复`, async () => {
+    const h = makeHarness([], true);
+    const gateway = new ConversationV4Gateway({
+      ...h.host,
+      resumePersistedSession: async () => ({ status: "resumed" as const }),
+    });
+    try {
+      const result = await gateway.subscribe({
+        topic: conversationTopic(CHILD_ID),
+        connectionId: "rewound",
+        clientMode,
+      });
+      assert.match(JSON.stringify(result), /durable answer/);
+      assert.doesNotMatch(JSON.stringify(result), /discarded/);
+      assert.equal(h.storeMessagesCalls(), 0);
+    } finally {
+      gateway.dispose();
+      h.liveGateway.dispose();
+    }
+  });
+}
+
+test("压缩后的续聊消息只能用作缓存，不能替代完整主线", async () => {
+  const h = makeHarness([], true);
+  try {
+    const tail = durableMessages()[1]!;
+    const messages = await readActiveBranchMessagesBounded(
+      h.context.deps.sessionStore,
+      CHILD_ID as SessionId,
+      [tail],
+    );
+    assert.deepEqual(
+      messages.map((m) => m.info.id),
+      ["msg-user-1", "msg-assistant-1"],
+    );
+    assert.equal(messages[1], tail);
+    assert.equal(h.boundedCalls().messagesPage, 1);
+  } finally {
+    h.liveGateway.dispose();
   }
 });

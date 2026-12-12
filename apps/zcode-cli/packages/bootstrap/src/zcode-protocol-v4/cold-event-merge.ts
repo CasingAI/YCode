@@ -1,6 +1,5 @@
 import {
   SessionEventType,
-  selectActiveConversationBranch,
   type MessageWithParts,
   type SessionEntryInfo,
   type SessionEvent,
@@ -28,13 +27,6 @@ interface ConversationMaterializationSource {
 interface PersistedConversationMaterializationStore {
   getSession(sessionId: import("@zcode/contracts").SessionId): Promise<{
     title?: string;
-    revert?: {
-      branchCutAfterMessageID?: import("@zcode/contracts").MessageId;
-      branchGeneration?: number;
-      createdMessageID?: import("@zcode/contracts").MessageId;
-      keptMessageIDs?: import("@zcode/contracts").MessageId[];
-      targetMessageID?: import("@zcode/contracts").MessageId;
-    };
   } | null>;
   readTarget(input: {
     sessionID: import("@zcode/contracts").SessionId;
@@ -45,13 +37,6 @@ interface PersistedConversationMaterializationStore {
   }): Promise<SessionEntryInfo[]>;
 }
 
-/**
- * cold materialization 的单一持久事实入口。
- *
- * 旧 bridge 只读取全量 message/part，既没有读取 session.revert 来裁掉
- * 已回滚分支，也没有读取 session_target；结果 runtime resume / stable fork 已经使用
- * active branch，而刷新 projection 却会复活旧分支并把 goal 恢复成 null。
- */
 export async function loadPersistedConversationMaterialization(input: {
   memoryEvents: readonly SessionEvent[];
   sessionId: string;
@@ -74,13 +59,8 @@ export async function loadPersistedConversationMaterialization(input: {
     input.store.readTarget({ sessionID }),
     input.store.sessionEntries ? input.store.sessionEntries({ sessionID }) : Promise.resolve([]),
   ]);
-  const allMessages = input.messages;
-  const messages = selectActiveConversationBranch(allMessages, {
-    branchCutAfterMessageId: session?.revert?.branchCutAfterMessageID,
-    rewindCreatedMessageId: session?.revert?.createdMessageID,
-    rewindKeptMessageIds: session?.revert?.keptMessageIDs,
-    rewindTargetMessageId: session?.revert?.targetMessageID,
-  });
+  // 上游已按完整 ID 序列裁过一次。回退游标本身已移除，再裁会误删之后的新消息。
+  const messages = [...input.messages];
   const sharedContextMessage = messages.find(
     (message) =>
       message.info.role === "user" &&

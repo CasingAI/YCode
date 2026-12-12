@@ -12,8 +12,7 @@ import {
   formatGoalStateForModel,
   hydrateReadFileStateMessages,
   hydrateSessionHistoryMessages,
-  invalidateRuntimeTokenUsage,
-  isCompactPreservableSessionMessage,
+  compactActiveSessionMessages,
   MessageHistoryImpl,
   selectActiveConversationBranch,
 } from "../deps.js";
@@ -194,9 +193,7 @@ export async function resumeFromStore(
   // 复刻该判定：存在有效 boundary 且 rewindKeptMessageIds 全部落在 boundary 之前时，
   // 活动集 = boundary 起尾部（kept 前缀不复活）。有 branchCut 时先 branch 合成再找
   // boundary，同口径复刻。
-  const boundaryIndexInBranch = boundaryMessageId
-    ? branchIds.indexOf(boundaryMessageId)
-    : -1;
+  const boundaryIndexInBranch = boundaryMessageId ? branchIds.indexOf(boundaryMessageId) : -1;
   let providerIds: MessageId[];
   if (!branchCutAfterMessageId) {
     if (
@@ -219,8 +216,7 @@ export async function resumeFromStore(
       providerIds = branchIds;
     }
   } else {
-    providerIds =
-      boundaryIndexInBranch >= 0 ? branchIds.slice(boundaryIndexInBranch) : branchIds;
+    providerIds = boundaryIndexInBranch >= 0 ? branchIds.slice(boundaryIndexInBranch) : branchIds;
   }
   const persistedMessageCount = orderedIds.length;
   const shellRestore = await restoreSessionShellEnvironmentSelectionForResume(this, {
@@ -291,9 +287,7 @@ export async function resumeFromStore(
     }
     return {
       provider:
-        currentBoundaryIndex >= 0
-          ? currentBranchIds.slice(currentBoundaryIndex)
-          : currentBranchIds,
+        currentBoundaryIndex >= 0 ? currentBranchIds.slice(currentBoundaryIndex) : currentBranchIds,
       boundary: currentBoundary,
     };
   };
@@ -371,22 +365,9 @@ export async function resumeFromStore(
       }
     }
   }
-  const preservedIdSet = new Set<string>(preservedIds);
-  const mainIds = activeIds.filter((id) => !preservedIdSet.has(id));
-  // 保留段在 provider 顺序中的插入位置：anchor 之后（缺 anchor 时 index 1），
-  // 与 compactActiveSessionMessages 同口径。anchor 缺席时仍按 index 1 插入。
-  const anchorId = preservedSegment?.anchorMessageId;
-  const anchorIndexInMain = anchorId ? mainIds.indexOf(anchorId) : -1;
-  const insertAfterIndex = anchorIndexInMain >= 0 ? anchorIndexInMain : 0;
-  // provider 全序（已解码材料口径）：headIds（含 anchor）→ 保留段（克隆过滤后）
-  // → tailIds。本轮只按此序登记页序与归约计数器，真正的水合在初始化后回放。
-  const hydrationPages: MessageWithParts[][] = [];
+  // 保留段严格早于边界，和 activeIds 不重叠。界面复用原始行，只有模型使用清零副本。
   const decodedActiveBranch: MessageWithParts[] = [];
-  let preservedClonedPage: MessageWithParts[] | undefined;
-  // preserved 原始页（克隆清零 tokens 之前）：cache 聚合与 usage 尾候选按持久原始
-  // tokens 计（与仓储 sessionSnapshotDerivedFacts 成员口径一致），内存计算时用本页
-  // 补回 preserved 段的原始 tokens，克隆数组只作 provider 投影材料。
-  let preservedRawPage: MessageWithParts[] | undefined;
+  const hydrationPages: MessageWithParts[][] = [];
   const accrueProviderMessage = (message: MessageWithParts) => {
     if (!persistedEnvInfo && message.info.role === "user") {
       const envInfo = message.info.contextSnapshot?.envInfo;
@@ -406,114 +387,40 @@ export async function resumeFromStore(
   // provider 归约与首帧投影材料；保留段单独读后按插入点合入 provider 全集。
   this.readFileState.clear();
   {
-    let preservedHydrated = false;
-    const feedPreservedPage = () => {
-      if (!preservedSegment || preservedIds.length === 0 || preservedHydrated) return;
-      preservedHydrated = true;
-      if (preservedClonedPage && preservedClonedPage.length > 0) {
-        hydrationPages.push(preservedClonedPage);
-        decodedActiveBranch.push(...preservedClonedPage);
+    const readPages = async (ids: readonly MessageId[], preserved: boolean) => {
+      for (let offset = 0; offset < ids.length; offset += pageSize) {
+        const slice = ids.slice(offset, offset + pageSize);
+        const page = await messagesPage({
+          sessionID: this.sessionId,
+          messageIds: slice,
+          limit: slice.length,
+        });
+        if (page.length !== slice.length) throw new Error("Incomplete resume history page");
+        decodedActiveBranch.push(...page);
+        if (preserved) continue;
+        sumReadFileState(
+          await hydrateReadFileStateMessages({ messages: page, readFileState: this.readFileState }),
+        );
+        persistedEnvInfo ??= extractPersistedEnvInfo(page);
+        for (const message of page) accrueProviderMessage(message);
+        hydrationPages.push(page);
       }
     };
-    for (let offset = 0; offset < mainIds.length; offset += pageSize) {
-      const slice = mainIds.slice(offset, offset + pageSize);
-      const page = await messagesPage({
-        sessionID: this.sessionId,
-        messageIds: slice,
-        limit: slice.length,
-      });
-      if (page.length === 0) break;
-      sumReadFileState(
-        await hydrateReadFileStateMessages({
-          messages: page,
-          readFileState: this.readFileState,
-        }),
-      );
-      if (!persistedEnvInfo) {
-        persistedEnvInfo = extractPersistedEnvInfo(page);
+    await readPages(preservedIds, true);
+    await readPages(activeIds, false);
+    if (preservedIds.length > 0 && activeIds.length > 0) {
+      // 锚点可能位于页中间，必须按消息位置拼接后再分页，不能把整段追加在该页末尾。
+      const provider = compactActiveSessionMessages(decodedActiveBranch, preservedIds.length, true);
+      const preservedSet = new Set(preservedIds);
+      for (const { info } of provider) {
+        if (preservedSet.has(info.id) && info.role === "user" && !info.summary) turnNumber += 1;
       }
-      for (const message of page) {
-        accrueProviderMessage(message);
+      hydrationPages.length = 0;
+      for (let offset = 0; offset < provider.length; offset += pageSize) {
+        hydrationPages.push(provider.slice(offset, offset + pageSize));
       }
-      hydrationPages.push(page);
-      decodedActiveBranch.push(...page);
-      // provider 全序在 anchor 之后插入保留段：anchor 落在本页后立即登记保留段页，
-      // 使后续回放顺序与 compactActiveSessionMessages 一致。
-      if (
-        !preservedHydrated &&
-        insertAfterIndex >= offset &&
-        insertAfterIndex < offset + page.length &&
-        preservedIds.length > 0
-      ) {
-        const preservedPage = await messagesPage({
-          sessionID: this.sessionId,
-          messageIds: preservedIds,
-          limit: preservedIds.length,
-        });
-        preservedRawPage = preservedPage;
-        preservedClonedPage = preservedPage
-          .filter(isCompactPreservableSessionMessage)
-          .map((message) =>
-            message.info.role === "assistant"
-              ? {
-                  ...message,
-                  info: {
-                    ...message.info,
-                    tokens: invalidateRuntimeTokenUsage(message.info.tokens),
-                  },
-                }
-              : message,
-          );
-        for (const message of preservedClonedPage) {
-          if (message.info.role === "user" && !message.info.summary) {
-            turnNumber += 1;
-          }
-        }
-        feedPreservedPage();
-      }
-      if (page.length < slice.length) break;
     }
-    // anchor 不在主段（缺席）时保留段按 index 1 插入：解码后补登记在主段页序中，
-    // 位置与旧口径一致（主段第一页之后）。主段为空时保留段页序即全部 provider 材料。
-    if (preservedIds.length > 0 && !preservedHydrated) {
-      const preservedPage = await messagesPage({
-        sessionID: this.sessionId,
-        messageIds: preservedIds,
-        limit: preservedIds.length,
-      });
-      preservedRawPage = preservedPage;
-      preservedClonedPage = preservedPage
-        .filter(isCompactPreservableSessionMessage)
-        .map((message) =>
-          message.info.role === "assistant"
-            ? {
-                ...message,
-                info: {
-                  ...message.info,
-                  tokens: invalidateRuntimeTokenUsage(message.info.tokens),
-                },
-              }
-            : message,
-        );
-      for (const message of preservedClonedPage) {
-        if (message.info.role === "user" && !message.info.summary) {
-          turnNumber += 1;
-        }
-      }
-      if (hydrationPages.length > 0) {
-        hydrationPages.splice(1, 0, preservedClonedPage);
-        decodedActiveBranch.splice(
-          Math.min(pageSize, decodedActiveBranch.length),
-          0,
-          ...preservedClonedPage,
-        );
-      } else {
-        hydrationPages.push(preservedClonedPage);
-        decodedActiveBranch.push(...preservedClonedPage);
-      }
-      preservedHydrated = true;
-    }
-    if (mainIds.length === 0 && !persistedEnvInfo) {
+    if (activeIds.length === 0 && !persistedEnvInfo) {
       for (
         let offset = 0;
         offset < orderedIdsForEnv.length && !persistedEnvInfo;
@@ -635,11 +542,7 @@ export async function resumeFromStore(
 
   // cache 聚合与 usage 尾候选在已解码内存材料上计算（cold-resume-material-dedup.md
   // 「派生事实只算一遍」）：成员集为 provider 活动视图 id 集（activeIds，与仓储
-  // sessionSnapshotDerivedFacts 入参口径一致），tokens 取持久原始值——preserved
-  // 段在 decodedActiveBranch 中是清零克隆，须用 preservedRawPage 补回原始 tokens；
-  // 其余消息行在两份材料中同源同值。内存材料不可用（无已解码活动分支）时回落仓储
-  // 窄链自算，口径不变。本轮算出的 derivedFacts 经恢复结果交付桥接层组装 usage
-  // 种子，桥接层不得再算第二遍。
+  // sessionSnapshotDerivedFacts 入参口径一致），tokens 取持久原始值。
   let restoredDerivedFacts: SessionSnapshotDerivedFacts | undefined;
   {
     const nonNegativeInt = (value: number | undefined): number => {
@@ -652,16 +555,9 @@ export async function resumeFromStore(
       const integer = Math.floor(value);
       return integer > 0 ? integer : undefined;
     };
-    // 消息索引：主段取 decodedActiveBranch，preserved 段用原始页覆盖同 id
-    // （原始 tokens 与未被克隆改写的 parts 均以原始页为准）。
     const messageById = new Map<string, MessageWithParts>();
     for (const message of decodedActiveBranch) {
       messageById.set(String(message.info.id), message);
-    }
-    if (preservedRawPage) {
-      for (const message of preservedRawPage) {
-        messageById.set(String(message.info.id), message);
-      }
     }
     // 迭代序与仓储窄链一致：稳定序（activeIds 即有序 id 集序）正序累计 cache，
     // 尾候选从尾向前扫描首个可用 assistant / boundary。

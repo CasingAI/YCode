@@ -154,6 +154,7 @@ function sessionUsageSeedFromRuntimeContextUsage(
 export async function readActiveBranchMessagesBounded(
   store: SessionStorePort | undefined,
   sessionId: SessionId,
+  decoded: readonly MessageWithParts[] = [],
 ): Promise<MessageWithParts[]> {
   if (!store?.orderedMessageIds || !store.messagesPage) {
     throw new Error(
@@ -173,15 +174,26 @@ export async function readActiveBranchMessagesBounded(
       rewindTargetMessageId: session?.revert?.targetMessageID,
     },
   ).map((message) => message.info.id);
+  // 续聊材料可能只有压缩后的尾段。按完整主线补读缺口，不能把缓存顺序当作历史顺序。
+  const cached = new Map(decoded.map((message) => [message.info.id, message]));
   const messages: MessageWithParts[] = [];
   for (let offset = 0; offset < branchIds.length; offset += 32) {
     const slice = branchIds.slice(offset, offset + 32);
-    const page = await messagesPage({
-      sessionID: sessionId,
-      messageIds: slice,
-      limit: slice.length,
-    });
-    messages.push(...page);
+    const missing = slice.filter((id) => !cached.has(id));
+    if (missing.length) {
+      const page = await messagesPage({
+        sessionID: sessionId,
+        messageIds: missing,
+        limit: missing.length,
+      });
+      for (const message of page) cached.set(message.info.id, message);
+    }
+    for (const id of slice) {
+      const message = cached.get(id);
+      if (!message) throw new Error("Incomplete conversation history page");
+      messages.push(message);
+      cached.delete(id);
+    }
   }
   return messages;
 }
@@ -1672,10 +1684,7 @@ export function createConversationV4Gateway(
         const targetIndex = allIds.indexOf(String(targetMessage.info.id));
         if (targetIndex < 0) throw new Error("guard.forkTargetAmbiguous");
         let previousAssistant: MessageWithParts | null = null;
-        for (
-          let end = targetIndex;
-          end > 0 && previousAssistant === null;
-        ) {
+        for (let end = targetIndex; end > 0 && previousAssistant === null; ) {
           const start = Math.max(0, end - 32);
           const slice = allIds.slice(start, end);
           const page = await messagesPage({
@@ -1939,16 +1948,13 @@ export function createConversationV4Gateway(
         });
         return { status: "notFound" };
       }
-      const activated = await activateSessionForResume(
-        context,
-        {
-          sessionId,
-          // session.path 可能是规范化后的执行 cwd，不能覆盖当前 attachment
-          // 已知的 workspace 身份。旧 session 没有 attachment 上下文时仍走原有持久化回退。
-          ...(workspace ? { workspace } : {}),
-          ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
-        },
-      );
+      const activated = await activateSessionForResume(context, {
+        sessionId,
+        // session.path 可能是规范化后的执行 cwd，不能覆盖当前 attachment
+        // 已知的 workspace 身份。旧 session 没有 attachment 上下文时仍走原有持久化回退。
+        ...(workspace ? { workspace } : {}),
+        ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
+      });
       // 代次材料登记本次恢复已解码的活动分支（docs/specs/cold-resume-material-dedup.md：
       // 同一恢复代次每条消息只解码一遍）：core 恢复已解码过同一活动分支，bridge 首帧
       // 投影直接消费登记材料，不再启动第二遍整包解码；未拿到已解码材料的旧调用方
@@ -1960,13 +1966,13 @@ export function createConversationV4Gateway(
       } else {
         resumeDerivedFactsScope.delete(sessionId);
       }
-      if (decodedBranch) {
-        resumeMaterialScope.set(sessionId, async () => decodedBranch);
-      } else {
-        resumeMaterialScope.set(sessionId, () =>
-          readActiveBranchMessagesBounded(context.deps.sessionStore, sessionId as SessionId),
-        );
-      }
+      resumeMaterialScope.set(sessionId, () =>
+        readActiveBranchMessagesBounded(
+          context.deps.sessionStore,
+          sessionId as SessionId,
+          decodedBranch,
+        ),
+      );
       return { status: "resumed" };
     },
     emitWireFrame: (wire) =>
@@ -2311,10 +2317,7 @@ export function createConversationV4Gateway(
       const materialFromScope = scopedReader !== undefined;
       const scopedMessages = scopedReader
         ? await scopedReader()
-        : await readActiveBranchMessagesBounded(
-            context.deps.sessionStore,
-            sessionId as SessionId,
-          );
+        : await readActiveBranchMessagesBounded(context.deps.sessionStore, sessionId as SessionId);
       // dwf workflow actor / subagent 这类 detached live child 没有自己的 bootstrap
       // record：快照经 resolveConversationBackingRecord 落到父 record 借共享
       // event/artifact store，事件读取仍用 child 自己的 sessionId，sourceEventSeq
