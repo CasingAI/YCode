@@ -10,7 +10,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 ## 分类与目标能力
 
 - **点读 / 存在性**：只用一条消息或一个布尔。目标：仓储点查（`messageWithParts`、按锚点/元数据的查找、存在性查询），禁止整包后 `find`。
-- **尾窗 / 范围页**：只用尾部、锚点之后或指定集合。目标：`messagesPage`（SQL 内定序裁剪后解码）。
+- **尾窗 / 范围页**：只用尾部、锚点之后或指定集合。目标：`messagesPage`（SQL 内定序裁剪后解码；提供 `messageIds` 时键查询按 id 分批 IN 点查成员集并用与 `messages()` 逐字一致的比较器重排，不扫全会话键）。
 - **ID 范围**：只需要有序 ID 集合或区间。目标：`orderedMessageIds` + SQL 范围/序位查询。
 - **索引派生事实**：只需要模型、标题材料、可见性、搜索正文。目标：`sessionIndexFacts`（Agent 侧派生，协议不传原始 `messages`）。
 - **计数**：只需要条数。目标：`sessionMessageCounts`。
@@ -37,7 +37,7 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 | 15 | `core/src/runtime/methods/rewind-message.ts:204/:462` | 分支前缀、锚点定位、被剪后缀、派生重建双集（timeline/provider） | ID 范围 | `orderedMessageIds` + 序位范围 | 已完成：计划走 id 集定位 + 点读目标行 + 分块水合 kept 前缀；派生重建按 timeline 集喂 readFileState、provider 集（含保留段克隆）水合历史，cache 走 `sessionSnapshotDerivedFacts` 窄链成员集，缺窄查能力 fail-closed |
 | 16 | `core/src/runtime/methods/resume.ts:120/:182` | 冷恢复权威材料 | 显式批处理 | 代次有界读取器（见 `cold-resume-material-dedup.md`）订阅即唤起、唤起自最后一个有效 compact boundary 起分块读入（保留段例外回读），无有效压缩超预算走既有有界输入策略；补投后按升格 id 窄刷新、compact 修复只读 compaction part 子集 | 已完成（Todo 9b，`8238172df`）：分块窄读替代整包传递，订阅即唤起并显式清理材料作用域；本行状态随 Todo 10 一并回写 |
 | 17 | `core/src/runtime/methods/events.ts:611/:694` | `rebuildProjection` 全量事件折叠与消息配对（时间线活动尾段、timing part 定位） | 显式批处理 | 已知 base 上增量折叠；异常恢复走检查点/事件页 | 已完成：`rebuildProjection` 改运行时增量折叠缓存（缓存基点保证已折叠序号连续、增量事件序号连续无缺口才增量折叠，缺口整段回退全量重折叠，与 `reduce(getEvents())` 逐事件等价）；时间线活动与 timing 两处改自尾向前分块扫描/定位，与旧整包逐项等价。瞬态事件注释已按实际 reducer 消费纠正（`StreamingToolLedgerUpdated` 台账无清理，增量缓存保留已折叠事实）。事件读的分页/类型过滤仍属 E2/E3 登记残留 |
-| 18 | `core/src/runtime/methods/session-fork.ts` | 副屏、legacy、稳定分叉和输入前分叉 | 显式批处理 | 冻结边界、后台分批、原子发布 | 部分完成：已分块读取，但仍累积整个前缀和克隆结果；`commitForkBundle` 仍使用长事务 |
+| 18 | `core/src/runtime/methods/session-fork.ts` | 副屏、legacy、稳定分叉和输入前分叉 | 显式批处理 | 冻结边界、后台分批、原子发布 | 部分完成：已分块读取，存储层 `messagesPage` 成员集改按 id 分批点查键（边界单行点读与分块前缀读均 O(成员数)）；但仍累积整个前缀和克隆结果，`commitForkBundle` 仍使用长事务 |
 | 19 | `core/src/runtime/methods/workspace-fork.ts:111` | 工作区 fork 的父会话材料 | 显式批处理 | 同 #18 | 已完成（core 侧组装峰值）：改 id 集定位 + 分块读，与 #18 同口径；存储层复制仍为显式批处理登记项 |
 | 20 | `core/src/runtime/methods/turn.ts:511` | shared_context 导入回源读取（按 metadata.contextId 找一条 user 消息取正文） | 点读 | `findMessageIdByMetadataValue` + `messageWithParts` 点读并复验 user/source | 已完成：点查 id 后点读一条并复验 `role==="user" && source==="shared_context"`，与旧整包 find 首命中等价（同一 contextId 只落一条导入消息）；缺窄查能力视为未命中走说明注入，禁止整包回退 |
 | 21 | `core/src/runtime/methods/turn-resume.ts:179` | 失败轮定位与续跑材料（失败轮序位、组装续跑消息） | ID 范围/点读 | 点读 + 分块正序扫描替代整包 | 已完成：存储层失败轮定位用点读 + 分块正序扫描，纯函数保留作预言机对照 |

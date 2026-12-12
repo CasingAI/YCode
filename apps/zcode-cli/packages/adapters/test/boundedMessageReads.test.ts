@@ -209,6 +209,56 @@ test("messagesPage：NULL sequence 与乱序回填后仍与 messages() 一致", 
   }
 });
 
+test("messagesPage：成员集键查询跨 IN 批次与全量键扫描逐项等价", async () => {
+  const db = createDb();
+  try {
+    await createSession(db, "sess_member");
+    const ids: string[] = [];
+    for (let i = 0; i < 1200; i++) {
+      ids.push(await saveUser(db, "sess_member", { texts: [`文本${i}`] }));
+    }
+    // 乱序 sequence + 个别 NULL，确保 IN 路径的比较器重排与 SQL 定序逐字一致。
+    for (let i = 0; i < ids.length; i += 3) {
+      db.prepare("update message set sequence = ? where id = ?").run(i === 0 ? null : ids.length - i, ids[i]);
+    }
+    const ordered = await orderedMessageIds(db, { sessionID: "sess_member" as SessionId });
+    // 成员集打乱传入并跨三个 IN 批次（500+500+102），未知 id 静默缺席。
+    const shuffled = [...ordered].reverse();
+    const member = [shuffled[0], "missing", ...shuffled.slice(1, 1101)];
+    const allowed = new Set(member);
+    const expected = ordered.filter((id) => allowed.has(id));
+    const page = async (input: Parameters<typeof messagesPage>[1]) =>
+      idsOf(await messagesPage(db, { sessionID: "sess_member" as SessionId, messageIds: member, ...input }));
+
+    assert.deepEqual(await page({}), expected);
+    assert.deepEqual(await page({ limit: 2 }), expected.slice(0, 2));
+    assert.deepEqual(await page({ limit: 2, tail: true }), expected.slice(-2));
+    assert.deepEqual(await page({ afterMessageId: expected[5] }), expected.slice(6));
+    assert.deepEqual(await page({ beforeMessageId: expected[5] }), expected.slice(0, 5));
+    assert.deepEqual(
+      await page({ afterMessageId: expected[5], beforeMessageId: expected[9] }),
+      expected.slice(6, 9),
+    );
+    // 锚点缺席成员集时语义与旧算法一致：after 从头、before 为空。
+    assert.deepEqual(await page({ afterMessageId: "totally_absent" }), expected);
+    assert.deepEqual(await page({ beforeMessageId: "totally_absent" }), []);
+    // 内容等价：成员集取出的行与全量逐条一致（含 parts）。
+    const fullRows = await messages(db, { sessionID: "sess_member" as SessionId });
+    const memberRows = await messagesPage(db, {
+      sessionID: "sess_member" as SessionId,
+      messageIds: member,
+    });
+    assert.deepEqual(memberRows, fullRows.filter((row) => allowed.has(String(row.info.id))));
+    // 空成员集与 messageIds 未提供共存语义不变。
+    assert.deepEqual(await messagesPage(db, { sessionID: "sess_member" as SessionId, messageIds: [] }), []);
+    assert.deepEqual(idsOf(await messagesPage(db, { sessionID: "sess_member" as SessionId, limit: 1 })), [
+      ordered[0],
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 test("find*：按锚点/元数据定序取第一条，无匹配为 null，非法 key 抛错", async () => {
   const db = createDb();
   try {

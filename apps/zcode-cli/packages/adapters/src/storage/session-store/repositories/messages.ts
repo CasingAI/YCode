@@ -386,6 +386,37 @@ function readOrderedKeys(db: DatabaseSync, sessionID: SessionId): OrderedKeyRow[
     .all(sessionID) as unknown as OrderedKeyRow[];
 }
 
+// 成员集键查询的 IN 批次：与 messagesForSessions 的 500 一致，远低于 SQLite 变量上限。
+const MESSAGE_IDS_KEY_BATCH = 500;
+
+/**
+ * 只查成员集内的定序键：按 id 分批 IN 查询（PK 点查，不扫全会话键），
+ * 再用与 `messages()` 逐字一致的比较器重排——IN 返回顺序不承诺稳定序。
+ * 成员集很小（分叉分块读、单条编辑定位）时成本 O(成员数) 而非 O(全会话)。
+ */
+function readOrderedKeysForIds(
+  db: DatabaseSync,
+  sessionID: SessionId,
+  messageIds: readonly string[],
+): OrderedKeyRow[] {
+  const unique = [...new Set(messageIds)];
+  const rows: OrderedKeyRow[] = [];
+  for (let i = 0; i < unique.length; i += MESSAGE_IDS_KEY_BATCH) {
+    const batch = unique.slice(i, i + MESSAGE_IDS_KEY_BATCH);
+    const placeholders = batch.map(() => "?").join(", ");
+    rows.push(
+      ...(db
+        .prepare(
+          `select id, sequence, time_created, rowid from message
+          where session_id = ? and id in (${placeholders})`,
+        )
+        .all(sessionID, ...batch) as unknown as OrderedKeyRow[]),
+    );
+  }
+  rows.sort(compareOrderedKey);
+  return rows;
+}
+
 function compareOrderedKey(a: OrderedKeyRow, b: OrderedKeyRow): number {
   const aNull = a.sequence === null ? 1 : 0;
   const bNull = b.sequence === null ? 1 : 0;
@@ -418,7 +449,8 @@ export async function orderedMessageIds(
  * 有界分页读：定序、锚点范围与 limit 全部在存储层内完成，只解码选中消息。
  * `tail=true` 取过滤集最后 limit 条，否则取前 limit 条；`limit` 缺省返回过滤集全部。
  * 锚点语义与旧全量后切片对齐：`afterMessageId` 取序位之后（缺席等价从头），
- * `beforeMessageId` 取序位之前（缺席为空）。`messageIds` 先限定集合（未知 id 静默缺席）。
+ * `beforeMessageId` 取序位之前（缺席为空）。`messageIds` 先限定集合（未知 id 静默缺席），
+ * 键查询按 id 分批点查成员集，不扫全会话键。
  */
 export async function messagesPage(
   db: DatabaseSync,
@@ -431,11 +463,12 @@ export async function messagesPage(
     tail?: boolean;
   },
 ): Promise<MessageWithParts[]> {
-  let keys = readOrderedKeys(db, input.sessionID);
-  if (input.messageIds !== undefined) {
-    const allowed = new Set(input.messageIds);
-    keys = keys.filter((key) => allowed.has(key.id));
-  }
+  // 提供 messageIds 时键查询直接限定成员集（未知 id 经 SQL 静默缺席），
+  // 不再先扫全会话键再内存过滤；锚点仍在成员集内定位，语义不变。
+  let keys =
+    input.messageIds !== undefined
+      ? readOrderedKeysForIds(db, input.sessionID, input.messageIds)
+      : readOrderedKeys(db, input.sessionID);
   let start = 0;
   let end = keys.length;
   if (input.afterMessageId !== undefined) {
