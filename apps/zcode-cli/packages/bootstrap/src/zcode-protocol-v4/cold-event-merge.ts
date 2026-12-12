@@ -947,6 +947,20 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
           return !(key !== null && authorityCompactKeys.has(key));
         });
 
+  // 历史校验会把已暂停的目标改回 notSatisfied。回放末尾按持久状态重算命令权限，
+  // 用 status_updated 而非 set，避免清空刚重建的迭代和校验记录。
+  if (input.target?.status === "paused") {
+    supplements.push({
+      id: "hydrate-goal-paused" as SessionEvent["id"],
+      sessionId: input.sessionId as SessionEvent["sessionId"],
+      type: SessionEventType.TargetChanged,
+      timestamp: new Date(input.target.time.updated),
+      traceId: "trace-hydration" as SessionEvent["traceId"],
+      sequenceNumber: 0,
+      payload: { action: "status_updated", source: "runtime", target: input.target },
+    });
+  }
+
   return {
     diagnostics: [...diagnostics.values()],
     events: resequence(

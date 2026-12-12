@@ -181,12 +181,13 @@ test("校验通过：行标为 pass，不携带续跑事实", () => {
 type ColdMergeInput = Parameters<typeof mergeColdConversationEvents>[0];
 
 function coldProject(
-  input: Pick<ColdMergeInput, "goalVerificationEntries" | "messages">,
+  input: Pick<ColdMergeInput, "goalVerificationEntries" | "messages" | "target">,
 ): ProductProjection {
   const merged = mergeColdConversationEvents({
     sessionId: SESSION_ID,
     memoryEvents: [],
     messages: input.messages ?? [],
+    ...(input.target ? { target: input.target } : {}),
     ...(input.goalVerificationEntries
       ? { goalVerificationEntries: input.goalVerificationEntries }
       : {}),
@@ -299,4 +300,28 @@ test("冷恢复（timeline part）：故障原因随行还原", () => {
   const row = onlyGoalVerifyRow(projection);
   assert.equal(row.marker.outcome, "failed");
   assert.equal(row.marker.detail, reason);
+});
+
+test("冷恢复：历史未通过校验不能覆盖后续暂停，保留迭代和恢复权限", () => {
+  const projection = coldProject({
+    target: {
+      ...goal("paused"),
+      time: { created: T0, updated: T0 + 20 },
+      timeUsedSeconds: 65,
+    } as ColdMergeInput["target"],
+    messages: [
+      goalVerificationMessage({
+        status: "completed",
+        verification: { passed: false, reason: "缺少构建结果", nextAction: "运行 pnpm build" },
+      }),
+    ],
+  });
+  const snapshot = projection.getSnapshot();
+  assert.equal(snapshot.goal?.status, "paused");
+  assert.equal(snapshot.goal.timeUsedSeconds, 65);
+  assert.equal(snapshot.goal.iteration, 4);
+  assert.equal(snapshot.goal.verifications.length, 1);
+  assert.equal(onlyGoalVerifyRow(projection).marker.outcome, "notSatisfied");
+  assert.equal(snapshot.availability.resumeGoal.allowed, true);
+  assert.equal(snapshot.availability.pauseGoal.allowed, false);
 });
