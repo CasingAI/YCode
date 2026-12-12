@@ -1,4 +1,4 @@
-import type { ForkCommitBundle } from "@zcode/contracts";
+import type { ForkCommitBundle, MessageWithParts } from "@zcode/contracts";
 import {
   buildCompactTimelinePayload,
   finishCompactTimelineFailure,
@@ -116,6 +116,13 @@ export function createStore(
       else entry.parts.push(clone(input));
     },
     async commitForkBundle(bundle: ForkCommitBundle) {
+      // 生产入口走 messagesSource 异步源；替身在提交时完整消费并回填 messages
+      // 兼容字段，现有断言继续读取克隆结果，不改变测试语义。
+      if (bundle.messagesSource) {
+        const messages: MessageWithParts[] = [];
+        for await (const message of bundle.messagesSource) messages.push(message);
+        bundle.messages = messages;
+      }
       commits.push(bundle);
       return { ...clone(session), id: bundle.child.id };
     },

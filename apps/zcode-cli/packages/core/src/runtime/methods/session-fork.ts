@@ -44,7 +44,8 @@ import { buildInheritedWorkspaceEntries } from "./workspace-checkpoint-fork-inhe
 import {
   cloneMessageForFork,
   clonePartForFork,
-  copySessionPlanFilesForFork,
+  collectForkPlanToolCallIds,
+  copySessionPlanFilesForToolCallIds,
   emptyTokenUsageInfo,
   formatConversationForkNoticeBody,
   projectIdFromDirectory,
@@ -54,6 +55,7 @@ import {
 import {
   activeBranchIdsFromOrdered,
   branchOptionsFromRevert,
+  feedMessagesByIdsBounded,
   readMessagesByIdsBounded,
   requireBoundedMessageReader,
   type BoundedMessageReader,
@@ -127,31 +129,10 @@ function modelSelectionFromMessage(message: MessageWithParts): ModelSelection | 
   };
 }
 
-function resolveForkModelSelection(
-  runtime: AgentRuntimeInternal,
-  messages: readonly MessageWithParts[],
-  explicit?: ModelSelection,
-): ModelSelection | undefined {
-  if (explicit) return cloneModelSelection(explicit);
-  const historical = [...messages].reverse().map(modelSelectionFromMessage).find(Boolean);
-  const runtimeSelection = runtime.getSessionModelSelection();
-  const identity = historical ?? runtimeSelection;
-  if (!identity) return undefined;
-  const historicalOptions = historical?.options;
-  const reasoningLevel =
-    historicalOptions?.reasoningLevel ?? runtimeSelection?.options?.reasoningLevel;
-  return {
-    modelId: identity.modelId,
-    providerId: identity.providerId,
-    ...(reasoningLevel !== undefined
-      ? {
-          options: {
-            ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
-          },
-        }
-      : {}),
-  };
-}
+/**
+ * 历史模型选择已改为初遍分页扫描收录（见 commitAtomicConversationFork），
+ * 不再保留整包倒序查找入口，避免后续误用整包路径。
+ */
 
 function buildModelSelectionEntry(
   childSessionId: SessionId,
@@ -271,13 +252,24 @@ function collectVerifierEntryIds(
   return ids;
 }
 
-function createForkIdentityMap(options: {
+/**
+ * Fork 身份收集器：主分支流水线按页喂入源消息，只保留身份映射与派生事实，禁止
+ * 为建映射先攒完整源前缀（清单 #18）。检查点子代理等已持有完整历史的调用方继续用
+ * `createForkIdentityMap` 的整包入口，两条路径共用同一收集与收尾逻辑。
+ */
+interface ForkIdentityCollector {
+  /** 按页收录源消息的身份与派生事实；本页消息在收录后即可释放。 */
+  collectPage(messages: readonly MessageWithParts[]): void;
+  finish(options: {
+    entries: readonly SessionEntryInfo[];
+    goalSnapshots: readonly SessionGoal[];
+  }): ForkIdentityMap;
+}
+
+function createForkIdentityCollector(options: {
   childSessionId: SessionId;
-  entries: readonly SessionEntryInfo[];
-  goalSnapshots: readonly SessionGoal[];
-  messages: readonly MessageWithParts[];
   parentSessionId: SessionId;
-}): ForkIdentityMap {
+}): ForkIdentityCollector {
   const messageIds = new Map<MessageId, MessageId>();
   const partIds = new Map<PartId, PartId>();
   const turnIds = new Map<string, string>();
@@ -306,67 +298,96 @@ function createForkIdentityMap(options: {
     productTurnIds.set(id, String(messageId ?? createTurnId()));
   };
 
-  for (const message of options.messages) {
-    messageIds.set(message.info.id, createMessageId());
-    for (const part of message.parts) {
-      partIds.set(part.id, createPartId());
-      if (part.type === "tool") {
-        toolCallIds.set(part.callID, String(createToolCallId()));
-        if (part.state.status === "completed") {
-          for (const attachment of part.state.attachments ?? []) {
-            partIds.set(attachment.id, createPartId());
+  // productTurnId 默认映射到本消息新 ID，必须在本页消息 ID 先落图后再收录；
+  // 与旧整包「先全图消息 ID、再全图派生身份」逐项等价，只是按页推进。
+  const collectPage = (messages: readonly MessageWithParts[]): void => {
+    for (const message of messages) {
+      messageIds.set(message.info.id, createMessageId());
+      for (const part of message.parts) {
+        partIds.set(part.id, createPartId());
+        if (part.type === "tool") {
+          toolCallIds.set(part.callID, String(createToolCallId()));
+          if (part.state.status === "completed") {
+            for (const attachment of part.state.attachments ?? []) {
+              partIds.set(attachment.id, createPartId());
+            }
           }
         }
       }
     }
-  }
-  for (const message of options.messages) {
-    addTurn(message.info.anchor?.turnId);
-    addProductTurn(message.info.anchor?.productTurnId);
-    for (const part of message.parts) {
-      if (part.type === "timeline") {
-        addTurn(part.anchorTurnId);
-        if (part.timelineType === "goal_verification") {
-          if (!targetIds.has(part.targetId)) {
-            targetIds.set(part.targetId, `fork_target_${randomUUID()}`);
-          }
-          if (!verificationIds.has(part.verificationId)) {
-            verificationIds.set(part.verificationId, `fork_verify_${randomUUID()}`);
+    for (const message of messages) {
+      addTurn(message.info.anchor?.turnId);
+      addProductTurn(message.info.anchor?.productTurnId);
+      for (const part of message.parts) {
+        if (part.type === "timeline") {
+          addTurn(part.anchorTurnId);
+          if (part.timelineType === "goal_verification") {
+            if (!targetIds.has(part.targetId)) {
+              targetIds.set(part.targetId, `fork_target_${randomUUID()}`);
+            }
+            if (!verificationIds.has(part.verificationId)) {
+              verificationIds.set(part.verificationId, `fork_verify_${randomUUID()}`);
+            }
           }
         }
+        if (part.type === "compaction") addTurn(part.compactBoundary?.turnId);
       }
-      if (part.type === "compaction") addTurn(part.compactBoundary?.turnId);
     }
-  }
-  for (const goal of options.goalSnapshots) {
-    if (!targetIds.has(goal.targetID)) {
-      targetIds.set(goal.targetID, `fork_target_${randomUUID()}`);
-    }
-  }
-  for (const entry of options.entries) {
-    verifierEntryIds.set(entry.id, `fork_goal_verify_${randomUUID()}`);
-    const payload = asRecord(asRecord(entry.data).payload);
-    if (
-      typeof payload.verificationId === "string" &&
-      !verificationIds.has(payload.verificationId)
-    ) {
-      verificationIds.set(payload.verificationId, `fork_verify_${randomUUID()}`);
-    }
-    addTurn(payload.anchorTurnId);
-  }
-  return {
-    parentSessionId: options.parentSessionId,
-    childSessionId: options.childSessionId,
-    messageIds,
-    partIds,
-    turnIds,
-    productTurnIds,
-    targetIds,
-    verifierEntryIds,
-    verificationIds,
-    toolCallIds,
-    notice,
   };
+  const finish = (finishOptions: {
+    entries: readonly SessionEntryInfo[];
+    goalSnapshots: readonly SessionGoal[];
+  }): ForkIdentityMap => {
+    for (const goal of finishOptions.goalSnapshots) {
+      if (!targetIds.has(goal.targetID)) {
+        targetIds.set(goal.targetID, `fork_target_${randomUUID()}`);
+      }
+    }
+    for (const entry of finishOptions.entries) {
+      verifierEntryIds.set(entry.id, `fork_goal_verify_${randomUUID()}`);
+      const payload = asRecord(asRecord(entry.data).payload);
+      if (
+        typeof payload.verificationId === "string" &&
+        !verificationIds.has(payload.verificationId)
+      ) {
+        verificationIds.set(payload.verificationId, `fork_verify_${randomUUID()}`);
+      }
+      addTurn(payload.anchorTurnId);
+    }
+    return {
+      parentSessionId: options.parentSessionId,
+      childSessionId: options.childSessionId,
+      messageIds,
+      partIds,
+      turnIds,
+      productTurnIds,
+      targetIds,
+      verifierEntryIds,
+      verificationIds,
+      toolCallIds,
+      notice,
+    };
+  };
+  return { collectPage, finish };
+}
+
+/** 整包入口：检查点子代理等已持有完整历史的调用方继续用此口径（与旧逻辑等价）。 */
+function createForkIdentityMap(options: {
+  childSessionId: SessionId;
+  entries: readonly SessionEntryInfo[];
+  goalSnapshots: readonly SessionGoal[];
+  messages: readonly MessageWithParts[];
+  parentSessionId: SessionId;
+}): ForkIdentityMap {
+  const collector = createForkIdentityCollector({
+    childSessionId: options.childSessionId,
+    parentSessionId: options.parentSessionId,
+  });
+  collector.collectPage(options.messages);
+  return collector.finish({
+    entries: options.entries,
+    goalSnapshots: options.goalSnapshots,
+  });
 }
 
 function mapForkIdentity(map: ReadonlyMap<string, string>, id: string, field: string): string {
@@ -872,6 +893,15 @@ function createProjectIdForFork(runtime: AgentRuntimeInternal): CreateSessionInp
   return projectIdFromDirectory(runtime.workspaceRoot);
 }
 
+/**
+ * 原子分叉的源消息喂入面：调用方只冻结有序 ID 集（不解码正文），Core 流水线
+ * 按页读源、逐条克隆并交给存储层暂存；`sourceMessages` 分支仅供已持有完整
+ * 历史的检查点兼容调和，不作为生产主路径（清单 #18）。
+ */
+type AtomicForkMessageSource =
+  | { kind: "ids"; reader: BoundedMessageReader; messageIds: readonly MessageId[] }
+  | { kind: "messages"; messages: readonly MessageWithParts[] };
+
 async function commitAtomicConversationFork(
   runtime: AgentRuntimeInternal,
   options: {
@@ -880,7 +910,7 @@ async function commitAtomicConversationFork(
     forkedSessionId?: SessionId;
     goalBoundary: StableConversationForkGoalBoundary;
     initialInput?: ForkCommitBundle["initialInput"];
-    messages: readonly MessageWithParts[];
+    messageSource: AtomicForkMessageSource;
     parentSession: SessionInfo;
     revisionAtDecision?: number;
     sourceCommandId: string;
@@ -903,41 +933,108 @@ async function commitAtomicConversationFork(
     ...(kind === "fork" ? { forkSourceSessionId: runtime.sessionId } : {}),
   };
   const currentExecutionState = readRuntimeExecutionState(runtime);
-  const historicalInfo = [...options.messages]
-    .reverse()
-    .find((message) => message.info.role === "assistant")?.info;
+  // 第一遍分页扫描：只收集身份映射与派生事实（执行状态、模型选择、Goal 快照、
+  // verifier 引用、计划工具标识），页读完即释放，不保留完整源前缀或克隆结果。
+  // 副屏不收集 Goal/verifier 派生面，与旧整包口径一致；其克隆阶段才剥离 anchor
+  // 上的 goalBoundary（见第二遍），第一遍扫描不因此改变身份集合。
+  const preparePage = (message: MessageWithParts): MessageWithParts =>
+    kind === "selection_side_chat" ? withoutSelectionSideChatGoalBoundary(message) : message;
+  const identityCollector = createForkIdentityCollector({
+    childSessionId,
+    parentSessionId: runtime.sessionId,
+  });
+  const goalSnapshotsById = new Map<string, SessionGoal>();
+  const referencedEntryIds = new Set<string>();
+  const planToolCallIds = new Set<string>();
+  let historicalAssistantInfo: MessageWithParts["info"] | undefined;
+  let historicalModelSelection = options.modelSelection
+    ? cloneModelSelection(options.modelSelection)
+    : undefined;
+  let sourceMessageCount = 0;
+  const collectDerivedPage = (page: readonly MessageWithParts[]): void => {
+    identityCollector.collectPage(page);
+    for (const message of page) {
+      sourceMessageCount += 1;
+      if (message.info.role === "assistant") historicalAssistantInfo = message.info;
+      // 历史模型选择须取最后一条可解析候选，与旧整包倒序取首个等价；持续覆盖至扫描结束。
+      const candidate = modelSelectionFromMessage(message);
+      if (candidate) historicalModelSelection = candidate;
+      const goalBoundary = message.info.anchor?.goalBoundary;
+      if (goalBoundary?.kind === "snapshot") {
+        goalSnapshotsById.set(goalBoundary.target.targetID, goalBoundary.target);
+        for (const id of goalBoundary.verificationEntryIds) referencedEntryIds.add(id);
+      }
+      for (const part of message.parts) {
+        if (part.type === "tool" && planToolCallIds.has(part.callID) === false) {
+          if (collectForkPlanToolCallIds([[message]]).has(part.callID)) {
+            planToolCallIds.add(part.callID);
+          }
+        }
+      }
+    }
+  };
+  const feedSourcePages = async (
+    feed: (page: readonly MessageWithParts[]) => Promise<void> | void,
+  ): Promise<void> => {
+    if (options.messageSource.kind === "ids") {
+      await feedMessagesByIdsBounded(
+        options.messageSource.reader,
+        options.messageSource.messageIds,
+        async (page) => {
+          await feed(page);
+        },
+      );
+      return;
+    }
+    const pageSize = 32;
+    const all = options.messageSource.messages;
+    for (let offset = 0; offset < all.length; offset += pageSize) {
+      await feed(all.slice(offset, offset + pageSize));
+    }
+  };
+  await feedSourcePages(collectDerivedPage);
+  if (options.goalBoundary.kind === "snapshot") {
+    goalSnapshotsById.set(options.goalBoundary.target.targetID, options.goalBoundary.target);
+    for (const id of options.goalBoundary.verificationEntryIds) referencedEntryIds.add(id);
+  }
   // 保留原 stable fork 的历史权限选择，不能让新增 entry 把它覆盖成父任务当前权限。
   // stable fork 的 planExecuteMode 同样只认历史：父会话当前处于 Plan 时，不能把
   // 父当前来源冒充历史来源；没有历史 assistant 或历史无目标时一律 yolo。
   const executionState =
     kind === "selection_side_chat"
       ? currentExecutionState
-      : historicalInfo?.role === "assistant"
-        ? resolveExecutionState(historicalInfo)
+      : historicalAssistantInfo?.role === "assistant"
+        ? resolveExecutionState(historicalAssistantInfo)
         : resolveExecutionState({ mode: currentExecutionState.mode });
-  // 辅助对话明确不复制 Goal target/verifier entries，不能仍将
-  // 父消息的 goalBoundary 交给 strict fork clone，否则任意 Goal 状态都会要求不存在的
-  // child-local identity。只移除用于 Goal 恢复的 boundary，保留父对话正文作为模型上下文。
-  const sourceMessages =
-    kind === "selection_side_chat"
-      ? options.messages.map(withoutSelectionSideChatGoalBoundary)
-      : options.messages;
-  const modelSelection = resolveForkModelSelection(runtime, sourceMessages, options.modelSelection);
-  const referencedEntryIds =
-    kind === "selection_side_chat"
-      ? new Set<string>()
-      : collectVerifierEntryIds(sourceMessages, options.goalBoundary);
-  const allEntries = referencedEntryIds.size
+  // 模型选择：显式优先；否则取历史最后一条可解析选择（与旧倒序找首个等价），
+  // 历史缺失时回落运行时当前选择，推理等级口径与原整包逻辑一致。
+  const modelSelection = ((): ModelSelection | undefined => {
+    if (options.modelSelection) return cloneModelSelection(options.modelSelection);
+    const runtimeSelection = runtime.getSessionModelSelection();
+    const identity = historicalModelSelection ?? runtimeSelection;
+    if (!identity) return undefined;
+    const reasoningLevel =
+      historicalModelSelection?.options?.reasoningLevel ??
+      runtimeSelection?.options?.reasoningLevel;
+    return {
+      modelId: identity.modelId,
+      providerId: identity.providerId,
+      ...(reasoningLevel !== undefined ? { options: { reasoningLevel } } : {}),
+    };
+  })();
+  const effectiveReferencedEntryIds =
+    kind === "selection_side_chat" ? new Set<string>() : referencedEntryIds;
+  const allEntries = effectiveReferencedEntryIds.size
     ? await store.sessionEntries?.({
         sessionID: runtime.sessionId,
         type: SESSION_ENTRY_TARGET_COMPLETION_VERIFICATION,
       })
     : [];
-  if (referencedEntryIds.size && !allEntries) {
+  if (effectiveReferencedEntryIds.size && !allEntries) {
     throw stableForkError("Stable fork verifier boundary cannot be loaded");
   }
   const entryById = new Map((allEntries ?? []).map((entry) => [entry.id, entry]));
-  const entries = [...referencedEntryIds].map((id) => {
+  const entries = [...effectiveReferencedEntryIds].map((id) => {
     const entry = entryById.get(id);
     if (!entry) {
       throw stableForkError("Stable fork verifier boundary references missing entries", {
@@ -946,17 +1043,8 @@ async function commitAtomicConversationFork(
     }
     return entry;
   });
-  const goalSnapshots =
-    kind === "selection_side_chat"
-      ? []
-      : collectForkGoalSnapshots(sourceMessages, options.goalBoundary);
-  const identities = createForkIdentityMap({
-    childSessionId,
-    entries,
-    goalSnapshots,
-    messages: sourceMessages,
-    parentSessionId: runtime.sessionId,
-  });
+  const goalSnapshots = kind === "selection_side_chat" ? [] : [...goalSnapshotsById.values()];
+  const identities = identityCollector.finish({ entries, goalSnapshots });
   const subagentForks =
     kind === "fork"
       ? await buildSubagentForkCopies(runtime, {
@@ -974,10 +1062,14 @@ async function commitAtomicConversationFork(
     kind,
     traceContext: options.traceContext,
   });
-  const copiedMessages = sourceMessages.map((message) => {
-    const nextMessageId = identities.messageIds.get(message.info.id)!;
-    const cloned = {
-      info: cloneMessageForFork(message.info, {
+  // 第二遍分页扫描：逐条克隆并作为异步源交给存储层暂存；克隆仍走同一严格引用
+  // 校验，被拒即整图不发布。存储层边拉边按既有行数/字节预算分批写，Core 不攒
+  // 完整克隆数组（清单 #18）。
+  const cloneForkMessage = (message: MessageWithParts): MessageWithParts => {
+    const prepared = preparePage(message);
+    const nextMessageId = identities.messageIds.get(prepared.info.id)!;
+    const cloned: MessageWithParts = {
+      info: cloneMessageForFork(prepared.info, {
         forkedSessionId: childSessionId,
         messageIdMap: identities.messageIds,
         nextMessageId,
@@ -987,7 +1079,7 @@ async function commitAtomicConversationFork(
         verificationEntryIdMap: identities.verifierEntryIds,
         strictLocalReferences: true,
       }),
-      parts: message.parts.map((part) =>
+      parts: prepared.parts.map((part) =>
         clonePartForFork(part, {
           forkedSessionId: childSessionId,
           nextMessageId,
@@ -1008,7 +1100,9 @@ async function commitAtomicConversationFork(
       ...cloned,
       info: {
         ...cloned.info,
-        visibility: "model-only" as const,
+        // visibility 不是 assistant 联合成员的声明字段，但旧整包路径一直写该字段；
+        // 存储层按 info 原样落盘，保持逐字段一致，只在类型层放行。
+        visibility: "model-only",
         semantics: {
           origin: cloned.info.semantics?.origin ?? "migration",
           kind: cloned.info.semantics?.kind ?? "system_reminder",
@@ -1017,9 +1111,53 @@ async function commitAtomicConversationFork(
           providerVisibility: "visible" as const,
           transcriptVisibility: "hidden" as const,
         },
-      },
+      } as MessageWithParts["info"],
     };
-  });
+  };
+  const trailingMessages: MessageWithParts[] =
+    kind === "selection_side_chat"
+      ? []
+      : buildAtomicForkNotice(runtime, {
+          identities,
+          modelSelection,
+          executionState,
+          sourceCommandId: options.sourceCommandId,
+          targetMessageId: options.targetMessageId,
+        });
+  const messagesSource: AsyncIterable<MessageWithParts> = (async function* () {
+    // 页级异步生成器：一页读入、逐条克隆产出、页产出完即释放；生成器推进与存储层
+    // 拉取同步，任一页读取/克隆失败都中止产出且不追加尾消息。
+    const clonePages = (async function* (): AsyncIterable<MessageWithParts> {
+      if (options.messageSource.kind === "ids") {
+        const reader = options.messageSource.reader;
+        const ids = options.messageSource.messageIds;
+        const pageSize = 32;
+        for (let offset = 0; offset < ids.length; offset += pageSize) {
+          const slice = ids.slice(offset, offset + pageSize);
+          const page = await reader.messagesPage({
+            sessionID: reader.sessionID,
+            messageIds: slice,
+            limit: slice.length,
+          });
+          for (const message of page) yield cloneForkMessage(message);
+          if (page.length < slice.length) break;
+        }
+        return;
+      }
+      const pageSize = 32;
+      const all = options.messageSource.messages;
+      for (let offset = 0; offset < all.length; offset += pageSize) {
+        for (const message of all.slice(offset, offset + pageSize)) {
+          yield cloneForkMessage(message);
+        }
+      }
+    })();
+    yield* clonePages;
+    for (const trailing of trailingMessages) yield trailing;
+    if (kind === "selection_side_chat") {
+      yield buildSelectionSideChatBoundary(runtime, childSessionId, modelSelection);
+    }
+  })();
   const clonedEntries = entries.map((entry) => cloneVerifierEntryForAtomicFork(entry, identities));
   const modelSelectionEntry = buildModelSelectionEntry(childSessionId, modelSelection);
   // 组意图 + 种子只随真实 fork 复制（docs/specs/model-group.md）：种子原样带走，
@@ -1029,19 +1167,7 @@ async function commitAtomicConversationFork(
     parentModelGroupState?.intent || parentModelGroupState?.pickSeed
       ? buildModelGroupStateEntry(childSessionId, parentModelGroupState)
       : undefined;
-  if (kind === "selection_side_chat") {
-    copiedMessages.push(buildSelectionSideChatBoundary(runtime, childSessionId, modelSelection));
-  } else {
-    copiedMessages.push(
-      ...buildAtomicForkNotice(runtime, {
-        identities,
-        modelSelection,
-        executionState,
-        sourceCommandId: options.sourceCommandId,
-        targetMessageId: options.targetMessageId,
-      }),
-    );
-  }
+  // 尾消息（fork notice 或副屏边界）已在 messagesSource 末尾产出，此处不再重复追加。
   const commandFact = options.commandFact ?? {
     parentSessionId: String(runtime.sessionId),
     sourceCommandId: options.sourceCommandId,
@@ -1071,9 +1197,9 @@ async function commitAtomicConversationFork(
       : undefined;
   const copiedPlans =
     kind === "fork" && runtime.fileSystemPort
-      ? await copySessionPlanFilesForFork({
+      ? await copySessionPlanFilesForToolCallIds({
           fileSystemPort: runtime.fileSystemPort,
-          messages: sourceMessages,
+          reachableToolCallIds: planToolCallIds,
           parentSessionId: runtime.sessionId,
           childSessionId,
           toolCallIdMap: identities.toolCallIds,
@@ -1085,7 +1211,7 @@ async function commitAtomicConversationFork(
   try {
     committedChild = await store.commitForkBundle({
       child: buildForkedSessionInput(runtime, options.parentSession, childSessionId, kind),
-      messages: copiedMessages,
+      messagesSource,
       copySources: {
         messages: Object.fromEntries(
           [...identities.messageIds].map(([source, target]) => [target, source]),
@@ -1140,7 +1266,7 @@ async function commitAtomicConversationFork(
       {
         originalSessionId: runtime.sessionId,
         forkedSessionId,
-        forkPoint: options.messages.length,
+        forkPoint: sourceMessageCount,
         targetMessageId: options.targetMessageId,
         restoredFileCount: copiedPlans.copied.length,
         strategy: RewindStrategy.ForkRequired,
@@ -1161,7 +1287,7 @@ async function commitAtomicConversationFork(
     }
   }
   return {
-    copiedMessageCount: options.messages.length,
+    copiedMessageCount: sourceMessageCount,
     forkedSessionId,
     parentSessionId: runtime.sessionId,
     targetMessageId: options.targetMessageId,
@@ -1169,7 +1295,7 @@ async function commitAtomicConversationFork(
     response:
       kind === "selection_side_chat"
         ? `Created selection side chat ${forkedSessionId}.`
-        : `Forked session ${forkedSessionId} from message ${options.targetMessageId}: copied ${options.messages.length} messages.`,
+        : `Forked session ${forkedSessionId} from message ${options.targetMessageId}: copied ${sourceMessageCount} messages.`,
   };
 }
 
@@ -1203,17 +1329,17 @@ export async function createSelectionSideConversation(
     orderedIds,
     branchOptionsFromRevert(parentSession.revert),
   );
-  const history = await readSelectionSideChatHistoryBounded(
+  const historyIds = await resolveSelectionSideChatHistoryIdsBounded(
     reader,
     branchIds,
     this.activeTurn?.turnId,
   );
-  const targetMessageId = history.at(-1)?.info.id ?? createMessageId();
+  const targetMessageId = historyIds.at(-1) ?? createMessageId();
   return await commitAtomicConversationFork(this, {
     modelSelection: options.modelSelection,
     goalBoundary: { kind: "none" },
     kind: "selection_side_chat",
-    messages: history,
+    messageSource: { kind: "ids", reader, messageIds: historyIds },
     parentSession,
     revisionAtDecision: options.revisionAtDecision,
     sourceCommandId: options.sourceCommandId,
@@ -1223,18 +1349,16 @@ export async function createSelectionSideConversation(
 }
 
 /**
- * 副屏分块读：先正序分块读分支 id 集的已读消息，用 info.anchor 定截断点，
- * 再按截断 id 子集喂给提交。无 activeTurn 直接读全分支；有 activeTurn 时
- * 截断点只依赖已读页的 anchor，截断后丢弃其余已读页（解码峰值仍为一页的
- * 已读部分，不整包驻留父会话）。
+ * 副屏截断点解析（清单 #18）：无 activeTurn 直接用全分支 ID 集；有 activeTurn 时
+ * 正序分块读已读页的 anchor 定截断索引，只返回截断 ID 集，已读页不保留。
  */
-async function readSelectionSideChatHistoryBounded(
+async function resolveSelectionSideChatHistoryIdsBounded(
   reader: BoundedMessageReader,
   branchIds: readonly MessageId[],
   activeTurnId?: TurnId,
-): Promise<MessageWithParts[]> {
-  if (!activeTurnId) return readMessagesByIdsBounded(reader, branchIds);
-  const read: MessageWithParts[] = [];
+): Promise<MessageId[]> {
+  if (!activeTurnId) return [...branchIds];
+  let scannedCount = 0;
   let keepUntilIndex = -1;
   let activeTurnStartIndex = -1;
   const pageSize = 32;
@@ -1246,7 +1370,8 @@ async function readSelectionSideChatHistoryBounded(
       limit: slice.length,
     });
     for (const message of page) {
-      const globalIndex = read.length;
+      const globalIndex = scannedCount;
+      scannedCount += 1;
       if (
         keepUntilIndex < 0 &&
         message.info.role === "user" &&
@@ -1258,14 +1383,13 @@ async function readSelectionSideChatHistoryBounded(
       if (activeTurnStartIndex < 0 && message.info.anchor?.turnId === activeTurnId) {
         activeTurnStartIndex = globalIndex;
       }
-      read.push(message);
     }
     if (page.length < slice.length) break;
     if (keepUntilIndex >= 0) break;
   }
-  if (keepUntilIndex >= 0) return read.slice(0, keepUntilIndex + 1);
-  if (activeTurnStartIndex >= 0) return read.slice(0, activeTurnStartIndex);
-  return readMessagesByIdsBounded(reader, branchIds);
+  if (keepUntilIndex >= 0) return branchIds.slice(0, keepUntilIndex + 1);
+  if (activeTurnStartIndex >= 0) return branchIds.slice(0, activeTurnStartIndex);
+  return [...branchIds];
 }
 
 export async function createForkedSession(
@@ -1496,12 +1620,12 @@ export async function forkStableConversationAtMessage(
     orderedIds,
     branchOptionsFromRevert(parentSession.revert),
   );
-  const history = await readStableForkHistoryBounded(reader, branchIds, options.target);
+  const historyIds = await resolveStableForkHistoryIdsBounded(reader, branchIds, options.target);
   return await commitAtomicConversationFork(this, {
     modelSelection: options.modelSelection,
     forkedSessionId: options.forkedSessionId,
     goalBoundary: options.goalBoundary,
-    messages: history,
+    messageSource: { kind: "ids", reader, messageIds: historyIds },
     parentSession,
     revisionAtDecision: options.revisionAtDecision,
     sourceCommandId: options.sourceCommandId,
@@ -1530,7 +1654,7 @@ export async function forkConversationBeforeMessage(
     orderedIds,
     branchOptionsFromRevert(parentSession.revert),
   );
-  const prefix = await readConversationHistoryBeforeInputBounded(
+  const prefixIds = await resolveConversationHistoryIdsBeforeInputBounded(
     reader,
     branchIds,
     options.targetMessageId,
@@ -1541,7 +1665,7 @@ export async function forkConversationBeforeMessage(
     forkedSessionId: options.forkedSessionId,
     goalBoundary: options.goalBoundary,
     initialInput: options.initialInput,
-    messages: prefix,
+    messageSource: { kind: "ids", reader, messageIds: prefixIds },
     parentSession,
     sourceCommandId: options.sourceCommandId,
     targetMessageId: options.targetMessageId,
@@ -1592,11 +1716,15 @@ async function resolveForkHistoryEndIndexBounded(
  * before-input 分块读（清单 #18）：序位在 id 集上定，目标行点读验 role，
  * 前缀只分块读目标之前段；错误口径与整包版逐字一致。
  */
-async function readConversationHistoryBeforeInputBounded(
+/**
+ * before-input 前缀 ID 解析（清单 #18）：序位在 id 集上定，目标行点读验 role；
+ * 只返回目标之前段的 ID 集，完整历史读取仅供 legacy 路径复用同一校验口径。
+ */
+async function resolveConversationHistoryIdsBeforeInputBounded(
   reader: BoundedMessageReader,
   branchIds: readonly MessageId[],
   targetMessageId: MessageId,
-): Promise<MessageWithParts[]> {
+): Promise<MessageId[]> {
   const targetIndex = branchIds.indexOf(targetMessageId);
   if (targetIndex < 0) {
     throw stableForkError(`Fork target input not found: ${targetMessageId}`, {
@@ -1614,7 +1742,20 @@ async function readConversationHistoryBeforeInputBounded(
       targetMessageId,
     });
   }
-  return readMessagesByIdsBounded(reader, branchIds.slice(0, targetIndex));
+  return branchIds.slice(0, targetIndex);
+}
+
+async function readConversationHistoryBeforeInputBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
+  targetMessageId: MessageId,
+): Promise<MessageWithParts[]> {
+  const prefixIds = await resolveConversationHistoryIdsBeforeInputBounded(
+    reader,
+    branchIds,
+    targetMessageId,
+  );
+  return readMessagesByIdsBounded(reader, prefixIds);
 }
 
 /**
@@ -1652,11 +1793,15 @@ async function buildForkHistoryMessagesBounded(
  * stable fork 分块读（清单 #18）：segment 连续性与 branch 长度校验全在 id 集；
  * 命中后只分块读目标前缀，boundary 终态验单行。错误口径与整包版一致。
  */
-async function readStableForkHistoryBounded(
+/**
+ * stable fork 前缀 ID 解析（清单 #18）：segment 连续性与 branch 长度校验全在 id 集；
+ * 只返回目标前缀 ID 集，boundary 终态验单行；完整历史读取仅供兼容路径复用。
+ */
+async function resolveStableForkHistoryIdsBounded(
   reader: BoundedMessageReader,
   branchIds: readonly MessageId[],
   target: StableConversationForkTarget,
-): Promise<MessageWithParts[]> {
+): Promise<MessageId[]> {
   if (
     target.orderedMessageIds.length === 0 ||
     target.orderedMessageIds.at(-1) !== target.boundaryMessageId
@@ -1695,10 +1840,16 @@ async function readStableForkHistoryBounded(
       boundaryMessageId: target.boundaryMessageId,
     });
   }
-  return readMessagesByIdsBounded(
-    reader,
-    branchIds.slice(0, segmentStartIndex + target.orderedMessageIds.length),
-  );
+  return branchIds.slice(0, segmentStartIndex + target.orderedMessageIds.length);
+}
+
+async function readStableForkHistoryBounded(
+  reader: BoundedMessageReader,
+  branchIds: readonly MessageId[],
+  target: StableConversationForkTarget,
+): Promise<MessageWithParts[]> {
+  const prefixIds = await resolveStableForkHistoryIdsBounded(reader, branchIds, target);
+  return readMessagesByIdsBounded(reader, prefixIds);
 }
 
 export async function copyGoalStateForFork(

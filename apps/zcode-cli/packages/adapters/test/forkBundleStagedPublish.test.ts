@@ -464,3 +464,74 @@ test("分叉拒绝复用源消息身份，源行仍归父会话", async () => {
     );
   });
 });
+
+function asyncMessageSource(
+  messages: readonly MessageWithParts[],
+): AsyncIterable<MessageWithParts> {
+  return (async function* () {
+    for (const message of messages) yield message;
+  })();
+}
+
+test("异步源引用不闭合：发布前拒绝，暂存行与作业账本清理", async () => {
+  await withStore(async (store, dbPath) => {
+    await seedParent(store);
+    const bundle = forkBundle("cmd_forkstage_stream_badref");
+    // assistant 的 parentID 指向不存在的消息：流式复核应在发布前拒绝。
+    const dangling: MessageWithParts = {
+      info: {
+        id: "msg_stream_child",
+        sessionID: CHILD_ID,
+        role: "assistant",
+        parentID: "msg_missing_parent",
+        time: { created: NOW },
+        agent: "build",
+      },
+      parts: [],
+    } as unknown as MessageWithParts;
+    delete bundle.messages;
+    bundle.messagesSource = asyncMessageSource([dangling]);
+    await assert.rejects(
+      store.commitForkBundle(bundle),
+      /assistant parent is not child-local/,
+      "引用不闭合必须拒绝整图发布",
+    );
+    assert.equal(await store.getSession(CHILD_ID), null, "拒绝后副本不得可见");
+    const independent = openIndependentConnection(dbPath);
+    try {
+      assert.equal(
+        rawCount(independent, "select count(*) as n from message where session_id = ?", CHILD_ID),
+        0,
+        "拒绝必须清空暂存消息行",
+      );
+      assert.equal(
+        rawCount(independent, "select count(*) as n from fork_copy_job"),
+        0,
+        "拒绝必须清空作业账本",
+      );
+    } finally {
+      independent.close();
+    }
+    assert.ok(await store.getSession(PARENT_ID), "父会话不受拒绝影响");
+  });
+});
+
+test("异步源与数组同给：二选一拒绝", async () => {
+  await withStore(async (store) => {
+    await seedParent(store);
+    const bundle = forkBundle("cmd_forkstage_both_source");
+    bundle.messagesSource = asyncMessageSource(bundle.messages);
+    await assert.rejects(store.commitForkBundle(bundle), /only one of messages or messagesSource/);
+    assert.equal(await store.getSession(CHILD_ID), null);
+  });
+});
+
+test("异步源与数组都缺失：暂存前拒绝", async () => {
+  await withStore(async (store) => {
+    await seedParent(store);
+    const bundle = forkBundle("cmd_forkstage_no_source");
+    delete bundle.messages;
+    await assert.rejects(store.commitForkBundle(bundle), /requires messages or messagesSource/);
+    assert.equal(await store.getSession(CHILD_ID), null);
+  });
+});

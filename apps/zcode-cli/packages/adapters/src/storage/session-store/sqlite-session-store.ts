@@ -135,7 +135,7 @@ function forkChildSessionId(entry: SessionEntryInfo): SessionId | null {
   return typeof sessionId === "string" && sessionId.length > 0 ? (sessionId as SessionId) : null;
 }
 
-function assertForkBundleChildLocal(bundle: ForkCommitBundle): void {
+function assertForkBundleCommandResultChildLocal(bundle: ForkCommitBundle): void {
   const childId = String(bundle.child.id);
   const commandResult = bundle.commandFact.ack.result as unknown;
   const result =
@@ -151,74 +151,129 @@ function assertForkBundleChildLocal(bundle: ForkCommitBundle): void {
     // 缺失或非 fork 的 command result 会留下无法重放到 child 的幂等事实。
     throw new Error("Fork bundle command result is missing, invalid, or not child-local");
   }
-  const messageIds = new Set(bundle.messages.map((message) => String(message.info.id)));
-  const assertMessage = (value: unknown, field: string) => {
-    if (typeof value === "string" && !messageIds.has(value)) {
-      throw new Error(`Fork bundle ${field} is not child-local: ${value}`);
-    }
-  };
+}
+
+/**
+ * 流式子本地校验：拉取每条消息时只校验行级本地性并登记跨消息引用，拉取结束后
+ * 用 ID 集复核引用闭合与条目引用。只保留 ID 与引用字符串，不保留消息正文；
+ * 任一不闭合都在发布前失败，失败路径走既有复制作业清理（清单 #18）。
+ */
+interface ForkBundleStreamCheck {
+  childId: string;
+  messageIds: Set<string>;
+  targetIds: Set<string>;
+  pendingRefs: Array<{ value: unknown; field: string }>;
+  assistantParents: Array<{ parentId: string; messageId: string }>;
+}
+
+function createForkBundleStreamCheck(bundle: ForkCommitBundle): ForkBundleStreamCheck {
   const targetIds = new Set<string>();
   if (bundle.goal) targetIds.add(bundle.goal.source.targetID);
-  for (const message of bundle.messages) {
-    if (String(message.info.sessionID) !== childId) {
-      throw new Error("Fork bundle message session is not child-local");
+  return {
+    childId: String(bundle.child.id),
+    messageIds: new Set<string>(),
+    targetIds,
+    pendingRefs: [],
+    assistantParents: [],
+  };
+}
+
+function collectForkBundleStreamCheck(
+  check: ForkBundleStreamCheck,
+  message: MessageWithParts,
+): void {
+  const { childId } = check;
+  if (String(message.info.sessionID) !== childId) {
+    throw new Error("Fork bundle message session is not child-local");
+  }
+  check.messageIds.add(String(message.info.id));
+  if (message.info.role === "assistant") {
+    check.assistantParents.push({
+      parentId: String(message.info.parentID),
+      messageId: String(message.info.id),
+    });
+  }
+  const anchor = message.info.anchor;
+  for (const id of anchor?.orderedMessageIds ?? []) {
+    check.pendingRefs.push({ value: id, field: "anchor orderedMessageId" });
+  }
+  check.pendingRefs.push({ value: anchor?.boundaryMessageId, field: "anchor boundaryMessageId" });
+  if (anchor?.goalBoundary?.kind === "snapshot") {
+    if (String(anchor.goalBoundary.target.sessionID) !== childId) {
+      throw new Error("Fork bundle anchor goal session is not child-local");
     }
-    if (message.info.role === "assistant" && !messageIds.has(String(message.info.parentID))) {
+    check.targetIds.add(anchor.goalBoundary.target.targetID);
+  }
+  for (const part of message.parts) {
+    if (String(part.sessionID) !== childId || String(part.messageID) !== String(message.info.id)) {
+      throw new Error("Fork bundle part owner is not child-local");
+    }
+    if (part.type === "timeline") {
+      check.pendingRefs.push({ value: part.anchorMessageId, field: "timeline anchorMessageId" });
+      if (part.timelineType === "context_compaction") {
+        check.pendingRefs.push({
+          value: part.summaryMessageId,
+          field: "timeline summaryMessageId",
+        });
+      }
+      if (part.timelineType === "goal_verification") check.targetIds.add(part.targetId);
+    }
+    if (part.type === "compaction") {
+      check.pendingRefs.push({ value: part.tail_start_id, field: "compaction tail_start_id" });
+      check.pendingRefs.push({
+        value: part.summaryMessageId,
+        field: "compaction summaryMessageId",
+      });
+      const boundary = part.compactBoundary;
+      check.pendingRefs.push({
+        value: boundary?.lastSummarizedMessageId,
+        field: "compact lastSummarizedMessageId",
+      });
+      for (const id of boundary?.summaryMessageIds ?? []) {
+        check.pendingRefs.push({ value: id, field: "compact summaryMessageId" });
+      }
+      for (const id of boundary?.attachmentMessageIds ?? []) {
+        check.pendingRefs.push({ value: id, field: "compact attachmentMessageId" });
+      }
+      for (const id of boundary?.hookResultMessageIds ?? []) {
+        check.pendingRefs.push({ value: id, field: "compact hookResultMessageId" });
+      }
+      check.pendingRefs.push({
+        value: boundary?.preservedSegment?.headMessageId,
+        field: "compact preserved head",
+      });
+      check.pendingRefs.push({
+        value: boundary?.preservedSegment?.anchorMessageId,
+        field: "compact preserved anchor",
+      });
+      check.pendingRefs.push({
+        value: boundary?.preservedSegment?.tailMessageId,
+        field: "compact preserved tail",
+      });
+    }
+    if (part.type === "tool" && part.state.status === "completed") {
+      for (const attachment of part.state.attachments ?? []) {
+        if (
+          String(attachment.sessionID) !== childId ||
+          String(attachment.messageID) !== String(message.info.id)
+        ) {
+          throw new Error("Fork bundle tool attachment owner is not child-local");
+        }
+      }
+    }
+  }
+}
+
+function finishForkBundleStreamCheck(check: ForkBundleStreamCheck, bundle: ForkCommitBundle): void {
+  const { childId, messageIds, targetIds } = check;
+  for (const { parentId } of check.assistantParents) {
+    if (!messageIds.has(parentId)) {
       throw new Error("Fork bundle assistant parent is not child-local");
     }
-    const anchor = message.info.anchor;
-    for (const id of anchor?.orderedMessageIds ?? []) {
-      assertMessage(id, "anchor orderedMessageId");
-    }
-    assertMessage(anchor?.boundaryMessageId, "anchor boundaryMessageId");
-    if (anchor?.goalBoundary?.kind === "snapshot") {
-      if (String(anchor.goalBoundary.target.sessionID) !== childId) {
-        throw new Error("Fork bundle anchor goal session is not child-local");
-      }
-      targetIds.add(anchor.goalBoundary.target.targetID);
-    }
-    for (const part of message.parts) {
-      if (
-        String(part.sessionID) !== childId ||
-        String(part.messageID) !== String(message.info.id)
-      ) {
-        throw new Error("Fork bundle part owner is not child-local");
-      }
-      if (part.type === "timeline") {
-        assertMessage(part.anchorMessageId, "timeline anchorMessageId");
-        if (part.timelineType === "context_compaction") {
-          assertMessage(part.summaryMessageId, "timeline summaryMessageId");
-        }
-        if (part.timelineType === "goal_verification") targetIds.add(part.targetId);
-      }
-      if (part.type === "compaction") {
-        assertMessage(part.tail_start_id, "compaction tail_start_id");
-        assertMessage(part.summaryMessageId, "compaction summaryMessageId");
-        const boundary = part.compactBoundary;
-        assertMessage(boundary?.lastSummarizedMessageId, "compact lastSummarizedMessageId");
-        for (const id of boundary?.summaryMessageIds ?? []) {
-          assertMessage(id, "compact summaryMessageId");
-        }
-        for (const id of boundary?.attachmentMessageIds ?? []) {
-          assertMessage(id, "compact attachmentMessageId");
-        }
-        for (const id of boundary?.hookResultMessageIds ?? []) {
-          assertMessage(id, "compact hookResultMessageId");
-        }
-        assertMessage(boundary?.preservedSegment?.headMessageId, "compact preserved head");
-        assertMessage(boundary?.preservedSegment?.anchorMessageId, "compact preserved anchor");
-        assertMessage(boundary?.preservedSegment?.tailMessageId, "compact preserved tail");
-      }
-      if (part.type === "tool" && part.state.status === "completed") {
-        for (const attachment of part.state.attachments ?? []) {
-          if (
-            String(attachment.sessionID) !== childId ||
-            String(attachment.messageID) !== String(message.info.id)
-          ) {
-            throw new Error("Fork bundle tool attachment owner is not child-local");
-          }
-        }
-      }
+  }
+  for (const { value, field } of check.pendingRefs) {
+    if (typeof value === "string" && !messageIds.has(value)) {
+      throw new Error(`Fork bundle ${field} is not child-local: ${value}`);
     }
   }
   if (bundle.goal && String(bundle.goal.source.sessionID) !== childId) {
@@ -226,6 +281,7 @@ function assertForkBundleChildLocal(bundle: ForkCommitBundle): void {
   }
   for (const entry of bundle.entries) {
     if (String(entry.sessionID) !== childId) {
+      // 选型/执行状态等条目同样必须落在 child（旧整包口径逐条校验）。
       throw new Error("Fork bundle verifier entry session is not child-local");
     }
     const data =
@@ -236,7 +292,12 @@ function assertForkBundleChildLocal(bundle: ForkCommitBundle): void {
       data.payload && typeof data.payload === "object" && !Array.isArray(data.payload)
         ? (data.payload as Record<string, unknown>)
         : {};
-    assertMessage(payload.anchorAssistantMessageId, "verifier assistant anchor");
+    const anchorAssistantMessageId = payload.anchorAssistantMessageId;
+    if (typeof anchorAssistantMessageId === "string" && !messageIds.has(anchorAssistantMessageId)) {
+      throw new Error(
+        `Fork bundle verifier assistant anchor is not child-local: ${anchorAssistantMessageId}`,
+      );
+    }
     if (typeof payload.targetId === "string" && !targetIds.has(payload.targetId)) {
       throw new Error("Fork bundle verifier target is not child-local");
     }
@@ -711,14 +772,14 @@ export class SqliteSessionStore
       current.ops.push(item.op);
     };
 
-    const estimateItemBytes = (item: ForkCommitBundle["messages"][number]): number =>
+    const estimateItemBytes = (item: MessageWithParts): number =>
       Buffer.byteLength(JSON.stringify(item.info)) +
       item.parts.reduce((sum, part) => sum + Buffer.byteLength(JSON.stringify(part)), 0);
     // 旧单事务里 saveMessage 写入会 touchSession 推进会话 time_updated；暂存时
     // 会话行未发布，发布事务按这里的最大值补一次 touch，保持对外时间戳一致。
     const lastTouched = new Map<string, number>();
     const enqueueMessageItem = (
-      item: ForkCommitBundle["messages"][number],
+      item: MessageWithParts,
       copySources?: { messages?: Record<string, string>; parts?: Record<string, string> },
     ): void => {
       const sessionId = String(item.info.sessionID);
@@ -768,12 +829,24 @@ export class SqliteSessionStore
     const copiedChildren = new Set<string>();
 
     try {
+      assertForkBundleCommandResultChildLocal(bundle);
+      const streamCheck = createForkBundleStreamCheck(bundle);
       this.maybeThrowForkCommitFault("afterChild");
       // 主分支消息分批暂存（与旧写入顺序一致，逐会话 sequence 因此不变）。
-      for (const message of bundle.messages) {
-        if (message.info.sessionID !== child.id) throw new Error("Invalid fork message owner");
-        enqueueMessageItem(message, bundle.copySources);
+      // 数组与异步源二选一：异步源由 Core 边读边克隆逐条产出，存储层只持有
+      // 当前批计划，不把完整前缀重新攒进内存（清单 #18）；数组分支保持旧语义。
+      const hasMessagesArray = Array.isArray(bundle.messages);
+      if (!hasMessagesArray && !bundle.messagesSource) {
+        throw new Error("Fork bundle requires messages or messagesSource");
       }
+      if (hasMessagesArray && bundle.messagesSource) {
+        throw new Error("Fork bundle must provide only one of messages or messagesSource");
+      }
+      const primaryMessages: AsyncIterable<MessageWithParts> = hasMessagesArray
+        ? (async function* () {
+            yield* bundle.messages as MessageWithParts[];
+          })()
+        : (bundle.messagesSource as AsyncIterable<MessageWithParts>);
       let batchIndex = 0;
       const writeStagingPlans = async (): Promise<void> => {
         // 主消息和子代理分两轮提交；移交尾批时必须同时清空游标，避免重写上一轮。
@@ -817,7 +890,20 @@ export class SqliteSessionStore
         }
         plans.length = 0;
       };
+      // 主消息边拉边暂存：每形成一批完整计划即落盘并清空，避免计划闭包随历史增长；
+      // 尾批在循环结束后统一 flush，故障注入点保持在主消息轮完成之后。
+      for await (const message of primaryMessages) {
+        if (message.info.sessionID !== child.id) throw new Error("Invalid fork message owner");
+        collectForkBundleStreamCheck(streamCheck, message);
+        enqueueMessageItem(message, bundle.copySources);
+        if (plans.length > 0) {
+          await writeStagingPlans();
+        }
+      }
       await writeStagingPlans();
+      // 引用闭合复核在尾批落盘后、子代理与发布前执行；不闭合时整图不发布，
+      // 已暂存行由下方失败收尾统一清理（清单 #18）。
+      finishForkBundleStreamCheck(streamCheck, bundle);
       this.maybeThrowForkCommitFault("afterMessages");
 
       // 子代理副本：结构与来源证明校验（只读）在前，历史与检查点载荷随后暂存。

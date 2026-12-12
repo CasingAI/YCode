@@ -55,7 +55,10 @@ export async function readMessagesByIdsBounded(
   return result;
 }
 
-/** 逐页喂入消费面：回调只见当前页，不持有跨页整包。 */
+/**
+ * 逐页喂入消费面：回调只见当前页，不持有跨页整包。Fork 流水线用此入口逐页
+ * 克隆并交给存储层暂存，避免 Core 先攒完整源前缀与克隆结果（清单 #18）。
+ */
 export async function feedMessagesByIdsBounded(
   reader: BoundedMessageReader,
   ids: readonly MessageId[],

@@ -257,7 +257,13 @@ export interface SubagentForkCopy {
 
 export interface ForkCommitBundle {
   child: CreateSessionInput;
-  messages: MessageWithParts[];
+  /**
+   * 主分支已克隆消息：完整数组（兼容旧调用方）与异步消息源二选一。
+   * 超大会话走 `messagesSource` 逐条产出，存储层边拉边分批暂存，
+   * 调用方不得先组装完整前缀数组（清单 #18）。
+   */
+  messages?: MessageWithParts[];
+  messagesSource?: AsyncIterable<MessageWithParts>;
   entries: SessionEntryInfo[];
   /** 存储复制来源（目标 ID -> 父记录 ID）；只保留旧磁盘快照，不参与模型选择。 */
   copySources?: { messages: Record<string, string>; parts: Record<string, string> };

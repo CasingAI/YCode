@@ -277,6 +277,26 @@ export interface SessionPlanForkCopyResult {
  * 将 Fork 复制前缀中实际出现的计划（CreatePlan 与历史 ExitPlanMode 都认）复制到 child 会话目录。
  * 复制是幂等的：目标内容已一致时直接复用；目标内容不一致时拒绝覆盖。
  */
+/**
+ * 按页收集计划复制所需的工具调用标识：Fork 流水线第一遍扫描只保留该集合，
+ * 不再为计划文件复制保留完整源前缀（清单 #18）。旧整包入口复用同一收集口径。
+ */
+export function collectForkPlanToolCallIds(
+  messages: Iterable<readonly MessageWithParts[]>,
+): Set<string> {
+  const reachableToolCallIds = new Set<string>();
+  for (const page of messages) {
+    for (const message of page) {
+      for (const part of message.parts) {
+        if (part.type === "tool" && isPlanApprovalToolName(part.tool)) {
+          reachableToolCallIds.add(part.callID);
+        }
+      }
+    }
+  }
+  return reachableToolCallIds;
+}
+
 export async function copySessionPlanFilesForFork(input: {
   abortSignal?: AbortSignal;
   fileSystemPort: FileSystemPort;
@@ -287,14 +307,27 @@ export async function copySessionPlanFilesForFork(input: {
   traceContext?: TraceContext;
   workspaceRoot: string;
 }): Promise<SessionPlanForkCopyResult> {
-  const reachableToolCallIds = new Set<string>();
-  for (const message of input.messages) {
-    for (const part of message.parts) {
-      if (part.type === "tool" && isPlanApprovalToolName(part.tool)) {
-        reachableToolCallIds.add(part.callID);
-      }
-    }
-  }
+  return copySessionPlanFilesForToolCallIds({
+    ...input,
+    reachableToolCallIds: collectForkPlanToolCallIds([input.messages]),
+  });
+}
+
+/**
+ * 按已收集工具标识复制计划文件：Fork 流水线第一遍扫描后不再持有源消息，
+ * 只把标识集合交给本入口（清单 #18）。
+ */
+export async function copySessionPlanFilesForToolCallIds(input: {
+  abortSignal?: AbortSignal;
+  fileSystemPort: FileSystemPort;
+  reachableToolCallIds: ReadonlySet<string>;
+  parentSessionId: SessionId | string;
+  childSessionId: SessionId | string;
+  toolCallIdMap: ReadonlyMap<string, string>;
+  traceContext?: TraceContext;
+  workspaceRoot: string;
+}): Promise<SessionPlanForkCopyResult> {
+  const reachableToolCallIds = input.reachableToolCallIds;
   if (reachableToolCallIds.size === 0) return { copied: [], paths: [] };
 
   const sourcePlans = await listSessionPlanFiles({
