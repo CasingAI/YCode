@@ -90,4 +90,5 @@ rg -n "getEvents\(|getEventsAfter\(" apps packages --glob '*.ts' --glob '!**/dis
 - `SessionStorePort.messages` 本身不删除（显式批处理与测试夹具仍需），但新增生产调用一律禁止；存量调用逐项迁移后从豁免集合移除。
 - 本表状态在每次迁移完成后同步更新；结项审计逐行核对：状态为「待迁移」的行必须有明确的未完成理由登记，不得静默遗留。
 
-- `unbounded-history-read` 用 TypeScript 语法树检查 CLI 包 `src` 内的直接调用（含可选链、字符串下标），不计注释和字符串。过渡期按文件限制存量调用数：第 7、8、9、10、13 项各一处，第 33 项两个端口实现各一处。同文件超额也失败；移除旧调用时同步下调上限。
+- `unbounded-history-read` 用 TypeScript 语法树检查 CLI 包 `src` 内的直接调用（含可选链、字符串下标），不计注释和字符串。过渡期按文件限制存量调用数：`messages()` 第 7、8、9、10、13 项各一处（第 8 项两处），第 33 项两个端口实现各一处；`getEvents()` 按事件登记残留限制：缺分页/窄查能力时的单次全量回落（`readProtocolSessionEvents` 与快照序号路共用，`server-operations.ts` 一处）、同次装配单份全量材料回落（`server-operations.ts` 一处）、冷合并全量快照（`v4-bridge.ts` 一处）、增量折叠缺口整段重折叠（`message-persistence.ts` 一处）；端口定义与内存实现自身（`session.port.ts`、`in-memory-session-event-store.ts`）登记豁免。同文件超额也失败；移除旧调用时同步下调上限。
+- `packages/services` 本批不纳入 `unbounded-history-read` 同形守门，理由：该侧不直连存储端口，而是经协议取得已快照化的 `snapshot.messages` 数组（任务索引正文、标题回退与模型选择等消费点均在协议快照边界之后），无本地 `.messages()`/`.getEvents(` 存储调用存量；同形 AST 规则在该侧只能命中快照字段访问，无法区分合法快照消费与新增无界读取。该侧全量面由协议缺省有界（#10/#29）与显式批处理登记（导入/分享）约束；若将来该侧新增直连存储调用，须先按本节登记再扩展守门。

@@ -1,4 +1,4 @@
-import { excessHistoryReads } from "./unbounded-history-read.mjs";
+import { excessEventReads, excessHistoryReads } from "./unbounded-history-read.mjs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { posix } from "./policy.mjs";
@@ -37,6 +37,19 @@ export async function databaseOpenViolations({ cwd, files, modulesByFile, violat
           module: modulesByFile.get(file),
           message:
             "新增无界历史读取；请使用窄查询或分页，参见 docs/specs/unbounded-history-read-inventory.md",
+          global: true,
+        }),
+      );
+    }
+    if (cli && excessEventReads(cli[1], source)) {
+      violations.push(
+        violation({
+          rule: "unbounded-history-read",
+          file,
+          detail: "getEvents()",
+          module: modulesByFile.get(file),
+          message:
+            "新增无界事件读取；请使用窄查询或分页，参见 docs/specs/unbounded-history-read-inventory.md",
           global: true,
         }),
       );
