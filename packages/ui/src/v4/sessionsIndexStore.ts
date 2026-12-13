@@ -25,6 +25,13 @@ interface SessionsIndexState {
   sessions: Map<string, SessionSummary>;
 }
 
+interface OnlineSessionsIndexChange {
+  previous: ReadonlyMap<string, SessionSummary>;
+  payload: SessionsIndexTopicFrame["payload"];
+}
+
+type SessionsIndexListener = (online?: OnlineSessionsIndexChange) => void;
+
 const EMPTY_SESSIONS_INDEX_STATE: SessionsIndexState = {
   workspaceId: null,
   logEpoch: null,
@@ -139,7 +146,7 @@ export function applySessionsIndexFrame(
  */
 export class SessionsIndexStore {
   private state: SessionsIndexState = EMPTY_SESSIONS_INDEX_STATE;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<SessionsIndexListener>();
   /** 缓存的有序列表（getSessions 稳定引用，避免每次 new array 触发重渲染）。 */
   private cachedList: SessionSummary[] | null = null;
   // 传输绑定（可选：纯 applyFrame 单测不需要）。
@@ -172,7 +179,7 @@ export class SessionsIndexStore {
   private errorRecoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private errorRecoveryRetryAttempt = 0;
 
-  subscribe = (listener: () => void): (() => void) => {
+  subscribe = (listener: SessionsIndexListener): (() => void) => {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -376,7 +383,7 @@ export class SessionsIndexStore {
       this.awaitingInitial = null;
     }
     if (deliveryKind === "online" && this.recovery && frame.payload.kind === "snapshot") {
-      const gap = this.applyFrame(frame);
+      const gap = this.applyFrame(frame, "recovery");
       if (!gap) this.subscriptionHasAppliedBase = true;
       return;
     }
@@ -390,7 +397,7 @@ export class SessionsIndexStore {
       this.requestRecovery(deliveryKind === "recovery");
       return;
     }
-    const gap = this.applyFrame(frame);
+    const gap = this.applyFrame(frame, deliveryKind);
     if (gap && this.transport) {
       logger.warn(
         `[v4-sessions-index] 帧断档 fromSeq=${frame.fromSeq} local=${this.state.seq}，重订阅`,
@@ -737,13 +744,24 @@ export class SessionsIndexStore {
   }
 
   /** 应用一帧；断档返回 true（调用方重订阅）。 */
-  applyFrame(frame: SessionsIndexTopicFrame): boolean {
+  applyFrame(frame: SessionsIndexTopicFrame, deliveryKind?: TopicFrameDeliveryKind): boolean {
     const { state, gap } = applySessionsIndexFrame(this.state, frame);
     if (gap) return true;
     if (state !== this.state) {
+      // React 合并渲染会吞掉两次完成之间的 running 帧。只有同一代际的实时推进
+      // 才提供比较基线，初始投递和断档修复只替换投影，不补播历史终态。
+      const previousOnline =
+        deliveryKind === "online" &&
+        this.status === "live" &&
+        this.state.logEpoch !== null &&
+        state.logEpoch === this.state.logEpoch &&
+        state.workspaceId === this.state.workspaceId &&
+        state.seq > this.state.seq
+          ? { previous: this.state.sessions, payload: frame.payload }
+          : undefined;
       this.state = state;
       this.cachedList = null;
-      this.emit();
+      this.emit(previousOnline);
     }
     return false;
   }
@@ -777,7 +795,7 @@ export class SessionsIndexStore {
     return this.cachedList;
   }
 
-  private emit(): void {
-    for (const listener of this.listeners) listener();
+  private emit(online?: OnlineSessionsIndexChange): void {
+    for (const listener of this.listeners) listener(online);
   }
 }

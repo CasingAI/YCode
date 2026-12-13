@@ -139,7 +139,7 @@ async function withRepo(
   }
 }
 
-test("真实 tasks-index：T1 未读 → T2 完成 → seen(T1) 不误清 T2，seen(T2) 才清除并静音", async () => {
+test("真实 tasks-index：T1 未读 → T2 完成 → seen(T1) 不误清 T2，seen(T2) 才清除并抑制弹窗", async () => {
   resetQueryCache();
   const workspacePath = "/cross-client/workspace-t1-t2";
   const taskId = "task-cross-client-t1-t2";
@@ -198,7 +198,7 @@ test("真实 tasks-index：T1 未读 → T2 完成 → seen(T1) 不误清 T2，s
     });
     assert.deepEqual(notifyAfterSeenT1, { show: true, reason: "unseen" });
 
-    // 看到 T2 后才允许清除并静音。
+    // 看到 T2 后才允许清除并抑制弹窗。
     await service.setTaskUnread({
       taskId,
       workspacePath,

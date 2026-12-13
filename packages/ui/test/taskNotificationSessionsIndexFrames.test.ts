@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { TaskNotificationPayload } from "@zcode/shared";
 import type { SessionSummary, SessionsIndexTopicFrame } from "@zcode/shared/zcode-protocol-v4";
 import type { IntlInstance } from "../src/i18n/index.js";
 import { collectTerminalTaskNotificationPayloads } from "../src/lib/taskNotificationOrchestrator.js";
-import { applySessionsIndexFrame } from "../src/v4/sessionsIndexStore.js";
+import { subscribeTerminalTaskNotifications } from "../src/lib/terminalTaskNotifications.js";
+import type { SessionsIndexTransport } from "../src/v4/agentSessionsIndexTransport.js";
+import { applySessionsIndexFrame, SessionsIndexStore } from "../src/v4/sessionsIndexStore.js";
 
 const formatMessage: IntlInstance["formatMessage"] = (({ id }: { id: string }) =>
   `i18n:${id}`) as unknown as IntlInstance["formatMessage"];
@@ -174,4 +177,138 @@ test("分帧：goal 已 paused 时新回合成功，仍产生完成通知", () =
   const payloads = payloadsBetween(before, completed);
   assert.equal(payloads.length, 1);
   assert.equal(payloads[0]?.status, "completed");
+});
+
+async function subscribedIndex() {
+  const store = new SessionsIndexStore();
+  const transport = {
+    subscribe: async () => ({
+      ack: { subscriptionId: SUBSCRIPTION_ID, logEpoch: "epoch-1", mode: "snapshot" },
+    }),
+    activate() {},
+    unsubscribe: async () => {},
+    onFrame: () => () => {},
+    onAssemblyFault: () => () => {},
+    onRuntimeRestart: () => () => {},
+  } as unknown as SessionsIndexTransport;
+  await store.connect(transport);
+  store.handleFrame(snapshotFrame(1, [summary({})]), { deliveryKind: "initial" });
+  return store;
+}
+
+const completed = summary({ phase: "completedSuccess", lastActivityAt: 10 });
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("桌面和 Web 已读同一结果时各响一次，声音不等待 Host，也不补发弹窗", async () => {
+  const gate = Promise.withResolvers<void>();
+  const clients = await Promise.all([subscribedIndex(), subscribedIndex()]);
+  const events: TaskNotificationPayload[][] = [[], []];
+  let reads = 0;
+  const dispose = clients.map((store, i) =>
+    subscribeTerminalTaskNotifications({
+      store,
+      workspacePath: "/work",
+      workspaceIdentity: "workspace-remote",
+      formatMessage,
+      platform: { showTaskNotification: (payload) => events[i]!.push(payload) },
+      service: {
+        async getTaskMeta() {
+          reads++;
+          await gate.promise;
+          return {
+            ...completed,
+            taskId: completed.sessionId,
+            traceId: "trace",
+            workspacePath: "/work",
+            mode: "build",
+            provider: "test",
+            updatedAt: 10,
+            lastSeenActivityAt: 10,
+          };
+        },
+      },
+    }),
+  );
+  for (const store of clients) {
+    store.handleFrame(upsertFrame(1, 2, [completed]));
+    store.handleFrame(upsertFrame(2, 3, [completed]));
+  }
+  for (const client of events) {
+    assert.deepEqual(
+      client.map((event) => event.delivery),
+      [{ kind: "sound-only", workspaceKey: "workspace-remote", terminalActivityAt: 10 }],
+    );
+  }
+  await tick();
+  assert.equal(reads, 2);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(
+    events.map((client) => client.length),
+    [1, 1],
+  );
+  dispose.forEach((stop) => stop());
+});
+
+test("初始和恢复不补响，连续帧不被渲染合并，未读只补静音弹窗，卸载取消旧查询", async () => {
+  const store = await subscribedIndex();
+  const events: string[] = [];
+  const stop = subscribeTerminalTaskNotifications({
+    store,
+    workspacePath: "/work",
+    formatMessage,
+    platform: {
+      showTaskNotification: ({ delivery, status }) => events.push(`${delivery?.kind}:${status}`),
+    },
+    service: { getTaskMeta: async () => null },
+  });
+  store.handleFrame(upsertFrame(1, 2, [completed]), { deliveryKind: "initial" });
+  store.handleFrame(upsertFrame(2, 3, [summary({})]));
+  store.handleFrame(snapshotFrame(4, [completed]), { deliveryKind: "recovery" });
+  store.handleFrame(upsertFrame(4, 5, [summary({})]));
+  store.handleFrame(upsertFrame(5, 6, [completed]), { deliveryKind: "recovery" });
+  assert.deepEqual(events, []);
+  store.handleFrame(upsertFrame(6, 7, [summary({})]));
+  store.handleFrame(upsertFrame(7, 8, [completed]));
+  store.handleFrame(upsertFrame(7, 8, [completed]));
+  assert.deepEqual(events, ["sound-only:completed"]);
+  await tick();
+  assert.deepEqual(events, ["sound-only:completed", "popup-only:completed"]);
+  store.handleFrame(upsertFrame(8, 9, [summary({ phase: "error" })]));
+  stop();
+  await tick();
+  assert.deepEqual(events, ["sound-only:completed", "popup-only:completed", "sound-only:failed"]);
+});
+
+test("实时合帧内重新运行再完成仍响一次，前台不请求弹窗已读裁决", async (t) => {
+  const store = await subscribedIndex();
+  store.handleFrame(snapshotFrame(2, [completed]), { deliveryKind: "initial" });
+  Object.assign(globalThis, { document: { hasFocus: () => true } });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "document");
+  });
+  const events: TaskNotificationPayload[] = [];
+  const getTaskMeta = t.mock.fn(async () => null);
+  const stop = subscribeTerminalTaskNotifications({
+    store,
+    workspacePath: "/work",
+    formatMessage,
+    platform: { showTaskNotification: (event) => events.push(event) },
+    service: { getTaskMeta },
+  });
+  store.handleFrame(
+    upsertFrame(2, 5, [
+      summary({}),
+      { ...completed, lastActivityAt: 20 },
+      { ...completed, lastActivityAt: 21 },
+    ]),
+  );
+  store.handleFrame(upsertFrame(5, 7, [summary({ phase: "error" }), summary({})]));
+  await tick();
+  assert.deepEqual(
+    events.map((event) => event.status),
+    ["completed"],
+  );
+  assert.equal(getTaskMeta.mock.callCount(), 0);
+  stop();
 });

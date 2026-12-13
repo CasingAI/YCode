@@ -53,6 +53,18 @@ export function __clearMenu() {
   applicationMenu = null;
 }
 
+export class Notification extends EventTarget {
+  static isSupported() {
+    return true;
+  }
+  once(type, listener) {
+    this.addEventListener(type, listener, { once: true });
+  }
+  show() {
+    this.dispatchEvent(new Event("close"));
+  }
+}
+
 export const BrowserWindow = {
   getFocusedWindow: () => windows.find((win) => win.id === focusedWindowId) ?? windows[0] ?? null,
   getAllWindows: () => [...windows],

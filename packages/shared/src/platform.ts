@@ -54,6 +54,10 @@ export interface TaskNotificationPayload {
     /** 归档后仍有后台工作在运行；点击打开资源管理器，不受窗口聚焦抑制（archive-running-session-gate.md）。 */
     | "background_retained";
   requestId?: string;
+  /** 终态声音不等已读查询；缺省时沿用系统通知展示后回放的旧路径。 */
+  delivery?:
+    | { kind: "sound-only"; workspaceKey: string; terminalActivityAt: number }
+    | { kind: "popup-only" };
   title: string;
   body: string;
 }

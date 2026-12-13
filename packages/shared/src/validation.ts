@@ -129,6 +129,16 @@ export const taskNotificationPayloadSchema = z.object({
     "background_retained",
   ]),
   requestId: nonEmptyStringSchema.optional(),
+  delivery: z
+    .discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("sound-only"),
+        workspaceKey: nonEmptyStringSchema,
+        terminalActivityAt: z.number().int().nonnegative().safe(),
+      }),
+      z.object({ kind: z.literal("popup-only") }),
+    ])
+    .optional(),
   title: z.string(),
   body: z.string(),
 });

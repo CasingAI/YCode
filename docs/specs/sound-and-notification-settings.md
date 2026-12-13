@@ -18,7 +18,7 @@
 3. **选中即试听**：任一下拉 `onChange` 先持久化再播放一次新音；试听穿透总开关与声音开关（`force` 预览），保证关着通知也能听。切换某行风格时保留该行已选音效（各包 cue 同名，直接沿用并试听新风格）。
 4. **无音量调节**：不引入分轨滑杆、总闸、audio-bus；播放音量沿用浏览器/系统默认。
 5. **新音不替代旧默认**：`task-notification-pop.mp3` 保留为回退默认（映射缺失/资源损坏时兜底），不删除。
-6. **前台也响、后台不重复**：尚未被看到的新终态在窗口聚焦时由 hooks 侧直接按映射播放；窗口失焦时走系统通知 + 通道回放。同一事件只响一次（见状态所有者）。完成/失败终态若已被任一客户端看到，则按 `task-completion-read-watermark.md` 的 Host 已读水位静默，不因迟到事件重新播放。
+6. **各端独立播放**：订阅同一工作区的 Desktop 与 Web 对实时完成、失败事件各发起一次本地播放。仍受本端通知总开关和声音开关控制，不等已读上报、Host 查询、系统通知权限或弹窗结果。已读仅抑制弹窗和自动未读；桌面多窗口对同一终态只回放一次。浏览器暂停页面、禁止自动播放或系统静音时不保证实际出声，不在恢复时补播。
 7. **goal 迭代静默保持**：`docs/specs/task-notification-goal-iteration.md` 的静默集合不变——被静默的迭代中间帧不产 payload，自然也不配音；`verified` 补发帧正常配完成音。
 8. **老数据自动迁移**：第一版存的全局风格（`zcode-notification-sound-pack`）与 v1 字符串映射（`{version:1, completed:"success"}`）在读取时自动拼成按行 `{pack, cue}`（v2），用户无感；全局风格键保留只读迁移用，不再写入。
 9. **二级音效列表按可用高度滚动**：78 个音效的二级列表高度由共享二级菜单的「弹层在视口中剩余可用高度」决定（Radix `--radix-dropdown-menu-content-available-height`），不写死像素或行数。窄屏列表矮、桌面列表高，超出即在菜单内部滚动；宽度仍按内容撑开，受可用宽度与 `max-w-72` 约束。对齐 `workspace-shell-responsive-layout.md` 的既有原则——浮层各段不各自写死限高，由容器/视口兜住，避免嵌套滚动区把列表拦腰截断。
@@ -34,8 +34,17 @@
 
 - 映射事实的唯一所有者是 `packages/ui/src/lib/taskNotificationPreferences.ts` 的 localStorage 读写 + 非法值回退（非法 pack/cue 回退该行默认 `{minimal, 默认cue}`）+ v1 迁移；store 只做内存镜像，不另起写入路径。
 - 音源目录 `packages/ui/src/assets/system-sounds/{pack}/{cue}.mp3`（12 包 ×78，与上游同名）；`systemSoundCatalog.ts` 手写类型与语义，936 个静态资源 import 组成的 URL 表由 `packages/ui/scripts/generate-system-sound-assets.mjs` 生成为 `systemSoundAssets.generated.ts`（构建时解析为 URL，按需加载，JS 只多 URL 字符串）。
-- 前台播放：`useTaskNotifications`（终态 + 待交互）与 `useOffPeakTaskNotifications` 在产出 payload 后，若窗口聚焦则直接调用 `playSoundForStatus(status)`，不经过 IPC。聚焦判断复用各 platform 的现有语义（Desktop 任一窗口 focused、Web `document.hasFocus()`），判断逻辑收口到播放器内部，hooks 只传 payload。
-- 后台播放：`desktopNotifications.ts` 只弹静音系统通知，`TaskNotificationSound` 通道携带 `status` 回 renderer 播放；Web 端 `showTaskNotification` 失焦路径同样按 `status` 播放。前台已播的事件不会再走通道（前台根本不调 `showTaskNotification` 的发声分支），天然不重复。
+```text
+Desktop continuous / Web replayable → 各自的 SessionsIndexStore（按 endpoint + workspaceKey 隔离）
+  ├─ initial / recovery / 首次快照 → 只更新本端基线
+  └─ live online 帧 → 比较应用前后摘要，过滤重复、Stop、goal 中间轮
+       ├─ sound-only → Desktop Main 跨窗口去重后立即回传 / Web 直接播放
+       └─ 失焦 → 等待已提交的 seen → Host 已读查询 → 未读且仍有效 → popup-only
+```
+
+- 直接消费 store 已接受的实时变化，不能等 React 合并渲染后才比较。在线增量按帧内顺序判断，同一任务在一帧内从已完成重新运行再完成，不能因首尾相同漏响；已被后续运行或移除取代的中间状态不追播。在线溢出快照仅在同一 epoch 且序号前进时比较。重连、恢复、切换工作区或卸载使旧弹窗查询失效。重复终态不重播，新一轮运行后可再次播放。Host 的已读水位、owner/lease 和正文投递协议不变。
+- `TaskNotificationPayload.delivery` 可选，`sound-only` 携带 `workspaceKey` 和 `terminalActivityAt`，不创建弹窗；`popup-only` 只发静音通知，不回传声音。Desktop Main 使用工作区身份、任务、状态和终态版本在已有去重窗口内合并重复声音，不与弹窗占用同一个键。不传 delivery 时保持等待审批、等待输入、闲时任务和归档提醒的原有行为。
+- 仅预加载当前选中的完成和失败音，在设置变化时复用同一播放器缓存。Web 在用户交互时尝试激活音频，不能实际播出试听音或打断播放。播放失败只记录事件类别和错误类型，不阻断弹窗、不重试历史事件。
 - 系统通知文案、点击跳转、3 秒去重、zod 校验、goal 静默判定全部保留现状。
 
 ## 接口
@@ -53,6 +62,12 @@
 - 改任一下拉关闭后立刻听到一次新音；关掉通知总开关后改下拉仍能试听出声。
 - 老用户（localStorage 里有全局 glass + v1 字符串映射）打开后四行自动都是 glass 配原音效，无报错；手改脏数据（非法包/名）回退该行默认。
 - 窗口聚焦时任务完成播完成行自选的声音；en-US/zh-CN 无缺 key；`pnpm typecheck` 与 `pnpm lint` 通过。
+
+### 双端 E2E 场景
+
+1. 桌面与手机 Web 同时打开同一工作区，打开两端通知与声音，在 Web 交互一次。保持一端跟随正文到底，另一端失焦并拒绝浏览器弹窗权限。成功和失败分别验证两端各响一次；已读后不弹窗、不重新亮未读点。
+2. 两端切走当前会话，允许系统通知，后台完成任务。各端各响一次，系统弹窗本身不再发声；同一桌面两窗口不重复响。关闭其中一端声音，另一端仍正常播放。
+3. 在未完成的已读请求期间到达新终态，播放请求先于查询结束。重复该帧、重连回放、Stop、goal 中间轮均不响；下一轮真实完成或 verified 再响一次。
 
 ## 负面边界
 

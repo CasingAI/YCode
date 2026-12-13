@@ -320,6 +320,7 @@ export function App({
       : {}),
     enabled: notificationEnabled,
     rpcReady: workspaceRpcReady,
+    isDesktop: Boolean(isDesktop),
     platform,
     formatMessage: intl.formatMessage,
   });

@@ -28,7 +28,7 @@ sessions-index 摘要的 phase 在这两处短暂处于终态。任务通知编�
 ## 状态所有者
 
 - `goalStatus` 的唯一事实源是 sessions-index 摘要，由 `apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/sessions-index-projection.ts` 从 `snapshot.goal.status` 派生，与 `phase` 同窗口同源更新，通知编排可直接信赖，不需要二次查询会话快照。
-- 通知边沿状态（上一帧摘要）仍归 `useTaskNotifications` 的 `previousBySessionIdRef` 所有；本 spec 不改变边沿检测方式，只在其输出处增加 goal 继续性判定。
+- 通知边沿取自 `SessionsIndexStore` 应用实时帧前后的摘要，`collectTerminalTaskNotificationPayloads` 统一判定 goal 继续性；初始和恢复投递不触发提示音。
 
 ## 验收场景
 

@@ -4,6 +4,7 @@ import type {
   PendingInteraction,
   SessionPhase,
   SessionSummary,
+  SessionsIndexDelta,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { IntlInstance } from "@/i18n/index.js";
 
@@ -96,33 +97,51 @@ function goalPausedOnCompletedContinuation(
   );
 }
 
+function notificationStatus(session: SessionSummary) {
+  const status = terminalStatusForPhase(session.phase);
+  if (status === "completed" && !impliesCompletedNotification(session)) return null;
+  return status;
+}
+
 export function collectTerminalTaskNotificationPayloads(params: {
   previousBySessionId: ReadonlyMap<string, SessionSummary>;
-  sessions: readonly SessionSummary[];
+  sessions: Iterable<SessionSummary>;
+  deltas?: readonly SessionsIndexDelta[];
   formatMessage: FormatMessage;
 }): TaskNotificationPayload[] {
-  const payloads: TaskNotificationPayload[] = [];
-  for (const session of params.sessions) {
-    const status = terminalStatusForPhase(session.phase);
-    if (!status) continue;
-
-    const previous = params.previousBySessionId.get(session.sessionId);
-    if (!previous) continue;
-
-    const previousStatus = terminalStatusForPhase(previous.phase);
-    if (status === "completed") {
-      // goal 仍在自主迭代时静默完成通知；verified 与无 goalStatus 的普通会话维持现状。
-      if (!impliesCompletedNotification(session)) continue;
-      // 完成相位延续、仅 goal 转入 paused：没有新的成功事实，不补发完成通知。
-      if (goalPausedOnCompletedContinuation(previous, session)) continue;
-      // 同相去重只对"上一帧真的通知过完成"生效；上一帧是被静默的迭代中间态时，
-      // 本帧是用户感知真完成的唯一时机。
-      if (previousStatus === "completed" && impliesCompletedNotification(previous)) continue;
-    } else if (previousStatus === status) {
-      continue;
+  // 同一实时帧可能包含 completed → running → completed；只比较首尾会漏掉后一轮。
+  // 帧内按更新顺序找出最后一个仍有效的边沿，不为随后被撤销或移除的中间态提醒。
+  const pending = new Map<string, SessionSummary>();
+  const consider = (previous: SessionSummary | undefined, session: SessionSummary) => {
+    const status = notificationStatus(session);
+    if (!previous || !status || goalPausedOnCompletedContinuation(previous, session)) {
+      pending.delete(session.sessionId);
+    } else if (notificationStatus(previous) !== status) {
+      pending.set(session.sessionId, session);
     }
-
-    payloads.push(terminalPayloadForSession(session, status, params.formatMessage));
+  };
+  if (params.deltas) {
+    const latest = new Map<string, SessionSummary | undefined>();
+    for (const delta of params.deltas) {
+      if (delta.op === "session.removed") {
+        latest.set(delta.sessionId, undefined);
+        pending.delete(delta.sessionId);
+        continue;
+      }
+      const { session } = delta;
+      const id = session.sessionId;
+      consider(latest.has(id) ? latest.get(id) : params.previousBySessionId.get(id), session);
+      latest.set(id, session);
+    }
+  } else {
+    for (const session of params.sessions) {
+      consider(params.previousBySessionId.get(session.sessionId), session);
+    }
+  }
+  const payloads: TaskNotificationPayload[] = [];
+  for (const session of pending.values()) {
+    const status = notificationStatus(session);
+    if (status) payloads.push(terminalPayloadForSession(session, status, params.formatMessage));
   }
   return payloads;
 }

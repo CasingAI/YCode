@@ -1,6 +1,5 @@
 import { app, BrowserWindow, Notification } from "electron";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
-import type { TaskNotificationPayload } from "@zcode/shared";
 import { formatZodError, PlatformChannels, taskNotificationPayloadSchema } from "@zcode/shared";
 import { openResourceManager } from "./resourceManagerWindow.js";
 
@@ -15,11 +14,7 @@ function isAnyAppWindowFocused() {
   );
 }
 
-function shouldSuppressDuplicateTaskNotification(
-  taskId: string,
-  status: TaskNotificationPayload["status"],
-  requestId?: string,
-) {
+function shouldSuppressDuplicateTaskNotification(dedupeKey: string) {
   const now = Date.now();
 
   for (const [key, timestamp] of recentTaskNotificationTimestamps) {
@@ -28,13 +23,6 @@ function shouldSuppressDuplicateTaskNotification(
     }
   }
 
-  // elicitation_request 和 permission_request 一样代表一次具体的人机阻塞请求。
-  // 如果仍按 taskId 去重，同一任务连续 AskUserQuestion/计划确认会在 3 秒内漏掉第二条通知。
-  const dedupeTarget =
-    status === "permission_request" || status === "elicitation_request"
-      ? requestId?.trim() || taskId
-      : taskId;
-  const dedupeKey = `${status}:${dedupeTarget}`;
   const lastTimestamp = recentTaskNotificationTimestamps.get(dedupeKey);
   if (lastTimestamp != null && now - lastTimestamp < TASK_NOTIFICATION_DEDUPE_WINDOW_MS) {
     return true;
@@ -92,12 +80,26 @@ export function dispatchTaskNotification(options: {
     return false;
   }
 
+  const { taskId, status, requestId, title, body, delivery } = result.data;
+  // 终态声音独立于弹窗；多个窗口会订阅同一工作区，只合并相同版本，不能吞掉下一轮完成。
+  if (delivery?.kind === "sound-only") {
+    if (status !== "completed" && status !== "failed") return false;
+    const key = JSON.stringify([
+      delivery.workspaceKey,
+      taskId,
+      status,
+      delivery.terminalActivityAt,
+    ]);
+    if (shouldSuppressDuplicateTaskNotification(key)) return false;
+    options.event.sender.send(PlatformChannels.TaskNotificationSound, { status });
+    return true;
+  }
+
   if (!Notification.isSupported()) {
     options.logger.warn("[show-task-notification] notification is not supported on this platform");
     return false;
   }
 
-  const { taskId, status, requestId, title, body } = result.data;
   // background_retained 是用户刚点完归档的即时反馈，此刻应用必然聚焦；
   // 沿用聚焦抑制会让这条通知永远弹不出来，所以它显式绕过（archive-running-session-gate.md）。
   if (status !== "background_retained" && isAnyAppWindowFocused()) {
@@ -118,7 +120,14 @@ export function dispatchTaskNotification(options: {
     return false;
   }
 
-  if (shouldSuppressDuplicateTaskNotification(taskId, status, requestId)) {
+  // elicitation_request 和 permission_request 一样代表一次具体的人机阻塞请求。
+  // 如果仍按 taskId 去重，同一任务连续 AskUserQuestion/计划确认会在 3 秒内漏掉第二条通知。
+  const dedupeTarget =
+    status === "permission_request" || status === "elicitation_request"
+      ? requestId?.trim() || taskId
+      : taskId;
+  const dedupeKey = `${status}:${dedupeTarget}`;
+  if (shouldSuppressDuplicateTaskNotification(dedupeKey)) {
     return false;
   }
 
@@ -166,8 +175,9 @@ export function dispatchTaskNotification(options: {
   });
 
   notification.show();
-  // 把 status 带回 renderer，让它按用户逐行为映射播对应的声音；
-  // 只传最小字段，不把标题正文再走一遍 IPC。
-  options.event.sender.send(PlatformChannels.TaskNotificationSound, { status });
+  // 分开发送的弹窗不再回放，旧的交互与闲时通知仍随弹窗发声。
+  if (!delivery) {
+    options.event.sender.send(PlatformChannels.TaskNotificationSound, { status });
+  }
   return true;
 }

@@ -495,7 +495,7 @@ export const InternalChannels = {
   ScopedServicePort: "zcode:scoped-service-port",
   /** renderer → main：scoped MessagePort 已注册，可安全切换 attachment */
   ScopedServicePortReady: "zcode:scoped-service-port-ready",
-  /** preload → renderer：主进程已确认系统通知展示，renderer 可播放提示音 */
+  /** preload → renderer：主进程已准许本窗口播放提示音，不要求系统弹窗已展示 */
   TaskNotificationSound: "zcode:task-notification-sound",
 } as const;
 
@@ -993,7 +993,7 @@ export interface PlatformChannelMap {
     response: void;
   };
   [PlatformChannels.TaskNotificationSound]: {
-    // main 弹完系统通知后带 status 回 renderer，按用户逐行为映射播放；
+    // main 去重后带 status 回 renderer，按用户逐行为映射播放；
     // 传 unknown 兼容旧 main 只 send() 无参的老行为，renderer 侧做轻量校验。
     request: unknown;
     response: void;

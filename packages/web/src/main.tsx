@@ -16,6 +16,7 @@ import {
   type WebSocketConnection,
 } from "@zcode/client";
 import { WebApp } from "./WebApp.js";
+import { showWebTaskNotification } from "./webTaskNotification.js";
 import { ResourceManagerPage } from "./ResourceManagerPage.js";
 import { WebCallbackPage } from "./auth/WebCallbackPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
@@ -252,36 +253,7 @@ function createWebPlatform(options: {
     notifyRendererReady: () => {},
     reportTelemetryEvent: async () => {},
     reportArmsCustomEvent: () => Promise.resolve(),
-    showTaskNotification: (payload) => {
-      if (document.hasFocus()) {
-        return;
-      }
-
-      if (
-        typeof window.Notification === "undefined" ||
-        window.Notification.permission !== "granted"
-      ) {
-        return;
-      }
-
-      try {
-        new window.Notification(payload.title, {
-          body: payload.body,
-          silent: true,
-        });
-        // 后台失焦路径：按事件 status 播用户配置的映射声音。
-        if (
-          payload.status === "completed" ||
-          payload.status === "failed" ||
-          payload.status === "permission_request" ||
-          payload.status === "elicitation_request"
-        ) {
-          void playSoundForStatus(payload.status);
-        }
-      } catch {
-        // 浏览器通知不可用时静默忽略，避免打断主流程
-      }
-    },
+    showTaskNotification: (payload) => showWebTaskNotification(payload, playSoundForStatus),
     // Web 端不需要跨窗口 tab 管理
     syncWindowTabs: () => {},
     // Web 端没有宿主层 Dock / 任务栏徽标，保持空实现以兼容统一平台接口
