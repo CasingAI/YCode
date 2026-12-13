@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { isInsideOfficialZCodeDataDir } from "../src/node/ycodeConfigPaths.js";
 
 const execute = promisify(execFile);
 const moduleUrl = new URL("../src/node/ycodeConfigPaths.ts", import.meta.url).href;
@@ -193,5 +194,21 @@ test("Windows 下 MSYS 风格 HOME 不会把数据根落到错位目录", async 
     );
   } finally {
     await f.dispose();
+  }
+});
+
+test("官方数据目录守卫：命中 ~/.zcode 及其内部，放过兄弟目录与 .ycode", () => {
+  const homeDir = join(tmpdir(), "ycode-guard-home");
+  assert.equal(isInsideOfficialZCodeDataDir(join(homeDir, ".zcode"), homeDir), true);
+  assert.equal(
+    isInsideOfficialZCodeDataDir(join(homeDir, ".zcode", "cli", "plugins"), homeDir),
+    true,
+  );
+  assert.equal(isInsideOfficialZCodeDataDir(join(homeDir, ".zcode-beta"), homeDir), false);
+  assert.equal(isInsideOfficialZCodeDataDir(join(homeDir, ".ycode"), homeDir), false);
+  assert.equal(isInsideOfficialZCodeDataDir(homeDir, homeDir), false);
+  if (process.platform === "win32") {
+    // Windows 路径大小写不敏感，守卫必须用 win32 语义比较命中大小写变体。
+    assert.equal(isInsideOfficialZCodeDataDir(join(homeDir, ".ZCODE"), homeDir), true);
   }
 });

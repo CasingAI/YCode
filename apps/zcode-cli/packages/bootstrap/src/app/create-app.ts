@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   createInMemorySessionEventStore,
@@ -40,7 +41,11 @@ import {
   isToolArtifactUri,
   resolveZCodeRuntimeEnv,
 } from "@zcode/shared";
-import { resolveYCodeStartupDataBaseDir } from "@zcode/shared/node";
+import {
+  isInsideOfficialZCodeDataDir,
+  officialZCodeDataDirConflictError,
+  resolveYCodeStartupDataBaseDir,
+} from "@zcode/shared/node";
 import {
   ZCODE_ATTACHMENT_FAULT_CODES,
   ZCodeAttachmentFaultError,
@@ -208,6 +213,12 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   let providerModelRuntime: ApiProviderModelRuntime | undefined;
   try {
     const storageRoot = resolvePath(configResult.config.storage.dir);
+    // 隔离守卫（docs/specs/ycode-official-data-isolation.md 规则 7）：storage.dir
+    // （含 env ZCODE_STORAGE_DIR 来源）指回官方数据目录时启动失败，避免技能、
+    // 命令、插件、缓存与执行输出写回 ~/.zcode；聊天库 sessionDbPath 不经过此根。
+    if (isInsideOfficialZCodeDataDir(storageRoot, homedir())) {
+      throw officialZCodeDataDirConflictError(storageRoot);
+    }
     const ycodeDataBaseDir = await resolveYCodeStartupDataBaseDir(options.env ?? process.env);
     const cliStorageRoot = getCliStorageRoot(storageRoot);
     const sandboxStorageRoot = join(ycodeDataBaseDir, ".ycode", "cli");

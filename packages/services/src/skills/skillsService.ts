@@ -26,6 +26,10 @@ import type {
   SkillsCapability,
 } from "@zcode/shared";
 import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
+import {
+  isInsideOfficialZCodeDataDir,
+  officialZCodeDataDirConflictError,
+} from "@zcode/shared/node";
 import type { ISkillsService } from "./skills.js";
 import { SKILL_FILE_NAME, walkSkillMarkdownPaths } from "./skillDiscoveryWalk.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
@@ -644,6 +648,11 @@ function resolveConfigPath(path: string): string {
 
 function resolveCliStorageRoot(storageDir: string): string {
   const storageRoot = resolveConfigPath(storageDir);
+  // 隔离守卫（docs/specs/ycode-official-data-isolation.md 规则 7）：自定义 storage.dir
+  // 指回官方 ~/.zcode 时显式报错，不静默读取官方技能/插件目录。
+  if (isInsideOfficialZCodeDataDir(storageRoot, homedir())) {
+    throw officialZCodeDataDirConflictError(storageRoot);
+  }
   return basename(storageRoot) === "cli" ? storageRoot : join(storageRoot, "cli");
 }
 

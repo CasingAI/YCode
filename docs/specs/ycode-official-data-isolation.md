@@ -27,6 +27,8 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
    执行输出、邮箱、hook 信任、agent 记忆、worktree 全部随存储根落在 `.ycode`。
    用户级技能/命令根只扫描 `<home>/.ycode/skills|commands`，不再扫描
    `~/.zcode` 与 `~/.agents`（工作区级 `.zcode`、`.agents` 目录属于项目协议，保持不变）。
+   全局工作流根固定 `<home>/.ycode/workflows`，保存与按名解析同根；`~/.zcode/workflows`
+   不再作为查找候选。
 4. **任务索引库与默认工作区私有。** 任务索引库固定在
    `<dataBaseDir>/.ycode/v2/tasks-index.sqlite`，不再区分共享/独立两种模式；
    非项目会话默认工作目录改为 `<dataBaseDir>/.ycode/workspace/default`。
@@ -34,12 +36,17 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
    `docs/specs/desktop-database-channel-sharing.md`）。
 5. **运行时数据跟随私有根。** 内置模型配置缓存、server 运行时目录、CUA helper、
    SEA/TUI 资产缓存、遥测状态等使用 `.ycode`（或系统目录下的 `ycode` 命名），
-   不与官方共用系统缓存目录。
+   不与官方共用系统缓存目录。远端主机的 prompt 附件暂存目录为
+   `<remoteHome>/.ycode/tmp/prompt-attachments`，与官方 `~/.zcode/tmp` 分离；
+   旧根中的遗留附件归属不明，不读取、不清理。
 6. **隔离不得以替换 `HOME` 实现。** 开发隔离通过 `ZCODE_DATA_BASE_DIR` 重定向私有根，
    不修改 `HOME`/`USERPROFILE`，不影响 Git、SSH 与用户项目。显式 `ZCODE_DATA_BASE_DIR`
    优先于 `setting.json` 里的 `dataBaseDir` 偏好，避免启动设置反向击穿隔离。
 7. **冲突显式报错。** 自定义 `storage.dir`/`dataBaseDir`、环境变量或符号链接若把
    私有写入指回真实 `~/.zcode`（聊天库路径除外），必须给出明确错误，不得静默回退。
+   守卫落在三处入口：CLI 启动解析 `storage.dir`、Host 服务读取 CLI 存储根（技能/命令
+   插件目录解析）、设置更新 `dataBaseDir`；三者解析出等于或位于真实 `~/.zcode`
+   内部的目标时抛出明确错误。`~/.zcode-beta` 等兄弟目录不属于官方数据目录，不拦截。
 
 ## 不读取、不迁移官方数据
 
@@ -53,6 +60,10 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
 - 旧开发隔离根 `<devRoot>/.zcode/v2` 属于 Y Code 可确认的私有目录，其中的可确认
   配置（provider/自动化/子代理状态）允许一次性迁移到 `<devRoot>/.ycode/v2`；
   迁移可重试、不覆盖目标、不删除源。真实主目录的 `~/.zcode/v2` 归属不明，不迁移。
+  迁移目标一律是 `<newBaseDir>/.ycode/v2`，任何情况下不在 `.zcode` 下写入；
+  两个源根同名冲突时保留目标文件并跳过源文件。
+- 「清除所有数据」只删除 `<dataBaseDir>/.ycode/v2`（含任务索引与自动化数据库）
+  与浏览器存储；确认弹窗与日志必须写实际路径，不得引用 `~/.zcode`。
 - 共享聊天库不可用（损坏、锁死、权限缺失）时明确报错，不静默另建空库冒充历史。
 
 ## 所有者

@@ -14,6 +14,9 @@ export {
   getYCodeIndependentDatabaseMode,
   resolveYCodeSessionDatabasePath,
   YCODE_INDEPENDENT_DATABASE_ENV,
+  isInsideOfficialZCodeDataDir,
+  officialZCodeDataDirConflictError,
+  OFFICIAL_ZCODE_DATA_DIR_CONFLICT_ERROR_CODE,
 } from "./node/ycodeConfigPaths.js";
 export { acquireFileLock } from "./node/atomicFileLock.js";
 export { scanOfficialPluginCacheRoots } from "./node/officialPluginCache.js";

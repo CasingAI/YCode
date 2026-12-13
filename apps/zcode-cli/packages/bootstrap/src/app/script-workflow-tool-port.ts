@@ -315,7 +315,9 @@ async function resolveNamedWorkflowPath(
   const fileName = workflowFileName(name);
   const candidates = [
     join(deps.workingDirectory, ".zcode", "workflows", fileName),
-    join(homedir(), ".zcode", "workflows", fileName),
+    // 全局根随 YCode 私有目录（~/.ycode/workflows），与保存侧 SAVED_WORKFLOW_GLOBAL_DIR
+    // 同根；~/.zcode/workflows 归官方 ZCode，不作为查找候选。
+    join(homedir(), ".ycode", "workflows", fileName),
   ];
   const builtIn = BUILTIN_WORKFLOW_ALLOWLIST.get(name);
   if (builtIn) candidates.push(builtIn);

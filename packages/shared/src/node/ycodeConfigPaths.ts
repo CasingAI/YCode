@@ -1,14 +1,40 @@
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, posix, resolve, win32 } from "node:path";
 
 export const YCODE_INDEPENDENT_DATABASE_ENV = "YCODE_INDEPENDENT_DATABASE";
+
+/** 官方 ZCode 数据目录冲突错误的统一 code，调用方据此给用户可辨认的报错。 */
+export const OFFICIAL_ZCODE_DATA_DIR_CONFLICT_ERROR_CODE = "OFFICIAL_ZCODE_DATA_DIR_CONFLICT";
 
 export function resolveYCodeHomeDir(env = process.env): string {
   return (
     env.ZCODE_DESKTOP_HOME_DIR?.trim() || env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
   );
+}
+
+/**
+ * 判定路径是否等于或位于真实官方 ZCode 数据目录（<homeDir>/.zcode）内部。
+ * 隔离守卫（docs/specs/ycode-official-data-isolation.md 规则 7）共用的比较口径：
+ * 仅做路径归一化比较，不解析符号链接；`~/.zcode-beta` 等兄弟目录不属于官方数据目录。
+ */
+export function isInsideOfficialZCodeDataDir(candidate: string, homeDir: string): boolean {
+  const officialRoot = resolve(homeDir, ".zcode");
+  const resolved = resolve(candidate);
+  // Windows 路径大小写不敏感，用 win32 语义比较；其余平台用 posix 语义。
+  const comparable = process.platform === "win32" ? win32 : posix;
+  const rel = comparable.relative(officialRoot, resolved);
+  return rel === "" || (!rel.startsWith("..") && !comparable.isAbsolute(rel));
+}
+
+/** 守卫命中时抛出的统一错误：消息写明冲突路径，code 固定便于上层识别。 */
+export function officialZCodeDataDirConflictError(candidate: string): Error {
+  const error = new Error(
+    `路径指向官方 ZCode 数据目录 ~/.zcode，YCode 不得在该目录读写（聊天记录库除外）：${resolve(candidate)}`,
+  );
+  (error as Error & { code: string }).code = OFFICIAL_ZCODE_DATA_DIR_CONFLICT_ERROR_CODE;
+  return error;
 }
 
 export function resolveYCodeSettingsFile(homeDir = resolveYCodeHomeDir()): string {

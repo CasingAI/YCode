@@ -1,7 +1,7 @@
 /* path 规则集中维护：旧 task 快照与 provider 配置路径仍在这里收口。 */
 import { cp, lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { basename, join, resolve, win32 } from "node:path";
+import { basename, join, relative, resolve, win32 } from "node:path";
 import { homedir } from "node:os";
 import { DATA_BASE_DIR_FORBIDDEN_WINDOWS_INSTALL_DIR_ERROR_CODE } from "@zcode/shared";
 
@@ -280,20 +280,24 @@ export function getLegacyDeletedTaskSessionSnapshotPath(
  * 旧根为真实主目录时，其 .zcode/v2 归属官方（历史共享写入），不迁移；
  * 旧根为 Y Code 专属目录（开发隔离根、自定义 dataBaseDir）时，其中的旧
  * .zcode/v2 属于 Y Code，可确认归属，一并复制。
+ *
+ * 复制目标一律是新根的 .ycode/v2（docs/specs/ycode-official-data-isolation.md）：
+ * 任何情况下都不在 .zcode 下写入。两个源根合并迁往同一目标，同名文件冲突时
+ * 保留目标现值（.ycode 源优先）并跳过源文件，迁移保持可重试。
  */
 export async function copyDataDirectory(oldBaseDir: string, newBaseDir: string): Promise<void> {
   const roots = [".ycode"];
   if (resolve(oldBaseDir) !== homedir()) roots.push(".zcode");
+  const targetDir = join(newBaseDir, ".ycode", "v2");
   for (const root of roots) {
     const oldDir = join(oldBaseDir, root, "v2");
-    const newDir = join(newBaseDir, root, "v2");
     try {
       await lstat(oldDir);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    await cp(oldDir, newDir, {
+    await cp(oldDir, targetDir, {
       recursive: true,
       force: false,
       filter: async (source) => {
@@ -320,7 +324,15 @@ export async function copyDataDirectory(oldBaseDir: string, newBaseDir: string):
         } catch {
           // lstat 失败时放行，让 cp 自行处理
         }
-        return true;
+        // .ycode 与 .zcode 两个源根合并迁往同一目标：目标已存在的文件保留现值，
+        // 跳过而不是让 cp 抛 EEXIST；目录不冲突，照常递归合并。
+        try {
+          await lstat(join(targetDir, relative(oldDir, source)));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+          throw error;
+        }
+        return (await lstat(source)).isDirectory();
       },
     });
   }

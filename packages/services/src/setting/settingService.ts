@@ -1,6 +1,12 @@
 import { access, readFile, mkdir, rename } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { resolveYCodeSettingsFile, resolveYCodeHomeDir } from "@zcode/shared/node";
+import {
+  isInsideOfficialZCodeDataDir,
+  officialZCodeDataDirConflictError,
+  resolveYCodeSettingsFile,
+  resolveYCodeHomeDir,
+} from "@zcode/shared/node";
 import type {
   AppSettings,
   ProviderFamilyDomain,
@@ -335,6 +341,12 @@ export function createSettingServiceWithMigrations(): {
         const error = new Error(`${validation.code}: ${validation.forbiddenDir}`);
         (error as Error & { code: string }).code = validation.code;
         throw error;
+      }
+      // 隔离守卫（docs/specs/ycode-official-data-isolation.md 规则 7）：dataBaseDir
+      // 等于或位于真实 ~/.zcode 内部时显式报错，避免 .ycode 私有数据与迁移写入
+      // 落进官方 ZCode 目录；聊天库路径不随 dataBaseDir 变化，不受影响。
+      if (isInsideOfficialZCodeDataDir(targetBaseDir, homedir())) {
+        throw officialZCodeDataDirConflictError(targetBaseDir);
       }
 
       if (currentBaseDir !== targetBaseDir) {
