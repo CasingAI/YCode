@@ -37,7 +37,8 @@ interface DirectoryMcpDescriptor {
 const ZCODE_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
   source: "zcodeagentmcp",
   directorySource: "zcode",
-  userConfigDirSegments: [".zcode", "cli"],
+  // 用户级 MCP 配置随 YCode 私有根（~/.ycode/cli/config.json）；~/.zcode/cli 归官方 ZCode。
+  userConfigDirSegments: [".ycode", "cli"],
   workspaceConfigDirSegments: [".zcode"],
   fileName: "config.json",
   format: "json",
@@ -344,7 +345,11 @@ async function readDirectoryServersFromPreferredSources(
   if (zcodeServers.length > 0) {
     return zcodeServers;
   }
-  return readDirectoryServersFromFile(AGENTS_MCP_DESCRIPTOR, scope, workspacePath);
+  // .agents 回退仅限工作区级（项目协议）；用户级 ~/.agents 归官方/外部工具，不读取。
+  if (scope === "workspace") {
+    return readDirectoryServersFromFile(AGENTS_MCP_DESCRIPTOR, scope, workspacePath);
+  }
+  return [];
 }
 
 async function writeZCodeServersToFile(

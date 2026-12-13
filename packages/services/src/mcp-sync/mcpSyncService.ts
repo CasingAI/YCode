@@ -43,7 +43,8 @@ interface UserMcpRecord {
 const ZCODE_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
   source: "zcode",
   directorySource: "zcode",
-  userConfigDirSegments: [".zcode", "cli"],
+  // 用户级 MCP 配置随 YCode 私有根（~/.ycode/cli/config.json）；~/.zcode/cli 归官方 ZCode。
+  userConfigDirSegments: [".ycode", "cli"],
   workspaceConfigDirSegments: [".zcode"],
   fileName: "config.json",
   configKeyName: "mcp.servers",
@@ -52,6 +53,7 @@ const ZCODE_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
 const AGENTS_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
   source: "agents",
   directorySource: "agents",
+  // ~/.agents 是官方 ZCode/外部工具的用户目录，用户级不再读取；工作区级 .agents 属项目协议保留。
   userConfigDirSegments: [".agents"],
   workspaceConfigDirSegments: [".agents"],
   fileName: "mcp.json",
@@ -198,11 +200,8 @@ function findDescriptorByLocation(location: SettingsDirectoryLocation): Director
 }
 
 async function collectEffectiveUserMcpRecords(): Promise<UserMcpRecord[]> {
-  const zcodeRecords = await readUserMcpRecordsFromFile(ZCODE_MCP_DESCRIPTOR);
-  if (zcodeRecords.length > 0) {
-    return sortMcpRecords(zcodeRecords);
-  }
-  return sortMcpRecords(await readUserMcpRecordsFromFile(AGENTS_MCP_DESCRIPTOR));
+  // 用户级只读 YCode 私有根；~/.agents/mcp.json 归官方/外部工具，不再作为用户级来源。
+  return sortMcpRecords(await readUserMcpRecordsFromFile(ZCODE_MCP_DESCRIPTOR));
 }
 
 async function collectEffectiveUserMcpRecordByName(): Promise<Map<string, UserMcpRecord>> {
@@ -286,7 +285,11 @@ async function readDirectoryServersFromPreferredSources(
   if (zcodeServers.length > 0) {
     return zcodeServers;
   }
-  return readDirectoryServersFromFile(AGENTS_MCP_DESCRIPTOR, scope, workspacePath);
+  // .agents 回退仅限工作区级（项目协议）；用户级 ~/.agents 归官方/外部工具，不读取。
+  if (scope === "workspace") {
+    return readDirectoryServersFromFile(AGENTS_MCP_DESCRIPTOR, scope, workspacePath);
+  }
+  return [];
 }
 
 async function readDirectoryServersFromFile(

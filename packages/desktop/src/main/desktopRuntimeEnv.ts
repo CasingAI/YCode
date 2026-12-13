@@ -524,7 +524,8 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
             )
           ? rawInheritedEnv.ZCODE_CUA_BUNDLED_HELPER_APP_PATH?.trim() ||
             join(
-              rawInheritedEnv.ZCODE_HOME?.trim() || join(homedir(), ".zcode"),
+              // CUA helper 安装根随 YCode 私有目录；显式 ZCODE_HOME 仍然优先。
+              rawInheritedEnv.ZCODE_HOME?.trim() || join(homedir(), ".ycode"),
               "computer-use",
               "dev",
               DEV_HELPER_APP_NAME,

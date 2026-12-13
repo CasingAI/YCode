@@ -7,7 +7,8 @@ interface ChromiumHardwareAccelerationApp {
 }
 
 function resolveChromiumHardwareAccelerationSettingsFile(homePath: string = homedir()): string {
-  return join(homePath, ".zcode", "v2", "setting.json");
+  // 启动早期读取的设置文件随 YCode 私有根；~/.zcode/v2 归官方 ZCode。
+  return join(homePath, ".ycode", "v2", "setting.json");
 }
 
 function extractBootstrapChromiumHardwareAccelerationEnabled(rawValue: unknown): boolean {

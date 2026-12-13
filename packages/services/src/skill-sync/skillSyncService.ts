@@ -131,7 +131,8 @@ function resolveUserHomeDir(): string {
 }
 
 function getUserZcodeSkillRoot(): string {
-  return join(resolveUserHomeDir(), ".zcode", "skills");
+  // 用户级技能同步源随 YCode 私有根；~/.zcode/skills 归官方 ZCode。
+  return join(resolveUserHomeDir(), ".ycode", "skills");
 }
 
 function getUserAgentsSkillRoot(): string {

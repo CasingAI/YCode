@@ -61,7 +61,9 @@ const CODEX_PLUGIN_MANIFEST_PATH = join(".codex-plugin", "plugin.json");
 const ZCODE_COMMAND_DESCRIPTOR: CommandAgentSourceDescriptor = {
   agentSource: "zcodeAgent",
   directorySource: "zcode",
-  userDirectorySegments: [".zcode", "commands"],
+  // 用户级命令根随 YCode 私有数据根（~/.ycode/commands）；工作区级 .zcode/commands
+  // 属项目协议，保持不变（docs/specs/ycode-official-data-isolation.md）。
+  userDirectorySegments: [".ycode", "commands"],
   workspaceDirectorySegments: [".zcode", "commands"],
   fileExtension: ".md",
   format: "markdown",
@@ -83,6 +85,13 @@ const COMMAND_DIRECTORY_SOURCE_DESCRIPTORS: readonly CommandAgentSourceDescripto
   },
 ];
 
+/** 用户级扫描只覆盖 Y Code 私有目录；~/.agents 是官方/外部工具的用户目录，不作为默认来源。 */
+function getUserCommandDirectoryDescriptors(): readonly CommandAgentSourceDescriptor[] {
+  return COMMAND_DIRECTORY_SOURCE_DESCRIPTORS.filter(
+    (descriptor) => descriptor.directorySource === "zcode",
+  );
+}
+
 function getCommandSourceDescriptor(
   agentSource: CommandAgentSource = DEFAULT_COMMAND_AGENT_SOURCE,
 ): CommandAgentSourceDescriptor {
@@ -95,7 +104,7 @@ function getUserCommandsRoot(agentSource?: CommandAgentSource): string {
 }
 
 function getUserCliConfigPath(): string {
-  return join(resolveUserHomeDir(), ".zcode", "cli", "config.json");
+  return join(resolveUserHomeDir(), ".ycode", "cli", "config.json");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -274,7 +283,7 @@ function readStorageDirFromConfig(config: Record<string, unknown>): string {
   const storage = isRecord(config.storage) ? config.storage : {};
   return typeof storage.dir === "string" && storage.dir.trim().length > 0
     ? storage.dir
-    : "~/.zcode";
+    : "~/.ycode";
 }
 
 function readPluginConfigFromConfig(config: Record<string, unknown>): PluginConfigSummary {
@@ -302,6 +311,11 @@ function resolveCliStorageRoot(storageDir: string): string {
 
 function resolvePluginStorageRoot(storageDir: string): string {
   return join(resolveCliStorageRoot(storageDir), "plugins");
+}
+
+/** 官方插件缓存根：`<cliStorageRoot>/official-plugins`，与第三方插件存储分离。 */
+function resolveOfficialPluginStorageRoot(storageDir: string): string {
+  return join(resolveCliStorageRoot(storageDir), "official-plugins");
 }
 
 function parsePathList(value: unknown): string[] {
@@ -425,7 +439,11 @@ async function resolvePluginCommandRootDescriptors(): Promise<PluginCommandRootD
   }
 
   const pluginStorageRoot = resolvePluginStorageRoot(config.storageDir);
-  const officialCacheRoots = await scanOfficialPluginCacheRoots(pluginStorageRoot);
+  // 官方插件缓存已迁到 <cliStorageRoot>/official-plugins，与第三方 plugins 根分离
+  // （避免 storage.dir=~/.ycode 时官方根与第三方根重合导致双重发现）。
+  const officialCacheRoots = await scanOfficialPluginCacheRoots(
+    resolveOfficialPluginStorageRoot(config.storageDir),
+  );
   const installedRoots = await readInstalledPluginRoots(pluginStorageRoot);
   const candidates: PluginRootCandidate[] = [
     ...config.dirs.map((dir) => ({
@@ -616,7 +634,7 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       }
 
       await discoverCommandsFromDirectorySources({
-        descriptors,
+        descriptors: getUserCommandDirectoryDescriptors(),
         commandsRootForDescriptor: getUserCommandsRootForDescriptor,
         commands: userCommands,
         enabledOverrides,

@@ -62,7 +62,7 @@ import {
   captureLoginShellEnvSnapshot,
   getConversationWorkspaceDir,
   getDataBaseDir,
-  getZCodeDataRootDir,
+  getYCodeDataRootDir,
   normalizeRuntimeProcessEnv,
   setDataBaseDir,
 } from "@zcode/services/node";
@@ -250,6 +250,7 @@ import {
 } from "./desktopNetworkTelemetry.js";
 import { applyDesktopChromiumNetworkPolicies } from "./desktopNetworkPolicy.js";
 import { mapZCodeEnvToArmsRumEnv } from "@zcode/shared";
+import { resolveYCodeSettingsFile } from "@zcode/shared/node";
 import {
   findWindowsProcessesReferencingResourceMarkers,
   probeWindowsPackagedResourceWritable,
@@ -563,7 +564,7 @@ async function runBrowserCommandOnView(params: {
 let currentDesktopZoomLevel = 0;
 let currentDesktopWindowSize: DesktopWindowSize | undefined;
 const preloadPath = join(import.meta.dirname, "../preload/index.cjs");
-const settingsFile = join(homedir(), ".zcode", "v2", "setting.json");
+const settingsFile = resolveYCodeSettingsFile();
 let activeAppShutdownPolicy = resolveAppShutdownPolicy("normal", process.platform);
 let activeAppShutdownKind: AppShutdownKind | null = null;
 const WINDOWS_AGENT_FORCE_KILL_TIMEOUT_MS = 2_000;
@@ -1984,7 +1985,10 @@ app.whenReady().then(async () => {
   let bootstrapSettings: AppSettings | undefined;
   try {
     bootstrapSettings = await mainSettingService.get();
-    if (bootstrapSettings.dataBaseDir) {
+    // 开发隔离根（ZCODE_DATA_BASE_DIR，由 mise 注入）优先于 setting.json 的 dataBaseDir，
+    // 与 resolveYCodeStartupDataBaseDir 的 env 优先级一致；否则 dev 启动后会被旧设置
+    // 覆盖回共享根，隔离目录与早期 bootstrap（applyEarlyDataBaseDirBootstrap）出现分叉。
+    if (bootstrapSettings.dataBaseDir && !process.env.ZCODE_DATA_BASE_DIR?.trim()) {
       setDataBaseDir(bootstrapSettings.dataBaseDir);
     }
     if (bootstrapSettings.locale) {
@@ -2288,7 +2292,7 @@ app.whenReady().then(async () => {
     isAppBackground: () => resolveResourceUsageScene() === "background",
     isZCodeBusy: () => getRunningAgentSessionCount() > 0,
     logger,
-    rootPath: getZCodeDataRootDir(),
+    rootPath: getYCodeDataRootDir(),
     stateFile: join(app.getPath("userData"), "zcode-data-size-telemetry.json"),
   });
   registerDesktopNetworkTelemetry(logger);

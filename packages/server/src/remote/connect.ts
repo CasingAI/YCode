@@ -360,7 +360,8 @@ function buildRemoteServerCommand(
 ): string {
   const envParts = [
     `${SERVICE_AUTHORITY_MODE_ENV}="desktop-attached-remote"`,
-    'ZCODE_SERVER_RUNTIME_ROOT="$HOME/.zcode/server"',
+    // 远端运行时根随 YCode 私有目录，与官方 ZCode 的 ~/.zcode/server 互不影响。
+    'ZCODE_SERVER_RUNTIME_ROOT="$HOME/.ycode/server"',
   ];
   for (const [key, value] of Object.entries(
     pickRemoteRuntimeEnv(options?.remoteRuntimeEnv ?? {}),
@@ -386,5 +387,6 @@ function buildRemoteServerCommand(
       );
     }
   }
-  return `${envParts.join(" ")} ~/.zcode/server/node ~/.zcode/server/zcode-server.cjs`;
+  // 远端部署根随 YCode 私有目录；官方 ZCode 远端运行时不落在同一目录。
+  return `${envParts.join(" ")} ~/.ycode/server/node ~/.ycode/server/zcode-server.cjs`;
 }

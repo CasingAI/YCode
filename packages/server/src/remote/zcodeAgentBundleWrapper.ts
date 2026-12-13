@@ -20,8 +20,9 @@ export function buildRemoteAgentBundleWrapper(runtimeResourceDir: string): strin
   return [
     "#!/bin/sh",
     "set -eu",
-    'runtime_root="${ZCODE_SERVER_RUNTIME_ROOT:-$HOME/.zcode/server}"',
-    `exec "$runtime_root/node" "$HOME/.zcode/server/agents/${runtimeResourceDir}/${REMOTE_AGENT_BUNDLE_NAME}" "$@"`,
+    // 远端运行时根随 YCode 私有目录，与官方 ZCode 的 ~/.zcode/server 互不影响。
+    'runtime_root="${ZCODE_SERVER_RUNTIME_ROOT:-$HOME/.ycode/server}"',
+    `exec "$runtime_root/node" "$HOME/.ycode/server/agents/${runtimeResourceDir}/${REMOTE_AGENT_BUNDLE_NAME}" "$@"`,
     "",
   ].join("\n");
 }

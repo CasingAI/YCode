@@ -14,7 +14,7 @@ import { TaskIndexRepo } from "../src/session/taskIndexRepo.js";
 import { createZCodeTaskServiceAdapter } from "../src/zcode-agent/zcodeTaskServiceAdapter.js";
 import {
   getLegacyTaskSessionSnapshotPath,
-  getZCodeDataRootDir,
+  getYCodeDataRootDir,
   setDataBaseDir,
 } from "../src/paths.js";
 import { createMemoryService } from "../src/memory/memoryService.js";
@@ -38,7 +38,7 @@ test("current Project Memory catalog and files remain readable", async () => {
   try {
     const workspaceId = "example-0123456789abcdef";
     const memoryRoot = join(
-      getZCodeDataRootDir(),
+      getYCodeDataRootDir(),
       "cli",
       "memories",
       "projects",

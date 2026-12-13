@@ -56,7 +56,8 @@ function resolveUserHomeDir(): string {
 function getRootDir(source: SettingsDirectorySource, workspacePath?: string): string {
   const baseDir = workspacePath ?? resolveUserHomeDir();
   if (source === "zcode") {
-    return workspacePath ? join(baseDir, ".zcode") : join(baseDir, ".zcode", "cli");
+    // 用户级 hooks 配置随 YCode 私有根（.ycode/cli）；工作区级 .zcode 属于项目协议，保持不变。
+    return workspacePath ? join(baseDir, ".zcode") : join(baseDir, ".ycode", "cli");
   }
   return join(baseDir, source === "agents" ? ".agents" : ".claude");
 }
@@ -165,7 +166,7 @@ async function readPersistentWorkspaceHookTrustDigests(
       : isAbsolute(configured)
         ? resolve(configured)
         : resolve(home, configured)
-    : join(home, ".zcode");
+    : join(home, ".ycode");
   const trustFilePath = join(storageRoot, "security", "workspace-hook-trust-v1.json");
 
   // 异步读取 + ENOENT 区分：不用 existsSync 预检——同步调用会阻塞服务
@@ -256,8 +257,9 @@ async function loadHooksImpl(
       workspacePath,
       location: buildLocation("zcode"),
     }),
-    ...(await loadLegacyHooksFromLocation("agents")),
-    ...(await loadLegacyHooksFromLocation("claude")),
+    // 用户级 hooks 只读 Y Code 私有配置；~/.agents、~/.claude 属官方/外部工具的
+    // 用户目录，不再作为默认来源（docs/specs/ycode-official-data-isolation.md）。
+    // 工作区级 .agents/.claude 属项目协议，仍参与加载。
   ];
   return {
     hooks,

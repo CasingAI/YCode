@@ -337,7 +337,13 @@ async function discoverPluginAgents(params: {
   const storageRoot = await resolveZCodeStorageRoot(params.storageOptions);
   const cliStorageRoot = basename(storageRoot) === "cli" ? storageRoot : join(storageRoot, "cli");
   const pluginConfig = await readPluginConfig(params.storageOptions);
-  const records = await readEnabledPluginRecords(join(cliStorageRoot, "plugins"), pluginConfig);
+  // 官方插件缓存已迁到 <cliStorageRoot>/official-plugins（与第三方 plugins 分离，
+  // 避免 storage.dir=~/.ycode 时两根重合）；安装记录仍读第三方根的 installed_plugins.json。
+  const records = await readEnabledPluginRecords({
+    pluginStorageRoot: join(cliStorageRoot, "plugins"),
+    officialCacheRoot: join(cliStorageRoot, "official-plugins"),
+    pluginConfig,
+  });
   const parsedAgents: Array<{
     agent: AgentSummary;
     bareName: string;
@@ -428,7 +434,7 @@ async function discoverPluginAgents(params: {
 
 async function readPluginConfig(options?: SubagentStorageOptions): Promise<PluginConfigSummary> {
   try {
-    const configPath = join(resolveUserHomeDir(options), ".zcode", "cli", "config.json");
+    const configPath = join(resolveUserHomeDir(options), ".ycode", "cli", "config.json");
     const raw = await readFile(configPath, "utf-8");
     const parsed = JSON.parse(raw) as unknown;
     if (!isRecord(parsed)) return { enabledPlugins: {}, suppressedBuiltins: [] };
@@ -450,25 +456,27 @@ async function readPluginConfig(options?: SubagentStorageOptions): Promise<Plugi
 }
 
 /** 内置插件没有安装记录，只扫描 installed 文件会漏掉；缓存只补缺失身份，不能复活禁用/卸载插件。 */
-async function readEnabledPluginRecords(
-  pluginStorageRoot: string,
-  config: PluginConfigSummary,
-): Promise<InstalledPluginRecord[]> {
+async function readEnabledPluginRecords(params: {
+  pluginStorageRoot: string;
+  officialCacheRoot: string;
+  pluginConfig: PluginConfigSummary;
+}): Promise<InstalledPluginRecord[]> {
+  const { pluginStorageRoot, officialCacheRoot, pluginConfig } = params;
   const installed = await readInstalledPluginRecords(pluginStorageRoot);
   const records = installed.filter(
     (record) =>
-      config.enabledPlugins[record.id] === true &&
+      pluginConfig.enabledPlugins[record.id] === true &&
       // 卸载抑制优先于遗留的安装/启用记录，不能只在缓存兜底时检查而复活官方插件。
       !(
         record.id.endsWith(`@${ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID}`) &&
-        config.suppressedBuiltins.includes(record.id)
+        pluginConfig.suppressedBuiltins.includes(record.id)
       ),
   );
   const seenIds = new Set(installed.map((record) => record.id));
-  for (const cacheRoot of await scanOfficialPluginCacheRoots(pluginStorageRoot)) {
+  for (const cacheRoot of await scanOfficialPluginCacheRoots(officialCacheRoot)) {
     const id = `${cacheRoot.name}@${ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID}`;
-    if (seenIds.has(id) || config.suppressedBuiltins.includes(id)) continue;
-    const enabled = config.enabledPlugins[id] ?? DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS.has(id);
+    if (seenIds.has(id) || pluginConfig.suppressedBuiltins.includes(id)) continue;
+    const enabled = pluginConfig.enabledPlugins[id] ?? DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS.has(id);
     if (!enabled) continue;
     for (const versionRoot of cacheRoot.versionRoots) {
       const manifest = await readPluginManifest(versionRoot);

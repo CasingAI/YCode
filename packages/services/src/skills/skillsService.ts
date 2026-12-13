@@ -49,8 +49,9 @@ interface ParsedFrontmatter {
 }
 
 const SKILL_META_FILE_NAME = "_meta.json";
-const SKILL_SETTINGS_DIR = join(resolveUserHomeDir(), ".zcode", "v2");
-const SKILL_CLI_SETTINGS_DIR = join(resolveUserHomeDir(), ".zcode", "cli");
+// 用户级技能设置（审计日志、启停 config）随 YCode 私有根；~/.zcode/v2、~/.zcode/cli 归官方 ZCode。
+const SKILL_SETTINGS_DIR = join(resolveUserHomeDir(), ".ycode", "v2");
+const SKILL_CLI_SETTINGS_DIR = join(resolveUserHomeDir(), ".ycode", "cli");
 const SKILL_CLI_CONFIG_FILE = join(SKILL_CLI_SETTINGS_DIR, "config.json");
 const GIT_MARKER = ".git";
 const HOME_PREFIX = "~/";
@@ -86,56 +87,13 @@ function getWorkspaceAgentsSkillRoot(workspacePath: string): string {
   return join(workspacePath, ".agents", "skills");
 }
 
-/** ZCode Agent 用户级技能目录。 */
+/** YCode 用户级技能目录（私有根 ~/.ycode/skills）。 */
 function getUserZcodeSkillRoot(): string {
-  return join(resolveUserHomeDir(), ".zcode", "skills");
-}
-
-/** 兼容目录: 用户级 `~/.agents/skills`。 */
-function getUserAgentsSkillRoot(): string {
-  return join(resolveUserHomeDir(), ".agents", "skills");
+  return join(resolveUserHomeDir(), ".ycode", "skills");
 }
 
 function normalizeSkillNameKey(name: string): string {
   return name.trim().toLowerCase();
-}
-
-async function readSkillNameKey(skillPath: string): Promise<string> {
-  const fallbackName = basename(dirname(skillPath));
-  try {
-    const parsed = readFrontmatter(await readFile(skillPath, "utf-8"));
-    const rawName = parsed.hasFrontmatter ? parsed.name.trim() : fallbackName;
-    return normalizeSkillNameKey(rawName || fallbackName);
-  } catch {
-    return normalizeSkillNameKey(fallbackName);
-  }
-}
-
-async function collectSkillNameKeysInRoot(rootPath: string): Promise<Set<string>> {
-  const nameKeys = new Set<string>();
-  if (!(await exists(rootPath))) {
-    return nameKeys;
-  }
-  const diagnostics: SkillDiagnostic[] = [];
-  for (const skillPath of await collectSkillMarkdownPaths(rootPath, diagnostics)) {
-    nameKeys.add(await readSkillNameKey(skillPath));
-  }
-  return nameKeys;
-}
-
-async function isUserAgentsSkillCoveredByZcode(params: {
-  skillPath: string;
-  rootPath: string;
-  userZcodeSkillNameKeys: Set<string>;
-}): Promise<boolean> {
-  const { skillPath, rootPath, userZcodeSkillNameKeys } = params;
-  if (rootPath !== getUserAgentsSkillRoot()) {
-    return false;
-  }
-  if (await exists(join(getUserZcodeSkillRoot(), basename(dirname(skillPath)), SKILL_FILE_NAME))) {
-    return true;
-  }
-  return userZcodeSkillNameKeys.has(await readSkillNameKey(skillPath));
 }
 
 /**
@@ -671,9 +629,10 @@ function readBooleanRecord(value: unknown): Record<string, boolean> {
 
 function readStorageDirFromConfig(config: Record<string, unknown>): string {
   const storage = isObjectRecord(config.storage) ? config.storage : {};
+  // 缺省存储根随 YCode 私有目录（~/.ycode）；官方 ZCode 的 ~/.zcode 不再作为回退。
   return typeof storage.dir === "string" && storage.dir.trim().length > 0
     ? storage.dir
-    : "~/.zcode";
+    : "~/.ycode";
 }
 
 function resolveConfigPath(path: string): string {
@@ -690,6 +649,11 @@ function resolveCliStorageRoot(storageDir: string): string {
 
 function resolvePluginStorageRoot(storageDir: string): string {
   return join(resolveCliStorageRoot(storageDir), "plugins");
+}
+
+/** 官方插件缓存根：`<cliStorageRoot>/official-plugins`，与第三方插件存储分离。 */
+function resolveOfficialPluginStorageRoot(storageDir: string): string {
+  return join(resolveCliStorageRoot(storageDir), "official-plugins");
 }
 
 function parsePathList(value: unknown): string[] {
@@ -810,7 +774,11 @@ async function resolvePluginSkillRootDescriptors(): Promise<SkillRootDescriptor[
   }
 
   const pluginStorageRoot = resolvePluginStorageRoot(config.storageDir);
-  const officialCacheRoots = await scanOfficialPluginCacheRoots(pluginStorageRoot);
+  // 官方插件缓存已迁到 <cliStorageRoot>/official-plugins，与第三方 plugins 根分离
+  // （避免 storage.dir=~/.ycode 时官方根与第三方根重合导致双重发现）。
+  const officialCacheRoots = await scanOfficialPluginCacheRoots(
+    resolveOfficialPluginStorageRoot(config.storageDir),
+  );
   const installedRoots = await readInstalledPluginRoots(pluginStorageRoot);
   const candidates: PluginRootCandidate[] = [
     ...config.dirs.map((dir) => ({
@@ -881,15 +849,10 @@ async function discoverSkills(params: {
     rootPath,
   }));
   if (params.includeUserSkills) {
-    // 用户级技能是全局资源，`.zcode/skills` 里只要存在一个技能就截断
-    // `.agents/skills` 会导致外部 Agent 的全局技能在导入后从设置页消失。
+    // 用户级只扫 YCode 私有根；~/.agents/skills 归官方/外部工具，不再作为默认来源。
     roots.push({
       scope: "user" as const,
       rootPath: getUserZcodeSkillRoot(),
-    });
-    roots.push({
-      scope: "user" as const,
-      rootPath: getUserAgentsSkillRoot(),
     });
   }
   roots.push(...(await resolvePluginSkillRootDescriptors()));
@@ -897,9 +860,6 @@ async function discoverSkills(params: {
   const diagnostics: SkillDiagnostic[] = [];
   const skills: SkillSummary[] = [];
   const seenSkillPaths = new Set<string>();
-  const userZcodeSkillNameKeys = params.includeUserSkills
-    ? await collectSkillNameKeysInRoot(getUserZcodeSkillRoot())
-    : new Set<string>();
   const scanRootPaths = await dedupeScanRootsByRealpath(roots.map((root) => root.rootPath));
   const rootByPath = new Map(roots.map((root) => [root.rootPath, root]));
 
@@ -914,15 +874,6 @@ async function discoverSkills(params: {
 
     const skillPaths = await collectSkillMarkdownPaths(root.rootPath, diagnostics);
     for (const skillPath of skillPaths) {
-      if (
-        await isUserAgentsSkillCoveredByZcode({
-          skillPath,
-          rootPath: root.rootPath,
-          userZcodeSkillNameKeys,
-        })
-      ) {
-        continue;
-      }
       const canonicalSkillPath = await realpath(skillPath).catch(() => skillPath);
       if (seenSkillPaths.has(canonicalSkillPath)) {
         continue;
@@ -1226,7 +1177,7 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
 
       // 用发现阶段命中的原始路径（sourcePath，未 realpath）定位技能目录项。
       // 软链导入的技能 skill.path 是 realpath 后的目标文件，dirname 会指向目标目录；
-      // sourcePath 才指向 `~/.zcode/skills/<name>` 下的目录项本身。
+      // sourcePath 才指向 `~/.ycode/skills/<name>` 下的目录项本身。
       const skillDir = dirname(skill.sourcePath ?? skill.path);
       const skillLeafName = basename(skillDir);
       // 只解析父目录，不解析叶子本身：
@@ -1239,10 +1190,9 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
       }
 
       // 安全护栏：删除是 `rm -rf` 目录的破坏性操作，仅允许命中受控技能根。
-      // 收集工作区各层级（沿 worktree 向上）的 .zcode/skills 与 .agents/skills，外加用户级两根。
+      // 收集工作区各层级（沿 worktree 向上）的 .zcode/skills 与 .agents/skills，外加用户级根。
       const allowedRootCandidates = await resolveAncestorWorkspaceRoots(params.workspacePath);
       allowedRootCandidates.push(getUserZcodeSkillRoot());
-      allowedRootCandidates.push(getUserAgentsSkillRoot());
 
       // 用 realpath 后的父目录与 realpath 后的根比较：父目录必须落在（或等于）某个受控根内。
       // 两侧都 realpath，`/tmp`→`/private/tmp` 这类系统软链会在两侧抵消，不会误判越界。

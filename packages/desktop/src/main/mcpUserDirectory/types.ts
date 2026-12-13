@@ -22,7 +22,8 @@ export interface McpSourceDescriptor {
 export const MCP_SOURCE_DESCRIPTORS: McpSourceDescriptor[] = [
   {
     source: "zcodeagentmcp",
-    configDirSegments: [".zcode", "cli"],
+    // 用户级 MCP 配置随 YCode 私有根（~/.ycode/cli/config.json）。
+    configDirSegments: [".ycode", "cli"],
     fileName: "config.json",
     format: "json",
     configKeyName: "mcp.servers",
