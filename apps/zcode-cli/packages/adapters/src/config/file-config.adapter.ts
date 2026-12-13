@@ -59,7 +59,8 @@ export interface PluginRemovePatchResult {
 }
 
 const DEFAULT_CONFIG_FILE = "config.json";
-const DEFAULT_BASE_DIR = "~/.zcode/cli";
+// 用户级 CLI 配置根随 YCode 私有目录（~/.ycode/cli）；~/.zcode/cli 归官方 ZCode。
+const DEFAULT_BASE_DIR = "~/.ycode/cli";
 
 /**
  * Resolve path with ~ expansion

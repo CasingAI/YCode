@@ -332,7 +332,8 @@ export const DefaultRuntimeConfig: RuntimeConfig = {
     allowMediumRiskInAuto: false,
   },
   storage: {
-    dir: "~/.zcode",
+    // 存储根随 YCode 私有目录；sessionDbPath 例外：聊天库保持与官方 ZCode 共享。
+    dir: "~/.ycode",
     sessionDbPath: "~/.zcode/cli/db/db.sqlite",
   },
   network: {

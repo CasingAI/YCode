@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import {
@@ -72,9 +72,9 @@ test("isValidGitBranchName follows git check-ref-format rejection rules", () => 
   }
 });
 
-test("agentWorktreePathFor builds a deterministic path under ~/.zcode/worktrees", () => {
+test("agentWorktreePathFor builds a deterministic path under ~/.ycode/worktrees", () => {
   const path = agentWorktreePathFor("/tmp/repo", "session-1");
-  assert.ok(path.startsWith(join(homedir(), ".zcode", "worktrees") + "/"));
+  assert.ok(path.startsWith(join(homedir(), ".ycode", "worktrees") + sep));
   assert.equal(path, agentWorktreePathFor("/tmp/repo", "session-1"));
   assert.notEqual(path, agentWorktreePathFor("/tmp/other", "session-1"));
   // 路径片段不落用户仓库内部。

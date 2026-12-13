@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { join } from "node:path";
 import { createFileSystemError, type FileSystemPort, type SessionId } from "@zcode/contracts";
 import { SandboxInstance } from "../src/sandbox/instance.js";
 import { SandboxInstanceTable } from "../src/sandbox/instance-table.js";
@@ -425,13 +426,14 @@ test("落盘路径规则：YCode 根下一会话一目录，固定文件名", ()
     sandboxStorageRoot: "/data/.ycode/cli",
     sessionId: "sess_abc",
   });
-  assert.equal(dir, "/data/.ycode/cli/sandbox/sess_abc");
+  // 期望值按平台分隔符拼接，避免 POSIX 字面量在 Windows 上误报。
+  assert.equal(dir, join("/data/.ycode/cli", "sandbox", "sess_abc"));
   assert.equal(
     resolveSandboxLocalStoragePath({
       sandboxStorageRoot: "/data/.ycode/cli",
       sessionId: "sess_abc",
     }),
-    "/data/.ycode/cli/sandbox/sess_abc/local-storage.json",
+    join("/data/.ycode/cli", "sandbox", "sess_abc", "local-storage.json"),
   );
 });
 

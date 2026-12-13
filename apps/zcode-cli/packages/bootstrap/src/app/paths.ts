@@ -12,7 +12,7 @@ export function getPluginStorageRoot(cliStorageRoot: string): string {
   return join(cliStorageRoot, "plugins");
 }
 
-/** 官方插件存储根：`{dataBaseDir}/.ycode/cli/plugins`，与第三方插件存储分离。 */
+/** 官方插件存储根：`<dataBaseDir>/.ycode/cli/official-plugins`，与第三方插件存储分离。 */
 export function resolveOfficialPluginStorageRoot(env?: NodeJS.ProcessEnv): string {
   return resolveOfficialPluginStorageRootPath(resolveYCodeDataBaseDirSync(env ?? process.env));
 }

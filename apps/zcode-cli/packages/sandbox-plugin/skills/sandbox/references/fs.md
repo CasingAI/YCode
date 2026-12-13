@@ -87,4 +87,4 @@ Read methods work in every Sandbox-capable mode.
 - Callback-only operations without a supported FileSystemPort equivalent remain refused with `SANDBOX_FS_CALLBACK`; they do not create file descriptors, streams, or watchers.
 - Not implemented → `SANDBOX_FS_UNSUPPORTED` (async): `open` and file handles, streaming, `watch`, `cp`, `glob`, links, async `realpath`, `chmod` / `chown` / `utimes`, `statfs`, `mkdtemp`, `openAsBlob`, `opendir`. Sync `realpathSync` is available; the async `fs.promises.realpath` is not.
 
-Reads of files outside the workspace (`../` or a symlink out, including under `~/.zcode`) succeed — same as the Read tool.
+Reads of files outside the workspace (`../` or a symlink out, including under `~/.ycode`) succeed — same as the Read tool.

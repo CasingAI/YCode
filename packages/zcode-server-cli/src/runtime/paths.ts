@@ -22,7 +22,8 @@ export interface ServerLayout {
 
 function getDefaultServerDataRoot(): string {
   const configured = process.env.ZCODE_DATA_BASE_DIR?.trim();
-  return join(configured || homedir(), ".zcode", "server");
+  // server 部署根随 YCode 私有目录；官方 ZCode 的 ~/.zcode/server 不再使用。
+  return join(configured || homedir(), ".ycode", "server");
 }
 
 export function resolveServerLayout(serverRoot = getDefaultServerDataRoot()): ServerLayout {
@@ -79,7 +80,11 @@ export async function resolveCanonicalServerLayout(
 
 function inferDataBaseDir(serverRoot: string): string {
   const parent = dirname(serverRoot);
-  if (basename(serverRoot) === "server" && basename(parent) === ".zcode") {
+  // 标准 `<root>/.ycode/server` 布局向其父目录回推 dataBaseDir；旧 `.zcode` 布局仅作识别兼容。
+  if (
+    basename(serverRoot) === "server" &&
+    (basename(parent) === ".ycode" || basename(parent) === ".zcode")
+  ) {
     return dirname(parent);
   }
   // 非标准的显式 server root 仍保持隔离，不向其父目录扩散 Agent/SQLite 数据。

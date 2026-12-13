@@ -286,7 +286,8 @@ export function resolveSharedZCodeCredentialsPath(
 
   const env = options.env ?? process.env;
   const baseDir = options.baseDir ?? env[ZCODE_DATA_BASE_DIR_ENV_KEY] ?? homedir();
-  return join(resolveUserPath(baseDir), ".zcode", "v2", "credentials.json");
+  // 凭据随 YCode 私有根存放，与官方 ZCode 的 ~/.zcode/v2/credentials.json 互不共享。
+  return join(resolveUserPath(baseDir), ".ycode", "v2", "credentials.json");
 }
 
 async function readRawCredentialRecord(filePath: string): Promise<Record<string, string>> {

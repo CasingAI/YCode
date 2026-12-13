@@ -11,7 +11,7 @@ const modelStreamSchema = z.object({
   idleTimeoutMs: positiveNumberSchema.optional(),
 });
 
-// 内置命令模型绑定段（~/.zcode/cli/config.json 的 builtinCommands）。
+// 内置命令模型绑定段（~/.ycode/cli/config.json 的 builtinCommands）。
 // 用户可能手编 JSON：坏条目只丢自己，不能让 strict record 整段失败拖垮其余命令的绑定
 // （与 goal-compact 的「读取失败退化为无绑定」同一收敛方向，但粒度到单条）。
 // 组绑定与具体模型互斥（docs/specs/model-group.md）：组在即不读具体模型。

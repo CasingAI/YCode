@@ -47,9 +47,9 @@ export function agentWorktreeRepoFingerprint(repoRoot: string): string {
   return createHash("sha256").update(resolve(repoRoot)).digest("hex").slice(0, 16);
 }
 
-/** worktree 根：~/.zcode/worktrees/<仓库指纹>/<sessionId>。不建在用户仓库内部。 */
+/** worktree 根：~/.ycode/worktrees/<仓库指纹>/<sessionId>。不建在用户仓库内部。 */
 export function agentWorktreeBaseDir(): string {
-  return join(homedir(), ".zcode", "worktrees");
+  return join(homedir(), ".ycode", "worktrees");
 }
 
 /** sessionId 可能含文件系统不安全字符（取决于生成器版本），统一消毒后作目录名。 */

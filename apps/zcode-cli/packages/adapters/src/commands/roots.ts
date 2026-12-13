@@ -8,6 +8,8 @@ const GIT_MARKER = ".git";
 const HOME_PREFIX = "~/";
 const PRIORITY_STEP = 10;
 const ZCODE_DIR = ".zcode";
+// 用户级 zcode 根随 YCode 私有目录；~/.zcode/commands 归官方 ZCode，不再读取。
+const USER_ZCODE_DIR = ".ycode";
 const AGENTS_DIR = ".agents";
 
 export interface CustomCommandRootResolutionOptions {
@@ -96,6 +98,12 @@ function commandRootsForBase(
   scope: CustomCommandRoot["scope"],
   nextPriority: () => number,
 ): CustomCommandRoot[] {
+  if (scope === "user") {
+    // 用户级只扫 YCode 私有根 ~/.ycode/commands；~/.agents/commands 归官方/外部工具，不作为默认来源。
+    return [
+      root(join(baseDirectory, USER_ZCODE_DIR, COMMANDS_DIR), scope, "zcode", nextPriority()),
+    ];
+  }
   // 合并而不是 fallback：兼容 `.agents` 命令和原生 `.zcode` 命令需要同时可见。
   // 同一级别 `.zcode` 先扫描，命令同名时仍按“先到先赢”处理。
   return [
