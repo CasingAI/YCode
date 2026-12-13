@@ -4,7 +4,7 @@
 
 四类用户配置在 YCode 专属 `.ycode` 根独立初始化：新文件缺失即用程序默认值
 初始化，绝不读取旧 `.zcode` 文件、不回退、不双写、不复制旧数据。
-旧 `dataBaseDir` 值不继承。任务索引库与 CLI 会话库默认仍与 ZCode 共享，开启实验开关时才
+旧 `dataBaseDir` 值不继承。与官方 ZCode 之间仅共享聊天记录库，其余数据全部私有，总边界见 [ycode-official-data-isolation.md](ycode-official-data-isolation.md)。开启实验开关时才
 使用 `.ycode` 下的独立库。定时、延时、闲时任务始终使用 [Y Code 专用调度库](automation-storage-isolation.md)。
 同时修复模型编辑保存的 Registry revision 透传断裂。
 
@@ -26,14 +26,24 @@
 
 ### 明确不动（默认模式）
 
-- CLI 数据库、任务索引库及 WAL/SHM/journal/锁文件路径；`dataBaseDir` 值、
-  `storage.dir` 值。任务索引库固定在共享根、不跟随渠道隔离根的口径见
-  `docs/specs/desktop-database-channel-sharing.md`。
+- CLI 聊天库（`~/.zcode/cli/db/db.sqlite`）及其 WAL/SHM/journal/锁文件路径；显式
+  `sessionDbPath` 值。这是与官方 ZCode 的唯一共享例外
+  （[ycode-official-data-isolation.md](ycode-official-data-isolation.md)）。
 - 会话、任务快照、附件、memory 等历史关联文件。沙盒 LocalStorage 的新写入单独位于 `<dataBaseDir>/.ycode/cli/sandbox/`；旧 `.zcode/cli/sandbox/` 文件不读取、不迁移、不复制、不回退。
-- 通用认证凭据、遥控状态、日志、缓存、skills、plugins、workflows、用户级与工作区级
-  `agents/*.md`；已独立的 `.ycode/cli-proxy` 保持布局。
 - 全局用户指令 `AGENTS.md` 是上述规则的例外：已迁到 `<home>/.ycode/AGENTS.md`，旧
   `<home>/.zcode/AGENTS.md` 不再读取（见 `docs/specs/global-user-agents-file.md`）。
+
+### 隔离改造迁移（2026-12）
+
+- 应用配置根并入 `.ycode`：凭据、证书、遥测、设备标识、会话快照、崩溃日志等从
+  `<dataBaseDir>/.zcode/v2` 移到 `<dataBaseDir>/.ycode/v2`；`<dataBaseDir>/.zcode`
+  下不再有 Y Code 私有写入。真实主目录的旧 `.zcode/v2` 归属官方，不迁移，升级后
+  重新登录/重建遥测标识属预期。
+- CLI 存储根默认值改为 `~/.ycode`：CLI 配置、技能、命令、MCP、hooks、插件存储、
+  工作流、日志、调试、执行输出、worktree、agent 记忆随存储根落在 `.ycode`；用户级
+  技能/命令根只扫描 `~/.ycode`，不再读取 `~/.zcode` 与 `~/.agents`。
+- 任务索引库与默认工作区随数据根私有化，口径见
+  [desktop-database-channel-sharing.md](desktop-database-channel-sharing.md)。
 
 ## 所有者与时序
 
@@ -69,19 +79,18 @@
 ## 独立数据库实验开关
 
 - 新增应用设置布尔 `useIndependentDatabase`（默认 false，缺失按 false）。
-- false：任务索引库与 CLI 会话库继续与 ZCode 共享。
-- true：使用 `.ycode` 下独立的会话数据库，不复制旧数据；WAL/SHM/journal/锁随库同目录。
-- 实验开关不影响 Y Code 专用调度库。
+- false：聊天库与 ZCode 共享（唯一共享例外）；true：使用 `.ycode` 下独立的会话数据库，不复制旧数据；WAL/SHM/journal/锁随库同目录。
+- 实验开关不影响 Y Code 专用调度库，也不影响任务索引库路径（索引始终私有）。
 - 保存后需重启生效；进程内固定启动时读取到的有效模式，不热切换。
 - 共享 Node 路径模块持有启动快照；Host 用 `YCODE_INDEPENDENT_DATABASE` 将有效模式传给后续 Agent 和存储准备进程，优先于磁盘上的待重启偏好。
-- 独立 task index 位于 `<dataBaseDir>/.ycode/v2/tasks-index.sqlite`；默认 CLI session 库位于 `<home>/.ycode/cli/db/db.sqlite`。显式自定义 sessionDbPath 保持用户指定路径。
+- 独立 task index 不存在单独路径：任务索引库始终位于 `<dataBaseDir>/.ycode/v2/tasks-index.sqlite`；默认 CLI session 库共享模式位于 `~/.zcode/cli/db/db.sqlite`，独立模式位于 `<home>/.ycode/cli/db/db.sqlite`。显式自定义 sessionDbPath 保持用户指定路径。
 - 子代理状态的新路径由共享纯路径函数解析；服务和 CLI 使用相同算法，仅对新文件做兼容字段解释。
 - 独立库不扫描或导入共享旧会话；历史文件不移动，切回共享模式后继续可用。
 - UI 实验室分区展示，附重启生效说明与中英文案。
 
 ## 数据目录变更
 
-- 用户显式调用 `updateDataBaseDir` 时，复制 `.zcode/v2` 与 `.ycode/v2` 内随数据根存放的配置与内容（例如 Provider 个人配置）。任务索引库、自动化库及其 WAL、SHM、journal 不复制；原文件保留。重启后自动化使用目标数据根自己的库。
+- 用户显式调用 `updateDataBaseDir` 时，复制 `.ycode/v2` 内随数据根存放的配置与内容（例如 Provider 个人配置）；源为开发隔离根等 Y Code 专属目录时，同根旧 `.zcode/v2` 内的凭据、遥测、会话快照一并复制。源为真实主目录时旧 `.zcode/v2` 归属官方，不复制。任务索引库、自动化库及其 WAL、SHM、journal 不复制；原文件保留。重启后自动化使用目标数据根自己的库。
 - 设置文件固定在 home；子代理状态跟随 storage 根；两者不随 dataBaseDir 复制。CLI 会话库也不随 dataBaseDir 复制。
 - 复制只处理实际存在的源目录，保留源文件，排除 `setting.json`、其原子写入中间文件与符号链接。
 

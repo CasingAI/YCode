@@ -17,8 +17,10 @@
 - `<home>` 取 `HOME` / `USERPROFILE`（Windows 走 `USERPROFILE`），与
   `~/.ycode/v2/setting.json` 同一「固定用户级、不随 `dataBaseDir` 漂移」口径；
   不跟随渠道隔离根。
-- 开发模式把 `HOME` 指向隔离 home（`~/.zcode-dev-home`），因此开发期生效文件是
-  `~/.zcode-dev-home/.ycode/AGENTS.md`。
+- 开发隔离模式只重定向 `ZCODE_DATA_BASE_DIR`，不修改 `HOME`：全局用户指令固定在
+  真实主目录 `~/.ycode/AGENTS.md`，开发版与正式版 Y Code 共用同一份用户级指令
+  （这是 Y Code 自身两套运行形态之间的共享，不属于与官方 ZCode 的共享）。
+  实现以当前源码为准：dev 任务不设置 `HOME`/`ZCODE_DESKTOP_HOME_DIR`。
 - 工作区级 AGENTS.md 规则不变：仍从工作目录向上找到 projectRoot 为止，文件名
   `AGENTS.md`。
 

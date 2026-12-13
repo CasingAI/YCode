@@ -25,7 +25,7 @@
 4. **身份与执行根拆开**：列表身份、文件树、用户 Git 工具继续绑定原 `workspacePath` / `workspaceIdentity`；只有该会话 runtime 的执行根（`workingDirectory` + `workspaceRoot`）指向 worktree。身份键仍是 `workspaceIdentity?.trim() || workspacePath`。
 5. **绑定窗口**：attach 只允许 `persistence === "deferred"` 的草稿会话。提升后执行根冻结：不能再挂、不能拆。
 6. **清理语义**：草稿被丢弃（预热回收、切走未发送、订阅失败）→ `deleteSession` 拆 worktree 并删除该会话创建的分支；已提升的会话关闭 → 只关会话，worktree 与分支保留在磁盘上（供之后合并）。
-7. **路径归属**：worktree 建在跨平台用户数据目录 `~/.zcode/worktrees/<仓库指纹>/<sessionId>`（本地 CLI 所在机器；远程工作区 = 远端 Host 机器），不建在用户仓库内部，不让用户选目录。
+7. **路径归属**：worktree 建在跨平台用户数据目录 `~/.ycode/worktrees/<仓库指纹>/<sessionId>`（本地 CLI 所在机器；远程工作区 = 远端 Host 机器），不建在用户仓库内部，不让用户选目录。
 8. **远程工作区**：worktree 建在 Host 侧；UI tab 仍是原 identity。远程链路复用当前 Agent 进程，不另起 Host/Agent。
 9. **失败可见**：建树/挂载失败以稳定拒绝码回 ACK，UI toast 对应文案；用户工作区不动。
 
