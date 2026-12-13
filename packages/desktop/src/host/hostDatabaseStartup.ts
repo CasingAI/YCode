@@ -18,6 +18,11 @@ export function createHostDatabaseStartup(options: {
   env?: Record<string, string>;
   publish: (state: DatabaseStartupState) => void;
   initializeServices: () => Promise<void>;
+  /**
+   * 服务就绪后启动聊天库历史回填（docs/specs/desktop-database-channel-sharing.md）。
+   * 入参是启动期 CLI 上报的真实聊天库路径；回调内部负责记日志，不阻塞启动状态机。
+   */
+  startSessionHistoryBackfill?: (sessionDatabasePath: string) => void;
   onFailure: (error: unknown) => void;
 }) {
   const abort = new AbortController();
@@ -27,6 +32,8 @@ export function createHostDatabaseStartup(options: {
     publish: options.publish,
     prepare: async (report) => {
       const preparedPaths = new Set<string>();
+      // 多个工作目录通常共享同一条聊天库；只捕获第一次上报的真实路径。
+      let sessionDatabasePath: string | undefined;
       sampler = new StartupDiskSampler({ onSample: (disk) => coordinator.updateDisk(disk) });
       const currentSampler = sampler;
       const observePath = async (path: string) => {
@@ -98,9 +105,15 @@ export function createHostDatabaseStartup(options: {
                 finalDatabase: index === pendingDirectories.length - 1,
               }),
             observePath,
+            onSessionDatabaseDiscovered: (path) => {
+              sessionDatabasePath ??= path;
+            },
           });
         report("starting_services");
         await options.initializeServices();
+        // 回填属于启动后台任务（spec：不阻塞关键路径，失败只记日志）；
+        // 服务装配时通过 onChatHistoryTaskBackfillReady 注入的入口由宿主回调承接。
+        if (sessionDatabasePath) options.startSessionHistoryBackfill?.(sessionDatabasePath);
       } catch (error) {
         try {
           options.onFailure(error);

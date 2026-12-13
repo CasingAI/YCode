@@ -33,6 +33,7 @@
 | 8 | `packages/desktop/src/main/chromeCookieManager.ts` | Desktop 浏览器集成 | **例外**：浏览器外部 Cookie 库及其暂存副本 | 只读 | 外部来源，只读打开既有文件与副本；不混入产品请求队列，不套用产品执行契约 |
 | 9 | `apps/zcode-cli/packages/debug/server/sources.ts` | CLI debug 服务 | **例外**：诊断读取 | 只读 | 诊断专用只读入口，单列例外 |
 | 10 | `packages/shared/src/node/diskIoSqliteInstrumentation.ts` 等 | 共享节点工具 | 无产品连接 | — | 仅磁盘 IO 插桩与类型引用，非连接所有者；新增真实连接时必须重新登记 |
+| 11 | `packages/services/src/session/chatDbTaskBackfill.ts` | Host 聊天历史回填（规则见 `desktop-database-channel-sharing.md`） | CLI 会话库（与官方 ZCode 共享的 `db.sqlite`） | 只读 | 启动初始化完成后一次性只读枚举未归属工作区的会话行；写侧统一走登记 4 的任务索引库 insert-if-missing，不写聊天库、不触发其迁移，与官方 CLI 的读写经 WAL 只读连接与文件锁共存 |
 
 架构检查规则：生产代码（排除测试）不得在上表登记模块或例外之外直接打开数据库（以 `new DatabaseSync` 为检查点）。检查规则落在 `scripts/architecture/`，例外路径与上表逐项对应；已落地为 `scripts/architecture/database-open.mjs` 的 `databaseOpenViolations` 扫描（由 `scripts/architecture/index.mjs` 调用）：在模块主循环之外独立全文件扫描（覆盖未受管的 legacy 模块），排除测试文件与构建产物目录（dist/dist-server 等），登记路径集合与上表逐项对应；现有差异如实报告，不靠刷新基线消除违规。
 

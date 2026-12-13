@@ -80,6 +80,7 @@ import {
   OffPeakPermanentDispatchError,
   type HostApiNetworkTransport,
   type OffPeakRequestAuthBuilder,
+  type ChatDbTaskBackfillRun,
 } from "@zcode/services/node";
 import { createHostResourceUsageResponder } from "./hostResourceUsage.js";
 import { createHostArchivedSessionCache } from "./hostArchivedSessions.js";
@@ -1672,6 +1673,9 @@ console.error = (...args: unknown[]) => {
 let databaseStartup: ReturnType<typeof createHostDatabaseStartup> | undefined;
 const pendingStartupAttachments = new Map<string, () => void>();
 let activeServices: ServiceCollection | null = null;
+// createLocalServices 装配时注入的聊天库历史回填入口；databaseStartup 在服务就绪后
+// 用 CLI 上报的真实聊天库路径调用它（docs/specs/desktop-database-channel-sharing.md）。
+let chatHistoryTaskBackfillStart: ChatDbTaskBackfillRun | undefined;
 let activeHostApiNetworkTransport: HostApiNetworkTransport | null = null;
 /** 本地 host services 的资源遥测订阅；远端连接的订阅由各自的 connection handle 持有。 */
 let activeLocalResourceTelemetry: IDisposable | null = null;
@@ -3234,6 +3238,14 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           `local database startup failed attempt=${databaseStartup?.coordinator.snapshot.attemptId}`,
           error,
         ),
+      startSessionHistoryBackfill: (sessionDatabasePath) => {
+        const start = chatHistoryTaskBackfillStart;
+        if (!start) return;
+        // 启动后台回填：失败只记日志，不影响启动状态机（spec 产品规则 5）。
+        void start(sessionDatabasePath).catch((error) =>
+          logger.error("chat history task backfill failed", error),
+        );
+      },
       initializeServices: async () => {
         logger.info("initializing local services");
         // 在创建任何 CLI/Bash 之前加入 Host 生命周期 Job，让整棵后代树继承成员身份。
@@ -3272,6 +3284,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
               settingService,
               prepareLegacyAccountConnections,
               hostApiNetworkTransport,
+              onChatHistoryTaskBackfillReady: (run) => {
+                chatHistoryTaskBackfillStart = run;
+              },
               authorizeLocalMediaPreviewPath,
               runtimeProcessEnvPatch: msg.runtimeProcessEnvPatch,
               agentRuntimeContext: {

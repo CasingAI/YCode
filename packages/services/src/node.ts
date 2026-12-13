@@ -89,7 +89,6 @@ export type {
 export {
   setDataBaseDir,
   getDataBaseDir,
-  getZCodeDataRootDir,
   getYCodeDataRootDir,
   getYCodeAppConfigDir,
   getPersonalProviderConfigPath,
@@ -292,6 +291,7 @@ export { AutomationService, InvalidCronExprError } from "./session/automationSer
 export { OffPeakTaskRepo, OFF_PEAK_CLAIM_STALE_MS } from "./session/offPeakTaskRepo.js";
 // host 域终态回填 files_changed 复用现有 task diff 汇总。
 export { buildTaskChangeSummary } from "./session/taskChangeSummary.js";
+export type { ChatDbTaskBackfillResult, ChatDbTaskBackfillRun } from "./session/chatDbTaskBackfill.js";
 export { OffPeakTaskService } from "./session/offPeakTaskService.js";
 export { IOffPeakTaskService } from "./session/offPeakTask.js";
 export { createOffPeakServerClient, OffPeakServerError } from "./session/offPeakServerClient.js";
@@ -451,6 +451,10 @@ import {
   type ZCodeTaskIndexSyncer,
 } from "./zcode-agent/zcodeTaskIndexSyncer.js";
 import { TaskIndexRepo } from "./session/taskIndexRepo.js";
+import {
+  createChatDbTaskBackfill,
+  type ChatDbTaskBackfillRun,
+} from "./session/chatDbTaskBackfill.js";
 import type { SessionMessageSendRequested } from "#src/session/sessionMailbox.js";
 import { createFileWatcherService } from "./fileWatcher/fileWatcherService.js";
 import { createOAuthService } from "./oauth/oauthService.js";
@@ -1178,7 +1182,8 @@ export { isOfficialCuaPluginEnabledForWorkspace };
 
 export function hasGlobalCliZCodeCuaServer(env: NodeJS.ProcessEnv = process.env): boolean {
   const home = env.HOME?.trim() || homedir();
-  const configPath = join(home, ".zcode", "cli", "config.json");
+  // 用户级 CLI 配置随 YCode 私有根；官方 ZCode 的 ~/.zcode/cli 不再读取。
+  const configPath = join(home, ".ycode", "cli", "config.json");
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(configPath, "utf8"));
@@ -1418,6 +1423,8 @@ export function createLocalServices(options: {
   }) => Promise<void>;
   /** 闲时任务翻 schedulable 后请求宿主立即唤醒 scheduler（desktop host 注入 parentPort 转发）。 */
   onOffPeakSchedulerWakeRequested?: () => void;
+  /** Host 装配完成时注入回填入口；宿主用启动期 CLI 上报的聊天库路径启动枚举补行。 */
+  onChatHistoryTaskBackfillReady?: (run: ChatDbTaskBackfillRun) => void;
   // 注入点：默认 resolver 已能覆盖 dev/桌面/SSH 远端三类形态；
   // 测试或特殊宿主想强制走自定义 binary/参数时从这里注入。
   zcodeAgentCommandResolver?: ZCodeAgentCommandResolver;
@@ -1949,7 +1956,8 @@ export function createLocalServices(options: {
     const socketPath = resolveBrokerSocketPath();
     // standaloneHelperCandidatePaths 未在上游 exports 白名单——此处按同一规则枚举安装候选
     //（dev-desktop → dev/ 前缀；app 名一律取 helperConstants，不写字面量）。
-    const home = process.env.ZCODE_HOME?.trim() || join(homedir(), ".zcode");
+    // CUA helper 安装根随 YCode 私有目录；显式 ZCODE_HOME 仍然优先。
+    const home = process.env.ZCODE_HOME?.trim() || join(homedir(), ".ycode");
     const baseRoot = join(home, "computer-use");
     // 安装布局见上游 helperLauncher.resolveCuaHelperInstallRoot：dev 是独立子根 `dev/` 且 app
     // 名换成 DEV_HELPER_APP_NAME；preview 是独立子根 `preview/` 但**沿用**稳定 app 名
@@ -2459,6 +2467,24 @@ export function createLocalServices(options: {
     taskIndexRepo,
   });
   zcodeTaskIndexSyncerRef = zcodeTaskIndexSyncer;
+  // 任务索引库已与官方隔离：侧边栏历史在启动后从共享聊天库枚举补行
+  // （docs/specs/desktop-database-channel-sharing.md）。回填入口经宿主回调交付，
+  // 聊天库路径来自启动期 CLI 上报的真实库路径，不在 services 层做第二套路径解析。
+  const chatHistoryTaskBackfill = createChatDbTaskBackfill({
+    taskIndexRepo,
+    emitTaskListChanged: (meta) => {
+      zcodeTaskIndexSyncer.emitWorkspaceTaskListChanged(
+        {
+          workspacePath: meta.workspacePath,
+          workspaceIdentity: meta.workspaceIdentity,
+          taskId: meta.taskId,
+        },
+        meta,
+        "task_created",
+      );
+    },
+  });
+  options.onChatHistoryTaskBackfillReady?.(chatHistoryTaskBackfill.run);
   // The plugin can be toggled at runtime. Do not let a previously created resolver continue
   // health-checking/restarting Helper after disable, and create it lazily after enable.
   // 动态 resolver：isPluginEnabled 与 helper 创建用同一个 isCuaEnabledForContext 门控（dev mode 一致），

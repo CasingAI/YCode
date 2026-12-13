@@ -128,6 +128,8 @@ export async function prepareSessionStorage(options: {
   ) => void;
   preparedPaths?: Set<string>;
   observePath: (path: string) => Promise<void>;
+  /** CLI 经 startup/storagePath 帧上报的真实聊天库路径；回填只读枚举复用它，不在宿主侧重算路径。 */
+  onSessionDatabaseDiscovered?: (sessionDatabasePath: string) => void;
 }): Promise<void> {
   const command = resolveDefaultZCodeAgentCommand({
     workspacePath: options.cwd,
@@ -187,6 +189,7 @@ export async function prepareSessionStorage(options: {
               },
             );
             if (settled || failure || options.signal.aborted) return;
+            options.onSessionDatabaseDiscovered?.(preparedPath);
             const reuse = options.preparedPaths?.has(preparedPath) ?? false;
             if (!reuse) await options.observePath(frame.params.path);
             if (!settled && !failure && !options.signal.aborted)

@@ -11,6 +11,7 @@ const DATABASE_OPEN_REGISTERED = new Set([
   "apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts",
   "apps/zcode-cli/packages/debug/server/sources.ts",
   "packages/desktop/src/main/chromeCookieManager.ts",
+  "packages/services/src/session/chatDbTaskBackfill.ts",
   "packages/services/src/session/taskIndexRepo.ts",
   "packages/services/src/session/tasksDatabase/automationDatabase.ts",
   "packages/services/src/session/tasksDatabase/startup.ts",
