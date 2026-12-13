@@ -102,6 +102,7 @@ import type {
   WorkflowEvent,
   WorkflowRunListItem,
   ExecutionShellSelection,
+  PendingInputReservationOutcome,
 } from "@zcode/contracts";
 import type { NodeReplBrowserBroker } from "./node-repl-browser-broker.js";
 import type { SessionTranscriptMessage } from "../session-transcript.js";
@@ -734,17 +735,20 @@ export interface ZCodeApp {
       traceContext?: TraceContext;
     },
   ): Promise<boolean>;
-  /** sendQueuedNow 原子提升：reserve 后普通 drain/delete 不得消费该项。 */
+  /**
+   * sendQueuedNow 原子提升：reserve 后普通 drain/delete 不得消费该项。
+   * 拒绝结果可判别（权限挂起/已占用/投影缺目标），不得压成 boolean 误报占用。
+   */
   reserveQueueItem(
     pendingInputId: string,
     reservationId: string,
     options?: { traceContext?: TraceContext },
-  ): Promise<boolean>;
+  ): Promise<PendingInputReservationOutcome>;
   markQueueItemPromoting(
     pendingInputId: string,
     reservationId: string,
     options?: { traceContext?: TraceContext },
-  ): Promise<boolean>;
+  ): Promise<PendingInputReservationOutcome>;
   releaseQueueItemReservation(
     pendingInputId: string,
     reservationId: string,

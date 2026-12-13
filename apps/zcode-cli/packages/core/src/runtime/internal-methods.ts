@@ -24,6 +24,7 @@ import type {
   TurnSteerInput,
   TurnInputIntentMetadata,
   TurnSteerRejectReason,
+  PendingInputReservationOutcome,
   TurnSteerResult,
   TurnId,
   ContextSourceSnapshot,
@@ -237,12 +238,12 @@ export interface AgentRuntimeCoreMethods {
     pendingInputId: string;
     reservationId: string;
     traceContext: TraceContext;
-  }): Promise<boolean>;
+  }): Promise<PendingInputReservationOutcome>;
   markPendingInputPromoting(options: {
     pendingInputId: string;
     reservationId: string;
     traceContext: TraceContext;
-  }): Promise<boolean>;
+  }): Promise<PendingInputReservationOutcome>;
   releasePendingInputReservation(options: {
     pendingInputId: string;
     reservationId: string;

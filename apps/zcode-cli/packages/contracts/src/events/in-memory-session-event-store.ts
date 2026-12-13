@@ -217,6 +217,14 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
   }
 
   /**
+   * 游标钳点（append 序位游标的权威水位）：淘汰会缩短 events 数组，增量折叠据此
+   * 判定「live < 游标 → 淘汰发生过」，回退全量重折叠。O(1) 只读长度，不拷贝。
+   */
+  async liveAppendCount(input: { sessionID: SessionId }): Promise<number> {
+    return this.sessions.get(input.sessionID)?.events.length ?? 0;
+  }
+
+  /**
    * 自尾向前取最近匹配：逆序扫描首命中即停，不构造中间数组。
    */
   async latestEventOfTypes(input: {

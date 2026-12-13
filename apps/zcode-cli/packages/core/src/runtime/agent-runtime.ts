@@ -58,6 +58,7 @@ import type {
   TraceContext,
   TurnSteerInput,
   TurnInputIntentMetadata,
+  PendingInputReservationOutcome,
   TurnSteerResult,
   ToolCall,
   TurnState,
@@ -507,12 +508,12 @@ export interface AgentRuntime {
     pendingInputId: string;
     reservationId: string;
     traceContext?: TraceContext;
-  }): Promise<boolean>;
+  }): Promise<PendingInputReservationOutcome>;
   markPendingInputPromoting(options: {
     pendingInputId: string;
     reservationId: string;
     traceContext?: TraceContext;
-  }): Promise<boolean>;
+  }): Promise<PendingInputReservationOutcome>;
   releasePendingInputReservation(options: {
     pendingInputId: string;
     reservationId: string;

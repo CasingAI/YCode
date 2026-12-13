@@ -42,6 +42,24 @@ export type TurnSteerRejectReason =
   | "empty_input"
   | "input_too_large";
 
+/**
+ * sendQueuedNow 预留/推进准入结果（reservePendingInputById / markPendingInputPromoting）。
+ * 旧 boolean 返回把「权限挂起 / 已被占用 / 投影缺目标」压缩成同一个 false，bootstrap
+ * 只能统一误报 already reserved 并暂停队列；可判别结果让上层按真实原因给出独立
+ * reasonCode 与 UI 反馈（docs/specs/queue-item-command-admission.md）。
+ */
+export type PendingInputReservationOutcome =
+  | { kind: "granted" }
+  | {
+      kind: "rejected";
+      /**
+       * permissionPending=完全访问授权挂起；alreadyReserved=已被其他预留占用；
+       * targetNotFound=投影查不到目标轮次（排队项事件丢失或已消费）；
+       * ownerChanged=预留归属已变化（仅 markPromoting：并发释放/接管）。
+       */
+      reason: "permissionPending" | "alreadyReserved" | "targetNotFound" | "ownerChanged";
+    };
+
 // -----------------------------------------------
 // Session Event Store Port
 // -----------------------------------------------
@@ -85,6 +103,14 @@ export interface SessionEventStorePort {
     types?: readonly SessionEvent["type"][];
     limit: number;
   }): Promise<SessionEvent[]>;
+  /**
+   * 当前驻留的 append 数组长度（append 序位游标的权威水位）。
+   * 增量投影用 appendedCount 计数游标按位分页；瞬态事件淘汰会缩短数组，使淘汰前
+   * 的游标越界——越界后 eventsPage 返回空页，空页不等于「无新事件」。调用方以
+   * live < cachedCursor 检测淘汰并回退全量重折叠。可选方法：缺席语义为调用方
+   * 维持现状（不淘汰的 store 游标不会越界，无需钳点）。
+   */
+  liveAppendCount?(input: { sessionID: SessionId }): Promise<number>;
   /**
    * 自尾向前取最近匹配事件（清单 E4）：按类型过滤后返回最后一条，无匹配返回 null。
    * 只需终态/权限单条判定的调用点用此能力，避免全量读取。

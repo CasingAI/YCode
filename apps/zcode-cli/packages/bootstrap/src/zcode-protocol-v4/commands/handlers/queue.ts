@@ -8,6 +8,7 @@ import type {
   CommandPayloadMap,
   CommandResult,
 } from "@zcode/shared/zcode-protocol-v4";
+import type { PendingInputReservationOutcome } from "@zcode/contracts";
 import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { inputIntentMetadataFromQueueItem } from "../input-intent.js";
 import { startPromptTurn } from "../prompt-turn.js";
@@ -37,6 +38,43 @@ class V4QueueItemReservedError extends Error {
   constructor(queueItemId: string) {
     super(`v4 sendQueuedNow queue item already reserved: ${queueItemId}`);
     this.name = "V4QueueItemReservedError";
+  }
+}
+
+/** 完全访问授权挂起期间无法预留队列项；与真实占用分开，避免误导用户重试。 */
+class V4QueueItemPermissionPendingError extends Error {
+  readonly reasonCode = "guard.queueItemPermissionPending";
+  constructor(queueItemId: string) {
+    super(`v4 sendQueuedNow blocked by pending full-access permission: ${queueItemId}`);
+    this.name = "V4QueueItemPermissionPendingError";
+  }
+}
+
+/**
+ * Core 投影查不到该排队项的目标轮次（历史根因：事件淘汰使增量投影游标越界，
+ * 排队项事件丢失；也可能是项已消费）。与「已被占用」分开，UI 可给出准确反馈。
+ */
+class V4QueueItemUnavailableError extends Error {
+  readonly reasonCode = "guard.queueItemUnavailable";
+  constructor(queueItemId: string) {
+    super(`v4 sendQueuedNow queue item target unavailable: ${queueItemId}`);
+    this.name = "V4QueueItemUnavailableError";
+  }
+}
+
+/** 准入拒绝按真实原因映射 reasonCode；boolean 时代只能统一误报 already reserved。 */
+function reservationRejectionError(
+  queueItemId: string,
+  outcome: Extract<PendingInputReservationOutcome, { kind: "rejected" }>,
+): Error {
+  switch (outcome.reason) {
+    case "alreadyReserved":
+    case "ownerChanged":
+      return new V4QueueItemReservedError(queueItemId);
+    case "permissionPending":
+      return new V4QueueItemPermissionPendingError(queueItemId);
+    case "targetNotFound":
+      return new V4QueueItemUnavailableError(queueItemId);
   }
 }
 
@@ -227,8 +265,13 @@ async function sendQueuedNow(
       foregroundPromotionLeaseAcquired = true;
     };
     if (autoDrainPromotion) acquirePromotionLease("idle-only");
-    if (!(await record.app.reserveQueueItem(payload.queueItemId, reservationId, traceOptions))) {
-      throw new V4QueueItemReservedError(payload.queueItemId);
+    const reservation = await record.app.reserveQueueItem(
+      payload.queueItemId,
+      reservationId,
+      traceOptions,
+    );
+    if (reservation.kind !== "granted") {
+      throw reservationRejectionError(payload.queueItemId, reservation);
     }
     queueItemReserved = true;
     const objective =
@@ -253,10 +296,13 @@ async function sendQueuedNow(
         waitExcludeForegroundPromotionLeaseId: foregroundPromotionLeaseId,
       });
     }
-    if (
-      !(await record.app.markQueueItemPromoting(payload.queueItemId, reservationId, traceOptions))
-    ) {
-      throw new V4QueueItemReservedError(payload.queueItemId);
+    const promoting = await record.app.markQueueItemPromoting(
+      payload.queueItemId,
+      reservationId,
+      traceOptions,
+    );
+    if (promoting.kind !== "granted") {
+      throw reservationRejectionError(payload.queueItemId, promoting);
     }
     if (queueItem.kind === "compact") {
       // 队列项里冻结的模型选择（含绑定默认）必须在真正开跑时原样传下去；

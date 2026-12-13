@@ -568,6 +568,24 @@ function shouldRestoreQueuedComposerFromAck(status: CommandAck["status"]): boole
   return status === "accepted" || status === "duplicate";
 }
 
+/**
+ * 「立即发送」拒绝文案按 ack.reasonCode 选择。reasonCode 来自 Core 队列项准入的
+ * 可判别结果（docs/specs/queue-item-command-admission.md）：真实占用 / 权限挂起 /
+ * 目标消失各有文案；未知 reasonCode 回落到通用重试提示。
+ */
+function sendNowFailureMessageId(reasonCode: string | undefined): string {
+  switch (reasonCode) {
+    case "guard.queueItemReserved":
+      return "chat.queue.sendNowFailed.reserved";
+    case "guard.queueItemPermissionPending":
+      return "chat.queue.sendNowFailed.permissionPending";
+    case "guard.queueItemUnavailable":
+      return "chat.queue.sendNowFailed.unavailable";
+    default:
+      return "chat.queue.sendNowFailed.generic";
+  }
+}
+
 const SESSION_PANE_PROFILER_ID = "session-pane";
 
 /**
@@ -4155,11 +4173,14 @@ export function SessionPane({
         (ack) => {
           if (ack.status !== "accepted" && ack.status !== "noop") {
             logger.warn(`[v4-pane] sendQueuedNow 被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
+            // 失败必须可见：此前只写日志，用户点「立即」无任何反应（队列卡死报告的
+            // 核心体验）。reasonCode 由 Core 准入结果映射而来，按真实原因给文案。
+            toast(intl.formatMessage({ id: sendNowFailureMessageId(ack.reasonCode) }));
           }
         },
       );
     },
-    [dispatchCommand, focusTimelineToLatest, sessionId],
+    [dispatchCommand, focusTimelineToLatest, intl, sessionId],
   );
 
   const handleReorderQueueItem = useCallback(
@@ -4193,8 +4214,9 @@ export function SessionPane({
     );
     if (ack.status !== "accepted" && ack.status !== "noop") {
       logger.warn(`[v4-pane] 恢复暂停队列被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
+      toast(intl.formatMessage({ id: "chat.queue.resumeFailed" }));
     }
-  }, [dispatchCommand, sessionId]);
+  }, [dispatchCommand, intl, sessionId]);
 
   // 配置面 CAS 命令的 stale 重试。模型→思考深度→模式连续操作时，前一条命令的
   // revision bump 可能尚未回流到本地投影，直接用本地 revision 会被 CAS 判 stale。

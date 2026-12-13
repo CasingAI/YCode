@@ -246,6 +246,7 @@ export type {
   TurnCompletePayload,
   TurnStartedPayload,
   TurnSteerRejectReason,
+  PendingInputReservationOutcome,
   TurnSteerResult,
   TurnSteerSource,
   TurnId,

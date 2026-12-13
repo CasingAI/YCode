@@ -276,8 +276,8 @@ test("sendText 队列提升：冻结的声明回填 startPromptTurn 顶层参数
         sendOptions.push(options);
         return { kind: "started" as const, turnId: "turn-1", completion: Promise.resolve() };
       },
-      reserveQueueItem: async () => true,
-      markQueueItemPromoting: async () => true,
+      reserveQueueItem: async () => ({ kind: "granted" as const }),
+      markQueueItemPromoting: async () => ({ kind: "granted" as const }),
       removeQueueItem: async () => true,
       runtime: {
         getSessionModelSelection: () => undefined,
@@ -318,6 +318,55 @@ test("sendText 队列提升：冻结的声明回填 startPromptTurn 顶层参数
 
   assert.equal(sendOptions.length, 1);
   assert.deepEqual(sendOptions[0]!.modelExecution, { selectionScope: "execution" });
+});
+
+test("sendQueuedNow reserve 拒绝按真实原因映射 reasonCode", async () => {
+  // 回归防线：Core 的 boolean 返回曾把权限挂起/真实占用/投影缺目标压成同一个
+  // false，bootstrap 统一误报 guard.queueItemReserved 并暂停队列。
+  const cases = [
+    {
+      outcome: { kind: "rejected" as const, reason: "targetNotFound" as const },
+      reasonCode: "guard.queueItemUnavailable",
+    },
+    {
+      outcome: { kind: "rejected" as const, reason: "permissionPending" as const },
+      reasonCode: "guard.queueItemPermissionPending",
+    },
+    {
+      outcome: { kind: "rejected" as const, reason: "alreadyReserved" as const },
+      reasonCode: "guard.queueItemReserved",
+    },
+  ];
+  for (const item of cases) {
+    const record = {
+      app: {
+        sessionId: "send-reject",
+        reserveQueueItem: async () => item.outcome,
+      },
+      workspace: { workspacePath: "/tmp/workspace" },
+    } as unknown as V4SessionRecordView;
+    const host = {
+      getRecord: (sessionId: string) => (sessionId === "send-reject" ? record : undefined),
+      getQueueItem: () => ({
+        sourceCommandId: "cmd-9",
+        queueItemId: "q-4",
+        kind: "sendText",
+        text: "带图消息",
+        attachments: [],
+        dispatch: { state: "queued" },
+      }),
+    } as unknown as V4CommandCoreHost;
+
+    await assert.rejects(
+      NATIVE_HANDLERS.sendQueuedNow(host, {
+        commandId: "cmd-9",
+        sessionId: "send-reject",
+        payload: { queueItemId: "q-4" },
+      } as never),
+      (error: Error & { reasonCode?: string }) => error.reasonCode === item.reasonCode,
+      `reason=${item.outcome.reason} 应映射为 ${item.reasonCode}`,
+    );
+  }
 });
 
 test("目录投影：zcode 来源的文件头绑定照常投影", async () => {

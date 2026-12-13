@@ -40,6 +40,15 @@ fire-and-forget，失败只落 warn 日志，用户看到「点了没反应」�
 | 队列项是否正在派发     | v4 投影 `queueItem.dispatch`            | `"queued"` = 可操作；`"reserved"` / `"promoting"` = 正在派发 |
 | runtime 侧是否已被占用 | core runtime `pendingInputReservations` | `removePendingInputById` 在被他人预留时返回 false            |
 
+所有者分层（三层各管一段，不得互相代替）：
+
+- **Core runtime**持有预留与执行事实：`pendingInputReservations`（进程内存，防多端/防 drain
+  重复提升）、`foregroundPromotionLease`、排队项事件本身。准入结果只由它给出。
+- **CLI bootstrap**负责自动发送策略（auto-drain 授权位、promotion lease 编排、失败重暂停），
+  把 Core 的准入结果映射成带 `reasonCode` 的拒绝。
+- **UI 只展示结果**：队列面板与暂停横幅只读投影 `queue.pauseReason` / `queue.autoDrain`，
+  不本地推导失败原因；命令拒绝通过 toast 反馈（见 §5）。
+
 裁决顺序（`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/handlers/queue.ts`）：
 
 ```text
@@ -48,8 +57,21 @@ dispatch.state ≠ queued → 拒绝(guard.queueItemReserved)        // 正在�
 removeQueueItem 失败    → noop(queue.itemMissing)               // 竞态：已被并发消费
 ```
 
-`sendQueuedNow` 不走上面这条链：它有更强的 reserve → promote → remove 协议（`reserveQueueItem`
-抢占失败即 `guard.queueItemReserved`），准入判据由该协议自己给。
+`sendQueuedNow` 不走上面这条链：它有更强的 reserve → promote → remove 协议，准入判据由该协议
+自己给。Core 的 `reservePendingInputById` / `markPendingInputPromoting` 返回可判别结果
+（`PendingInputReservationOutcome`，`@zcode/contracts`），拒绝原因不再压成 boolean：
+
+```text
+granted                                   → 继续
+rejected: alreadyReserved / ownerChanged  → guard.queueItemReserved        // 已被占用或预留归属已变
+rejected: permissionPending               → guard.queueItemPermissionPending // 完全访问授权挂起
+rejected: targetNotFound                  → guard.queueItemUnavailable     // 投影查不到目标轮次
+```
+
+历史教训：boolean 返回曾把三种失败压成同一个 false，bootstrap 统一误报
+`guard.queueItemReserved` 并暂停队列——与投影丢项（见 §5）叠加后，用户看到的是
+「点『立即』没反应、队列卡死」。UI 按 `reasonCode` 给 toast 文案
+（`chat.queue.sendNowFailed.*`），未知 reasonCode 回落通用提示。
 
 ## 4. 事件顺序（删除）
 
@@ -90,16 +112,76 @@ reserved / promoting                    → guard.queueItemReserved，不回填
 guide 与 queue 共用 `queueItemId` 与 `pendingInputId`，不新增命令。完整语义见
 `docs/specs/pending-guide-withdraw.md`。
 
-## 5. 负面边界
+## 4.1 事件顺序（立即发送）
+
+`sendQueuedNow`（`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/handlers/queue.ts`）：
+
+```text
+UI 点「立即」
+  → sendQueuedNow 命令
+  → reserveQueueItem → Core append dispatch=reserved 事件（失败 → 按 reasonCode 拒绝，无事件）
+  → promotion lease（auto-drain 用 idle-only；手动提升用 after-current）
+  → stop barrier（手动提升才抢占；goal-pause → abort，只 abort 不 await）
+  → markQueueItemPromoting → Core append dispatch=promoting 事件
+  → startPromptTurn / startManualCompact / applyGoalCommand
+  → start admitted → removeQueueItem（TurnSteerDiscarded / session_input settled）
+  → 投影 queue patch → 客户端快照更新
+
+失败回滚：start 之前任一步失败 → releaseQueueItemReservation
+  → Core append dispatch=queued 事件，原项原位保留；
+  start admitted 之后不得 release（否则 remove 异常时另一端会重复执行），
+  保持 promoting 供显式 resync/故障处理。
+```
+
+自动发送（auto-drain，`apps/zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts`）失败时
+重新 `setQueueAutoDrain(false)`，队列经投影 pauseReason 暂停，保留原项交用户显式恢复；
+只有 promotion lease 忙（`guard.queuePromotionBusy`，`V4QueuePromotionLeaseUnavailableError`）
+才走 `scheduleAutoDrainRetry` 延迟重试，不暂停。
+
+## 5. 事件保留与投影完整性（游标钳点）
+
+排队项的准入依赖 Core 投影里的 `pendingSteerInputs`（`targetTurnId` 推导、drain 顺序都以它为
+准）。Core 投影由内存事件库增量折叠（`rebuildProjection`，缓存「已折叠投影 + 已折叠序号 +
+已消费追加序位」），而事件库按 turn-window 保留策略淘汰瞬态事件——这引入过一条数据丢失链：
+
+```text
+turn N+1 的 TurnStarted 触发淘汰 turn N 的瞬态流事件
+  → 内存 append 数组缩短
+  → 增量折叠游标 cached.appendedCount（按淘汰前总数计数）越界
+  → eventsPage 返回空页，空页被当作「无新事件」
+  → 陈旧缓存被信任，淘汰后追加的事件（含 TurnSteerQueued 排队项）永不进入投影
+  → reserve 查不到 targetTurnId 返回 false
+  → bootstrap 误报 guard.queueItemReserved 并暂停队列
+  → 失败的 reserve 不产生新事件，陈旧永不收敛（重试也失败）
+```
+
+修复语义（`apps/zcode-cli/packages/core/src/runtime/methods/message-persistence.ts`）：
+
+1. `SessionEventStorePort` 新增可选 `liveAppendCount`（当前驻留 append 数组长度，O(1)）。
+   `rebuildProjection` 折叠前先做**游标钳点**：`live < cached.appendedCount` 即淘汰发生过，
+   丢弃缓存整段重折叠。store 缺该能力时维持现状（不淘汰的 store 游标不会越界）。
+2. 游标在界内但事件错位时，既有的 raw seq 连续性校验仍然兜底（缺口 → 全量重折叠）。
+3. 已折叠的 `StreamingToolLedgerUpdated` 台账事实随缓存保留；淘汰后的全量重折叠会丢失已被
+   淘汰源事件的台账——这是与既有 seq 缺口路径一致的刻意取舍（见
+   `session-event-retention.ts` 注释），不为此叠加兜底分支。
+
+验收方式：`apps/zcode-cli/packages/core/test/projection-cursor-eviction.test.ts` 以确定性序列
+复现（淘汰 ≥1 条 + 追加 1 条排队项，修复前断言失败、修复后通过），另有「淘汰后追加事件数
+超过淘汰数时缺口路径自愈」的回归用例。
+
+## 6. 负面边界
 
 - 不放宽其它 CAS 命令：行目标类命令（`editUserQuery` / `retryTurn` / `forkAssistant` /
   `setAssistantFeedback` / `applyFileRewind`）与配置类命令仍按各自的准入规则裁决。
 - 不改信封 schema：`baseRevision` 依然必带。
-- 不新增 renderer 本地队列状态：队列面板仍然只读投影。
+- 不新增 renderer 本地队列状态：队列面板仍然只读投影；暂停横幅沿用投影
+  `pauseReason` 的三档文案（stopped / error / generic），不为 auto-drain 失败新增档位。
 - 不为删除失败新增 toast：队列面板保持安静，失败仍走 warn 日志；UI 已按
-  `dispatch.state !== "queued"` 禁用该行的按钮。
+  `dispatch.state !== "queued"` 禁用该行的按钮。「立即」失败与「继续」拒绝例外：二者没有
+  按钮禁用等前置可见性，失败必须有 toast 反馈（§3 的 reasonCode 文案与
+  `chat.queue.resumeFailed`）。
 
-## 6. 验收
+## 7. 验收
 
 1. Web 端：会话运行中排一条消息，等 CLI 侧 revision 推进（再排一条、跑一轮工具）后再点「移除」——
    该项被删除，不出现「点了没反应」。
@@ -108,10 +190,16 @@ guide 与 queue 共用 `queueItemId` 与 `pendingInputId`，不新增命令。�
 4. 目标项正在派发（`dispatch.state` 为 `reserved` / `promoting`）时删除——被拒绝，该项不被删除。
 5. `deleteQueueItem` 仍必须携带 `baseRevision`；缺失时信封解析即拒（`proto.invalidPayload`）。
 6. `editUserQuery` 等行目标命令在 revision 落后时仍判 `proto.staleRevision`，语义不变。
+7. 淘汰后追加的排队项必须出现在 Core 投影中（§5 的复现测试）。
+8. reserve 拒绝按真实原因映射：`targetNotFound` → `guard.queueItemUnavailable`、
+   `permissionPending` → `guard.queueItemPermissionPending`、`alreadyReserved` /
+   `ownerChanged` → `guard.queueItemReserved`；UI 对「立即」拒绝显示对应 toast。
 
-单元测试：`apps/zcode-cli/packages/bootstrap/test/queueItemCommandAdmission.test.ts`。
+单元测试：`apps/zcode-cli/packages/bootstrap/test/queueItemCommandAdmission.test.ts`、
+`apps/zcode-cli/packages/bootstrap/test/commandModelBindingCompact.test.ts`（reasonCode 映射）、
+`apps/zcode-cli/packages/core/test/projection-cursor-eviction.test.ts`（投影完整性）。
 
-## 7. 非目标
+## 8. 非目标
 
 - 不做「客户端重试直到 revision 命中」的通用 CAS 重试机制（配置类命令已有自己的有界重试，
   见 `packages/ui/src/v4/SessionPane.tsx` 的 `dispatchConfigCas`）。

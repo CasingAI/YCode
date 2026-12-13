@@ -18,6 +18,7 @@ import type {
   MessageId,
   ModelSelection,
   ModelSelectionOrigin,
+  PendingInputReservationOutcome,
   PendingSteerInputInfo,
   PendingTurnInput,
   QueryId,
@@ -629,18 +630,27 @@ export async function reservePendingInputById(
     reservationId: string;
     traceContext: TraceContext;
   },
-): Promise<boolean> {
-  if (this.permissionFullAccessPending || this.pendingInputReservations.has(options.pendingInputId))
-    return false;
+): Promise<PendingInputReservationOutcome> {
+  // 失败原因必须可判别：boolean 曾把权限挂起/真实占用/投影缺目标压缩成同一个
+  // false，bootstrap 统一误报 already reserved 并暂停队列（bug 根因之一）。
+  if (this.permissionFullAccessPending) {
+    return { kind: "rejected", reason: "permissionPending" };
+  }
+  if (this.pendingInputReservations.has(options.pendingInputId)) {
+    return { kind: "rejected", reason: "alreadyReserved" };
+  }
   if (unpublishedPermissionGrants.has(this)) await recoverPendingPermissionGrant(this);
   const targetTurnId = await pendingInputTargetTurnId(this, options.pendingInputId);
   // rebuildProjection 上方有 await；落锁前必须复查，避免两端同时读到未占用。
-  if (
-    !targetTurnId ||
-    this.permissionFullAccessPending ||
-    this.pendingInputReservations.has(options.pendingInputId)
-  )
-    return false;
+  if (this.permissionFullAccessPending) {
+    return { kind: "rejected", reason: "permissionPending" };
+  }
+  if (this.pendingInputReservations.has(options.pendingInputId)) {
+    return { kind: "rejected", reason: "alreadyReserved" };
+  }
+  if (!targetTurnId) {
+    return { kind: "rejected", reason: "targetNotFound" };
+  }
   this.pendingInputReservations.set(options.pendingInputId, options.reservationId);
   try {
     await appendPendingInputDispatch(this, {
@@ -648,7 +658,7 @@ export async function reservePendingInputById(
       state: "reserved",
       targetTurnId,
     });
-    return true;
+    return { kind: "granted" };
   } catch (error) {
     this.pendingInputReservations.delete(options.pendingInputId);
     throw error;
@@ -662,18 +672,20 @@ export async function markPendingInputPromoting(
     reservationId: string;
     traceContext: TraceContext;
   },
-): Promise<boolean> {
+): Promise<PendingInputReservationOutcome> {
   if (this.pendingInputReservations.get(options.pendingInputId) !== options.reservationId) {
-    return false;
+    return { kind: "rejected", reason: "ownerChanged" };
   }
   const targetTurnId = await pendingInputTargetTurnId(this, options.pendingInputId);
-  if (!targetTurnId) return false;
+  if (!targetTurnId) {
+    return { kind: "rejected", reason: "targetNotFound" };
+  }
   await appendPendingInputDispatch(this, {
     ...options,
     state: "promoting",
     targetTurnId,
   });
-  return true;
+  return { kind: "granted" };
 }
 
 export async function releasePendingInputReservation(
