@@ -16,7 +16,7 @@ test("默认子代理状态新路径指向 .ycode，旧文件原样保留但不�
   process.env.HOME = home;
   try {
     const storageRoot = await resolveZCodeStorageRoot({ homeDir: home });
-    assert.equal(storageRoot, join(home, ".zcode"));
+    assert.equal(storageRoot, join(home, ".ycode"));
     assert.equal(
       await resolveSubagentStateFile({ homeDir: home }),
       join(home, ".ycode", "v2", "agents-state.json"),
@@ -25,8 +25,9 @@ test("默认子代理状态新路径指向 .ycode，旧文件原样保留但不�
       await resolveYCodeSubagentStateFile({ homeDir: home }),
       join(home, ".ycode", "v2", "agents-state.json"),
     );
-    const legacyPath = join(storageRoot, "v2", "agents-state.json");
-    await mkdir(join(storageRoot, "v2"), { recursive: true });
+    // 官方目录下的旧状态文件归属官方：原样保留，也不作为 YCode 的导入源。
+    const legacyPath = join(home, ".zcode", "v2", "agents-state.json");
+    await mkdir(join(home, ".zcode", "v2"), { recursive: true });
     await writeFile(
       legacyPath,
       JSON.stringify({
@@ -69,9 +70,9 @@ test("自定义 storage.dir 下的新路径复用同一解析，不改整个 sto
   process.env.HOME = home;
   try {
     const customRoot = join(home, "custom-root");
-    await mkdir(join(home, ".zcode", "cli"), { recursive: true });
+    await mkdir(join(home, ".ycode", "cli"), { recursive: true });
     await writeFile(
-      join(home, ".zcode", "cli", "config.json"),
+      join(home, ".ycode", "cli", "config.json"),
       JSON.stringify({ storage: { dir: customRoot } }),
     );
     assert.equal(await resolveZCodeStorageRoot({ homeDir: home }), customRoot);

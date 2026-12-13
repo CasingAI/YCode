@@ -1,6 +1,7 @@
 /**
- * 数据根解析：始终扫描家目录下的 .zcode 与 .ycode；配置了自定义数据目录时，再扫描该目录下两者。
- * 路径来源由调用方注入（desktop host 传 homedir 与 getDataBaseDir），模块内不读环境变量。
+ * 数据根解析：始终扫描家目录下的 .ycode；配置了自定义数据目录时，再扫描该目录下的 .ycode。
+ * `.zcode` 归官方 ZCode，YCode 的存储统计不再读取。路径来源由调用方注入
+ * （desktop host 传 homedir 与 getDataBaseDir），模块内不读环境变量。
  */
 import { join, resolve } from "node:path";
 import type { RootsResolverPort } from "../app/ports.js";
@@ -15,29 +16,17 @@ export function resolveStorageRoots(params: {
   const hasCustomDataBaseDir = dataBase !== home;
   const roots: StorageRootSpec[] = [
     {
-      id: "home",
-      path: join(home, ".zcode"),
-      hasCustomDataBaseDir,
-    },
-    {
       id: "ycodeHome",
       path: join(home, ".ycode"),
       hasCustomDataBaseDir,
     },
   ];
   if (hasCustomDataBaseDir) {
-    roots.push(
-      {
-        id: "dataBaseDir",
-        path: join(dataBase, ".zcode"),
-        hasCustomDataBaseDir,
-      },
-      {
-        id: "ycodeDataBaseDir",
-        path: join(dataBase, ".ycode"),
-        hasCustomDataBaseDir,
-      },
-    );
+    roots.push({
+      id: "ycodeDataBaseDir",
+      path: join(dataBase, ".ycode"),
+      hasCustomDataBaseDir,
+    });
   }
   return roots;
 }

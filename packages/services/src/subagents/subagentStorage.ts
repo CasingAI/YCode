@@ -41,10 +41,11 @@ export async function resolveYCodeSubagentStateFile(
 export async function resolveZCodeStorageRoot(options?: SubagentStorageOptions): Promise<string> {
   const config = await readUserCliConfig(options);
   const storage = isObjectRecord(config.storage) ? config.storage : {};
+  // 缺省存储根随 YCode 私有目录（~/.ycode）；官方 ZCode 的 ~/.zcode 不再作为回退。
   const storageDir =
     typeof storage.dir === "string" && storage.dir.trim().length > 0
       ? storage.dir.trim()
-      : "~/.zcode";
+      : "~/.ycode";
   return resolveConfigPath(storageDir, options);
 }
 
@@ -59,8 +60,9 @@ async function readUserCliConfig(
   options?: SubagentStorageOptions,
 ): Promise<Record<string, unknown>> {
   try {
+    // 用户级 CLI 配置随 YCode 私有根（~/.ycode/cli/config.json）。
     const raw = await readFile(
-      join(resolveUserHomeDir(options), ".zcode", "cli", "config.json"),
+      join(resolveUserHomeDir(options), ".ycode", "cli", "config.json"),
       "utf8",
     );
     const parsed = JSON.parse(raw) as unknown;

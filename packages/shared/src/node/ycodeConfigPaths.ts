@@ -20,7 +20,9 @@ export function resolveYCodeSubagentStatePath(
   homeDir = resolveYCodeHomeDir(),
 ): string {
   const root = resolve(storageRoot);
-  return root === resolve(homeDir, ".zcode")
+  // 缺省存储根（旧 ~/.zcode 与新 ~/.ycode）都折叠到 <home>/.ycode/v2，
+  // 避免新默认根产生 ~/.ycode/.ycode/v2 嵌套；旧 ~/.zcode 是官方目录，不再落盘。
+  return root === resolve(homeDir, ".zcode") || root === resolve(homeDir, ".ycode")
     ? join(homeDir, ".ycode", "v2", "agents-state.json")
     : join(root, ".ycode", "v2", "agents-state.json");
 }
@@ -72,9 +74,13 @@ export function resolveYCodeDataBaseDirSync(env: NodeJS.ProcessEnv = process.env
   return resolveYCodeHomeDir(env);
 }
 
-/** 官方插件缓存根：bundled seed 与官方市场安装共用，与第三方插件存储分离。 */
+/**
+ * 官方插件缓存根：bundled seed 与官方市场安装共用，与第三方插件存储分离。
+ * 用 official-plugins 独立子目录，避免默认配置（storage.dir=~/.ycode）下
+ * 第三方插件根 ~/.ycode/cli/plugins 与官方根重合导致双重发现。
+ */
 export function resolveOfficialPluginStorageRoot(dataBaseDir: string): string {
-  return join(dataBaseDir, ".ycode", "cli", "plugins");
+  return join(dataBaseDir, ".ycode", "cli", "official-plugins");
 }
 
 let startupDatabaseMode: Promise<boolean> | undefined;

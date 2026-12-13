@@ -60,7 +60,7 @@ test("数据库默认共享，不继承旧设置；显式数据根优先", async
       const {join} = await import('node:path');
       assert.equal(await p.initializeYCodeDatabaseMode(), false);
       assert.equal(await p.resolveYCodeStartupDataBaseDir(), process.env.HOME);
-      assert.equal(paths.getTasksIndexDatabasePath(), join(process.env.HOME, '.zcode', 'v2', 'tasks-index.sqlite'));
+      assert.equal(paths.getTasksIndexDatabasePath(), join(process.env.HOME, '.ycode', 'v2', 'tasks-index.sqlite'));
       assert.equal(p.resolveYCodeSessionDatabasePath('~/.zcode/cli/db/db.sqlite'), '~/.zcode/cli/db/db.sqlite');
       assert.equal(await p.resolveYCodeStartupDataBaseDir({...process.env, ZCODE_DATA_BASE_DIR:'/explicit'}), '/explicit');
     `);
@@ -141,33 +141,33 @@ test("非法新设置使用默认模式，合法新设置解析数据根", async
   }
 });
 
-test("渠道隔离根只隔离非数据库数据；任务索引库与默认工作区留在共享根", async () => {
+test("数据根隔离：任务索引、默认工作区与应用配置并入 .ycode 私有根", async () => {
   const f = await fixture();
   try {
     await f.run(
       `
       const {join} = await import('node:path');
-      const {homedir} = await import('node:os');
-      const shared = join(homedir(), '.zcode');
-      // 数据库不跟随渠道隔离根：各渠道共用同一份任务历史。
-      assert.equal(paths.getTasksIndexDatabasePath(), join(shared, 'v2', 'tasks-index.sqlite'));
-      // 默认工作区是共享库里的会话寻址键，跟随隔离根会多出一条 default 谱系。
-      assert.equal(paths.getConversationWorkspaceDir(), join(shared, 'workspace', 'default'));
-      // 会话快照不是数据库，按渠道隔离留在隔离根。
+      // 任务索引库始终私有，跟随数据根的 .ycode，不再读取共享根。
+      assert.equal(paths.getTasksIndexDatabasePath(), join(process.env.ZCODE_DATA_BASE_DIR, '.ycode', 'v2', 'tasks-index.sqlite'));
+      // 默认工作区同样是私有数据，随数据根隔离。
+      assert.equal(paths.getConversationWorkspaceDir(), join(process.env.ZCODE_DATA_BASE_DIR, '.ycode', 'workspace', 'default'));
+      // 会话快照留在私有根。
       assert.equal(
         paths.getLegacyTaskSessionSnapshotPath('/workspace/demo', 'task-1'),
         join(
           process.env.ZCODE_DATA_BASE_DIR,
-          '.zcode',
+          '.ycode',
           'v2',
           'sessions',
           paths.getWorkspaceHash('/workspace/demo'),
           'task-1.json',
         ),
       );
-      // 非数据库数据仍然按渠道隔离。
-      assert.equal(paths.getAppConfigDir(), join(process.env.ZCODE_DATA_BASE_DIR, '.zcode', 'v2'));
+      // 应用配置根并入 .ycode：凭据、遥测等不再写进官方 .zcode 目录。
+      assert.equal(paths.getAppConfigDir(), join(process.env.ZCODE_DATA_BASE_DIR, '.ycode', 'v2'));
       assert.equal(paths.getPersonalProviderConfigPath(), join(process.env.ZCODE_DATA_BASE_DIR, '.ycode', 'v2', 'provider_config.json'));
+      // 独立数据库开关只影响聊天库，不改变任务索引路径。
+      assert.equal(paths.getTasksIndexDatabasePath(), paths.getYCodeTasksIndexDatabasePath());
     `,
       { ZCODE_DATA_BASE_DIR: join(f.home, ".zcode-dev-home") },
     );
@@ -185,8 +185,9 @@ test("Windows 下 MSYS 风格 HOME 不会把数据根落到错位目录", async 
       const {join} = await import('node:path');
       const {homedir} = await import('node:os');
       // Windows 的 HOME 可能是 MSYS 风格（/c/Users/<name>），真实主目录取 os.homedir()。
-      assert.equal(paths.getTasksIndexDatabasePath(), join(homedir(), '.zcode', 'v2', 'tasks-index.sqlite'));
-      assert.equal(paths.getAppConfigDir(), join(homedir(), '.zcode', 'v2'));
+      assert.equal(paths.getTasksIndexDatabasePath(), join(homedir(), '.ycode', 'v2', 'tasks-index.sqlite'));
+      assert.equal(paths.getConversationWorkspaceDir(), join(homedir(), '.ycode', 'workspace', 'default'));
+      assert.equal(paths.getAppConfigDir(), join(homedir(), '.ycode', 'v2'));
     `,
       { HOME: "/c/Users/msys-home" },
     );

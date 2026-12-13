@@ -1,10 +1,9 @@
 /* path 规则集中维护：旧 task 快照与 provider 配置路径仍在这里收口。 */
 import { cp, lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { basename, join, win32 } from "node:path";
+import { basename, join, resolve, win32 } from "node:path";
 import { homedir } from "node:os";
 import { DATA_BASE_DIR_FORBIDDEN_WINDOWS_INSTALL_DIR_ERROR_CODE } from "@zcode/shared";
-import { getYCodeIndependentDatabaseMode } from "@zcode/shared/node";
 
 let _dataBaseDir: string | null = null;
 const AUTOMATION_DATABASE_FILENAME = "automations.sqlite";
@@ -43,27 +42,13 @@ export function getDataBaseDir(): string {
   return defaultDataBaseDir;
 }
 
-/** {dataBaseDir}/.zcode */
-export function getZCodeDataRootDir(): string {
-  return join(getDataBaseDir(), ".zcode");
-}
-
 /**
- * 共享数据根：真实用户主目录下的 .zcode，**不跟随渠道隔离根**。
+ * Y Code 私有数据根：{dataBaseDir}/.ycode。
  *
- * 默认模式下，任务索引库与官方 ZCode 的会话库使用同一个 home，侧边栏才能共享历史。
- * 自动化调度不用共享根（docs/specs/desktop-database-channel-sharing.md）。
+ * 与官方 ZCode 之间仅共享聊天记录库（~/.zcode/cli/db/db.sqlite），其余全部私有数据
+ * 都落在这里（docs/specs/ycode-official-data-isolation.md）。{dataBaseDir}/.zcode 下
+ * 不再有任何 Y Code 私有写入。
  */
-function getSharedDataRootDir(): string {
-  return join(homedir(), ".zcode");
-}
-
-/** 共享会话索引所在的 v2 目录。 */
-function getSharedAppConfigDir(): string {
-  return join(getSharedDataRootDir(), "v2");
-}
-
-/** {dataBaseDir}/.ycode：YCode 专属用户配置根（docs/specs/ycode-user-config-isolation.md）。 */
 export function getYCodeDataRootDir(): string {
   return join(getDataBaseDir(), ".ycode");
 }
@@ -83,25 +68,29 @@ export function getAutomationDatabasePath(): string {
   return join(getYCodeAppConfigDir(), AUTOMATION_DATABASE_FILENAME);
 }
 
-/** {dataBaseDir}/.ycode/v2/tasks-index.sqlite：独立模式下的全新库位置。 */
+/** 任务索引库固定在 {dataBaseDir}/.ycode/v2/tasks-index.sqlite：索引是 Y Code 私有投影，不与官方共享。 */
 export function getYCodeTasksIndexDatabasePath(): string {
   return join(getYCodeAppConfigDir(), "tasks-index.sqlite");
 }
 
 /**
- * 非项目对话共享的真实工作目录；默认 ~/.zcode/workspace/default。
+ * 非项目对话共享的真实工作目录：{dataBaseDir}/.ycode/workspace/default。
  *
- * 该目录是共享会话库里的寻址键（会话 cwd）：跟随隔离根会在同一份共享库里留下两条
- * default 谱系，侧边栏多出一个"默认工作区"分组。它是空的暂存目录，共享不泄露数据。
+ * 隔离后新会话以该目录为寻址键；共享聊天库中旧默认工作区谱系（真实主目录
+ * ~/.zcode/workspace/default）仅作历史归属匹配，不再执行命令或创建文件。
  */
 export function getConversationWorkspaceDir(): string {
-  if (getYCodeIndependentDatabaseMode()) return join(getZCodeDataRootDir(), "workspace", "default");
-  return join(getSharedDataRootDir(), "workspace", "default");
+  return join(getYCodeDataRootDir(), "workspace", "default");
 }
 
-/** {dataBaseDir}/.zcode/v2 */
+/**
+ * {dataBaseDir}/.ycode/v2：应用配置根（凭据、证书、遥测、会话快照等）。
+ *
+ * 隔离改造并入 .ycode：与 getYCodeAppConfigDir 同目录，文件名集合不相交
+ * （docs/specs/ycode-official-data-isolation.md）。
+ */
 export function getAppConfigDir(): string {
-  return join(getZCodeDataRootDir(), "v2");
+  return getYCodeAppConfigDir();
 }
 
 function readEnvValue(env: Record<string, string | undefined>, key: string): string | undefined {
@@ -209,15 +198,15 @@ export function validateDataBaseDirTarget(
 }
 
 export function getExportLogStageDir(): string {
-  return join(getZCodeDataRootDir(), "export-log-stage");
+  return join(getYCodeDataRootDir(), "export-log-stage");
 }
 
 export function getExportLogDir(): string {
-  return join(getZCodeDataRootDir(), "export-log");
+  return join(getYCodeDataRootDir(), "export-log");
 }
 
 export function getFeedbackRootDir(): string {
-  return join(getZCodeDataRootDir(), "feedback");
+  return join(getYCodeDataRootDir(), "feedback");
 }
 
 export function getFeedbackAttachmentDir(): string {
@@ -229,19 +218,18 @@ export function getFeedbackLogArchiveDir(): string {
 }
 
 export function getGitCheckpointIndexRootDir(): string {
-  return join(getZCodeDataRootDir(), "git-checkpoint-index");
+  return join(getYCodeDataRootDir(), "git-checkpoint-index");
 }
 
 /**
  * 任务索引库路径。
  *
- * 共享模式：<home>/.zcode/v2/tasks-index.sqlite，**不跟随渠道隔离根**——各渠道必须
- * 共用同一份任务历史（docs/specs/desktop-database-channel-sharing.md）。
- * 独立模式：<dataBaseDir>/.ycode/v2/tasks-index.sqlite，完全隔离。
+ * 始终位于 <dataBaseDir>/.ycode/v2/tasks-index.sqlite，跟随 Y Code 私有数据根，
+ * 不再读取真实主目录 ~/.zcode/v2 的共享索引（docs/specs/desktop-database-channel-sharing.md）。
+ * 侧边栏历史经启动枚举从共享聊天库回填。
  */
 export function getTasksIndexDatabasePath(): string {
-  if (getYCodeIndependentDatabaseMode()) return getYCodeTasksIndexDatabasePath();
-  return join(getSharedAppConfigDir(), "tasks-index.sqlite");
+  return getYCodeTasksIndexDatabasePath();
 }
 
 /** workspace 级身份键：远程优先使用 workspaceIdentity，本地回退 workspacePath。 */
@@ -258,15 +246,15 @@ export function getWorkspaceHash(workspacePath: string, workspaceIdentity?: stri
 }
 
 /**
- * ~/.zcode/v2/sessions/{workspaceHash}
+ * {dataBaseDir}/.ycode/v2/sessions/{workspaceHash}
  *
- * 会话快照不是数据库，按渠道隔离规则留在 app 配置根（隔离根生效）。
+ * 会话快照是派生数据，按数据根隔离规则留在应用配置根。
  */
 function getTaskSessionDir(workspacePath: string, workspaceIdentity?: string): string {
   return join(getAppConfigDir(), "sessions", getWorkspaceHash(workspacePath, workspaceIdentity));
 }
 
-/** ~/.zcode/v2/sessions/{workspaceHash}/{taskId}.json */
+/** {dataBaseDir}/.ycode/v2/sessions/{workspaceHash}/{taskId}.json */
 export function getLegacyTaskSessionSnapshotPath(
   workspacePath: string,
   taskId: string,
@@ -275,7 +263,7 @@ export function getLegacyTaskSessionSnapshotPath(
   return join(getTaskSessionDir(workspacePath, workspaceIdentity), `${taskId}.json`);
 }
 
-/** ~/.zcode/v2/sessions/{workspaceHash}/{taskId}.deleted.json */
+/** {dataBaseDir}/.ycode/v2/sessions/{workspaceHash}/{taskId}.deleted.json */
 export function getLegacyDeletedTaskSessionSnapshotPath(
   workspacePath: string,
   taskId: string,
@@ -285,12 +273,18 @@ export function getLegacyDeletedTaskSessionSnapshotPath(
 }
 
 /**
- * Copy the .zcode/v2 and .ycode/v2 data directories when the user changes the base dir.
+ * Copy the .ycode/v2 data directory when the user changes the base dir.
  * Excludes setting.json and its transient atomic-write siblings — bootstrap
  * state must only live at the default homedir location.
+ *
+ * 旧根为真实主目录时，其 .zcode/v2 归属官方（历史共享写入），不迁移；
+ * 旧根为 Y Code 专属目录（开发隔离根、自定义 dataBaseDir）时，其中的旧
+ * .zcode/v2 属于 Y Code，可确认归属，一并复制。
  */
 export async function copyDataDirectory(oldBaseDir: string, newBaseDir: string): Promise<void> {
-  for (const root of [".zcode", ".ycode"]) {
+  const roots = [".ycode"];
+  if (resolve(oldBaseDir) !== homedir()) roots.push(".zcode");
+  for (const root of roots) {
     const oldDir = join(oldBaseDir, root, "v2");
     const newDir = join(newBaseDir, root, "v2");
     try {
