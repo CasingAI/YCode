@@ -56,8 +56,15 @@ UI 进程行
 
 会话标注回答「谁发起的」，不回答「能不能停」。可终止性由执行器单独核验并以不透明目标标识表达，两者不互相推导。
 
-- **只在已核验根行出现**：CLI 执行器对一条后台 Bash 执行同时满足「任务 running、仍可取消、执行器仍持有该次执行自己的 Windows Job、根进程系统创建标识与采样同源一致」时才上报目标。Host 只把本轮 complete 采样里命中该根行的记录写成目标标识；子进程行、前台执行、共享进程、MCP 与插件进程、Main / Host / CLI 自身都不带。
-- **不继承、不推断**：目标标识不沿进程树继承，不从 PID、进程名或父子关系推断，也不从会话标注推断。PID 会被复用，因此目标必须携带实例身份，Host 与 CLI 在停止前都要核对，不一致即视为目标已失效。
+- **一次执行只有一个终止目标**：CLI 仅发布仍可取消、持有专属 Windows Job 和根进程实例标识的后台 Bash。Host 必须同时命中本轮采样中的根、同一 Agent 的工具根登记及一致的会话。根与连续归属该树的子孙行共用同一个 `managedExecution`；从任一行停止的都是整个任务树，不是单杀该行。归档或工具根脱离 Host 的 PPID 链不影响独立核验。
+- **归属边界**：遇到另一工具根（即使同会话）、Agent、MCP、插件、目标冲突或缺失根登记时截断继承；下一棵执行树须独立核验。仅凭 PID、名称、会话、统计 Job 成员或断链孤儿不能生成目标。Host 不把 CIM 时间与原生创建刻度作等值比较；停止前 CLI 同步复核根实例和执行状态。
+- **批量与失效**：Main 按 Host 将已交付的 complete 目标整体替换；同会话同 workId 的相同目标合并一次，多 Host 或实例冲突一律 stale。降级回退缓存不得带目标，也不得保留旧转发授权。迟到完整结果在下一次按 complete 交付时才能恢复授权。
+
+```text
+CLI 发布执行根 → Host 本轮归属投影 → Main 完整快照登记
+任一行回传原目标 → Main 去重、核对并转发原 Host → CLI 复核 → 取消本次执行 Job
+```
+
 - **采样状态决定可操作性**：本轮采样为 `pending` / `stale` / `failed`，或多处归属冲突时，相关行一律只读，不沿用上一轮的目标标识。目标标识是采样事实的投影，不是常驻能力。
 - **平台与宿主边界**：首版只在本机 Windows 发布。POSIX 的清理路径含按进程组与进程表发信号的兜底，缺少「只属于本次执行」的等价边界，因此不上报目标；旧 CLI 不上报，旧 Host 与 Web、手机远控不展示终止入口。
 - **不引入第二份状态**：目标标识随快照整体替换，Host 与 UI 都不缓存「曾经可终止」的行；行消失即目标消失。
@@ -72,7 +79,7 @@ UI 进程行
   - `zcodeRuntimeCapabilitiesSchema` 新增可选 `managedExecutionStop`：声明「本 CLI 支持终止受管执行」。缺省视为不支持，不按版本号推断。
 - 协议（`packages/shared/src/protocol.ts`）
   - `ResourceUsageProcess` 新增可选 `sessionId` / `sessionTitle`。
-  - 新增可选 `managedExecution`（`workId` + 不透明 `target`）：只出现在已核验的根行。
+  - 新增可选 `managedExecution`（`workId` + 不透明 `target`）：受管执行根与已归属子孙共用，不新增字段。
 - CLI（`apps/zcode-cli/packages/adapters/src/exec/session-process-registry.ts`，新增）
   - `registerSessionProcess(pid, sessionId)` / `unregisterSessionProcess(pid)` / `listSessionProcesses()`。
   - 登记簿容量上限 512，超出时淘汰最早一条：归属信息只是展示线索，残留条目不影响正确性。
@@ -101,7 +108,7 @@ UI 进程行
 - 不追踪任意孙进程的发起者，只登记工具派生的根 pid，其余靠进程树继承。
 - 不在桌面侧维护第二份"进程 → 会话"缓存。
 - 不给会话标注加点击跳转。
-- 不把终止能力扩展到执行树的子进程、前台工具、共享进程、MCP 与插件进程。
+- 不提供按子进程 PID 终止，不把终止能力扩展到前台工具、共享进程、MCP 与插件进程。
 - 不在 POSIX 上伪造与 Windows 执行 Job 等价的终止边界。
 
 ## 验证
@@ -110,4 +117,12 @@ UI 进程行
 - `apps/zcode-cli/packages/adapters/test/sessionProcessRegistry.test.ts`：登记 / 注销 / 非法入参 / 同 pid 覆盖。
 - `apps/zcode-cli/packages/bootstrap/test/processChildProcessesSessionAttribution.test.ts`：独占与共享 MCP 的会话上报、工具进程上报、空列表省略字段。
 - `packages/ui/test/resourceManagerProcessSession.test.ts`：进程行渲染出会话标题与悬停提示；无会话时不渲染会话标记。
-- `packages/services/test/resourceUsageManagedExecution.test.ts`：只有实例标识一致且本轮采样 complete 的根行带 `managedExecution`；子进程、pending/stale/failed 采样与归属冲突行不带。
+- `packages/services/test/resourceUsageManagedExecution.test.ts`：根与子孙共用目标，验证断链补入、嵌套工具、插件、会话与实例冲突。
+- `packages/desktop/test/resourceManager{HostSampling,ManagedExecution}.test.ts`：回退缓存撤销授权；重复目标只转发一次，失效及冲突不转发。
+
+## 桌面停止交互与 E2E 验收
+
+桌面会话、CPU、内存页 → 点击停止任务树 → Main 校验本轮目标 → Host / CLI 复核并取消 → 各页显示回执，进程消失以新快照为准。
+
+- 在已归档会话展开同一后台任务的根和子进程，从子行停止时两行同时禁用。批量按钮显示去重后的任务树数，不承诺停止会话本身或共享进程。
+- 切到 CPU 或内存页检查相同操作与失败回执。无核验目标时桌面显示不可停止及原因，Web 和手机不展示操作。刷新期间失效的目标不得执行。

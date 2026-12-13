@@ -335,10 +335,11 @@ export function ResourceManagerApp({
   const sessionStopHandlers: SessionStopHandlers = useMemo(
     () => ({
       pendingTargetKeys,
+      canStop,
       onStopTargets: handleStopTargets,
       stopNotice,
     }),
-    [handleStopTargets, pendingTargetKeys, stopNotice],
+    [canStop, handleStopTargets, pendingTargetKeys, stopNotice],
   );
 
   const sessions = useMemo(() => groupSessionUsage(snapshot?.processes ?? []), [snapshot]);
@@ -357,6 +358,11 @@ export function ResourceManagerApp({
         onRefreshIntervalChange={setRefreshIntervalMs}
       />
 
+      {selectedTab !== "sessions" && stopNotice ? (
+        <div role="status" className="bg-card px-4 py-2 text-ui-sm">
+          {stopNotice.text}
+        </div>
+      ) : null}
       {selectedTab === "disk-io" ? (
         getDiskIoSnapshot ? (
           <DiskIoTab getDiskIoSnapshot={getDiskIoSnapshot} refreshIntervalMs={refreshIntervalMs} />

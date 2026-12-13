@@ -1003,7 +1003,7 @@ export const hostResourceUsageProcessSchema = z
     sessionTitle: nonEmptyStringSchema.optional(),
     // 会话是否已归档；旧 Host 缺省按 false 处理，不影响整份快照校验。
     sessionArchived: z.boolean().optional(),
-    // 受管执行目标：只由已核验的执行根行携带；`target` 不透明，调用方只能原样回传。
+    // 受管执行目标：已核验的执行根与同树后代共用；`target` 不透明，调用方只能原样回传。
     managedExecution: z
       .object({
         workId: nonEmptyStringSchema,

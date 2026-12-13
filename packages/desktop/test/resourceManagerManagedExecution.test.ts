@@ -271,3 +271,27 @@ test("Host 注销后旧目标立即失效", async () => {
   );
   assert.deepEqual(result, { status: "done", results: [{ workId: "w1", outcome: "stale" }] });
 });
+
+test("同一工作在快照、Host 或请求内有冲突时不按顺序任选目标", async () => {
+  const a = managedRow("session", "work", "a");
+  const b = managedRow("session", "work", "b");
+  for (const [rows, other, targets] of [
+    [[a, b], [], [b.managedExecution]],
+    [[a], [a], [a.managedExecution]],
+    [[a, a], [], [a.managedExecution, b.managedExecution]],
+  ] as const) {
+    recordHostManagedExecutions("first", rows, "complete");
+    recordHostManagedExecutions("second", other, "complete");
+    let forwarded = false;
+    const result = await requestManagedExecutionStop(
+      { sessionId: "session", targets: [...targets] },
+      () => {
+        forwarded = true;
+        return undefined;
+      },
+    );
+    assert.equal(forwarded, false);
+    assert.deepEqual(result.results, [{ workId: "work", outcome: "stale" }]);
+    forgetAll(["first", "second"]);
+  }
+});

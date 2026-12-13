@@ -332,8 +332,8 @@ export interface ResourceUsageProcess {
   sessionArchived?: boolean;
   /**
    * 受管执行目标（docs/specs/resource-manager-process-session-attribution.md）。
-   * 只出现在执行器已核验、仍可单独终止的那一条后台 Bash 根进程行；
-   * 不从 PID / 进程名 / 父子关系推断，也不继承给子进程。`target` 不透明，
+   * 已核验的后台 Bash 根与归属该树的子孙共用，停止的是整次执行；
+   * 不按行 PID 终止，不从会话或名称推断。`target` 不透明，
    * 只能原样回传给其原始 Host，调用方不得解析或拼装。
    */
   managedExecution?: {

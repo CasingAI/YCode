@@ -65,7 +65,10 @@ import {
   testId,
 } from "@zcode/shared";
 import type { ZCodeTaskMeta } from "@zcode/shared";
-import { useBaseWorkspaceServices, useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import {
+  useBaseWorkspaceServices,
+  useWorkspaceServicesResolution,
+} from "@/hooks/useWorkspaceServices.js";
 import {
   applyTaskQueryCacheMutation,
   invalidateTaskQueryCacheByScopes,
@@ -203,7 +206,7 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
     (state) => state.removeOptimisticTaskListItem,
   );
   const setTaskUnreadIndicator = useZCodeSessionStore((state) => state.setTaskUnreadIndicator);
-  const services = useWorkspaceServices(
+  const { services, remoteSessionId: resolvedRemoteSessionId } = useWorkspaceServicesResolution(
     tab.workspacePath,
     tab.remoteSessionId,
     tab.workspaceIdentity,
@@ -666,19 +669,14 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
       }
       const outcome = await archiveTaskWithRunningGate({
         task: previousTask,
-        taskId,
         taskTitle: previousTask.title ?? "",
         formatMessage: intl.formatMessage,
         requestChoice: useConfirmDialogStore.getState().requestChoice,
-        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        onStopFailed: toast,
         platform,
         archiveTask: performArchive,
-        stopGeneration: () =>
-          zcodeTaskService.stopGeneration({
-            taskId,
-            workspacePath: tab.workspacePath,
-            ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
-          }),
+        services,
+        remoteSessionId: resolvedRemoteSessionId,
       });
       if (outcome === "cancelled") {
         return null;
@@ -691,6 +689,8 @@ export const WorkspaceSidebarItem = memo(function WorkspaceSidebarItem({
       tab.workspaceIdentity,
       tab.workspacePath,
       findCurrentTaskItem,
+      services,
+      resolvedRemoteSessionId,
       zcodeTaskService,
       intl,
       platform,

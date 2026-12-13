@@ -36,10 +36,7 @@ import { resolveTaskFileTreeTargetFromTabs } from "@/lib/taskFileTreeTarget.js";
 import { toast } from "@/components/ui/toast.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
-import {
-  archiveTaskWithRunningGate,
-  resolveArchiveGatePlan,
-} from "@/lib/archiveRunningGate.js";
+import { archiveTaskWithRunningGate, resolveArchiveGatePlan } from "@/lib/archiveRunningGate.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { selectWorkspaceZCodeState, useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
@@ -1163,11 +1160,10 @@ export function WorkspaceGroupedTasksSection({
       }
       void archiveTaskWithRunningGate({
         task,
-        taskId: task.taskId,
         taskTitle: task.title ?? "",
         formatMessage: intl.formatMessage,
         requestChoice: useConfirmDialogStore.getState().requestChoice,
-        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        onStopFailed: toast,
         platform,
         archiveTask: async () => {
           const closingTaskKey = taskKey(task);
@@ -1179,12 +1175,8 @@ export function WorkspaceGroupedTasksSection({
           });
           return performArchive();
         },
-        stopGeneration: () =>
-          workspaceServices.services.zcodeTaskService.stopGeneration({
-            taskId: task.taskId,
-            workspacePath: task.workspacePath,
-            ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
-          }),
+        services: workspaceServices.services,
+        remoteSessionId: workspaceServices.remoteSessionId,
       }).catch(onArchiveFailed);
     },
     [intl, removeTaskState, workspaceServiceLookup, platform],

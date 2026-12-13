@@ -20,15 +20,13 @@ import { logger } from "./logger.js";
  * 目标标识是采样事实的投影，不能在采样失败后继续沿用。
  */
 
-interface ManagedExecutionOwner {
-  label: string;
-  sessionId: string;
-  /** 不透明目标标识，原样比对；main 不解析它 */
-  target: string;
-}
+/** 每个 Host 只保留当前快照；null 表示同一工作有冲突，不能选择最后一个。 */
+const targetsByHost = new Map<string, Map<string, string | null>>();
 
-/** (sessionId, workId) → 原归属 Host 与目标标识；随每轮完整采样整体替换 */
-const ownersByKey = new Map<string, ManagedExecutionOwner>();
+function addTarget(targets: Map<string, string | null>, key: string, target: string): void {
+  const previous = targets.get(key);
+  targets.set(key, previous === undefined || previous === target ? target : null);
+}
 
 /**
  * 清理结算涉及逐项 RPC，给足多项的总时限；到点用已收集的回帖汇总，
@@ -62,25 +60,23 @@ export function recordHostManagedExecutions(
   }[],
   samplingStatus: ResourceUsageSamplingStatus,
 ): void {
-  for (const [key, owner] of ownersByKey) {
-    if (owner.label === label) ownersByKey.delete(key);
-  }
+  forgetHostManagedExecutions(label);
   if (samplingStatus !== "complete") return;
+  const targets = new Map<string, string | null>();
   for (const row of processes) {
     if (!row.sessionId || !row.managedExecution) continue;
-    ownersByKey.set(ownerKey(row.sessionId, row.managedExecution.workId), {
-      label,
-      sessionId: row.sessionId,
-      target: row.managedExecution.target,
-    });
+    addTarget(
+      targets,
+      ownerKey(row.sessionId, row.managedExecution.workId),
+      row.managedExecution.target,
+    );
   }
+  if (targets.size) targetsByHost.set(label, targets);
 }
 
 /** Host 退出时清掉它的目标登记：迟到结果不得再被转发。 */
 export function forgetHostManagedExecutions(label: string): void {
-  for (const [key, owner] of ownersByKey) {
-    if (owner.label === label) ownersByKey.delete(key);
-  }
+  targetsByHost.delete(label);
 }
 
 /**
@@ -95,20 +91,21 @@ function groupTargetsByHost(request: ManagedExecutionStopRequest): {
 } {
   const byLabel = new Map<string, { workId: string; target: string }[]>();
   const stale: ManagedExecutionStopOutcome[] = [];
-  const seen = new Set<string>();
-  for (const entry of request.targets) {
-    const key = ownerKey(request.sessionId, entry.workId);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const owner = ownersByKey.get(key);
-    // 目标标识不匹配说明快照已换了一轮执行（PID 复用、实例替换），不能再停。
-    if (!owner || owner.target !== entry.target) {
-      stale.push({ workId: entry.workId, outcome: "stale" });
+  const unique = new Map<string, string | null>();
+  for (const entry of request.targets) addTarget(unique, entry.workId, entry.target);
+  for (const [workId, target] of unique) {
+    const key = ownerKey(request.sessionId, workId);
+    // 同一个工作若被多个 Host 声明，即使实例标识相同也不能任选其一路由。
+    const owners = [...targetsByHost].filter(([, targets]) => targets.has(key));
+    const owner = owners[0];
+    if (!target || !owner || owners.length !== 1 || owner[1].get(key) !== target) {
+      stale.push({ workId, outcome: "stale" });
       continue;
     }
-    const list = byLabel.get(owner.label) ?? [];
-    list.push({ workId: entry.workId, target: entry.target });
-    byLabel.set(owner.label, list);
+    const [label] = owner;
+    const list = byLabel.get(label) ?? [];
+    list.push({ workId, target });
+    byLabel.set(label, list);
   }
   return { byLabel, stale };
 }

@@ -697,11 +697,13 @@ const enUS: Record<string, string> = {
     "Task “{taskTitle}” will move to the archive list and can still be restored later.",
   "confirmDialog.archiveRunningTitle": "Session still running",
   "confirmDialog.archiveRunningDescription":
-    "“{taskTitle}” is still generating a reply. Archiving does not stop background work; archived sessions keep consuming resources.",
+    "“{taskTitle}” is generating a reply. Stop and archive will stop generation and cancel all cancellable background work in this session.",
   "confirmDialog.archiveStopAndArchive": "Stop and archive",
   "confirmDialog.archiveKeepRunning": "Archive and keep running",
   "confirmDialog.archiveBackgroundOnlyDescription":
-    "“{taskTitle}” still has background work running. Archiving will not stop it; you can clean it up later in the resource manager.",
+    "“{taskTitle}” has background work running. Stop and archive will cancel all cancellable background work in this session.",
+  "confirmDialog.archiveStopFailed":
+    "Could not confirm that all work stopped. The session was not archived. Retry or choose to keep it running.",
   "confirmDialog.projectRemoveTitle": "Remove this project?",
   "confirmDialog.projectRemoveDescription":
     "Project “{projectName}” will be removed from the sidebar, but files on disk will remain untouched.",
@@ -6406,9 +6408,12 @@ const enUS: Record<string, string> = {
   "resourceManager.sessions": "Sessions",
   "resourceManager.sessionsEmpty": "No processes with a session owner",
   "resourceManager.archivedBadge": "Archived",
-  "resourceManager.stopAction": "Stop",
+  "resourceManager.cannotStop": "Unavailable",
+  "resourceManager.cannotStopReason":
+    "No verified task tree. Individual processes cannot be stopped here.",
+  "resourceManager.stopAction": "Stop task tree",
   "resourceManager.stopPending": "Stopping…",
-  "resourceManager.stopAllAction": "Stop all stoppable processes",
+  "resourceManager.stopAllAction": "Stop {count, plural, one {# task tree} other {# task trees}}",
   "resourceManager.stopAllPending": "Stopping…",
   "resourceManager.stopAccepted": "Stopped {count} executions; exits show up in the next sample",
   "resourceManager.stopStale": "Targets already exited or are no longer stoppable",

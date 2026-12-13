@@ -94,10 +94,18 @@ function settleAll(sampling: PendingHostSampling, result: HostResourceUsageReque
   }
 }
 
+// 旧快照只用于展示；即使 Host 返回了目标，降级行也不能复用上轮的停止授权。
+function withoutTarget(row: HostResourceUsageProcess): HostResourceUsageProcess {
+  if (!row.managedExecution) return row;
+  const { managedExecution: _dropped, ...rest } = row;
+  return rest;
+}
+
 /** 回退缓存只返回 stale；没有缓存时由调用方决定 pending/failed。 */
 function staleResult(label: string): HostResourceUsageRequestResult | undefined {
+  forgetHostManagedExecutions(label);
   const complete = lastCompleteResults.get(label);
-  if (complete) return { processes: complete, samplingStatus: "stale" };
+  if (complete) return { processes: complete.map(withoutTarget), samplingStatus: "stale" };
   return undefined;
 }
 
@@ -113,6 +121,7 @@ function abortSampling(label: string): void {
   postCancel(active);
   finishSampling(active);
   // 窗口关闭/Host 退出后旧样本不再复用。
+  forgetHostManagedExecutions(label);
   lastCompleteResults.delete(label);
   freshCompleteLabels.delete(label);
   settleAll(active, { processes: [], samplingStatus: "failed" });
@@ -176,9 +185,10 @@ export function resolveHostResourceUsageResult(
   // 关闭/重开后的旧结果不得写回新采样会话；requestId 也必须属于回帖 Host。
   if (!sampling || sampling.label !== label) return;
   const complete = (result.samplingStatus ?? "complete") === "complete";
-  // 可终止目标只在完整采样上登记；main 后续只按这份登记转发，不解析 target。
-  recordHostManagedExecutions(label, result.processes, complete ? "complete" : "failed");
   const delivered = sampling.waiters.size > 0;
+  // 迟到回帖仍未交付，不能让刚失效的旧目标在下一次 poll 前重新生效。
+  if (complete && delivered) recordHostManagedExecutions(label, result.processes, "complete");
+  else forgetHostManagedExecutions(label);
   if (complete) {
     lastCompleteResults.set(label, result.processes);
     // 没有 waiter 收到（典型是 Windows 采样晚于 900ms 展示等待）时保留一次 fresh，
@@ -191,7 +201,7 @@ export function resolveHostResourceUsageResult(
   }
   finishSampling(sampling);
   settleAll(sampling, {
-    processes: result.processes,
+    processes: complete ? result.processes : result.processes.map(withoutTarget),
     samplingStatus: complete ? "complete" : "failed",
   });
 }
@@ -227,6 +237,7 @@ export function requestHostResourceUsage(
   deadlineMs: number = HOST_SNAPSHOT_DEADLINE_MS,
 ): Promise<HostResourceUsageRequestResult> {
   if (signal?.aborted) {
+    forgetHostManagedExecutions(label);
     return Promise.resolve({ processes: [], samplingStatus: "failed" });
   }
 
@@ -238,11 +249,13 @@ export function requestHostResourceUsage(
       active = beginSampling(label, child, deadlineMs);
       if (!active) {
         // 新一轮连请求都没发出去时，不能把 fresh 报成 complete；留到下次成功启动再消费。
+        forgetHostManagedExecutions(label);
         freshCompleteLabels.add(label);
         return Promise.resolve({ processes: [], samplingStatus: "failed" });
       }
     }
     attachAbort(active, signal);
+    recordHostManagedExecutions(label, fresh, "complete");
     return Promise.resolve({ processes: fresh, samplingStatus: "complete" });
   }
 

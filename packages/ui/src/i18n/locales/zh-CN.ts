@@ -626,11 +626,12 @@ const zhCN: Record<string, string> = {
   "confirmDialog.taskArchiveDescription": "任务“{taskTitle}”会移入归档列表，之后仍可恢复。",
   "confirmDialog.archiveRunningTitle": "会话仍在运行",
   "confirmDialog.archiveRunningDescription":
-    "“{taskTitle}”正在生成回复。归档不会自动停止后台工作，已归档的会话仍会占用资源。",
+    "“{taskTitle}”正在生成回复。停止并归档会停止当前生成，并取消该会话中所有可取消的后台工作。",
   "confirmDialog.archiveStopAndArchive": "停止并归档",
   "confirmDialog.archiveKeepRunning": "归档并保留运行",
   "confirmDialog.archiveBackgroundOnlyDescription":
-    "“{taskTitle}”仍有后台工作在运行，归档不会停止它们，可稍后在资源管理器中清理。",
+    "“{taskTitle}”仍有后台工作。停止并归档会取消该会话中所有可取消的后台工作。",
+  "confirmDialog.archiveStopFailed": "未能确认所有工作已停止，会话未归档。请重试或选择保留运行。",
   "confirmDialog.projectRemoveTitle": "移除这个项目？",
   "confirmDialog.projectRemoveDescription":
     "项目“{projectName}”会从侧边栏移除，但不会删除磁盘上的文件。",
@@ -6116,9 +6117,11 @@ const zhCN: Record<string, string> = {
   "resourceManager.sessions": "会话",
   "resourceManager.sessionsEmpty": "暂无带会话归属的进程",
   "resourceManager.archivedBadge": "已归档",
-  "resourceManager.stopAction": "终止",
+  "resourceManager.cannotStop": "不可停止",
+  "resourceManager.cannotStopReason": "无法确认可安全停止的任务树，不能单独结束进程。",
+  "resourceManager.stopAction": "停止任务树",
   "resourceManager.stopPending": "正在终止…",
-  "resourceManager.stopAllAction": "终止全部可终止进程",
+  "resourceManager.stopAllAction": "停止 {count} 个任务树",
   "resourceManager.stopAllPending": "正在终止…",
   "resourceManager.stopAccepted": "已终止 {count} 项执行，进程退出以下一轮采样为准",
   "resourceManager.stopStale": "目标已退出或已不可终止",

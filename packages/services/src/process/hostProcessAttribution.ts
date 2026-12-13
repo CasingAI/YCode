@@ -71,7 +71,7 @@ function ownerToRow(
         ...(session.sessionTitle ? { sessionTitle: session.sessionTitle } : {}),
       }
     : {};
-  // 终止能力只挂在核验过的执行根行上；`target` 原样透出实例标识，
+  // 整树共用已核验执行根的目标；`target` 原样透出实例标识，
   // 采样侧不解析它，调用方也只允许原样回传。
   const managedField = managedExecution
     ? { managedExecution: { workId: managedExecution.workId, target: managedExecution.instance } }
@@ -156,16 +156,10 @@ export function attributeHostProcessTree(
   const namedOwnerRootPids = new Set<number>();
   /** pid → 该进程（或其子树）归属的会话 */
   const sessionRoots = new Map<number, ProcessSession>();
-  /**
-   * pid → 可单独终止的执行目标。
-   *
-   * 只登记执行器确认过的执行根；终止能力不沿进程树继承，所以只按 pid 精确匹配，
-   * 子进程一律保持只读。同一 pid 出现多个目标（理论上不可能，执行根各自独立）时
-   * 丢全部而不是任选其一：无法唯一定位就不能宣称这一行可终止。
-   */
+  // 保留冲突标记：不能让后报的目标覆盖先报的目标，也不能回退到祖先执行。
   const managedByPid = new Map<
     number,
-    { agentPid: number; sessionId: string; workId: string; instance: string }
+    ZCodeProcessManagedExecution & { agent: HostResourceUsageAgent }
   >();
   const ambiguousManagedPids = new Set<number>();
 
@@ -198,6 +192,15 @@ export function attributeHostProcessTree(
     for (const toolProcess of agent.toolProcesses) {
       // CLI 已报告的工具根即使因 ppid 重排脱离 Host 子树，也要沿 PPID 递归补入；
       // owner 归到对应 Agent，忽略 session 字段时仍能按树统计资源。
+      const existing = ownerRoots.get(toolProcess.pid);
+      if (
+        existing &&
+        (existing.kind !== "agent" ||
+          existing.agent !== agent ||
+          sessionRoots.get(toolProcess.pid)?.sessionId !== toolProcess.sessionId)
+      ) {
+        ambiguousManagedPids.add(toolProcess.pid);
+      }
       registerFallbackOwnerRoot(toolProcess.pid, { kind: "agent", agent });
       registerFallbackSessionRoot(toolProcess.pid, {
         sessionId: toolProcess.sessionId,
@@ -216,35 +219,38 @@ export function attributeHostProcessTree(
   for (const agent of options.agents) {
     for (const managed of agent.managedExecutions ?? []) {
       const existing = managedByPid.get(managed.pid);
-      if (existing && (existing.workId !== managed.workId || existing.agentPid !== agent.pid)) {
+      if (
+        existing &&
+        (existing.workId !== managed.workId ||
+          existing.agent !== agent ||
+          existing.sessionId !== managed.sessionId ||
+          existing.instance !== managed.instance)
+      ) {
         ambiguousManagedPids.add(managed.pid);
-        managedByPid.delete(managed.pid);
-        continue;
       }
-      if (ambiguousManagedPids.has(managed.pid)) continue;
-      managedByPid.set(managed.pid, {
-        agentPid: agent.pid,
-        sessionId: managed.sessionId,
-        workId: managed.workId,
-        instance: managed.instance,
-      });
+      managedByPid.set(managed.pid, { ...managed, agent });
     }
   }
 
-  /**
-   * 取某行可用的终止目标。
-   *
-   * 行必须与执行根 pid 一致，且会话归属一致：归属冲突（行被继承成别的会话）
-   * 或该行没有会话归属时一律只读，避免把「碰巧同 pid」当成同一次执行。
-   */
+  // 工具根另起归属边界（同会话也可能同时运行多项任务）。没有独立工具登记的
+  // 目标不能借用继承来的会话，插件和 Agent 自身更不能成为停止入口。
   const managedTargetFor = (
     pid: number,
-    session: ProcessSession | undefined,
-  ): { workId: string; instance: string } | undefined => {
+    inherited?: ZCodeProcessManagedExecution,
+  ): ZCodeProcessManagedExecution | undefined => {
+    const owner = ownerRoots.get(pid);
     const managed = managedByPid.get(pid);
-    if (!managed || !session) return undefined;
-    if (managed.sessionId !== session.sessionId) return undefined;
-    return { workId: managed.workId, instance: managed.instance };
+    if (!owner && !managed) return inherited;
+    if (
+      !managed ||
+      owner?.kind !== "agent" ||
+      namedOwnerRootPids.has(pid) ||
+      ambiguousManagedPids.has(pid)
+    )
+      return undefined;
+    return owner.agent === managed.agent && sessionRoots.get(pid)?.sessionId === managed.sessionId
+      ? managed
+      : undefined;
   };
 
   const rows: HostResourceUsageProcess[] = [];
@@ -253,6 +259,7 @@ export function attributeHostProcessTree(
     pid: number,
     inheritedOwner: Owner | undefined,
     inheritedSession: ProcessSession | undefined,
+    inheritedManaged?: ZCodeProcessManagedExecution,
   ): void => {
     for (const childPid of childrenByParent.get(pid) ?? []) {
       if (visited.has(childPid)) continue;
@@ -262,16 +269,9 @@ export function attributeHostProcessTree(
       const rootOwner = ownerRoots.get(childPid);
       const owner = rootOwner ?? inheritedOwner;
       const session = sessionRoots.get(childPid) ?? inheritedSession;
-      rows.push(
-        ownerToRow(
-          owner,
-          sample,
-          namedOwnerRootPids.has(childPid),
-          session,
-          managedTargetFor(childPid, session),
-        ),
-      );
-      visit(childPid, owner, session);
+      const managed = managedTargetFor(childPid, inheritedManaged);
+      rows.push(ownerToRow(owner, sample, namedOwnerRootPids.has(childPid), session, managed));
+      visit(childPid, owner, session, managed);
     }
   };
   visit(options.hostPid, undefined, undefined);
@@ -283,16 +283,9 @@ export function attributeHostProcessTree(
     if (!sample) continue;
     visited.add(pid);
     const session = sessionRoots.get(pid);
-    rows.push(
-      ownerToRow(
-        owner,
-        sample,
-        namedOwnerRootPids.has(pid),
-        session,
-        managedTargetFor(pid, session),
-      ),
-    );
-    visit(pid, owner, session);
+    const managed = managedTargetFor(pid);
+    rows.push(ownerToRow(owner, sample, namedOwnerRootPids.has(pid), session, managed));
+    visit(pid, owner, session, managed);
   }
 
   // 统计 Job 成员是成员身份证据：中间父进程退出后 PPID 链断开，

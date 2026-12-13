@@ -5,10 +5,7 @@ import type { ZCodeTaskMeta } from "@zcode/shared";
 import { toast } from "@/components/ui/toast.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
-import {
-  archiveTaskWithRunningGate,
-  resolveArchiveGatePlan,
-} from "@/lib/archiveRunningGate.js";
+import { archiveTaskWithRunningGate, resolveArchiveGatePlan } from "@/lib/archiveRunningGate.js";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { useLocalWorkspaceScopes } from "@/hooks/useLocalWorkspaceScopes.js";
@@ -258,19 +255,18 @@ export function WorkspacePinnedTasksSection({
       }
       void archiveTaskWithRunningGate({
         task: item,
-        taskId: item.taskId,
         taskTitle: item.title ?? "",
         formatMessage: intlRef.current.formatMessage,
         requestChoice: useConfirmDialogStore.getState().requestChoice,
-        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        onStopFailed: toast,
         platform,
         archiveTask: performArchive,
-        stopGeneration: () =>
-          services.zcodeTaskService.stopGeneration({
-            taskId: item.taskId,
-            workspacePath: item.workspacePath,
-            ...(item.workspaceIdentity ? { workspaceIdentity: item.workspaceIdentity } : {}),
-          }),
+        services,
+        remoteSessionId: item.workspaceIdentity
+          ? useRemoteWorkspaceSessionStore.getState().sessionIdByWorkspaceIdentity[
+              item.workspaceIdentity
+            ]
+          : undefined,
       });
     },
     [getCurrentPinnedItemContext, platform],
@@ -620,7 +616,7 @@ export function WorkspacePinnedTasksSection({
             })}
           </ul>
         </ContextMenuTrigger>
-        {contextMenuItem && contextMenuServices ? (
+        {contextMenuItem && contextMenuServices && contextMenuItemKey ? (
           <TaskListItemContextMenuContent
             workspacePath={contextMenuItem.workspacePath}
             remoteSessionId={
@@ -710,45 +706,7 @@ export function WorkspacePinnedTasksSection({
               setRenamingItemKey(contextMenuItemKey);
               setRenameDraft(currentTitle);
             }}
-            onArchiveTask={() => {
-              void contextMenuServices.zcodeTaskService
-                .archiveTask({
-                  taskId: contextMenuItem.taskId,
-                  workspacePath: contextMenuItem.workspacePath,
-                  ...(contextMenuItem.workspaceIdentity
-                    ? { workspaceIdentity: contextMenuItem.workspaceIdentity }
-                    : {}),
-                })
-                .then((meta) => {
-                  removeTaskState(
-                    contextMenuItem.workspacePath,
-                    contextMenuItem.taskId,
-                    contextMenuItem.workspaceIdentity,
-                  );
-                  if (contextMenuItem.workspaceIdentity) {
-                    useRemotePinnedTaskStore
-                      .getState()
-                      .removeTask(
-                        contextMenuItem.workspacePath,
-                        contextMenuItem.taskId,
-                        contextMenuItem.workspaceIdentity,
-                      );
-                    useRemoteTimelineTaskStore
-                      .getState()
-                      .removeTask(
-                        contextMenuItem.workspacePath,
-                        contextMenuItem.taskId,
-                        contextMenuItem.workspaceIdentity,
-                      );
-                  }
-                  applyTaskQueryCacheMutation({
-                    previousTask: contextMenuItem,
-                    nextTask: meta,
-                    previousState: { pinned: true, archived: false },
-                    nextState: { pinned: false, archived: true },
-                  });
-                });
-            }}
+            onArchiveTask={() => archivePinnedItem(contextMenuItemKey)}
             onMarkTaskAsUnread={() => {
               void contextMenuServices.zcodeTaskService
                 .setTaskUnread({

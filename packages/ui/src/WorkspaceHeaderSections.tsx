@@ -16,10 +16,7 @@ import { Cloud, Ellipsis, Folder, GitBranch, LoaderIcon } from "lucide-react";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
-import {
-  archiveTaskWithRunningGate,
-  resolveArchiveGatePlan,
-} from "@/lib/archiveRunningGate.js";
+import { archiveTaskWithRunningGate, resolveArchiveGatePlan } from "@/lib/archiveRunningGate.js";
 import {
   resolveWorkspaceHeaderTitleClassName,
   resolveWorkspaceHeaderTitleSectionAppRegionClassName,
@@ -28,7 +25,12 @@ import {
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { useFlatTaskGroupMenu } from "@/hooks/useFlatTaskGroupMenu.js";
 import type { FlatTaskGroupMenuTask } from "@/hooks/useFlatTaskGroupMenu.js";
-import { useBaseWorkspaceServices, useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { buildSessionsIndexScopes } from "@/lib/buildSessionsIndexScopes.js";
+import { useWorkspaceSessionsIndexItems } from "@/v4/useWorkspaceSessionsIndexItems.js";
+import {
+  useBaseWorkspaceServices,
+  useWorkspaceServicesResolution,
+} from "@/hooks/useWorkspaceServices.js";
 import { useTaskListItemContextActions } from "@/useTaskListItemContextActions.js";
 import { useIsTaskTitleGenerating } from "@/hooks/useIsTaskTitleGenerating.js";
 import { TitleGeneratingText } from "@/components/ui/title-generating.js";
@@ -126,7 +128,11 @@ export function WorkspaceHeaderTitleSection({
   const { intl } = useZCodeIntl();
   const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
   const confirmDialog = useConfirmDialog();
-  const services = useWorkspaceServices(workspaceAbsPath, remoteSessionId, workspaceIdentity);
+  const {
+    services,
+    remoteSessionId: resolvedRemoteSessionId,
+    targetReady,
+  } = useWorkspaceServicesResolution(workspaceAbsPath, remoteSessionId, workspaceIdentity);
   const baseServices = useBaseWorkspaceServices();
   const removeTaskState = useZCodeSessionStore((state) => state.removeTaskState);
   const upsertOptimisticTaskListItem = useZCodeSessionStore(
@@ -157,6 +163,26 @@ export function WorkspaceHeaderTitleSection({
     ],
     [projectName, remoteSessionId, workspaceAbsPath, workspaceIdentity],
   );
+  // 标题元数据会复用旧引用，不一定有最新活动字段；菜单复用该工作区的实时索引。
+  const archiveScopes = useMemo(
+    () =>
+      buildSessionsIndexScopes({
+        workspacePath: workspaceAbsPath,
+        workspaceIdentity,
+        resolvedRemoteSessionId,
+        targetReady: taskMenuOpen && targetReady,
+        agentService: services.zcodeAgentService,
+      }),
+    [
+      workspaceAbsPath,
+      workspaceIdentity,
+      resolvedRemoteSessionId,
+      taskMenuOpen,
+      targetReady,
+      services.zcodeAgentService,
+    ],
+  );
+  const { items: archiveRows } = useWorkspaceSessionsIndexItems(archiveScopes);
   const headerPinnedTaskList = useGlobalTaskList({
     kind: "pinned",
     // Header 常驻渲染，以前为了菜单里的 pin/unpin 文案会在启动时额外拉一份
@@ -435,9 +461,8 @@ export function WorkspaceHeaderTitleSection({
     };
 
     const gateTask =
-      activeTaskMeta && activeTaskMeta.taskId === resolvedTaskActionTaskId
-        ? activeTaskMeta
-        : null;
+      archiveRows.find((row) => row.taskId === resolvedTaskActionTaskId) ??
+      (activeTaskMeta?.taskId === resolvedTaskActionTaskId ? activeTaskMeta : null);
     if (!gateTask || resolveArchiveGatePlan(gateTask).kind === "archive-direct") {
       const confirmed = await confirmDialog({
         title: intl.formatMessage({ id: "confirmDialog.taskArchiveTitle" }),
@@ -456,19 +481,14 @@ export function WorkspaceHeaderTitleSection({
 
     await archiveTaskWithRunningGate({
       task: gateTask,
-      taskId: resolvedTaskActionTaskId,
       taskTitle,
       formatMessage: intl.formatMessage,
       requestChoice: useConfirmDialogStore.getState().requestChoice,
-      requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+      onStopFailed: toast,
       platform,
       archiveTask: performArchive,
-      stopGeneration: () =>
-        services.zcodeTaskService.stopGeneration({
-          taskId: resolvedTaskActionTaskId,
-          workspacePath: workspaceAbsPath,
-          ...(workspaceIdentity ? { workspaceIdentity } : {}),
-        }),
+      services,
+      remoteSessionId: resolvedRemoteSessionId,
     });
   };
 

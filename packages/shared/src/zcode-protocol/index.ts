@@ -608,7 +608,7 @@ export const zcodeProcessToolProcessSchema = z
   .strict();
 /**
  * 受管执行目标：CLI 执行器确认「可单独终止」的一次后台 Bash 执行。
- * `instance` 是根进程的系统创建标识（不透明字符串，与 Host 采样同源），
+ * `instance` 是根进程的系统创建标识（不透明字符串，由 CLI 停止前复核），
  * 用于在 PID 复用时证明「还是当初那个进程」；PID 本身不构成终止授权。
  */
 export const zcodeProcessManagedExecutionSchema = z

@@ -6,6 +6,7 @@ import {
   type HostResourceUsageProcess,
   type HostResourceUsageSnapshotResultResponse,
 } from "@zcode/shared";
+import { requestManagedExecutionStop } from "../src/main/resourceManagerManagedExecution.js";
 import {
   forgetHostResourceUsage,
   requestHostResourceUsage,
@@ -400,5 +401,39 @@ test("回帖必须匹配 Host，错 Host 的 requestId 被忽略", async (t) => 
   t.mock.timers.tick(15);
   const result = await promise;
   assert.equal(result.samplingStatus, "pending");
+  forgetHostResourceUsage(label);
+});
+
+test("展示超时不沿用旧树目标，迟到回帖未交付前也不能转发", async (t) => {
+  useTimers(t);
+  const label = "host-stale-tree";
+  const { child, posted } = createChild();
+  const target = { workId: "task", target: "instance" };
+  const rows = [300, 301].map((pid) => ({
+    ...row(pid),
+    sessionId: "sess",
+    managedExecution: target,
+  }));
+  const first = requestHostResourceUsage(label, child, 100);
+  resolveHostResourceUsageResult(label, complete(posted[0]!.requestId, rows));
+  assert.deepEqual((await first).processes, rows);
+  const next = requestHostResourceUsage(label, child, 100);
+  t.mock.timers.tick(100);
+  const stale = await next;
+  assert.equal(stale.samplingStatus, "stale");
+  assert.ok(stale.processes.every((row) => row.sessionId === "sess" && !row.managedExecution));
+  const check = async () => {
+    let forwarded = false;
+    await requestManagedExecutionStop({ sessionId: "sess", targets: [target] }, () => {
+      forwarded = true;
+      return undefined;
+    });
+    return forwarded;
+  };
+  assert.equal(await check(), false);
+  resolveHostResourceUsageResult(label, complete(posted[1]!.requestId, rows));
+  assert.equal(await check(), false);
+  assert.deepEqual((await requestHostResourceUsage(label, child, 100)).processes, rows);
+  assert.equal(await check(), true);
   forgetHostResourceUsage(label);
 });

@@ -1,3 +1,4 @@
+import { StopUnavailable } from "./StopUnavailable.js";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import type { ResourceUsageProcess } from "@zcode/shared";
@@ -14,6 +15,7 @@ export interface StopNotice {
 }
 
 export interface SessionStopHandlers {
+  canStop: boolean;
   /** 在途目标键集合；同目标跨页签、跨单项与批量都不可重复提交 */
   pendingTargetKeys: ReadonlySet<string>;
   /** 提交终止；`targets` 是点击时刻该范围的可终止目标 */
@@ -60,7 +62,7 @@ function SessionProcessRow({
   stop: SessionStopHandlers;
 }) {
   const { intl } = useZCodeIntl();
-  const target = process.managedExecution;
+  const target = stop.canStop && process.managedExecution;
   const pending = target
     ? stop.pendingTargetKeys.has(managedTargetKey(sessionId, target.workId))
     : false;
@@ -110,6 +112,8 @@ function SessionProcessRow({
             }
             testId="resource-manager-stop-managed-execution"
           />
+        ) : stop.canStop ? (
+          <StopUnavailable />
         ) : null}
       </div>
     </div>
@@ -174,7 +178,7 @@ function SessionGroup({
             {session.processCount}
           </span>
         </button>
-        {session.targets.length > 0 ? (
+        {stop.canStop && session.targets.length > 0 ? (
           <button
             type="button"
             className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
@@ -182,10 +186,17 @@ function SessionGroup({
             onClick={() => stop.onStopTargets(session.sessionId, session.targets)}
             data-testid="resource-manager-stop-session-executions"
           >
-            {intl.formatMessage({
-              id: batchPending ? "resourceManager.stopAllPending" : "resourceManager.stopAllAction",
-            })}
+            {intl.formatMessage(
+              {
+                id: batchPending
+                  ? "resourceManager.stopAllPending"
+                  : "resourceManager.stopAllAction",
+              },
+              { count: session.targets.length },
+            )}
           </button>
+        ) : stop.canStop ? (
+          <StopUnavailable />
         ) : null}
       </div>
       {expanded ? (
@@ -208,7 +219,7 @@ function SessionGroup({
  * 会话页（specs/resource-manager-ui.md）。
  *
  * 只呈现快照里带 `sessionId` 的行，按会话折叠；终止入口只出现在快照标记为
- * 已核验受管执行的根行上，批量按钮按点击时刻该组的目标去重提交。
+ * 已核验受管执行的树成员上，批量按钮按点击时刻该组的目标去重提交。
  */
 export function ResourceManagerSessionsTab({
   sessions,

@@ -1,3 +1,4 @@
+import type { IZCodeAgentService, IZCodeTaskService } from "@zcode/services";
 import type { IPlatformService } from "@zcode/shared";
 import type { ZCodeTaskMeta } from "@zcode/shared";
 import type { IntlInstance } from "@/i18n/index.js";
@@ -35,25 +36,27 @@ export function resolveArchiveGatePlan(task: ZCodeTaskMeta): ArchiveGatePlan {
   return { kind: "confirm-background-only" };
 }
 
-export type ArchiveGateOutcome =
-  | "archived"
-  | "archived-with-retained-work"
-  | "cancelled";
+export type ArchiveGateOutcome = "archived" | "archived-with-retained-work" | "cancelled";
 
 export interface ArchiveGateParams {
   task: ZCodeTaskMeta;
-  taskId: string;
+  remoteSessionId?: string | null;
+  services: {
+    zcodeTaskService: Pick<IZCodeTaskService, "stopGeneration">;
+    zcodeAgentService: Pick<
+      IZCodeAgentService,
+      "sessionBackgroundWorksV4" | "cancelSessionBackgroundWorksV4"
+    >;
+  };
   /** 展示用标题；空标题由调用方解析为「未命名任务」前的原始值，这里统一兜底。 */
   taskTitle: string;
   formatMessage: IntlInstance["formatMessage"];
   requestChoice: (payload: ConfirmDialogRequest) => Promise<"confirm" | "cancel" | "dismiss">;
-  requestConfirmation: (payload: ConfirmDialogRequest) => Promise<boolean>;
+  onStopFailed: (message: string) => void;
   /** Web 等无桌面通知的平台允许缺席；缺席时只跳过通知，不影响归档。 */
   platform: Pick<IPlatformService, "showTaskNotification"> | null | undefined;
   /** 入口既有的归档动作（含各自归档后的列表清理）。 */
   archiveTask: () => Promise<unknown>;
-  /** 回合在跑时的停止动作；失败不阻断归档。 */
-  stopGeneration?: () => Promise<unknown>;
 }
 
 export function sendBackgroundRetainedNotification(
@@ -72,17 +75,44 @@ export function sendBackgroundRetainedNotification(
     body: formatMessage(
       { id: "notification.backgroundRetainedBody" },
       {
-        taskTitle:
-          title || formatMessage({ id: "taskList.untitled" }),
+        taskTitle: title || formatMessage({ id: "taskList.untitled" }),
       },
     ),
   });
 }
 
-/**
- * 归档编排：按闸门形态结算确认框，执行归档与残留通知。
- * 三出口映射（confirm-running）：confirm=停止并归档、cancel=归档并保留运行、dismiss=取消。
- */
+async function stopArchiveWork(params: ArchiveGateParams, running: boolean): Promise<boolean> {
+  const { task, remoteSessionId, services } = params;
+  const workspace = {
+    workspacePath: task.workspacePath,
+    ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+  };
+  if (running) {
+    await services.zcodeTaskService.stopGeneration({ ...workspace, taskId: task.taskId });
+  }
+  // 弹窗期间可能新增后台工作，不能用打开时的标记跳过查询，也不能把不支持当作空清单。
+  const target = {
+    ...workspace,
+    sessionId: task.taskId,
+    ...(remoteSessionId ? { remoteSessionId } : {}),
+  };
+  const result = await services.zcodeAgentService.sessionBackgroundWorksV4(target);
+  if (result.kind !== "works") return false;
+  const pending = new Set(
+    result.works.filter((work) => work.status === "running").map((work) => work.workId),
+  );
+  if (!pending.size) return true;
+  const outcomes = await services.zcodeAgentService.cancelSessionBackgroundWorksV4({
+    ...target,
+    workIds: [...pending],
+  });
+  // 批量接口会把单项异常结算为 failed；Promise 成功不代表所有目标均已取消。
+  for (const { workId, outcome } of outcomes) {
+    if (outcome !== "cancelled" || !pending.delete(workId)) return false;
+  }
+  return pending.size === 0;
+}
+
 export async function archiveTaskWithRunningGate(
   params: ArchiveGateParams,
 ): Promise<ArchiveGateOutcome> {
@@ -91,67 +121,39 @@ export async function archiveTaskWithRunningGate(
     await params.archiveTask();
     return "archived";
   }
-
-  const taskTitle =
-    params.taskTitle.trim() || params.formatMessage({ id: "taskList.untitled" });
-
-  if (plan.kind === "confirm-background-only") {
-    const confirmed = await params.requestConfirmation({
-      title: params.formatMessage({ id: "confirmDialog.archiveRunningTitle" }),
-      description: params.formatMessage(
-        { id: "confirmDialog.archiveBackgroundOnlyDescription" },
-        { taskTitle },
-      ),
-      confirmLabel: params.formatMessage({ id: "taskList.archive" }),
-    });
-    if (!confirmed) {
-      return "cancelled";
-    }
-    await params.archiveTask();
-    sendBackgroundRetainedNotification(params.platform, params.formatMessage, {
-      taskId: params.taskId,
-      taskTitle,
-    });
-    return "archived-with-retained-work";
-  }
-
+  const taskTitle = params.taskTitle.trim() || params.formatMessage({ id: "taskList.untitled" });
   const choice = await params.requestChoice({
     title: params.formatMessage({ id: "confirmDialog.archiveRunningTitle" }),
     description: params.formatMessage(
-      { id: "confirmDialog.archiveRunningDescription" },
+      {
+        id:
+          plan.kind === "confirm-running"
+            ? "confirmDialog.archiveRunningDescription"
+            : "confirmDialog.archiveBackgroundOnlyDescription",
+      },
       { taskTitle },
     ),
     confirmLabel: params.formatMessage({ id: "confirmDialog.archiveStopAndArchive" }),
     cancelLabel: params.formatMessage({ id: "confirmDialog.archiveKeepRunning" }),
+    showCloseButton: true,
+    showKeyboardHints: false,
   });
-  if (choice === "dismiss") {
-    return "cancelled";
-  }
+  if (choice === "dismiss") return "cancelled";
   if (choice === "confirm") {
-    if (params.stopGeneration) {
-      try {
-        await params.stopGeneration();
-      } catch {
-        // 停止失败不阻断归档：运行事实以 sessions-index 为准，归档本身是簿记动作。
-      }
+    const stopped = await stopArchiveWork(params, plan.kind === "confirm-running").catch(
+      () => false,
+    );
+    if (!stopped) {
+      params.onStopFailed(params.formatMessage({ id: "confirmDialog.archiveStopFailed" }));
+      return "cancelled";
     }
-    await params.archiveTask();
-    if (plan.hasBackgroundWork) {
-      sendBackgroundRetainedNotification(params.platform, params.formatMessage, {
-        taskId: params.taskId,
-        taskTitle,
-      });
-    }
-    return "archived";
   }
   await params.archiveTask();
-  // 通知条件与 spec 一致：归档后仍挂有后台工作才发；仅回合在跑的会话
-  // 由既有终态通知链路覆盖，不在这里重复提醒。
-  if (plan.hasBackgroundWork) {
+  if (choice === "cancel" && (plan.kind === "confirm-background-only" || plan.hasBackgroundWork)) {
     sendBackgroundRetainedNotification(params.platform, params.formatMessage, {
-      taskId: params.taskId,
+      taskId: params.task.taskId,
       taskTitle,
     });
   }
-  return "archived-with-retained-work";
+  return choice === "cancel" ? "archived-with-retained-work" : "archived";
 }

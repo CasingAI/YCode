@@ -11,7 +11,7 @@ import {
 import { groupSessionUsage } from "../src/resource-manager/resourceManagerSessionView.js";
 
 // 资源管理器会话页（specs/resource-manager-ui.md）：
-// 终止入口只出现在快照标记为已核验受管执行的根行上；批量按钮按点击时刻该组目标提交；
+// 终止入口只出现在快照标记为已核验受管执行的树成员上；批量按钮按点击时刻该组目标提交；
 // 没有可终止目标的会话照样显示，只是没有按钮。
 
 function processRow(overrides: Partial<ResourceUsageProcess>): ResourceUsageProcess {
@@ -30,6 +30,7 @@ function processRow(overrides: Partial<ResourceUsageProcess>): ResourceUsageProc
 
 function noopStop(overrides: Partial<SessionStopHandlers> = {}): SessionStopHandlers {
   return {
+    canStop: true,
     pendingTargetKeys: new Set<string>(),
     onStopTargets: () => {},
     stopNotice: null,
@@ -153,4 +154,27 @@ test("操作反馈按 tone 渲染并带状态角色", () => {
   assert.match(markup, /data-testid="resource-manager-stop-notice"/);
   assert.match(markup, /目标已退出或已不可终止/);
   assert.match(markup, /role="status"/);
+});
+
+test("桌面已归档会话按任务树计数，只读行解释限制", () => {
+  const tree = {
+    sessionId: "s",
+    sessionArchived: true,
+    managedExecution: { workId: "w", target: "t" },
+  };
+  const markup = render(
+    [processRow(tree), processRow({ ...tree, pid: 2 }), processRow({ pid: 3, sessionId: "s" })],
+    noopStop({ canStop: true }),
+  );
+  assert.match(markup, /停止 1 个任务树/);
+  assert.equal(markup.match(/停止任务树/g)?.length, 2);
+  assert.match(markup, /无法确认可安全停止的任务树/);
+});
+
+test("只读客户端即使收到目标也不展示操作", () => {
+  const markup = render(
+    [processRow({ sessionId: "s", managedExecution: { workId: "w", target: "t" } })],
+    noopStop({ canStop: false }),
+  );
+  assert.doesNotMatch(markup, /resource-manager-stop-|不可停止/);
 });

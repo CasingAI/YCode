@@ -18,17 +18,13 @@
   - `phase` 为 `prewarming`/`running`（回合在跑）
   - 或 `hasBackgroundWork === true`（挂着后台工作）
 - 不活跃会话的归档路径完全不变（各入口原有确认或直接归档）。
-- 回合在跑时，确认框提供三个出口：
-  - **停止并归档**：先 `stopGeneration` 停止当前生成，再归档。它不停止后台工作——若该会话同时挂有后台工作，归档后仍发残留通知。
-  - **归档并保留运行**：直接归档，回合与后台工作都继续；仍挂有后台工作时发残留通知。
-  - 取消（取消按钮 / Esc / 遮罩点击）：不归档。
-- 仅有后台工作（回合不在跑）时，确认框只告知事实：「归档不会停止后台工作，可在资源管理器的会话页终止」，用户确认后归档并发残留通知；取消则不动。
-- 闸门是展示层拦截，落在各归档入口的共享 helper 中；`IZCodeTaskService` 不感知闸门。入口共用同一决策函数，不允许各入口自判活跃状态。
-- 后台工作的枚举与逐项停止不在闸门范围：任务列表场景拿不到未打开会话的 workId，停止能力由资源管理器的会话页承接（见末节）。
+- 所有活跃会话（包括仅后台工作）统一提供三个出口：停止并归档、归档并保留运行、关闭确认框取消。保留运行不发停止命令；关闭后不归档。
+- 停止并归档：有回合时先等待 `stopGeneration`，再通过同一工作区绑定的 `sessionBackgroundWorksV4` 获取该会话此刻的运行清单。即使原先没有后台标记也查询，避免遗漏弹窗期间启动的工作。按 `workId` 去重后调用 `cancelSessionBackgroundWorksV4`，仅全部回执为 `cancelled` 或清单确实为空才归档。CLI 持有运行事实和 CommandInbox，UI 不枚举进程、不保存队列、不等待操作系统退出，不追杀快照后新启动的工作。
+- 各入口统一使用共享闸门，包括置顶和时间线右键菜单。头部菜单用当前工作区 sessions-index 行优先于可能缺少活动字段的标题元数据。绑定原工作区服务、workspacePath、workspaceIdentity、remoteSessionId 与会话 ID，异步完成不改投新选中会话。桌面 continuous 和手机 replayable 复用原命令路由与回放边界，不改协议或持久化。
 
 ### 残留通知
 
-- 触发条件唯一：**归档完成后该会话仍挂有后台工作**（`hasBackgroundWork === true`）。回合在跑但无后台工作的会话归档后不发通知（回合随归档由用户自行决定去留，不属于进程残留）。
+- 触发条件唯一：**选择保留运行且列表行标有后台工作**（`hasBackgroundWork === true`）。回合在跑但无后台工作的会话归档后不发通知（回合随归档由用户自行决定去留，不属于进程残留）。
 - 通知走既有桌面通知链路：renderer 生成 i18n 文案 → `platform.showTaskNotification` → main 弹 Electron `Notification`。新增 status 值 `background_retained`。
 - `background_retained` **不受窗口聚焦抑制**：用户刚点击归档必然聚焦应用，沿用 `isAnyAppWindowFocused` 抑制会让通知永远无法出现。其余 status 的抑制与 3 秒去重语义不变。
 - 通知**不响铃**：`toPlayableStatus` 不映射 `background_retained`，前台后台都无声。
@@ -37,22 +33,22 @@
 
 ## 状态所有者与事件顺序
 
-| 状态 | 所有者 | 说明 |
-| --- | --- | --- |
-| 会话活跃判定（phase / hasBackgroundWork） | sessions-index sidecar（现有） | 闸门只读，不新增事实源 |
-| 归档簿记 | `IZCodeTaskService.archiveTask`（现有） | 行为不变 |
-| 闸门 UI 与选项结算 | renderer `confirmDialogStore.requestChoice` | 现有三态（confirm/cancel/dismiss），不扩展协议 |
-| 通知展示与点击路由 | desktop main `desktopNotifications.ts` | 新增 `background_retained` 分支 |
+| 状态                                      | 所有者                                      | 说明                                           |
+| ----------------------------------------- | ------------------------------------------- | ---------------------------------------------- |
+| 会话活跃判定（phase / hasBackgroundWork） | sessions-index sidecar（现有）              | 闸门只读，不新增事实源                         |
+| 归档簿记                                  | `IZCodeTaskService.archiveTask`（现有）     | 行为不变                                       |
+| 闸门 UI 与选项结算                        | renderer `confirmDialogStore.requestChoice` | 现有三态（confirm/cancel/dismiss），不扩展协议 |
+| 通知展示与点击路由                        | desktop main `desktopNotifications.ts`      | 新增 `background_retained` 分支                |
 
 ```text
 用户在任务列表点「归档」
   → 共享 helper 读列表行 activity sidecar
       ├─ 不活跃 → 走入口原有归档路径（不变）
-      ├─ 仅后台工作 → 确认框（归档 / 取消）
-      └─ 回合在跑 → 三出口确认框
-            ├─ 停止并归档 → stopGeneration → archiveTask
-            │       └─ 仍有后台工作 → 发残留通知
-            ├─ 归档并保留运行 → archiveTask → 发残留通知
+      └─ 活跃 → 三出口确认框
+            ├─ 停止并归档 → 若在跑先 stopGeneration → CLI 清单 → 去重取消
+            │       ├─ 全部确认 → archiveTask，不发残留通知
+            │       └─ 失败或不确定 → 提示未归档，不清理列表
+            ├─ 归档并保留运行 → archiveTask → 有后台工作才发残留通知
             └─ 取消 → 无操作
 
 残留通知（background_retained）
@@ -78,7 +74,7 @@
 ## 失败语义
 
 - 列表行没有 activity sidecar（索引尚未同步）时按不活跃处理，走原有路径——闸门是知情增强，不能因数据缺席阻塞归档。
-- `stopGeneration` 失败不阻断归档：归档继续，后台状态以 sessions-index 为准。
+- 停止生成失败、查询不可用或不支持、取消抛错、拒绝、失败或回执不完整时，提示停止未完成且未归档；不自动重试或回滚已完成的停止。用户可重新选择保留运行。
 - 通知 payload 校验失败、平台不支持通知：只丢失通知，不影响归档结果。
 
 ## 资源管理器会话页签与受限终止（已实现）
@@ -88,7 +84,7 @@
 - 归档仍是纯簿记：资源管理器只提供「按会话查看进程」与「终止已核验的单次后台执行」两个能力，不改归档语义、不改归档弹窗、不改残留通知。
 - 终止单位是一次可取消的后台 Bash 执行，不是会话、不是进程、不是执行树里的任意子进程。只有 CLI 执行器能同时证明「该会话的这条后台任务仍在运行、仍可取消、执行器仍持有该次执行自己的 Windows Job、根进程实例身份与采样一致」时，该行才带可操作目标标识。
 - 会话页支持单项终止与会话级批量终止；CPU、内存页复用同一个单项入口。批量只提交点击时刻该组已核验目标的去重列表，不停止整个会话，也不包含随后新启动的工作。
-- 终止不走通用后台工作清理链路：通用 `cancelBackgroundWork` 会触发冷会话恢复、语义是「结算该会话的后台工作」、省略 `workIds` 即全量，无法表达「只停这一次执行」。资源管理器使用独立的 `stopManagedExecution` 命令，逐项送 `CommandInbox`，跳过冷会话恢复。
+- 终止不走通用后台工作清理链路：通用 `cancelBackgroundWork` 会触发冷会话恢复、语义是「结算该会话的后台工作」、调用方需显式提供 `workIds`，无法表达「只停这一次执行」。资源管理器使用独立的 `stopManagedExecution` 命令，逐项送 `CommandInbox`，跳过冷会话恢复。
 - 旧 CLI / 旧 Host 不支持新命令时明确回报不支持，不退回 `cancelBackgroundWork`，也不按 PID 兜底。
 - 首版只在本机 Windows 开放：POSIX 清理包含按进程组与进程表发信号的兜底，缺少与 Windows 执行 Job 等价的「只属于本次执行」的边界，因此不开放给资源管理器。其他平台、旧宿主、Web 与手机远控只有只读会话视图。
 - 磁盘 I/O 页是模块与角色汇总，没有单进程目标，保持只读。
@@ -96,15 +92,15 @@
 
 ### 状态所有者
 
-| 事实 | 所有者 |
-| --- | --- |
-| 会话-后台任务-执行实例-根进程实例的绑定，以及可终止能力 | CLI 执行器（`backgroundTasks` + `activeExecutions` + 本执行自己的 Windows Job）；仅本机 Windows 且身份齐全时发布 |
-| 根进程系统创建标识 | CLI 执行器在作业分配时确认，与 Windows 采样同源；PID、名称、父子关系只用于展示 |
-| 采样行上的可操作目标标识 | Host 采样 responder（`hostResourceUsage.ts`）：只写本轮 complete 采样中已核验的根行，不继承给子进程 |
-| 进程行归属与归档标注 | Host 采样 responder（`processResourceSampler` + `attributeHostProcessTree` + 归档缓存）；`sessionArchived` 旧字段缺省按 false |
-| 会话分组 | 资源管理器 renderer（`ResourceManagerApp`）：按采样来源 + 身份 key + `sessionId` 从同一快照派生，不缓存第二份 |
-| 终止请求到原 Host 的转发与逐项汇总 | main `resourceManagerWindow.ts`（requestId、超时按已收回帖交付） |
-| 单个目标的在途状态与逐项结果 | 资源管理器 renderer 本地 state，以目标标识为键 |
+| 事实                                                    | 所有者                                                                                                                        |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| 会话-后台任务-执行实例-根进程实例的绑定，以及可终止能力 | CLI 执行器（`backgroundTasks` + `activeExecutions` + 本执行自己的 Windows Job）；仅本机 Windows 且身份齐全时发布              |
+| 根进程系统创建标识                                      | CLI 执行器在作业分配时确认，与 Windows 采样同源；PID、名称、父子关系只用于展示                                                |
+| 采样行上的可操作目标标识                                | Host 采样 responder（`hostResourceUsage.ts`）：只写本轮 complete 采样中已核验的根行，不继承给子进程                           |
+| 进程行归属与归档标注                                    | Host 采样 responder（`processResourceSampler` + `attributeHostProcessTree` + 归档缓存）；`sessionArchived` 旧字段缺省按 false |
+| 会话分组                                                | 资源管理器 renderer（`ResourceManagerApp`）：按采样来源 + 身份 key + `sessionId` 从同一快照派生，不缓存第二份                 |
+| 终止请求到原 Host 的转发与逐项汇总                      | main `resourceManagerWindow.ts`（requestId、超时按已收回帖交付）                                                              |
+| 单个目标的在途状态与逐项结果                            | 资源管理器 renderer 本地 state，以目标标识为键                                                                                |
 
 ### 事件顺序
 
@@ -145,7 +141,7 @@ renderer 点「终止」或「终止全部可终止进程」
 ### 验证
 
 1. `resolveArchiveGatePlan` 单测：无 sidecar、回合在跑、仅后台工作、两者皆有、全部不活跃 → 五种计划正确。
-2. 闸门编排单测：三出口结算（停止并归档调用 stopGeneration 与 archiveTask；保留运行调用 archiveTask 与通知；取消两者都不调）；后台工作缺席时不发通知。
+2. 闸门编排单测覆盖三出口、仅后台、混合工作、空清单、远程身份及失败路径。E2E 场景：在侧栏、头部、分组、置顶与时间线（含右键）分别归档有后台工作的会话，检查停止成功才移除、失败提示且保留行、保留运行发通知、Esc 无操作。
 3. `taskNotificationPayloadSchema` 接受 `background_retained`；旧 status 行为不变。
 4. `desktopNotifications` 单测：`background_retained` 在窗口聚焦时仍展示；点击调用 `openResourceManager` 且不发送 `TaskNotificationClick`；其余 status 聚焦抑制与点击回传不变。
 5. CLI 执行器单测：只有 running + 可取消 + 持本执行 Job + 实例标识一致时发布可终止；子进程、只读进程、前台执行、非 Windows、作业缺失、身份不符都不发布。

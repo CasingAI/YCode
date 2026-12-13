@@ -5,10 +5,7 @@ import type { ZCodeTaskMeta } from "@zcode/shared";
 import { toast } from "@/components/ui/toast.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
-import {
-  archiveTaskWithRunningGate,
-  resolveArchiveGatePlan,
-} from "@/lib/archiveRunningGate.js";
+import { archiveTaskWithRunningGate, resolveArchiveGatePlan } from "@/lib/archiveRunningGate.js";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { lookupTaskGroupTag, useTaskGroupTagMap } from "@/hooks/useTaskGroupTagMap.js";
@@ -373,19 +370,14 @@ export function WorkspaceTimelineTasksSection({
       }
       void archiveTaskWithRunningGate({
         task: item,
-        taskId: item.taskId,
         taskTitle: item.title ?? "",
         formatMessage: intlRef.current.formatMessage,
         requestChoice: useConfirmDialogStore.getState().requestChoice,
-        requestConfirmation: useConfirmDialogStore.getState().requestConfirmation,
+        onStopFailed: toast,
         platform,
         archiveTask: performArchive,
-        stopGeneration: () =>
-          workspaceServices.services.zcodeTaskService.stopGeneration({
-            taskId: item.taskId,
-            workspacePath: item.workspacePath,
-            ...(item.workspaceIdentity ? { workspaceIdentity: item.workspaceIdentity } : {}),
-          }),
+        services: workspaceServices.services,
+        remoteSessionId: workspaceServices.remoteSessionId,
       });
     },
     [getCurrentItemContext, platform],
@@ -858,50 +850,7 @@ export function WorkspaceTimelineTasksSection({
               setRenamingItemKey(contextMenuItemKey);
               setRenameDraft(currentTitle ?? "");
             }}
-            onArchiveTask={() => {
-              setPendingArchiveItemKey(null);
-              handleCancelRenameTask();
-              void contextMenuWorkspaceServices.services.zcodeTaskService
-                .archiveTask({
-                  taskId: contextMenuItem.taskId,
-                  workspacePath: contextMenuItem.workspacePath,
-                  ...(contextMenuItem.workspaceIdentity
-                    ? { workspaceIdentity: contextMenuItem.workspaceIdentity }
-                    : {}),
-                })
-                .then((meta) => {
-                  removeTaskState(
-                    contextMenuItem.workspacePath,
-                    contextMenuItem.taskId,
-                    contextMenuItem.workspaceIdentity,
-                  );
-                  if (contextMenuItem.workspaceIdentity) {
-                    useRemoteTimelineTaskStore
-                      .getState()
-                      .removeTask(
-                        contextMenuItem.workspacePath,
-                        contextMenuItem.taskId,
-                        contextMenuItem.workspaceIdentity,
-                      );
-                    useRemotePinnedTaskStore
-                      .getState()
-                      .removeTask(
-                        contextMenuItem.workspacePath,
-                        contextMenuItem.taskId,
-                        contextMenuItem.workspaceIdentity,
-                      );
-                  }
-                  applyTaskQueryCacheMutation({
-                    previousTask: contextMenuItem,
-                    nextTask: meta,
-                    previousState: {
-                      pinned: false,
-                      archived: false,
-                    },
-                    nextState: { pinned: false, archived: true },
-                  });
-                });
-            }}
+            onArchiveTask={() => archiveTimelineItemFromMenu(contextMenuItemKey)}
             onMarkTaskAsUnread={() => {
               void contextMenuWorkspaceServices.services.zcodeTaskService
                 .setTaskUnread({

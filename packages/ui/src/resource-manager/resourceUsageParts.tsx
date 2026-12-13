@@ -1,3 +1,4 @@
+import { StopUnavailable } from "./StopUnavailable.js";
 /**
  * 资源管理器 CPU / 内存 tab 的展示零件：双列指标卡、分组列表、进程行。
  * 只做格式化与布局，不持有任何指标状态。
@@ -196,7 +197,7 @@ function ProcessRow({
     <div
       className={cn(
         ROW_GRID_CLASS,
-        stoppable && "md:grid-cols-[minmax(0,1fr)_72px_96px_auto]",
+        stop && "md:grid-cols-[minmax(0,1fr)_72px_96px_auto]",
         "min-h-11 border-b border-border px-3 py-2 text-ui-sm last:border-b-0 md:min-h-8 md:py-1",
       )}
       data-testid="resource-manager-process-row"
@@ -257,19 +258,23 @@ function ProcessRow({
             ? formatPercent(process.cpuPercent)
             : formatBytes(process.memoryBytes)}
       </div>
-      {stoppable ? (
+      {stop ? (
         <div className="col-start-2 row-start-3 justify-self-start md:col-start-4 md:row-start-1 md:justify-self-end">
-          <button
-            type="button"
-            className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
-            disabled={pending}
-            onClick={() => stop!.onStopProcess(process)}
-            data-testid="resource-manager-stop-managed-execution"
-          >
-            {intl.formatMessage({
-              id: pending ? "resourceManager.stopPending" : "resourceManager.stopAction",
-            })}
-          </button>
+          {stoppable ? (
+            <button
+              type="button"
+              className="shrink-0 rounded-md border border-card-border px-2 py-1 text-ui-xs text-foreground hover:bg-hover disabled:cursor-default disabled:opacity-50"
+              disabled={pending}
+              onClick={() => stop!.onStopProcess(process)}
+              data-testid="resource-manager-stop-managed-execution"
+            >
+              {intl.formatMessage({
+                id: pending ? "resourceManager.stopPending" : "resourceManager.stopAction",
+              })}
+            </button>
+          ) : (
+            <StopUnavailable />
+          )}
         </div>
       ) : null}
     </div>
