@@ -581,6 +581,10 @@ function sendNowFailureMessageId(reasonCode: string | undefined): string {
       return "chat.queue.sendNowFailed.permissionPending";
     case "guard.queueItemUnavailable":
       return "chat.queue.sendNowFailed.unavailable";
+    case "fault.command.queuePromotionCommitFailed":
+      // 执行已启动、仅队列项移除失败：绝不能提示「稍后重试」，否则用户重发
+      // 会双执行；文案必须明确告知已开始发送并阻止重试。
+      return "chat.queue.sendNowFailed.commitFailed";
     default:
       return "chat.queue.sendNowFailed.generic";
   }
@@ -4169,16 +4173,26 @@ export function SessionPane({
       // 用户明确点击“立即发送”时，视觉意图等价于点击“滚动到底部”；command 的
       // reserve/stop/promote 生命周期仍由 CLI 裁决，不把滚动状态混入协议。
       focusTimelineToLatest();
-      void dispatchCommand("sendQueuedNow", { queueItemId }, sessionId, current.revision).then(
-        (ack) => {
+      void dispatchCommand("sendQueuedNow", { queueItemId }, sessionId, current.revision)
+        .then((ack) => {
           if (ack.status !== "accepted" && ack.status !== "noop") {
             logger.warn(`[v4-pane] sendQueuedNow 被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
             // 失败必须可见：此前只写日志，用户点「立即」无任何反应（队列卡死报告的
             // 核心体验）。reasonCode 由 Core 准入结果映射而来，按真实原因给文案。
             toast(intl.formatMessage({ id: sendNowFailureMessageId(ack.reasonCode) }));
           }
-        },
-      );
+        })
+        .catch((error: unknown) => {
+          // 通信失败同样必须可见（此前是 unhandled rejection，点「立即」无任何反应）：
+          // dispatchCommand 已把传输断开包装成带本地化文案的 Error（未发送/结果未知），
+          // 直接展示其消息；非 Error 抛出回落通用提示。
+          logger.warn(`[v4-pane] sendQueuedNow 提交失败: ${String(error)}`);
+          toast(
+            error instanceof Error && error.message
+              ? error.message
+              : intl.formatMessage({ id: "chat.queue.sendNowFailed.generic" }),
+          );
+        });
     },
     [dispatchCommand, focusTimelineToLatest, intl, sessionId],
   );
@@ -4206,15 +4220,26 @@ export function SessionPane({
     if (!sessionId || !current || current.queue.autoDrain || current.queue.items.length === 0) {
       return;
     }
-    const ack = await dispatchCommand(
-      "setAutoDrain",
-      { autoDrain: true },
-      sessionId,
-      current.revision,
-    );
-    if (ack.status !== "accepted" && ack.status !== "noop") {
-      logger.warn(`[v4-pane] 恢复暂停队列被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
-      toast(intl.formatMessage({ id: "chat.queue.resumeFailed" }));
+    try {
+      const ack = await dispatchCommand(
+        "setAutoDrain",
+        { autoDrain: true },
+        sessionId,
+        current.revision,
+      );
+      if (ack.status !== "accepted" && ack.status !== "noop") {
+        logger.warn(`[v4-pane] 恢复暂停队列被拒绝: ${ack.status} ${ack.reasonCode ?? ""}`);
+        toast(intl.formatMessage({ id: "chat.queue.resumeFailed" }));
+      }
+    } catch (error) {
+      // 通信失败必须可见（此前 await 异常会变成 unhandled rejection）：传输断开
+      // 的 Error 自带本地化文案（未发送/结果未知），非 Error 抛出回落通用提示。
+      logger.warn(`[v4-pane] 恢复队列提交失败: ${String(error)}`);
+      toast(
+        error instanceof Error && error.message
+          ? error.message
+          : intl.formatMessage({ id: "chat.queue.resumeFailed" }),
+      );
     }
   }, [dispatchCommand, intl, sessionId]);
 

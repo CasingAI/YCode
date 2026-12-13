@@ -677,6 +677,12 @@ export async function markPendingInputPromoting(
     return { kind: "rejected", reason: "ownerChanged" };
   }
   const targetTurnId = await pendingInputTargetTurnId(this, options.pendingInputId);
+  // 反查 targetTurnId 途中有 await（held 项走 rebuildProjection）；期间预留可能被
+  // 释放并由另一端重新预留，落 promoting 事件前必须复查归属，否则两端都会推进
+  // 同一排队项导致双执行。
+  if (this.pendingInputReservations.get(options.pendingInputId) !== options.reservationId) {
+    return { kind: "rejected", reason: "ownerChanged" };
+  }
   if (!targetTurnId) {
     return { kind: "rejected", reason: "targetNotFound" };
   }
@@ -700,6 +706,12 @@ export async function releasePendingInputReservation(
     return false;
   }
   const targetTurnId = await pendingInputTargetTurnId(this, options.pendingInputId);
+  // 反查 targetTurnId 途中有 await（held 项走 rebuildProjection）；期间预留可能被
+  // 另一端释放并重新预留，删除前必须复查归属，否则会误删他人预留并补写 queued
+  // 状态，与另一端已推进的 promoting 并发导致双执行。
+  if (this.pendingInputReservations.get(options.pendingInputId) !== options.reservationId) {
+    return false;
+  }
   this.pendingInputReservations.delete(options.pendingInputId);
   if (!targetTurnId) return true;
   try {
@@ -817,6 +829,11 @@ export async function discardHeldPendingInputById(
   const currentReservation = this.pendingInputReservations.get(pendingInputId);
   if (currentReservation && currentReservation !== reservationId) return false;
   const projection = await this.rebuildProjection();
+  // 投影反查途中有 await；期间预留可能被另一端释放并重新预留，按入口同一谓词
+  // 复查归属（无预留时仍允许丢弃），避免误删他人预留并把仍被持有的排队项写成
+  // discarded——该事件会让另一端的 reserve/promote 查不到目标。
+  const rechecked = this.pendingInputReservations.get(pendingInputId);
+  if (rechecked && rechecked !== reservationId) return false;
   const held = projection.pendingSteerInputs.find((item) => item.pendingInputId === pendingInputId);
   if (!held) return false;
   await settleRemovedSessionInput(this, pendingInputId, reason);
@@ -1088,6 +1105,8 @@ export async function setQueueAutoDrain(
   this: AgentRuntimeInternal,
   options: {
     autoDrain: boolean;
+    /** autoDrain=false 时的暂停原因档位；缺省为用户/流程主动暂停。 */
+    pauseReason?: "drainFailed";
     traceContext: TraceContext;
   },
 ): Promise<void> {
@@ -1098,12 +1117,17 @@ export async function setQueueAutoDrain(
   } else if (!options.autoDrain) {
     this.queueExternalDrainActive = false;
   }
-  // 授权位同时进 runtime（drain 门）与事件日志（投影派生暂停队列）。
+  // 授权位同时进 runtime（drain 门）与事件日志（投影派生暂停队列）；失败原因
+  // 随事件进投影（如 auto-drain 提升失败 → drainFailed），UI 才能区分展示原因
+  // 而非笼统「队列已暂停」（docs/specs/queue-item-command-admission.md）。
   this.queueAutoDrain = options.autoDrain;
   const event = createSessionEvent(
     SessionEventType.QueueAutoDrainChanged,
     this.sessionId,
-    { autoDrain: options.autoDrain },
+    {
+      autoDrain: options.autoDrain,
+      ...(options.pauseReason ? { pauseReason: options.pauseReason } : {}),
+    },
     { traceId: options.traceContext.traceId },
   );
   await this.appendEvent(event, options.traceContext);

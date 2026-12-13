@@ -355,9 +355,11 @@ export function createInputFacade(deps: CreateInputFacadeDeps): InputFacade {
       return deps.runtime.clearAllPendingInputs(options?.traceContext ?? deps.traceContext);
     },
     setQueueAutoDrain: async (autoDrain, options) => {
-      // v4 setAutoDrain：翻转 queue autoDrain 授权位（会话级配置事件）。
+      // v4 setAutoDrain：翻转 queue autoDrain 授权位（会话级配置事件）；
+      // pauseReason 随事件进投影，供 UI 区分自动提升失败与主动暂停。
       await deps.runtime.setQueueAutoDrain({
         autoDrain,
+        ...(options?.pauseReason ? { pauseReason: options.pauseReason } : {}),
         traceContext: options?.traceContext ?? deps.traceContext,
       });
     },

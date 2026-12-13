@@ -104,13 +104,17 @@ export interface SessionEventStorePort {
     limit: number;
   }): Promise<SessionEvent[]>;
   /**
-   * 当前驻留的 append 数组长度（append 序位游标的权威水位）。
+   * append 数组的当前位置事实：驻留数 + 累计淘汰数（append 序位游标的权威水位）。
    * 增量投影用 appendedCount 计数游标按位分页；瞬态事件淘汰会缩短数组，使淘汰前
-   * 的游标越界——越界后 eventsPage 返回空页，空页不等于「无新事件」。调用方以
-   * live < cachedCursor 检测淘汰并回退全量重折叠。可选方法：缺席语义为调用方
-   * 维持现状（不淘汰的 store 游标不会越界，无需钳点）。
+   * 的游标越界——越界后 eventsPage 返回空页，空页不等于「无新事件」。且淘汰数与
+   * 追加数相等（等长替换）时驻留数恢复游标值，仅凭驻留数无法识别淘汰发生过。
+   * 调用方以 evictedTotal > 缓存记录值 或 residentCount < cachedCursor 检测淘汰，
+   * 任一命中即整段回退全量重折叠。两个值必须单次读取同源返回，不可分次查询拼接。
+   * 可选方法：缺席语义为调用方维持现状（不淘汰的 store 游标不会越界，无需钳点）。
    */
-  liveAppendCount?(input: { sessionID: SessionId }): Promise<number>;
+  appendPositionFacts?(input: {
+    sessionID: SessionId;
+  }): Promise<{ residentCount: number; evictedTotal: number }>;
   /**
    * 自尾向前取最近匹配事件（清单 E4）：按类型过滤后返回最后一条，无匹配返回 null。
    * 只需终态/权限单条判定的调用点用此能力，避免全量读取。

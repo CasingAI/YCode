@@ -429,12 +429,13 @@ function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):
  * - 尾部消费按 eventsPage 无筛选切片分页（追加序位），不用 getEventsAfter 的
  *   seq 过滤取尾：append 允许预分配低序/重复序号（seq 不是 append 全序），
  *   seq 过滤会把这类后追加事件永久漏在增量之外；位置分页不漏任何追加事件；
- * - 游标钳点（liveAppendCount）：瞬态淘汰会缩短内存 append 数组，而 appendedCount
+ * - 游标钳点（appendPositionFacts）：瞬态淘汰会缩短内存 append 数组，而 appendedCount
  *   按淘汰前总数计数。游标越界后 eventsPage 返回空页，空页会被当作「无新事件」
  *   而信任陈旧缓存——淘汰后追加的事件（含 TurnSteerQueued 排队项）全部丢失，
  *   且失败的 reserve 不产生新事件，陈旧永不收敛（队列「立即」发送误报
  *   already reserved 的根因，见 docs/specs/queue-item-command-admission.md）。
- *   live < appendedCount 即淘汰发生过，丢弃缓存整段重折叠；store 缺该能力时
+ *   累计淘汰数增长或驻留数低于游标（等长替换时驻留数会恢复游标值，只有累计
+ *   淘汰数能证明淘汰发生过）任一命中即丢弃缓存整段重折叠；store 缺该能力时
  *   维持现状（不淘汰的 store 游标不会越界）；
  * - raw seq 只作连续性校验（cachedSeq+1 起逐个命中）：出现缺口（淘汰与未消费
  *   事件交错、或 append 预分配的乱序 seq）即整段回退全量重折叠并刷新缓存；
@@ -447,11 +448,20 @@ function buildPersistedContextSnapshot(envInfo: EnvInfo | undefined):
  */
 export async function rebuildProjection(this: AgentRuntimeInternal): Promise<SessionProjection> {
   let cached = this.cachedProjection;
-  if (cached && this.eventStore.liveAppendCount) {
+  // 钳点读取的位置事实同时作为增量路径写回缓存的水位：折叠期间若再发生淘汰，
+  // seq 连续性校验会拦截并回退全量（届时刷新这份事实），因此沿用读取值是安全的。
+  let facts: { residentCount: number; evictedTotal: number } | undefined;
+  if (cached && this.eventStore.appendPositionFacts) {
     // 游标钳点：淘汰缩短数组后 appendedCount 越界，eventsPage 空页不再是
-    // 「无新事件」的证据；此时必须整段重折叠，否则排队项等尾部事件永久丢失。
-    const live = await this.eventStore.liveAppendCount({ sessionID: this.sessionId });
-    if (live < cached.appendedCount) {
+    // 「无新事件」的证据；等长替换（淘汰数 == 追加数）时驻留数恢复游标值，
+    // 仅凭驻留数识别不了淘汰——累计淘汰数增长即证明前缀已移位。两条任一
+    // 命中都必须整段重折叠，否则排队项等尾部事件永久丢失（队列「立即」发送
+    // 误报 already reserved 的根因，见 docs/specs/queue-item-command-admission.md）。
+    facts = await this.eventStore.appendPositionFacts({ sessionID: this.sessionId });
+    if (
+      facts.evictedTotal > (cached.evictedTotal ?? 0) ||
+      facts.residentCount < cached.appendedCount
+    ) {
       cached = undefined;
     }
   }
@@ -485,6 +495,7 @@ export async function rebuildProjection(this: AgentRuntimeInternal): Promise<Ses
           projection,
           foldedSequenceNumber: expected - 1,
           appendedCount,
+          ...(facts ? { evictedTotal: facts.evictedTotal } : {}),
         };
         return projection;
       }
@@ -500,6 +511,7 @@ export async function rebuildProjection(this: AgentRuntimeInternal): Promise<Ses
     projection,
     foldedSequenceNumber: last?.sequenceNumber ?? 0,
     appendedCount: events.length,
+    ...(facts ? { evictedTotal: facts.evictedTotal } : {}),
   };
   return projection;
 }

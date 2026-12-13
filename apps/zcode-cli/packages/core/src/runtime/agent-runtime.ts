@@ -537,7 +537,12 @@ export interface AgentRuntime {
    */
   clearAllPendingInputs(traceContext: TraceContext): Promise<number>;
   /** v4 setAutoDrain：翻转 queue autoDrain 授权位（会话级）。 */
-  setQueueAutoDrain(options: { autoDrain: boolean; traceContext?: TraceContext }): Promise<void>;
+  setQueueAutoDrain(options: {
+    autoDrain: boolean;
+    /** autoDrain=false 时的暂停原因档位（缺省为用户/流程主动暂停）。 */
+    pauseReason?: "drainFailed";
+    traceContext?: TraceContext;
+  }): Promise<void>;
   /** 暂停队列外层 FIFO 已消费到空，恢复后续 running queue 的行内 drain。 */
   completeExternalQueueDrain(): void;
   /** v4 setFollowupMode：翻转 followup 路由模式（queue/guide，会话级）。 */

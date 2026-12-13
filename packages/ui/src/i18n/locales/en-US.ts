@@ -4813,12 +4813,16 @@ const enUS: Record<string, string> = {
   "chat.queue.paused.stopped": "The queue was paused because you stopped the current response",
   "chat.queue.paused.error": "The queue was paused because the response failed",
   "chat.queue.paused.generic": "The queue is paused",
+  "chat.queue.paused.drainFailed":
+    "Couldn't send the queue automatically; it's paused (nothing lost)",
   "chat.queue.sendNowFailed.reserved": "This message is already being sent",
   "chat.queue.sendNowFailed.permissionPending":
     "Finish the pending permission prompt to send this message",
   "chat.queue.sendNowFailed.unavailable":
     "This message is no longer in the queue (it may have been sent or removed)",
   "chat.queue.sendNowFailed.generic": "Couldn't send this message. Try again later.",
+  "chat.queue.sendNowFailed.commitFailed":
+    "This message has started sending. Don't send it again; remove it from the queue later if it lingers.",
   "chat.queue.resumeFailed": "Couldn't resume the queue. Try again later.",
   "chat.queue.resume": "Continue",
   "chat.queue.resume.description": "Continue sending queued items in order",

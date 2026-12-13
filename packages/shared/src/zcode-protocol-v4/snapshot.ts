@@ -221,7 +221,8 @@ export const queueStateSchema = z.object({
   // stop 后 = false（暂停队列）；setAutoDrain 恢复。
   autoDrain: z.boolean(),
   // additive：旧快照缺省时 UI 使用通用暂停文案；Stop/TurnError 可显示原因文案。
-  pauseReason: z.enum(["stopped", "manual", "error"]).optional(),
+  // drainFailed：auto-drain 自动提升失败后的重新暂停（区别于用户主动暂停）。
+  pauseReason: z.enum(["stopped", "manual", "error", "drainFailed"]).optional(),
 });
 export type QueueState = z.infer<typeof queueStateSchema>;
 

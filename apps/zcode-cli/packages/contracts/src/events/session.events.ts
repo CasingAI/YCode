@@ -551,6 +551,12 @@ export interface TurnSteerDispatchChangedPayload {
 
 export interface QueueAutoDrainChangedPayload {
   autoDrain: boolean;
+  /**
+   * 暂停原因档位（autoDrain=false 时可携带）：缺省为用户/流程主动暂停（投影按
+   * manual 处理，向后兼容旧事件）；"drainFailed" 表示 auto-drain 自动提升失败
+   * 后的重新暂停——UI 显示专属文案，让用户知道失败原因而非笼统「队列已暂停」。
+   */
+  pauseReason?: "drainFailed";
 }
 
 export interface FollowupModeChangedPayload {

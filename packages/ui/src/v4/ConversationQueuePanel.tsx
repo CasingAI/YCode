@@ -342,7 +342,9 @@ function ConversationQueuePanelImpl({
                   ? "chat.queue.paused.stopped"
                   : queue.pauseReason === "error"
                     ? "chat.queue.paused.error"
-                    : "chat.queue.paused.generic",
+                    : queue.pauseReason === "drainFailed"
+                      ? "chat.queue.paused.drainFailed"
+                      : "chat.queue.paused.generic",
             })}
           </span>
           {onResume ? (

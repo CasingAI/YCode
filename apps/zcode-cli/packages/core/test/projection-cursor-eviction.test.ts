@@ -56,6 +56,7 @@ interface ProjectionCacheFixture {
     projection: ReturnType<EventReducer["reduce"]>;
     foldedSequenceNumber: number;
     appendedCount: number;
+    evictedTotal?: number;
   };
 }
 
@@ -91,9 +92,14 @@ test("淘汰缩短 append 数组后游标越界，不得信任陈旧缓存（排
 
   // 压缩期间入队场景：turn_2 启动淘汰 turn_1 的 3 条瞬态事件，随后排队输入 B 追加。
   await store.append(ev(SessionEventType.TurnStarted, {}, "turn_2"));
-  assert.equal(await store.liveAppendCount({ sessionID: SESSION_ID }), 3);
+  const factsAfterEvict = await store.appendPositionFacts({ sessionID: SESSION_ID });
+  assert.equal(factsAfterEvict.residentCount, 3);
+  assert.equal(factsAfterEvict.evictedTotal, 3);
   await store.append(queuedEvent("queue_b", "turn_2"));
-  assert.equal(await store.liveAppendCount({ sessionID: SESSION_ID }), 4);
+  assert.equal(
+    (await store.appendPositionFacts({ sessionID: SESSION_ID })).residentCount,
+    4,
+  );
 
   // 游标 5 已越界（live=4）：修复前空页被当作「无新事件」，陈旧缓存被信任，B 永久丢失，
   // 且失败的 reserve 不产生新事件，陈旧永不收敛。
@@ -120,7 +126,10 @@ test("淘汰后追加事件数超过淘汰数时，既有序号缺口路径回�
   await store.append(queuedEvent("queue_b", "turn_2"));
   await store.append(ev(SessionEventType.ModelStreaming, { delta: "x" }, "turn_2"));
   await store.append(ev(SessionEventType.TurnComplete, { tokenCount: 1 }, "turn_2"));
-  assert.equal(await store.liveAppendCount({ sessionID: SESSION_ID }), 6);
+  assert.equal(
+    (await store.appendPositionFacts({ sessionID: SESSION_ID })).residentCount,
+    6,
+  );
 
   const projection = await rebuildProjection.call(fixture);
   assert.equal(
@@ -128,4 +137,40 @@ test("淘汰后追加事件数超过淘汰数时，既有序号缺口路径回�
     true,
   );
   assert.equal(fixture.cachedProjection?.appendedCount, 6);
+});
+
+test("等长替换（淘汰数 == 追加数）时驻留数恢复游标值，仍不得信任陈旧缓存", async () => {
+  const fixture = createFixture();
+  const store = fixture.eventStore;
+  await appendSealedTurn(store);
+
+  // 基线折叠：游标 = 5，此时累计淘汰数 = 0。
+  await rebuildProjection.call(fixture);
+  assert.equal(fixture.cachedProjection?.appendedCount, 5);
+
+  // 压缩期间入队的等长变体：turn_2 启动淘汰 turn_1 的 3 条瞬态事件（驻留 3），
+  // 随后追加 3 条——排队项 B 加一条瞬态流事件——驻留数回到 5，恰好等于游标。
+  // 仅按「live < 游标」钳点无法识别这种等长替换：eventsPage 从游标 5 起返回
+  // 空页，空页被当作「无新事件」，陈旧缓存被信任，B 永久丢失且陈旧永不收敛。
+  await store.append(ev(SessionEventType.TurnStarted, {}, "turn_2"));
+  await store.append(queuedEvent("queue_b", "turn_2"));
+  await store.append(ev(SessionEventType.ModelStreaming, { delta: "x" }, "turn_2"));
+  // 驻留数 5 恰好恢复游标值：等长替换成立，旧钳点（live < 游标）识别不了。
+  assert.equal(
+    (await store.appendPositionFacts({ sessionID: SESSION_ID })).residentCount,
+    5,
+  );
+  assert.equal(
+    (await store.appendPositionFacts({ sessionID: SESSION_ID })).evictedTotal,
+    3,
+  );
+
+  const projection = await rebuildProjection.call(fixture);
+  assert.equal(
+    projection.pendingSteerInputs.some((item) => item.pendingInputId === "queue_b"),
+    true,
+    "等长替换后必须重折叠：驻留数回到游标值不代表没有淘汰发生",
+  );
+  assert.equal(fixture.cachedProjection?.appendedCount, 5);
+  assert.equal(fixture.cachedProjection?.evictedTotal, 3);
 });

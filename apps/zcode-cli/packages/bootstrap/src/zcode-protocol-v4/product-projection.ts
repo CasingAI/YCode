@@ -5198,20 +5198,25 @@ export class ProductProjection {
 
   // setAutoDrain：queue.autoDrain 授权位翻转。autoDrain 影响 held 派生
   // （heldQueueInputRequiresChoice）与 A 区可用性 → 走 queuePatch 统一重算。
+  // pauseReason 缺省按 manual 处理（向后兼容旧事件与用户/流程主动暂停）；
+  // drainFailed 是 auto-drain 自动提升失败后的重新暂停，须与 manual 区分展示。
   private onQueueAutoDrainChanged(event: SessionEvent): ConversationDelta[] {
-    const payload = event.payload as { autoDrain?: boolean };
+    const payload = event.payload as { autoDrain?: boolean; pauseReason?: "drainFailed" };
     const autoDrain = payload.autoDrain ?? true;
-    if (
-      this.snapshot.queue.autoDrain === autoDrain &&
-      (autoDrain || this.snapshot.queue.pauseReason === "manual")
-    ) {
-      return [];
+    const pauseReason = payload.pauseReason ?? "manual";
+    if (this.snapshot.queue.autoDrain === autoDrain) {
+      // dedup 只挡「状态完全一致」的重复事件：autoDrain=true 无原因档位恒一致；
+      // autoDrain=false 时 pauseReason 不同（manual→drainFailed）必须继续写入，
+      // 否则失败原因会被先到的主动暂停档位挡住，UI 永远显示笼统文案。
+      if (autoDrain || this.snapshot.queue.pauseReason === pauseReason) {
+        return [];
+      }
     }
     const queue = { ...this.snapshot.queue, autoDrain };
     if (autoDrain) {
       delete queue.pauseReason;
     } else {
-      queue.pauseReason = "manual";
+      queue.pauseReason = pauseReason;
     }
     return [
       {

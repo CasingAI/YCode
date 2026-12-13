@@ -217,11 +217,18 @@ export class InMemorySessionEventStore implements SessionEventStorePort {
   }
 
   /**
-   * 游标钳点（append 序位游标的权威水位）：淘汰会缩短 events 数组，增量折叠据此
-   * 判定「live < 游标 → 淘汰发生过」，回退全量重折叠。O(1) 只读长度，不拷贝。
+   * 游标钳点（append 序位游标的权威水位）：驻留数 + 累计淘汰数单次同源读取。
+   * 淘汰会缩短 events 数组并递增 evictedEvents；等长替换（淘汰数 == 追加数）时
+   * 驻留数恢复游标值，只有累计淘汰数能证明「前缀已移位」。O(1) 只读，不拷贝。
    */
-  async liveAppendCount(input: { sessionID: SessionId }): Promise<number> {
-    return this.sessions.get(input.sessionID)?.events.length ?? 0;
+  async appendPositionFacts(input: {
+    sessionID: SessionId;
+  }): Promise<{ residentCount: number; evictedTotal: number }> {
+    const state = this.sessions.get(input.sessionID);
+    return {
+      residentCount: state?.events.length ?? 0,
+      evictedTotal: state?.evictedEvents ?? 0,
+    };
   }
 
   /**

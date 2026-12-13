@@ -4507,10 +4507,13 @@ const zhCN: Record<string, string> = {
   "chat.queue.paused.stopped": "由于你中断了当前响应，队列已暂停",
   "chat.queue.paused.error": "由于当前响应出错，队列已暂停（内容未丢失）",
   "chat.queue.paused.generic": "队列已暂停",
+  "chat.queue.paused.drainFailed": "自动发送队列时失败，队列已暂停（内容未丢失）",
   "chat.queue.sendNowFailed.reserved": "这条消息已在发送中，不用重复操作",
   "chat.queue.sendNowFailed.permissionPending": "需要先完成权限授权，才能发送这条消息",
   "chat.queue.sendNowFailed.unavailable": "这条消息已不在队列中（可能已发送或被移除）",
   "chat.queue.sendNowFailed.generic": "未能发送这条消息，请稍后重试",
+  "chat.queue.sendNowFailed.commitFailed":
+    "已开始发送这条消息，请勿重复发送；若它仍留在队列中可稍后移除",
   "chat.queue.resumeFailed": "未能恢复队列，请稍后重试",
   "chat.queue.resume": "继续",
   "chat.queue.resume.description": "继续按顺序自动发送队列中的内容",

@@ -959,7 +959,8 @@ export function createConversationV4Gateway(
         return;
       }
       // 自动提升失败不能继续越过该 FIFO barrier；重新暂停并保留原项，交用户重试。
-      await record.app.setQueueAutoDrain(false);
+      // 失败原因随事件进投影（drainFailed 档位），UI 显示专属原因文案而非笼统暂停。
+      await record.app.setQueueAutoDrain(false, { pauseReason: "drainFailed" });
       context.logger?.warn("v4 auto-drain failed and queue was paused", {
         error: error instanceof Error ? error.message : String(error),
         queueItemId: head.queueItemId,

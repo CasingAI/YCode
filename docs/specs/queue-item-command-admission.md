@@ -71,7 +71,9 @@ rejected: targetNotFound                  → guard.queueItemUnavailable     // 
 历史教训：boolean 返回曾把三种失败压成同一个 false，bootstrap 统一误报
 `guard.queueItemReserved` 并暂停队列——与投影丢项（见 §5）叠加后，用户看到的是
 「点『立即』没反应、队列卡死」。UI 按 `reasonCode` 给 toast 文案
-（`chat.queue.sendNowFailed.*`），未知 reasonCode 回落通用提示。
+（`chat.queue.sendNowFailed.*`），未知 reasonCode 回落通用提示。例外：
+`fault.command.queuePromotionCommitFailed`（start 已 admitted、仅队列项移除失败）有专属
+文案，明确告知已开始发送并阻止重试——该场景下重试会双执行。
 
 ## 4. 事件顺序（删除）
 
@@ -133,10 +135,19 @@ UI 点「立即」
   保持 promoting 供显式 resync/故障处理。
 ```
 
+预留归属的异步复查（`apps/zcode-cli/packages/core/src/runtime/methods/steering.ts`）：
+`markPendingInputPromoting` / `releasePendingInputReservation` / `discardHeldPendingInputById`
+都在归属检查与落事件/落锁之间隔着 await（held 项反查 targetTurnId 或投影要走
+`rebuildProjection`）；期间预留可能被另一端释放并重新预留。三者在 await 返回后、
+不可逆变更（append dispatch 事件 / delete 预留 / TurnSteerDiscarded）之前必须复查归属，
+不通过分别返回 `ownerChanged` / `false`，由调用方按拒绝处理。
+
 自动发送（auto-drain，`apps/zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts`）失败时
-重新 `setQueueAutoDrain(false)`，队列经投影 pauseReason 暂停，保留原项交用户显式恢复；
-只有 promotion lease 忙（`guard.queuePromotionBusy`，`V4QueuePromotionLeaseUnavailableError`）
-才走 `scheduleAutoDrainRetry` 延迟重试，不暂停。
+重新 `setQueueAutoDrain(false, { pauseReason: "drainFailed" })`，失败原因随
+`QueueAutoDrainChanged` 事件进投影并写入快照 `queue.pauseReason`，UI 展示专属文案（§6），
+保留原项交用户显式恢复；只有 promotion lease 忙（`guard.queuePromotionBusy`，
+`V4QueuePromotionLeaseUnavailableError`）才走 `scheduleAutoDrainRetry` 延迟重试，不暂停。
+Stop / compact 失败后的 hold 与用户主动暂停不携带档位（投影按 manual 处理，向后兼容旧事件）。
 
 ## 5. 事件保留与投影完整性（游标钳点）
 
@@ -157,9 +168,12 @@ turn N+1 的 TurnStarted 触发淘汰 turn N 的瞬态流事件
 
 修复语义（`apps/zcode-cli/packages/core/src/runtime/methods/message-persistence.ts`）：
 
-1. `SessionEventStorePort` 新增可选 `liveAppendCount`（当前驻留 append 数组长度，O(1)）。
-   `rebuildProjection` 折叠前先做**游标钳点**：`live < cached.appendedCount` 即淘汰发生过，
-   丢弃缓存整段重折叠。store 缺该能力时维持现状（不淘汰的 store 游标不会越界）。
+1. `SessionEventStorePort` 提供可选 `appendPositionFacts`（单次同源返回驻留数与累计淘汰数，
+   O(1)）。`rebuildProjection` 折叠前先做**游标钳点**：累计淘汰数大于缓存记录值，或驻留数
+   低于 `cached.appendedCount`，即淘汰发生过，丢弃缓存整段重折叠。两个判据缺一不可——
+   等长替换（淘汰数 == 追加数）时驻留数恢复游标值，仅凭驻留数识别不了淘汰，只有单调
+   递增的累计淘汰数能证明前缀已移位。store 缺该能力时维持现状（不淘汰的 store 游标不会
+   越界）。
 2. 游标在界内但事件错位时，既有的 raw seq 连续性校验仍然兜底（缺口 → 全量重折叠）。
 3. 已折叠的 `StreamingToolLedgerUpdated` 台账事实随缓存保留；淘汰后的全量重折叠会丢失已被
    淘汰源事件的台账——这是与既有 seq 缺口路径一致的刻意取舍（见
@@ -167,19 +181,22 @@ turn N+1 的 TurnStarted 触发淘汰 turn N 的瞬态流事件
 
 验收方式：`apps/zcode-cli/packages/core/test/projection-cursor-eviction.test.ts` 以确定性序列
 复现（淘汰 ≥1 条 + 追加 1 条排队项，修复前断言失败、修复后通过），另有「淘汰后追加事件数
-超过淘汰数时缺口路径自愈」的回归用例。
+超过淘汰数时缺口路径自愈」与「等长替换（淘汰 3 条 + 追加 3 条，驻留数恢复游标值）」两个
+回归用例。
 
 ## 6. 负面边界
 
 - 不放宽其它 CAS 命令：行目标类命令（`editUserQuery` / `retryTurn` / `forkAssistant` /
   `setAssistantFeedback` / `applyFileRewind`）与配置类命令仍按各自的准入规则裁决。
 - 不改信封 schema：`baseRevision` 依然必带。
-- 不新增 renderer 本地队列状态：队列面板仍然只读投影；暂停横幅沿用投影
-  `pauseReason` 的三档文案（stopped / error / generic），不为 auto-drain 失败新增档位。
+- 不新增 renderer 本地队列状态：队列面板仍然只读投影；暂停横幅按投影 `pauseReason` 选文案
+  （stopped / error / drainFailed / generic），drainFailed 是 auto-drain 自动提升失败的专属
+  档位（事件 `QueueAutoDrainChangedPayload.pauseReason` 携带，快照 schema 同步放行）。
 - 不为删除失败新增 toast：队列面板保持安静，失败仍走 warn 日志；UI 已按
   `dispatch.state !== "queued"` 禁用该行的按钮。「立即」失败与「继续」拒绝例外：二者没有
   按钮禁用等前置可见性，失败必须有 toast 反馈（§3 的 reasonCode 文案与
-  `chat.queue.resumeFailed`）。
+  `chat.queue.resumeFailed`）；两个 handler 的传输异常（dispatchCommand rethrow）同样
+  必须 toast，不得留成 unhandled rejection。
 
 ## 7. 验收
 
