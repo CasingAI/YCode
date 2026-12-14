@@ -1859,12 +1859,11 @@ export function SessionPane({
         // target 发命令；统一 same-sub recovery 后才能基于同代 rowId/entityId 再裁决。
         lease?.store?.recoverFromStaleAuthority();
       }
-      // rejected/stale/failed 时若不 settle，optimistic overlay 会永久残留。
+      // stop 的终态不保证带 commandId；回执即移除本地占位，运行状态只认会话投影。
       if (
         lease?.store &&
         type !== "createSession" &&
-        ack.status !== "accepted" &&
-        ack.status !== "duplicate"
+        (type === "stop" || (ack.status !== "accepted" && ack.status !== "duplicate"))
       ) {
         lease.store.settleCommand(envelope.commandId);
       }
@@ -4522,7 +4521,7 @@ export function SessionPane({
   const handleStop = useCallback(
     (source: "button" | "shortcut") => {
       const current = snapshotRef.current;
-      if (!sessionId || !current?.control.canStop) {
+      if (!sessionId || lease?.sessionId !== sessionId || !current?.control.canStop) {
         logger.lifecycle.info("[v4-pane] stop 命令被跳过（无可停执行）", {
           source,
           sessionId: sessionId ?? "",
@@ -4537,15 +4536,18 @@ export function SessionPane({
         sessionId,
         foregroundExecutionId: foregroundExecutionId ?? "",
       });
+      const onStopAck = lease.store.captureStopAck(foregroundExecutionId);
       void dispatchCommand(
         "stop",
         foregroundExecutionId ? { expectedForegroundExecutionId: foregroundExecutionId } : {},
         sessionId,
-      ).catch((error) => {
-        logger.lifecycle.warn(`[v4-pane] stop 失败: ${String(error)}`);
-      });
+      )
+        .then(onStopAck)
+        .catch((error) => {
+          logger.lifecycle.warn(`[v4-pane] stop 失败: ${String(error)}`);
+        });
     },
-    [dispatchCommand, sessionId],
+    [dispatchCommand, lease, sessionId],
   );
 
   const handlePauseGoal = useCallback(() => {

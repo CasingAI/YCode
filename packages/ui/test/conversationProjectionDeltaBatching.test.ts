@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {
-  ConversationSnapshot,
-  ConversationTopicFrame,
-} from "@zcode/shared/zcode-protocol-v4";
+import type { ConversationSnapshot, ConversationTopicFrame } from "@zcode/shared/zcode-protocol-v4";
 import { conversationTopic } from "@zcode/shared/zcode-protocol-v4";
 import { ConversationProjectionStore } from "@/v4/conversationProjectionStore.js";
 import type { ConversationTransport } from "@/v4/transport.js";
@@ -44,6 +41,40 @@ function snapshotFrame(seq: number): ConversationTopicFrame {
     sentAt: 1_000,
     payload: { kind: "snapshot", snapshot: makeSnapshot(seq) },
   } as unknown as ConversationTopicFrame;
+}
+
+function executionFrame(
+  fromSeq: number,
+  toSeq: number,
+  executionId: string | null | undefined,
+): ConversationTopicFrame {
+  const running = executionId !== null;
+  return {
+    ...snapshotFrame(toSeq),
+    fromSeq,
+    payload: {
+      kind: "deltas",
+      deltas: [
+        {
+          op: "state.updated",
+          patch: {
+            control: {
+              phase: running ? "running" : "completedInterrupted",
+              sessionEnded: !running,
+              canStop: running,
+              stopState: running ? "stoppable" : "idle",
+              stopTargetKind: running ? "assistant" : "unknown",
+              activeWorks: running
+                ? [{ kind: "primaryTurn", foregroundExecutionId: executionId, startedAt: 1 }]
+                : [],
+              lastError: null,
+              apiRetry: null,
+            },
+          },
+        },
+      ],
+    },
+  };
 }
 
 function appendFrame(fromSeq: number, toSeq: number, rowId: number): ConversationTopicFrame {
@@ -125,6 +156,168 @@ async function createStore(): Promise<Harness> {
     },
   };
 }
+
+async function runningStore() {
+  const harness = await createStore();
+  harness.store.handleFrame(snapshotFrame(9), { deliveryKind: "initial" });
+  harness.deliver(executionFrame(9, 10, "A"));
+  await settle();
+  return harness;
+}
+
+test("stop accepted 后最后一帧静默：只读续传，直至权威终态才撤下停止按钮", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, resyncCalls } = await runningStore();
+  t.after(() => store.close());
+  const ack = store.captureStopAck("A");
+  ack({ status: "accepted" });
+  t.mock.timers.tick(1_500);
+  ack({ status: "duplicate" });
+  assert.equal(resyncCalls.length, 0);
+  t.mock.timers.tick(500);
+  assert.deepEqual(resyncCalls, [
+    { base: { logEpoch: "epoch-1", seq: 10 }, forceSnapshot: undefined },
+  ]);
+  assert.equal(store.getState().snapshot?.control.canStop, true);
+  store.handleFrame(executionFrame(10, 11, null), { deliveryKind: "recovery" });
+  await settle();
+  assert.equal(store.getState().snapshot?.control.canStop, false);
+  t.mock.timers.tick(10_000);
+  assert.equal(resyncCalls.length, 1);
+});
+
+for (const reasonCode of ["guard.stopTargetChanged", "proto.alreadyResolved"]) {
+  test(`stop noop ${reasonCode}：立即校准，重复回执合并，不能误停新执行`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { store, resyncCalls } = await runningStore();
+    t.after(() => store.close());
+    const ack = store.captureStopAck("A");
+    ack({ status: "accepted" });
+    ack({ status: "noop", reasonCode });
+    ack({ status: "noop", reasonCode });
+    assert.equal(resyncCalls.length, 1);
+    store.handleFrame(executionFrame(10, 12, "B"), { deliveryKind: "recovery" });
+    await settle();
+    ack({ status: "noop", reasonCode });
+    t.mock.timers.tick(5_000);
+    assert.equal(resyncCalls.length, 1);
+    assert.equal(store.getState().snapshot?.control.activeWorks[0]?.foregroundExecutionId, "B");
+    assert.equal(store.getState().snapshot?.control.canStop, true);
+  });
+}
+
+test("停止回执先到或后到，正常终态和新执行都无需读回", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, deliver, resyncCalls } = await runningStore();
+  t.after(() => store.close());
+  const ack = store.captureStopAck("A");
+  ack({ status: "duplicate" });
+  deliver(executionFrame(10, 11, null));
+  await settle();
+  ack({ status: "accepted" });
+  deliver(executionFrame(11, 12, "B"));
+  await settle();
+  ack({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+  store.captureStopAck("B")({ status: "rejected" });
+  t.mock.timers.tick(5_000);
+  assert.equal(resyncCalls.length, 0);
+});
+
+test("stop 确认不跨订阅代际，即使新订阅复用同一 ID", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, resyncCalls, setAckMode } = await runningStore();
+  const ack = store.captureStopAck("A");
+  ack({ status: "accepted" });
+  setAckMode("resume");
+  await store.connect();
+  ack({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+  t.mock.timers.tick(5_000);
+  assert.equal(resyncCalls.length, 0);
+  store.captureStopAck("A")({ status: "accepted" });
+  await store.close();
+  t.mock.timers.tick(5_000);
+  assert.equal(resyncCalls.length, 0);
+});
+
+test("停止与已有恢复重叠：旧结果仍显示原执行才补读一次", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const target of ["A", "B", null]) {
+    const { store, resyncCalls } = await runningStore();
+    t.after(() => store.close());
+    store.recoverFromStaleAuthority();
+    await settle();
+    const ack = store.captureStopAck("A");
+    ack({ status: "accepted" });
+    t.mock.timers.tick(2_000);
+    assert.equal(resyncCalls.length, 1);
+    store.handleFrame(executionFrame(10, 11, target), { deliveryKind: "recovery" });
+    if (target === "A") {
+      assert.equal(resyncCalls[1]?.base?.seq, 11);
+      store.handleFrame(executionFrame(11, 12, "A"), { deliveryKind: "recovery" });
+    }
+    await settle();
+    t.mock.timers.tick(10_000);
+    assert.equal(resyncCalls.length, target === "A" ? 2 : 1);
+    assert.equal(
+      store.getState().snapshot?.control.activeWorks[0]?.foregroundExecutionId,
+      target ?? undefined,
+    );
+  }
+});
+
+test("无执行 ID 的停止只读回状态，新执行出现后忽略旧回执", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, deliver, resyncCalls } = await runningStore();
+  t.after(() => store.close());
+  deliver(executionFrame(10, 11, undefined));
+  await settle();
+  const ack = store.captureStopAck(undefined);
+  ack({ status: "duplicate" });
+  t.mock.timers.tick(2_000);
+  assert.equal(resyncCalls[0]?.base?.seq, 11);
+  assert.equal(store.getState().snapshot?.control.canStop, true);
+  store.handleFrame(executionFrame(11, 12, "B"), { deliveryKind: "recovery" });
+  await settle();
+  ack({ status: "noop", reasonCode: "proto.alreadyResolved" });
+  assert.equal(resyncCalls.length, 1);
+  assert.equal(store.getState().snapshot?.control.activeWorks[0]?.foregroundExecutionId, "B");
+});
+
+test("恢复帧到达前收到更新的停止增量：只补齐未被恢复覆盖的序号", async () => {
+  for (const covered of [false, true]) {
+    const { store, deliver, resyncCalls } = await runningStore();
+    store.recoverFromStaleAuthority();
+    deliver(executionFrame(11, 12, null));
+    store.handleFrame(covered ? executionFrame(10, 12, null) : executionFrame(10, 11, "A"), {
+      deliveryKind: "recovery",
+    });
+    await settle();
+    assert.equal(resyncCalls.length, covered ? 1 : 2);
+    if (!covered) {
+      assert.equal(resyncCalls[1]?.base?.seq, 11);
+      store.handleFrame(executionFrame(11, 12, null), { deliveryKind: "recovery" });
+    }
+    assert.equal(store.getState().snapshot?.control.canStop, false);
+    await store.close();
+  }
+});
+
+test("页面转入后台时，旧缓冲不能在停止帧之后复活原执行", async (t) => {
+  const { store, deliver } = await runningStore();
+  t.after(() => store.close());
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  deliver(executionFrame(10, 11, "A"));
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { hidden: true } });
+  deliver(executionFrame(11, 12, null));
+  assert.equal(store.getState().snapshot?.control.canStop, false);
+  await settle();
+  assert.equal(store.getState().snapshot?.seq, 12);
+  assert.equal(store.getState().snapshot?.control.canStop, false);
+});
 
 test("连发 delta 帧在同一渲染帧边界合并为一次提交", async () => {
   const { store, deliver } = await createStore();

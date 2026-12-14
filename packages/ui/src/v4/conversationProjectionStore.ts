@@ -10,6 +10,7 @@ import {
   parseConversationTopic,
   PROTOCOL_V4_LIMITS,
   utf8JsonByteLength,
+  type CommandAck,
   type ConversationQueryDirectoryEntry,
   type ConversationDelta,
   type ConversationRow,
@@ -101,13 +102,13 @@ const RUNTIME_RECYCLE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
 const CONVERSATION_ROWS_RANGE_FETCH_LIMIT = PROTOCOL_V4_LIMITS.rowsRangeMaxLimit;
 
 /**
- * accepted ACK 后等待权威输入投影的宽限期。
+ * accepted ACK 后等待权威输入或停止投影的宽限期。
  *
  * Core admission 的 ACK 不等待 TurnStarted/QueueItem/userInput 投影；正常情况下这两条
  * 路径只相差一个 renderer/network round-trip。把窗口设为 2s 可以覆盖正常 desktop/mobile
  * 延迟，又能尽快从“CLI 继续工作、订阅完全静默”的半开通道自愈。超时只恢复订阅，不重放命令。
  */
-const ACCEPTED_INPUT_PROJECTION_GRACE_MS = 2_000;
+const ACCEPTED_COMMAND_PROJECTION_GRACE_MS = 2_000;
 const ACCEPTED_INPUT_COMMAND_TYPES = new Set(["sendText"]);
 
 /**
@@ -554,6 +555,7 @@ export class ConversationProjectionStore {
     upgradePending: boolean;
     ackMode: "snapshot" | "resume" | null;
     forceSnapshot: boolean;
+    skippedOnlineSeq: number;
     postRecoveryGapPending: boolean;
     frameDeadline: ReturnType<typeof setTimeout> | null;
   } | null = null;
@@ -593,6 +595,10 @@ export class ConversationProjectionStore {
   private static readonly OLDER_FILL_MAX_CONSECUTIVE_DISCARDS = 3;
   /** accepted input 的 projection confirmation watchdog；不承载命令，也不生成本地事实。 */
   private readonly acceptedInputProjectionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private stopProjectionWatch: {
+    executionId: string | undefined;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
   // 分享选择面板全量补齐的终态缓存：同一 logEpoch + 同一 query 集合代际内重复进入
   // 分享选择不再重拉整段历史。query 增删走 queryDirectoryRevision 失效——与 rail
   // 目录同一信号，不再另立 revision。
@@ -677,6 +683,12 @@ export class ConversationProjectionStore {
 
   private setState(patch: Partial<ConversationStoreState>): void {
     this.state = { ...this.state, ...patch };
+    if (
+      this.stopProjectionWatch &&
+      !this.isStopTargetCurrent(this.stopProjectionWatch.executionId)
+    ) {
+      this.clearStopProjectionWatch();
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -899,6 +911,55 @@ export class ConversationProjectionStore {
     return this.connect();
   }
 
+  /** stop 回执与终态帧独立到达。绑定点击时的订阅代际，不能用旧回执校准新连接。 */
+  captureStopAck(
+    executionId: string | undefined,
+  ): (ack: Pick<CommandAck, "status" | "reasonCode">) => void {
+    const generation = this.generation;
+    return (ack) => {
+      if (generation !== this.generation || !this.isStopTargetCurrent(executionId)) return;
+      const targetGone =
+        ack.status === "noop" &&
+        (ack.reasonCode === "guard.stopTargetChanged" ||
+          ack.reasonCode === "proto.alreadyResolved");
+      if (!targetGone && ack.status !== "accepted" && ack.status !== "duplicate") return;
+      if (this.stopProjectionWatch && !targetGone) return;
+      this.clearStopProjectionWatch();
+      const readBack = () => {
+        // 终态可能已在渲染缓冲中；先提交，避免恢复把已经收到的终态丢掉。
+        this.flushPendingDeltaFrames();
+        if (generation !== this.generation || !this.isStopTargetCurrent(executionId)) return;
+        // 在途恢复可能取自 stop 之前；仅当它仍未覆盖目标变化时再补读一次。
+        this.stopProjectionWatch = this.recovery ? { executionId, timer: null } : null;
+        this.requestRecovery();
+      };
+      if (targetGone) {
+        readBack();
+      } else {
+        this.stopProjectionWatch = {
+          executionId,
+          timer: setTimeout(readBack, ACCEPTED_COMMAND_PROJECTION_GRACE_MS),
+        };
+      }
+    };
+  }
+
+  private isStopTargetCurrent(executionId: string | undefined): boolean {
+    const control = this.state.snapshot?.control;
+    return (
+      this.state.status === "live" &&
+      Boolean(control?.canStop) &&
+      control?.activeWorks.find((work) => work.foregroundExecutionId)?.foregroundExecutionId ===
+        executionId
+    );
+  }
+
+  private clearStopProjectionWatch(): void {
+    const timer = this.stopProjectionWatch?.timer;
+    if (timer != null) clearTimeout(timer);
+    this.stopProjectionWatch = null;
+  }
+
   /** row command/query 的 epoch/entity authority 失效，复用 same-sub recovery 收敛。 */
   recoverFromStaleAuthority(): void {
     this.requestRecovery();
@@ -951,11 +1012,9 @@ export class ConversationProjectionStore {
       return;
     }
     if (deliveryKind === "online" && this.recovery) {
-      // recovery reservation 之后的 online 可能与 ACK 同 read 到达；在 recovery
-      // logical frame 已 apply 后看到非重复 online，ACK 收口时必须再开 successor flight。
-      if (frame.toSeq > (this.state.snapshot?.seq ?? 0)) {
-        this.recovery.postRecoveryGapPending ||= this.recovery.validFrameSeen;
-      }
+      // 停止可能是最后一帧，且先于较旧的恢复帧送达。记录跳过的最高水位，
+      // 等恢复帧和 ACK 都到齐后再判断是否仍有缺口，不能指望下一帧暴露断档。
+      this.recovery.skippedOnlineSeq = Math.max(this.recovery.skippedOnlineSeq, frame.toSeq);
       return;
     }
     if (frame.payload.kind === "deltas" && !this.subscriptionHasAppliedBase) {
@@ -1140,8 +1199,15 @@ export class ConversationProjectionStore {
     },
   ): boolean {
     if (context.recovery || context.subscribeMode !== null || !context.online) return false;
-    if (typeof document !== "undefined" && document.hidden) return false;
     const wasEmpty = this.pendingDeltaFrames.length === 0;
+    if (typeof document !== "undefined" && document.hidden) {
+      if (wasEmpty) return false;
+      // 切后台时前台的 rAF 可能尚未提交。新帧衔接的是缓冲尾，必须整批按序落地，
+      // 否则旧运行帧会在停止帧之后回写并回退 seq。
+      this.pendingDeltaFrames.push(frame);
+      this.flushPendingDeltaFrames();
+      return true;
+    }
     this.pendingDeltaFrames.push(frame);
     if (wasEmpty) this.schedulePendingDeltaFlush();
     return true;
@@ -1306,6 +1372,7 @@ export class ConversationProjectionStore {
       upgradePending: false,
       ackMode: null,
       forceSnapshot: false,
+      skippedOnlineSeq: 0,
       postRecoveryGapPending: false,
       frameDeadline: null,
     };
@@ -1326,7 +1393,9 @@ export class ConversationProjectionStore {
     recovery.upgradePending = false;
     recovery.validFrameSeen = false;
     recovery.forceSnapshot = effectiveForceSnapshot;
+    recovery.skippedOnlineSeq = 0;
     recovery.postRecoveryGapPending = false;
+    if (this.stopProjectionWatch?.timer === null) this.clearStopProjectionWatch();
     void this.transport
       .resync({
         subscriptionId: recovery.subscriptionId,
@@ -1385,7 +1454,11 @@ export class ConversationProjectionStore {
     }
     if (recovery.validFrameSeen) {
       this.clearRecoveryDeadline(recovery);
-      if (recovery.postRecoveryGapPending) {
+      if (
+        recovery.postRecoveryGapPending ||
+        recovery.skippedOnlineSeq > (this.state.snapshot?.seq ?? 0) ||
+        this.stopProjectionWatch?.timer === null
+      ) {
         this.issueRecovery(recovery, false);
       } else {
         this.recovery = null;
@@ -2135,7 +2208,7 @@ export class ConversationProjectionStore {
         topic: this.topic,
       });
       this.requestRecovery();
-    }, ACCEPTED_INPUT_PROJECTION_GRACE_MS);
+    }, ACCEPTED_COMMAND_PROJECTION_GRACE_MS);
     this.acceptedInputProjectionTimers.set(commandId, timer);
   }
 
