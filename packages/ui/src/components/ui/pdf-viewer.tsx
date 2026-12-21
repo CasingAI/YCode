@@ -5,7 +5,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ChevronLeftIcon, ChevronRightIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react";
 import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/TextLayer.css";
-import pdfWorkerSrc from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+// worker 用 ?worker&url 走 Vite 打包管线：`?url` 会把 pdf.worker.min.mjs 按原样
+// 拷成静态资源，其中的 class static blocks（Safari 16.4+ 语法）在 iOS 16.0–16.3
+// 上解析 worker 即失败；打包后按 web 构建目标转译并注入兼容 banner。选 legacy
+// 源以减少产物内的 17.4+ API 调用，主线程侧的方法缺口由 web 的 compat 补丁兜底。
+import pdfWorkerSrc from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker&url";
 
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";

@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { notoEmojiAssetsPlugin } from "@zcode/ui/vite/noto-emoji-assets";
 import { thirdPartyNoticesVitePlugin } from "../../scripts/third-party-notices.mjs";
+import { WORKER_COMPAT_BANNER } from "./vite/workerCompatBanner.js";
 // Vite 配置在 Node 加载期执行，不能导入 @zcode/shared 根入口。
 // 根入口包含 NodeNext 风格的源码 re-export，Node 会按真实文件查找 .js 并在 bootstrap 阶段失败。
 import {
@@ -53,20 +54,26 @@ export default defineConfig(({ mode }) => {
       thirdPartyNoticesVitePlugin(),
     ],
     resolve: {
-      alias: {
+      // pdfjs-dist 主线程维持 react-pdf 默认的 modern build：打包时按下方 build.target
+      // 转译语法，运行时方法由 src/compat/browserCompat.ts 兜底（rolldown 的 alias
+      // 字符串是前缀匹配、正则不被支持，无法安全精确重定向裸包名，故不使用别名）。
+      alias: [
         // 修复 UI 组件库中的 @ 别名解析失败。
         // 问题原因：packages/ui 的源码直接被 web 应用交给 Vite 打包，但 web 自己没声明 @ -> packages/ui/src，
         // 所以像 "@/components/lib/utils" 这类导入会在运行时构建阶段报找不到模块。
         // 这里把别名补到消费方 Vite 配置里，保持现有组件源码不动，影响面最小。
-        "@": resolve(__dirname, "../ui/src"),
+        { find: "@", replacement: resolve(__dirname, "../ui/src") },
         // Recharts 依赖 d3-shape@3.x，后者需要 d3-path 的 Path 导出。
         // hoisted node_modules 可能把 d3-shape 旁边的旧 d3-path@1.x 暴露给 Vite 预构建，
         // 导致桌面/Web dev 都在依赖优化阶段失败；显式指向根部 3.x 入口以固定解析边界。
-        "d3-path": resolve(__dirname, "../../node_modules/d3-path/src/index.js"),
+        {
+          find: "d3-path",
+          replacement: resolve(__dirname, "../../node_modules/d3-path/src/index.js"),
+        },
         // 语言检测模型内置了 tfjs 的 platform_node 分支，会读 util.TextEncoder；
         // Vite 默认的 node 垫片是空壳，模型加载会直接抛错。
-        util: resolve(__dirname, "../ui/vite/nodeUtilShim.ts"),
-      },
+        { find: "util", replacement: resolve(__dirname, "../ui/vite/nodeUtilShim.ts") },
+      ],
     },
     server: {
       port: 5173,
@@ -94,6 +101,18 @@ export default defineConfig(({ mode }) => {
         // 它的 package sideEffects 漏声明会让生产 worker 子构建被摇成 0B；
         // 只关闭 worker 构建的摇树，避免影响主包。
         treeshake: false,
+        // bundleWorkerEntry 不继承 build.target：worker 产物默认按 esnext 转译，
+        // class static blocks 等 Safari 16.4+ 语法会原样残留，iOS 16.0–16.3 解析
+        // worker 入口即抛 SyntaxError。这里显式对齐主构建的浏览器下限。
+        transform: {
+          target: ["chrome111", "edge111", "firefox114", "safari16.0", "ios16.0"],
+        },
+        output: {
+          // Worker 是独立 JS realm，主线程的 compat 补丁对它不生效；统一给 worker
+          // 产物注入同一组 Safari 16.0 特性探测补丁（monaco ts.worker 等三方代码
+          // 在旧系统上调用 Promise.withResolvers 等方法会直接抛错）。
+          banner: WORKER_COMPAT_BANNER,
+        },
       },
     },
     define: {
@@ -110,6 +129,12 @@ export default defineConfig(({ mode }) => {
       "import.meta.env.VITE_ZAI_OAUTH_ORIGIN": JSON.stringify(zaiOAuthOrigin),
     },
     build: {
+      // 显式固定浏览器下限，不随 Vite 大版本默认 baseline 漂移：Vite 8 默认 target 是
+      // baseline-widely-available（safari16.4/ios16.4），产物含 class static blocks 等
+      // iOS 16.0–16.3 无法解析的语法，会卡死在启动 loading 壳。语法之外的方法补丁由
+      // src/compat/browserCompat.ts 与 worker banner 兜底，见
+      // docs/specs/web-browser-compatibility-baseline.md。
+      target: ["chrome111", "edge111", "firefox114", "safari16.0", "ios16.0"],
       // 生产不在浏览器产物暴露 sourceMappingURL，避免客户端侧还原业务源码。
       sourcemap: mode === "production" ? "hidden" : true,
       // 语言检测模型的权重与结构必须内联成 data URL：桌面端 renderer 走 file:// 协议，

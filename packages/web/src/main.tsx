@@ -1,4 +1,7 @@
 /* eslint-disable max-lines -- Web 入口集中编排启动、路由与 workspace shell wiring，与 Root.tsx 同样先保持入口收口，避免跨层状态拆散。 */
+// 浏览器兼容补丁必须先于所有其他导入：eager 图内任何模块体执行前要完成特性探测
+//（iOS 16.0–16.3 缺 toSorted 等方法，见 docs/specs/web-browser-compatibility-baseline.md）。
+import "./compat/browserCompat.js";
 import { createRoot } from "react-dom/client";
 import {
   generateMobileDeviceFingerprint,
