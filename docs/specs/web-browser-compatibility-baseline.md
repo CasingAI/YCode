@@ -10,7 +10,9 @@
 2. **语法由构建目标转译，运行时方法由兼容层补齐**。esbuild/Rolldown 只按 target 转译语法（class static blocks 等），不会 polyfill 方法调用。Safari 16.4+ 才有的运行时 API（`Array.prototype.toSorted` / `toReversed` / `toSpliced` / `with`）统一走 `packages/web/src/compat/browserCompat.ts` 的特性探测补丁，不要求业务源码回避这些方法。
 3. **主线程兼容层必须是主入口的第一个导入**。`packages/web/src/main.tsx` 在所有其他导入之前引入 `compat/browserCompat`，保证 eager 图内任何模块体执行前补丁已生效。
 4. **Worker 是独立 JS realm，用构建 banner 覆盖**。主线程的 polyfill 对 `?worker` 产物无效；所有 worker 产物统一注入 `packages/web/vite/workerCompatBanner.ts` 的 IIFE banner（覆盖同一组 API，含 `Promise.withResolvers`、`URL.canParse`、`String.prototype.isWellFormed` / `toWellFormed`、`AbortSignal.any`、`Object.groupBy` / `Map.groupBy`）。banner 源码必须保持 Safari 16.0 可解析的保守语法。
-5. **第三方库优先使用其官方 legacy 构建**。pdfjs-dist 5.x 的 modern build 使用 `Promise.withResolvers`（Safari 17.4+）：Web 端通过精确别名 `/^pdfjs-dist$/` 把主线程切到 `pdfjs-dist/legacy/build/pdf.mjs`，`packages/ui` 的 pdf-viewer 用 legacy worker 路径。legacy 与 modern 版本号一致，跨端（桌面 Electron 不设别名，继续用 modern）不会出现 worker 版本不匹配。
+5. **第三方库优先使用其官方 legacy 构建**。pdfjs-dist 5.x 的 modern 与 legacy build 都包含 Safari 16.4+ 才支持的语法与 `Promise.withResolvers`（legacy 只保证到 Safari 16.4），因此必须让它们过打包管线按 target 转译：`packages/ui` 的 pdf-viewer 用 `?worker&url` 引入 legacy worker（打包转译 + banner），主线程由运行时补丁兜底。注意 rolldown 的 `resolve.alias` 字符串是前缀匹配、不支持正则精确匹配裸包名，不要用别名重定向 `pdfjs-dist`。
+6. **桌面端分发链路决定手机实际加载的产物**。打包版桌面端在打包时把 `packages/web/dist` 拷入 extraResources `mobile-web`（`packages/desktop/electron-builder.config.js`），运行期不会更新；只有从本仓库以开发态运行的桌面端才直接读 `packages/web/dist`。修改 web 产物后，必须重打包桌面端（或使用开发态桌面端）才会到达手机。
+7. **启动失败必须可见，不允许静默停留在 loading 壳**。`index.html` 内联脚本在 JS 入口之前捕获 `error` / `unhandledrejection` 并维护 `window.__ZCODE_BOOT__.stage`；主 bundle 解析失败时错误会被捕获并停留在 `loading` 阶段，bundle 正常执行后由 `main.tsx` 推进到 `modules → connecting → ready/failed`。超过 15 秒未 ready 时在页面上展示诊断面板（构建标记、捕获错误、所处阶段、userAgent 与页面地址），ready 后自动消失。构建标记由 web vite 配置的 `web-build-stamp` 插件注入 `window.__ZCODE_WEB_BUILD__`（version/commit/builtAt），用于确认手机端实际加载的产物版本。诊断脚本自身必须保持保守语法，不依赖构建转译。
 
 ## 状态所有者
 
@@ -29,5 +31,6 @@
 1. iOS 16.1 Safari 打开 Web 首页：静态 loading 壳被应用界面替换，不出现「Web 启动失败」。
 2. iOS 16.1 Safari 打开任务会话：消息流、输入框、终端面板可渲染与交互。
 3. iOS 16.1 Safari 打开包含 PDF 的文件预览：文档可渲染（pdfjs legacy 链路）。
-4. 产物扫描：`packages/web/dist/assets` 内不含 Safari 16.0 无法解析的语法（如 `static{`），主入口及其 eager 依赖不含 Safari 16.4+ 独有的运行时方法调用（`toSorted` 等）。
-5. 桌面端（Electron Chromium）行为不变：无别名继承、无可感知的包体或性能回退。
+4. 产物门禁（`scripts/check-web-browser-target.mjs`，已接入 `@zcode/web build`）：所有 chunk 可被 esbuild 以 safari16.0 目标解析；产物不含 Safari 16.4+ 才会被保留的语法（如 `static{`）。
+5. 主 bundle 解析失败时（如加载到旧产物）：15 秒内 loading 壳上出现诊断面板，展示构建标记与捕获的解析错误；加载成功后面板不出现或自动消失。
+6. 桌面端（Electron Chromium）行为不变：无可感知的包体或性能回退。

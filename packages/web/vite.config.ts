@@ -52,6 +52,21 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       thirdPartyNoticesVitePlugin(),
+      {
+        name: "web-build-stamp",
+        // index.html 内联构建标记：手机端启动诊断面板用它确认实际加载的产物版本。
+        // 打包版桌面端的 mobile-web 是安装期固化的副本，版本对不上即说明产物未更新。
+        transformIndexHtml() {
+          return [
+            {
+              tag: "script",
+              attrs: { type: "text/javascript" },
+              injectTo: "head-prepend",
+              children: `window.__ZCODE_WEB_BUILD__={version:${JSON.stringify(version)},commit:${JSON.stringify(env.ZCODE_COMMIT || "unknown")},builtAt:${JSON.stringify(new Date().toISOString())}};`,
+            },
+          ];
+        },
+      },
     ],
     resolve: {
       // pdfjs-dist 主线程维持 react-pdf 默认的 modern build：打包时按下方 build.target

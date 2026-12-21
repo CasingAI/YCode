@@ -61,6 +61,117 @@
         }
       })();
     </script>
+    <script>
+      (() => {
+        // 启动诊断：主 bundle 若在旧浏览器上解析失败，页面会永远停在 loading 壳且无任何提示
+        //（错误屏代码本身就在失败的 bundle 里）。此脚本必须在 JS 入口之前执行且只依赖保守
+        // 语法，规则见 docs/specs/web-browser-compatibility-baseline.md。
+        var boot = (window.__ZCODE_BOOT__ = {
+          startedAt: Date.now(),
+          stage: "loading",
+          errors: [],
+        });
+
+        window.addEventListener("error", function (event) {
+          // 资源加载失败（字体/图片等）没有 message，不记录，避免噪音。
+          var message = event && event.message ? String(event.message) : "";
+          if (message && boot.errors.length < 4) {
+            boot.errors.push("error: " + message);
+          }
+        });
+        window.addEventListener("unhandledrejection", function (event) {
+          var reason = event && event.reason;
+          var message =
+            reason && reason.message ? String(reason.message) : reason ? String(reason) : "unknown";
+          if (boot.errors.length < 4) {
+            boot.errors.push("unhandledrejection: " + message);
+          }
+        });
+
+        var zh = /^zh\b/i.test(navigator.language || "");
+        var panel = null;
+        var timer = setInterval(function () {
+          if (boot.stage === "ready" || boot.stage === "failed") {
+            clearInterval(timer);
+            hidePanel();
+            return;
+          }
+          if (Date.now() - boot.startedAt >= 15000) {
+            showPanel();
+          }
+        }, 2500);
+
+        function stageCopy() {
+          if (boot.stage === "connecting") {
+            return zh
+              ? "页面脚本已加载，正在连接桌面端…长时间无进展请确认桌面端在线、地址可访问。"
+              : "Scripts loaded, connecting to the desktop… if this persists, check the desktop app.";
+          }
+          if (boot.errors.length === 0) {
+            return zh
+              ? "页面脚本尚未执行完成且未捕获到错误——请确认加载的是最新构建。"
+              : "Scripts not finished and no error captured — please confirm this is the latest build.";
+          }
+          return zh ? "捕获到以下错误：" : "Captured errors:";
+        }
+
+        function hidePanel() {
+          if (panel && panel.parentNode) {
+            panel.parentNode.removeChild(panel);
+          }
+          panel = null;
+        }
+
+        function showPanel() {
+          if (panel) {
+            return;
+          }
+          panel = document.createElement("div");
+          panel.style.cssText =
+            "position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;" +
+            "max-width:520px;margin:0 auto;padding:12px 14px;border-radius:12px;" +
+            "background:#1e293b;color:#e2e8f0;font:12px/1.7 -apple-system,sans-serif;" +
+            "border:1px solid #334155;box-shadow:0 8px 24px rgba(0,0,0,.4);word-break:break-all;";
+          var build = window.__ZCODE_WEB_BUILD__ || {};
+          var lines = [
+            (zh ? "启动遇到问题" : "Startup issue") +
+              " · " +
+              (build.version || "?") +
+              " · " +
+              (build.commit || "unknown") +
+              " · " +
+              (build.builtAt || "?"),
+          ];
+          var copy = stageCopy();
+          if (copy) {
+            lines.push(copy);
+          }
+          for (var i = 0; i < boot.errors.length; i++) {
+            lines.push("• " + boot.errors[i]);
+          }
+          lines.push((navigator.userAgent || "") + " | " + window.location.href);
+          var content = document.createElement("div");
+          for (var j = 0; j < lines.length; j++) {
+            var row = document.createElement("div");
+            row.textContent = lines[j];
+            row.style.cssText = "margin-top:6px;color:#cbd5e1;";
+            content.appendChild(row);
+          }
+          var reload = document.createElement("button");
+          reload.type = "button";
+          reload.textContent = zh ? "重试" : "Retry";
+          reload.style.cssText =
+            "margin-top:10px;padding:4px 12px;border-radius:8px;border:1px solid #475569;" +
+            "background:#0f172a;color:#e2e8f0;font-size:12px;";
+          reload.addEventListener("click", function () {
+            window.location.reload();
+          });
+          panel.appendChild(content);
+          panel.appendChild(reload);
+          (document.getElementById("root") || document.body).appendChild(panel);
+        }
+      })();
+    </script>
     <style>
       html,
       body,

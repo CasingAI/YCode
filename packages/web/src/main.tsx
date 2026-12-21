@@ -3,6 +3,20 @@
 //（iOS 16.0–16.3 缺 toSorted 等方法，见 docs/specs/web-browser-compatibility-baseline.md）。
 import "./compat/browserCompat.js";
 import { createRoot } from "react-dom/client";
+
+/**
+ * 向 index.html 的启动诊断上报阶段：bundle 解析成功执行后推进到 modules，
+ * 之后是 connecting → ready / failed。解析失败时停留在外部脚本设置的 loading，
+ * 诊断面板会把捕获的解析错误展示出来（规则见 docs/specs/web-browser-compatibility-baseline.md）。
+ */
+function markBootStage(stage: "modules" | "connecting" | "ready" | "failed"): void {
+  const boot = (globalThis as { __ZCODE_BOOT__?: { stage?: string } }).__ZCODE_BOOT__;
+  if (boot) {
+    boot.stage = stage;
+  }
+}
+
+markBootStage("modules");
 import {
   generateMobileDeviceFingerprint,
   playSoundForStatus,
@@ -106,6 +120,7 @@ function isWebOAuthCallback(params: URLSearchParams): boolean {
 }
 
 function renderWebAuthCallbackPage(): void {
+  markBootStage("ready");
   document.title = "YCode - Sign In";
   const callbackState = parseOAuthState(
     new URLSearchParams(window.location.search).get("state") ?? "",
@@ -134,6 +149,7 @@ async function renderConversationSharePage(): Promise<void> {
   document.title = routeLocale === "zh-CN" ? "YCode 会话分享" : "YCode Conversation Share";
   const shareCode = resolveConversationShareCodeFromPath(window.location.pathname);
   if (!shareCode) {
+    markBootStage("ready");
     root.render(
       <ConversationShareLandingStatus
         state={{ kind: "error", error: "invalid_contract" }}
@@ -172,6 +188,7 @@ async function renderConversationSharePage(): Promise<void> {
     }
     void webAuthService.logout();
   };
+  markBootStage("ready");
   root.render(
     <ConversationShareLandingLoader
       shareCode={shareCode}
@@ -441,6 +458,7 @@ function WebBootstrapErrorScreen({ message }: { message: string }) {
 }
 
 function renderWebBootstrapError(error: unknown): void {
+  markBootStage("failed");
   document.title = "YCode - Web";
   root.render(
     <WebBootstrapErrorScreen message={error instanceof Error ? error.message : String(error)} />,
@@ -451,6 +469,7 @@ function renderWebBootstrapError(error: unknown): void {
 const RESOURCE_MANAGER_PATH = "/resource-manager";
 
 function renderResourceManagerPage(): void {
+  markBootStage("ready");
   document.title = "YCode - Resource Manager";
   root.render(<ResourceManagerPage wsUrl={`${resolveDefaultWsOrigin()}/ws`} />);
 }
@@ -482,6 +501,7 @@ async function bootstrapWebApp() {
 
   let connection: WebSocketConnection | undefined;
   try {
+    markBootStage("connecting");
     // 机会性 WebRTC 直连只对公网安全上下文、非 `?remote=` 路由且宿主声明能力时启用；
     // 其余情况（含 HTTP 局域网）继续沿用原有 managed WSS 行为。
     const useWebRtcDirect = shouldAttemptWebRtcDirect({
@@ -508,6 +528,7 @@ async function bootstrapWebApp() {
     });
     document.title = "YCode - Web + Server";
 
+    markBootStage("ready");
     root.render(<WebApp connection={connection} bootstrap={bootstrap} platform={platform} />);
   } catch (error) {
     connection?.dispose();
