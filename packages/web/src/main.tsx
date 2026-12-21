@@ -407,24 +407,36 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
   }
 
   try {
-    const response = await fetch("/api/server-info", {
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      return { wsUrl };
+    // 该探测是 best-effort：手机经公网隧道访问时，隧道回收/中继无响应会让 fetch
+    // 永久挂起（不 resolve 也不 reject），而它又处在 connecting 标记之前，页面会
+    // 静默卡死在 loading 壳。AbortController 手动超时把挂起并入下方既有的降级路径；
+    // 不用 AbortSignal.timeout，它要到 Safari 17.4 才存在（见兼容基线 spec 规则 8）。
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5_000);
+    let response: Response;
+    try {
+      response = await fetch("/api/server-info", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return { wsUrl };
+      }
+      const serverInfo = (await response.json()) as Partial<ServerRemoteInfo>;
+      const workspace = Array.isArray(serverInfo.workspaces) ? serverInfo.workspaces[0] : undefined;
+      return {
+        wsUrl,
+        cliProxyQuotaAvailable: serverInfo.capabilities?.cliProxyQuota === true,
+        webRtcDirectAvailable: serverInfo.capabilities?.webRtcDirect === true,
+        resourceUsageAvailable: serverInfo.capabilities?.resourceUsage === true,
+        ...(workspace?.path ? { initialWorkspaceAbsPath: workspace.path } : {}),
+        ...(workspace?.workspaceIdentity
+          ? { initialWorkspaceIdentity: workspace.workspaceIdentity }
+          : {}),
+      };
+    } finally {
+      clearTimeout(timeoutId);
     }
-    const serverInfo = (await response.json()) as Partial<ServerRemoteInfo>;
-    const workspace = Array.isArray(serverInfo.workspaces) ? serverInfo.workspaces[0] : undefined;
-    return {
-      wsUrl,
-      cliProxyQuotaAvailable: serverInfo.capabilities?.cliProxyQuota === true,
-      webRtcDirectAvailable: serverInfo.capabilities?.webRtcDirect === true,
-      resourceUsageAvailable: serverInfo.capabilities?.resourceUsage === true,
-      ...(workspace?.path ? { initialWorkspaceAbsPath: workspace.path } : {}),
-      ...(workspace?.workspaceIdentity
-        ? { initialWorkspaceIdentity: workspace.workspaceIdentity }
-        : {}),
-    };
   } catch {
     return { wsUrl };
   }

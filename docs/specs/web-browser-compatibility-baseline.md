@@ -13,6 +13,7 @@
 5. **第三方库优先使用其官方 legacy 构建**。pdfjs-dist 5.x 的 modern 与 legacy build 都包含 Safari 16.4+ 才支持的语法与 `Promise.withResolvers`（legacy 只保证到 Safari 16.4），因此必须让它们过打包管线按 target 转译：`packages/ui` 的 pdf-viewer 用 `?worker&url` 引入 legacy worker（打包转译 + banner），主线程由运行时补丁兜底。注意 rolldown 的 `resolve.alias` 字符串是前缀匹配、不支持正则精确匹配裸包名，不要用别名重定向 `pdfjs-dist`。
 6. **桌面端分发链路决定手机实际加载的产物**。打包版桌面端在打包时把 `packages/web/dist` 拷入 extraResources `mobile-web`（`packages/desktop/electron-builder.config.js`），运行期不会更新；只有从本仓库以开发态运行的桌面端才直接读 `packages/web/dist`。修改 web 产物后，必须重打包桌面端（或使用开发态桌面端）才会到达手机。
 7. **启动失败必须可见，不允许静默停留在 loading 壳**。`index.html` 内联脚本在 JS 入口之前捕获 `error` / `unhandledrejection` 并维护 `window.__ZCODE_BOOT__.stage`；主 bundle 解析失败时错误会被捕获并停留在 `loading` 阶段，bundle 正常执行后由 `main.tsx` 推进到 `modules → connecting → ready/failed`。超过 15 秒未 ready 时在页面上展示诊断面板（构建标记、捕获错误、所处阶段、userAgent 与页面地址），ready 后自动消失。构建标记由 web vite 配置的 `web-build-stamp` 插件注入 `window.__ZCODE_WEB_BUILD__`（version/commit/builtAt），用于确认手机端实际加载的产物版本。诊断脚本自身必须保持保守语法，不依赖构建转译。
+8. **启动引导的探测请求必须有失败边界**。`resolveWebBootstrap` 的 `/api/server-info` 是 best-effort 探测（失败即降级为直接连 WS），它处在 `connecting` 阶段标记之前：请求若挂起（公网隧道回收/中继无响应的典型形态），`await` 永不返回，页面静默停留在 loading 壳且不显示任何错误。探测请求必须带 AbortController 超时，超时并入既有的降级路径；不允许用无超时的 `await fetch` 阻塞启动。超时值只服务失败边界，不用于掩盖连接层同步问题——连接层（WS/WebRTC）的失败语义由其自身的超时与重试所有者负责。
 
 ## 状态所有者
 
@@ -34,3 +35,4 @@
 4. 产物门禁（`scripts/check-web-browser-target.mjs`，已接入 `@zcode/web build`）：所有 chunk 可被 esbuild 以 safari16.0 目标解析；产物不含 Safari 16.4+ 才会被保留的语法（如 `static{`）。
 5. 主 bundle 解析失败时（如加载到旧产物）：15 秒内 loading 壳上出现诊断面板，展示构建标记与捕获的解析错误；加载成功后面板不出现或自动消失。
 6. 桌面端（Electron Chromium）行为不变：无可感知的包体或性能回退。
+7. `/api/server-info` 无响应时（隧道挂起形态）：启动不被永久阻塞，探测超时后降级为直接连 WS 并推进到 `connecting` 阶段；连接失败时出现「Web 启动失败」错误屏而非静默 loading。
