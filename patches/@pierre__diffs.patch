@@ -1,0 +1,60 @@
+diff --git a/dist/constants.js b/dist/constants.js
+index c9fad48716fc1e6709eaf630c2ece9bdea61a6e7..52dc43cc14ff907af91e5f8040b4c2c7b4f7d15f 100644
+--- a/dist/constants.js
++++ b/dist/constants.js
+@@ -5,7 +5,14 @@ const GIT_DIFF_FILE_BREAK_REGEX = /(?=^diff --git)/gm;
+ const UNIFIED_DIFF_FILE_BREAK_REGEX = /(?=^---\s+\S)/gm;
+ const FILE_CONTEXT_BLOB = /(?=^@@ )/gm;
+ const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: (.*))?/m;
+-const SPLIT_WITH_NEWLINES = /(?<=\n)/;
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则：
++// 行为与 String.prototype.split(/(?<=\n)/) 完全一致（在每个换行符后切分并保留它）。
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则。
++// 语义对齐 String.prototype.split(/(?<=\n)/)：在每个换行符后切分并保留它，
++// 且字符串以换行结尾时不产生末尾空段（split 规范行为）。
++const SPLIT_WITH_NEWLINES = { [Symbol.split](s) { const parts = String(s).split("\n"); const mapped = parts.map((p, i) => (i < parts.length - 1 ? p + "\n" : p)); if (mapped.length > 1 && mapped[mapped.length - 1] === "") mapped.pop(); return mapped; } };
+ const FILENAME_HEADER_REGEX = /^(---|\+\+\+)\s+([^\t\r\n]+)/;
+ const FILENAME_HEADER_REGEX_GIT = /^(---|\+\+\+)\s+[ab]\/([^\t\r\n]+)/;
+ const ALTERNATE_FILE_NAMES_GIT = /^diff --git (?:"a\/(.+?)"|a\/(.+?)) (?:"b\/(.+?)"|b\/(.+?))$/;
+diff --git a/dist/worker/worker-portable.js b/dist/worker/worker-portable.js
+index a7389cd47b60184ba278a64b8bfae62464b1ad8c..0e257c0d3c68c1009128de033fadca5728a5cff8 100644
+--- a/dist/worker/worker-portable.js
++++ b/dist/worker/worker-portable.js
+@@ -12139,7 +12139,14 @@ const GIT_DIFF_FILE_BREAK_REGEX = /(?=^diff --git)/gm;
+ const UNIFIED_DIFF_FILE_BREAK_REGEX = /(?=^---\s+\S)/gm;
+ const FILE_CONTEXT_BLOB = /(?=^@@ )/gm;
+ const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: (.*))?/m;
+-const SPLIT_WITH_NEWLINES = /(?<=\n)/;
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则：
++// 行为与 String.prototype.split(/(?<=\n)/) 完全一致（在每个换行符后切分并保留它）。
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则。
++// 语义对齐 String.prototype.split(/(?<=\n)/)：在每个换行符后切分并保留它，
++// 且字符串以换行结尾时不产生末尾空段（split 规范行为）。
++const SPLIT_WITH_NEWLINES = { [Symbol.split](s) { const parts = String(s).split("\n"); const mapped = parts.map((p, i) => (i < parts.length - 1 ? p + "\n" : p)); if (mapped.length > 1 && mapped[mapped.length - 1] === "") mapped.pop(); return mapped; } };
+ const FILENAME_HEADER_REGEX = /^(---|\+\+\+)\s+([^\t\r\n]+)/;
+ const FILENAME_HEADER_REGEX_GIT = /^(---|\+\+\+)\s+[ab]\/([^\t\r\n]+)/;
+ const ALTERNATE_FILE_NAMES_GIT = /^diff --git (?:"a\/(.+?)"|a\/(.+?)) (?:"b\/(.+?)"|b\/(.+?))$/;
+diff --git a/dist/worker/worker.js b/dist/worker/worker.js
+index 302373c55ca8e16e9188ad3dec851e8764ba56c0..f6b08e06ada8edb55d857a45bdaa3d8bf375be68 100644
+--- a/dist/worker/worker.js
++++ b/dist/worker/worker.js
+@@ -5,7 +5,14 @@ import { diffChars, diffWordsWithSpace } from "diff";
+ import { transformerStyleToClass } from "@shikijs/transformers";
+ 
+ //#region src/constants.ts
+-const SPLIT_WITH_NEWLINES = /(?<=\n)/;
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则：
++// 行为与 String.prototype.split(/(?<=\n)/) 完全一致（在每个换行符后切分并保留它）。
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 解析 /(?<=\n)/ 会直接抛 SyntaxError。这里用带 Symbol.split 的等价实现替代正则。
++// 语义对齐 String.prototype.split(/(?<=\n)/)：在每个换行符后切分并保留它，
++// 且字符串以换行结尾时不产生末尾空段（split 规范行为）。
++const SPLIT_WITH_NEWLINES = { [Symbol.split](s) { const parts = String(s).split("\n"); const mapped = parts.map((p, i) => (i < parts.length - 1 ? p + "\n" : p)); if (mapped.length > 1 && mapped[mapped.length - 1] === "") mapped.pop(); return mapped; } };
+ const DEFAULT_THEMES = {
+ 	dark: "pierre-dark",
+ 	light: "pierre-light"

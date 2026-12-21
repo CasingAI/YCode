@@ -26,7 +26,9 @@ export function formatSummaryCompactTokenUsage(locale: string, value: number): s
   const formatted = formatCompactTokenUsage(locale, value);
 
   // 通用紧凑格式会把中文单位直接贴在数字后；摘要卡片与相邻的时长、天数指标统一保留单位间距。
-  return locale.startsWith("zh") ? formatted.replace(/(?<=\d)(?=[万亿])/u, " ") : formatted;
+  // lookbehind（(?<=\d)）是 Safari 16.4+ 才支持的正则，iOS 16.0–16.3 编译即抛 SyntaxError
+  // （见 web-browser-compatibility-baseline spec 规则 9）；改用捕获组保留数字，lookahead 不受影响。
+  return locale.startsWith("zh") ? formatted.replace(/(\d)(?=[万亿])/gu, "$1 ") : formatted;
 }
 
 export function formatPercent(locale: string, value: number): string {

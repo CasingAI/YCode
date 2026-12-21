@@ -14,6 +14,7 @@
 6. **桌面端分发链路决定手机实际加载的产物**。打包版桌面端在打包时把 `packages/web/dist` 拷入 extraResources `mobile-web`（`packages/desktop/electron-builder.config.js`），运行期不会更新；只有从本仓库以开发态运行的桌面端才直接读 `packages/web/dist`。修改 web 产物后，必须重打包桌面端（或使用开发态桌面端）才会到达手机。
 7. **启动失败必须可见，不允许静默停留在 loading 壳**。`index.html` 内联脚本在 JS 入口之前捕获 `error` / `unhandledrejection` 并维护 `window.__ZCODE_BOOT__.stage`；主 bundle 解析失败时错误会被捕获并停留在 `loading` 阶段，bundle 正常执行后由 `main.tsx` 推进到 `modules → connecting → ready/failed`。超过 15 秒未 ready 时在页面上展示诊断面板（构建标记、捕获错误、所处阶段、userAgent 与页面地址），ready 后自动消失。构建标记由 web vite 配置的 `web-build-stamp` 插件注入 `window.__ZCODE_WEB_BUILD__`（version/commit/builtAt），用于确认手机端实际加载的产物版本。诊断脚本自身必须保持保守语法，不依赖构建转译。
 8. **启动引导的探测请求必须有失败边界**。`resolveWebBootstrap` 的 `/api/server-info` 是 best-effort 探测（失败即降级为直接连 WS），它处在 `connecting` 阶段标记之前：请求若挂起（公网隧道回收/中继无响应的典型形态），`await` 永不返回，页面静默停留在 loading 壳且不显示任何错误。探测请求必须带 AbortController 超时，超时并入既有的降级路径；不允许用无超时的 `await fetch` 阻塞启动。超时值只服务失败边界，不用于掩盖连接层同步问题——连接层（WS/WebRTC）的失败语义由其自身的超时与重试所有者负责。
+9. **正则是独立于语法的兼容性资产**。构建目标只转译语法，不会降级正则：iOS 16.0–16.3 的 JavaScriptCore 编译不了 lookbehind 断言（Safari 16.4+ 才支持，报 `Invalid regular expression: invalid group specifier name`）与 v flag（Safari 17+）。产物中的正则字面量与 `RegExp(...)` / `new RegExp(...)` 构造调用的静态字面量参数由门禁脚本（`scripts/check-web-browser-target.mjs` 第 3 层，acorn 解析后零误报）拦截，防止任何 chunk（含 worker）回归。源码不得新增依赖 iOS 16.0 缺失正则特性的写法；第三方依赖引入时必须用 `pnpm patch` 做逐条等价改写并在 patch 内注明依据（现有 patch：`@pierre/diffs` 的 `SPLIT_WITH_NEWLINES` 改 `Symbol.split` 实现、`mdast-util-gfm-autolink-literal` 的 email autolink 改捕获组、`remend` 的词间 `~` 转义改捕获组、`monaco-editor` 的 hex 颜色预筛正则改消耗前缀字符）。升级这些包时 pnpm 会因 patch 冲突报错，必须重新做等价改写，不得删除 patch 了事。
 
 ## 状态所有者
 
@@ -26,6 +27,7 @@
 - **CSS 侧无完整等价方案**：Tailwind v4 官方基线为 Safari 16.4+，`@property` 在 iOS 16.0–16.3 上被忽略且无法 polyfill；lightningcss 会按 `build.target` 降级可转换的特性（如部分颜色函数），其余视觉细节在旧系统上可能降级。JS 可用性不受影响。
 - **Vite dev server 不在基线承诺内**：dev 模式按 esnext 转译依赖，iOS 16.0–16.3 设备联调请走产物链路（桌面托管的静态资源或 relay）。
 - monaco ts.worker 的 TS 语言智能在补丁覆盖范围内；若未来引入 banner 未覆盖的 16.0 之后 API，必须同步扩展 banner 与主线程补丁。
+- **`@pierre/diffs` 内嵌 shiki 的 JS 正则引擎**会把部分 TextMate 语法（`\z` 锚点等）转译为含 lookbehind 的运行期正则，iOS 16.0–16.3 上对应语言的代码高亮可能失败。这是功能级降级，不阻断启动；长期解是让该依赖使用 oniguruma WASM 引擎。门禁只覆盖静态字面量正则，`RegExp(a + b)` 之类动态拼接的 pattern 无法静态判定。
 
 ## 验收场景
 
@@ -36,3 +38,4 @@
 5. 主 bundle 解析失败时（如加载到旧产物）：15 秒内 loading 壳上出现诊断面板，展示构建标记与捕获的解析错误；加载成功后面板不出现或自动消失。
 6. 桌面端（Electron Chromium）行为不变：无可感知的包体或性能回退。
 7. `/api/server-info` 无响应时（隧道挂起形态）：启动不被永久阻塞，探测超时后降级为直接连 WS 并推进到 `connecting` 阶段；连接失败时出现「Web 启动失败」错误屏而非静默 loading。
+8. iOS 16.1 Safari 打开含 markdown 消息流、diff 渲染、用量统计的页面：不出现 `Invalid regular expression` 类错误；产物门禁对 lookbehind / v flag 保持零命中。

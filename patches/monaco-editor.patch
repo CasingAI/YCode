@@ -1,0 +1,39 @@
+diff --git a/esm/vs/base/common/fuzzyScorer.js b/esm/vs/base/common/fuzzyScorer.js
+index 134da707394d3a9c9fd29359d323226e2b651292..ebd0824a898d77bfd754dae50fc9a8df9e50258a 100644
+--- a/esm/vs/base/common/fuzzyScorer.js
++++ b/esm/vs/base/common/fuzzyScorer.js
+@@ -1,3 +1,5 @@
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），解析即抛
++// SyntaxError。删除末尾 # 的正则改为捕获组等价写法（语义：末尾 # 前至少有一个字符时去掉它）。
+ import { fuzzyScore, createMatches } from './filters.js';
+ import { ConstantStringHash } from './hash.js';
+ import { sep } from './path.js';
+@@ -133,7 +135,7 @@ function normalizeQuery(original) {
+     // - whitespace: are used to separate queries
+     // - ellipsis: sometimes used to indicate any path segments
+     // - trailing hash: used by some language servers (e.g. rust-analyzer) as query modifiers
+-    const normalized = pathNormalized.replace(/[\*\u2026\s"]/g, '').replace(/(?<=.)#$/, '');
++    const normalized = pathNormalized.replace(/[\*\u2026\s"]/g, '').replace(/^(.+)#$/, '$1');
+     return {
+         pathNormalized,
+         normalized,
+diff --git a/esm/vs/editor/common/languages/defaultDocumentColorsComputer.js b/esm/vs/editor/common/languages/defaultDocumentColorsComputer.js
+index a8e29bbe360828bef900cd628227776e1f21ac4c..45dd75e7a1ddbdecfb22147f1df10f600ea79d60 100644
+--- a/esm/vs/editor/common/languages/defaultDocumentColorsComputer.js
++++ b/esm/vs/editor/common/languages/defaultDocumentColorsComputer.js
+@@ -1,3 +1,6 @@
++// iOS 16.0-16.3 的 JavaScriptCore 不支持正则 lookbehind（Safari 16.4+ 才支持），
++// 下面的 hex 预筛正则原用 (?<=['"\s]) 断言，这里改为消耗前缀字符的等价写法
++// （下游仅做捕获组过滤与 continue，行为一致）。
+ import { Color, HSLA } from '../../../base/common/color.js';
+ 
+ /*---------------------------------------------------------------------------------------------
+@@ -86,7 +89,7 @@ function _findMatches(model, regex) {
+ function computeColors(model) {
+     const result = [];
+     // Early validation for RGB and HSL (including CSS Level 4 syntax with / separator)
+-    const initialValidationRegex = /\b(rgb|rgba|hsl|hsla)(\([0-9\s,.\%\/]*\))|^(#)([A-Fa-f0-9]{3})\b|^(#)([A-Fa-f0-9]{4})\b|^(#)([A-Fa-f0-9]{6})\b|^(#)([A-Fa-f0-9]{8})\b|(?<=['"\s])(#)([A-Fa-f0-9]{3})\b|(?<=['"\s])(#)([A-Fa-f0-9]{4})\b|(?<=['"\s])(#)([A-Fa-f0-9]{6})\b|(?<=['"\s])(#)([A-Fa-f0-9]{8})\b/gm;
++    const initialValidationRegex = /\b(rgb|rgba|hsl|hsla)(\([0-9\s,.\%\/]*\))|^(#)([A-Fa-f0-9]{3})\b|^(#)([A-Fa-f0-9]{4})\b|^(#)([A-Fa-f0-9]{6})\b|^(#)([A-Fa-f0-9]{8})\b|['"\s](#)([A-Fa-f0-9]{3})\b|['"\s](#)([A-Fa-f0-9]{4})\b|['"\s](#)([A-Fa-f0-9]{6})\b|['"\s](#)([A-Fa-f0-9]{8})\b/gm;
+     const initialValidationMatches = _findMatches(model, initialValidationRegex);
+     // Potential colors have been found, validate the parameters
+     if (initialValidationMatches.length > 0) {

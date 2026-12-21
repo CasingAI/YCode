@@ -1,0 +1,44 @@
+diff --git a/lib/index.js b/lib/index.js
+index c5ca771c24dd914e342f791716a822431ee32b3a..3c49267e340bfdb75c73fea91124c46c1529a297 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -132,7 +132,7 @@ function transformGfmAutolinkLiterals(tree) {
+     tree,
+     [
+       [/(https?:\/\/|www(?=\.))([-.\w]+)([^ \t\r\n]*)/gi, findUrl],
+-      [/(?<=^|\s|\p{P}|\p{S})([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu, findEmail]
++      [/(^|[\s\p{P}\p{S}])([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu, findEmail]
+     ],
+     {ignore: ['link', 'linkReference']}
+   )
+@@ -194,22 +194,27 @@ function findUrl(_, protocol, domain, path, match) {
+  * @param {RegExpMatchObject} match
+  * @returns {Link | false}
+  */
+-function findEmail(_, atext, label, match) {
++function findEmail(_, prefix, atext, label, match) {
++  // 原版用 lookbehind 断言 email 前缀（零宽），iOS 16.0-16.3 的 JavaScriptCore 不支持
++  // lookbehind（Safari 16.4+ 才支持），解析即抛 SyntaxError。改为捕获组把前缀并入匹配：
++  // previous() 的判断位置用偏移视图保持不变，返回时把前缀作为独立文本节点保留。
++  const emailMatch = {input: match.input, index: match.index + prefix.length}
+   if (
+     // Not an expected previous character.
+-    !previous(match, true) ||
++    !previous(emailMatch, true) ||
+     // Label ends in not allowed character.
+     /[-\d_]$/.test(label)
+   ) {
+     return false
+   }
+ 
+-  return {
++  const link = {
+     type: 'link',
+     title: null,
+     url: 'mailto:' + atext + '@' + label,
+     children: [{type: 'text', value: atext + '@' + label}]
+   }
++  return prefix ? [{type: 'text', value: prefix}, link] : link
+ }
+ 
+ /**

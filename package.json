@@ -93,7 +93,11 @@
       "@ai-sdk/openai-compatible@2.0.60": "patches/@ai-sdk__openai-compatible@2.0.60.patch",
       "@ai-sdk/anthropic@3.0.81": "patches/@ai-sdk__anthropic@3.0.81.patch",
       "@radix-ui/react-select@2.2.6": "patches/@radix-ui__react-select@2.2.6.patch",
-      "@radix-ui/react-scroll-area@1.2.10": "patches/@radix-ui__react-scroll-area@1.2.10.patch"
+      "@radix-ui/react-scroll-area@1.2.10": "patches/@radix-ui__react-scroll-area@1.2.10.patch",
+      "@pierre/diffs": "patches/@pierre__diffs.patch",
+      "mdast-util-gfm-autolink-literal": "patches/mdast-util-gfm-autolink-literal.patch",
+      "monaco-editor": "patches/monaco-editor.patch",
+      "remend": "patches/remend.patch"
     }
   },
   "zcodeUpstreamVersion": "3.14.0"
