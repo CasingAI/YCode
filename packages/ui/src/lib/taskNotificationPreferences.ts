@@ -1,3 +1,4 @@
+import type { TaskPopupNotificationSupport } from "@zcode/shared";
 import {
   DEFAULT_SOUND_EVENT_MAP,
   DEFAULT_SOUND_EVENT_SELECTIONS,
@@ -13,6 +14,8 @@ import {
 
 const TASK_NOTIFICATION_ENABLED_STORAGE_KEY = "zcode-notification-enabled";
 const TASK_NOTIFICATION_SOUND_ENABLED_STORAGE_KEY = "zcode-notification-sound-enabled";
+// Web 端「系统通知」弹窗偏好（docs/specs/web-task-notification.md）：null 表示用户从未设置过。
+const TASK_NOTIFICATION_POPUP_ENABLED_STORAGE_KEY = "zcode-notification-popup-enabled";
 // 第一版的全局风格键：v2 起不再写入，只做只读迁移（老用户的全局选择摊到每一行）。
 const SYSTEM_SOUND_PACK_STORAGE_KEY = "zcode-notification-sound-pack";
 const SYSTEM_SOUND_MAP_STORAGE_KEY = "zcode-notification-sound-map";
@@ -64,6 +67,41 @@ export function persistTaskNotificationEnabled(enabled: boolean): void {
 
 export function persistTaskNotificationSoundEnabled(enabled: boolean): void {
   persistStoredBoolean(TASK_NOTIFICATION_SOUND_ENABLED_STORAGE_KEY, enabled);
+}
+
+/** Web 端「系统通知」弹窗偏好；用户从未设置过时返回 null（缺省值按弹窗能力合成）。 */
+export function getTaskNotificationPopupPreference(): boolean | null {
+  try {
+    const value = localStorage.getItem(TASK_NOTIFICATION_POPUP_ENABLED_STORAGE_KEY);
+    if (value === "true") return true;
+    if (value === "false") return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistTaskNotificationPopupPreference(enabled: boolean): void {
+  try {
+    localStorage.setItem(TASK_NOTIFICATION_POPUP_ENABLED_STORAGE_KEY, String(enabled));
+  } catch {
+    // localStorage 不可用时静默忽略，保持 UI 主流程可继续工作。
+  }
+}
+
+/**
+ * 弹窗最终生效值（docs/specs/web-task-notification.md 产品规则 A5）：
+ * - bridge：KeepBrowser 壳免索权，缺省开箱即弹（偏好缺席视为开）；
+ * - browser：必须用户显式打开过（索权 granted 后写入偏好），缺席视为关；
+ * - native/none：Web 宿主不走浏览器弹窗路径。
+ */
+export function resolveEffectivePopupEnabled(
+  preference: boolean | null,
+  support: TaskPopupNotificationSupport,
+): boolean {
+  if (support === "bridge") return preference ?? true;
+  if (support === "browser") return preference === true;
+  return false;
 }
 
 // 第一版全局风格：只读迁移用。非法值回退 minimal。

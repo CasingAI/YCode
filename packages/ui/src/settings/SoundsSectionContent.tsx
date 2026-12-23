@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { TaskPopupNotificationSupport } from "@zcode/shared";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import {
@@ -25,7 +26,10 @@ import {
   type SystemSoundSelection,
 } from "@/lib/systemSoundCatalog.js";
 import { previewSystemSound } from "@/lib/taskNotificationSound.js";
-import type { SystemSoundMap } from "@/lib/taskNotificationPreferences.js";
+import {
+  resolveEffectivePopupEnabled,
+  type SystemSoundMap,
+} from "@/lib/taskNotificationPreferences.js";
 import { SettingsGroupCard, SettingsRow } from "@/settings/SettingsPageParts.js";
 import { createHoverPreviewScheduler } from "@/settings/soundHoverPreview.js";
 
@@ -109,7 +113,7 @@ function SoundSelectionPicker({
       clearHoverPreview();
     }
     return clearHoverPreview;
-  }, [open ]);
+  }, [open]);
 
   const scheduleHoverPreview = (pack: SystemSoundPack, cue: SystemSoundCue) => {
     hoverSchedulerRef.current?.schedule(pack, cue);
@@ -154,9 +158,7 @@ function SoundSelectionPicker({
               <DropdownMenuSubTrigger
                 className="min-h-8"
                 data-sound-pack={pack}
-                data-sound-pack-selected={
-                  selection.pack === pack ? "true" : undefined
-                }
+                data-sound-pack-selected={selection.pack === pack ? "true" : undefined}
               >
                 <span className="min-w-0 flex-1 truncate text-left">
                   {intl.formatMessage({ id: `settings.sounds.pack.${pack}` })}
@@ -194,10 +196,94 @@ function SoundSelectionPicker({
   );
 }
 
+/** 读取浏览器通知权限；API 不存在或读取异常时返回 null（按未决处理）。 */
+function readNotificationPermission(): "default" | "granted" | "denied" | null {
+  try {
+    if (typeof Notification === "undefined") return null;
+    return Notification.permission;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Web 端「系统通知」行（docs/specs/web-task-notification.md 产品规则 A）：
+ * browser 路径打开开关即以用户手势索权一次，被浏览器拒绝后禁用并展示恢复指引；
+ * bridge（KeepBrowser）路径免索权直连偏好。能力为 native/none 时整行不渲染。
+ */
+function NotificationPopupRow({
+  support,
+  preference,
+  onPersist,
+}: {
+  support: TaskPopupNotificationSupport;
+  preference: boolean | null;
+  onPersist: (enabled: boolean) => void;
+}): React.JSX.Element | null {
+  const { intl } = useZCodeIntl();
+  // permission 变化不会自动触发重渲染，索权结束后用本地态同步禁用与指引展示。
+  const [permissionDenied, setPermissionDenied] = useState(
+    () => readNotificationPermission() === "denied",
+  );
+
+  if (support !== "browser" && support !== "bridge") return null;
+
+  const descriptionId =
+    support === "bridge"
+      ? "settings.notificationPopupBridgeDescription"
+      : permissionDenied || readNotificationPermission() === "denied"
+        ? "settings.notificationPopupDenied"
+        : "settings.notificationPopupDescription";
+  const denied =
+    support === "browser" && (permissionDenied || readNotificationPermission() === "denied");
+
+  const handleToggle = (checked: boolean) => {
+    if (!checked) {
+      onPersist(false);
+      return;
+    }
+    if (support === "bridge" || readNotificationPermission() === "granted") {
+      onPersist(true);
+      return;
+    }
+    // 索权必须在用户手势调用链内发起（Switch 回调满足）；旧 Safari 只支持回调签名，
+    // 拿不到 Promise 结果时按未决处理，展示常规描述，不误报被拒。
+    const requested =
+      typeof Notification !== "undefined" ? Notification.requestPermission() : undefined;
+    if (!(requested instanceof Promise)) return;
+    void requested.then((result) => {
+      if (result === "granted") {
+        onPersist(true);
+        return;
+      }
+      if (result === "denied") {
+        setPermissionDenied(true);
+      }
+    });
+  };
+
+  return (
+    <SettingsRow
+      label={intl.formatMessage({ id: "settings.notificationPopup" })}
+      description={intl.formatMessage({ id: descriptionId })}
+      control={
+        <Switch
+          checked={resolveEffectivePopupEnabled(preference, support)}
+          disabled={denied}
+          onCheckedChange={handleToggle}
+        />
+      }
+    />
+  );
+}
+
 export function SoundsSectionContent({
   notificationEnabled,
   notificationSoundEnabled,
   notificationSoundMap,
+  popupSupport,
+  popupPreference,
+  setPopupPreference,
   setNotificationEnabled,
   setNotificationSoundEnabled,
   setNotificationSoundForStatus,
@@ -205,6 +291,10 @@ export function SoundsSectionContent({
   notificationEnabled: boolean;
   notificationSoundEnabled: boolean;
   notificationSoundMap: SystemSoundMap;
+  /** Web 端系统通知弹窗能力；桌面端恒为 native，本行不渲染。 */
+  popupSupport: TaskPopupNotificationSupport;
+  popupPreference: boolean | null;
+  setPopupPreference: (enabled: boolean) => void;
   setNotificationEnabled: (enabled: boolean) => void;
   setNotificationSoundEnabled: (enabled: boolean) => void;
   setNotificationSoundForStatus: (
@@ -226,6 +316,11 @@ export function SoundsSectionContent({
             <Switch checked={notificationEnabled} onCheckedChange={setNotificationEnabled} />
           }
         />
+        <NotificationPopupRow
+          support={popupSupport}
+          preference={popupPreference}
+          onPersist={setPopupPreference}
+        />
         <SettingsRow
           label={intl.formatMessage({ id: "settings.notificationSound" })}
           description={intl.formatMessage({
@@ -243,8 +338,7 @@ export function SoundsSectionContent({
 
       <SettingsGroupCard>
         {SOUND_EVENT_STATUSES.map((status) => {
-          const selection =
-            notificationSoundMap[status] ?? DEFAULT_SOUND_EVENT_SELECTIONS[status];
+          const selection = notificationSoundMap[status] ?? DEFAULT_SOUND_EVENT_SELECTIONS[status];
           return (
             <SettingsRow
               key={status}

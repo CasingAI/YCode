@@ -2267,6 +2267,11 @@ const zhCN: Record<string, string> = {
     "开启后检测到更新会自动开始下载；下载完成后，如有任务正在运行，重启更新前仍会要求确认。",
   "settings.notification": "任务通知",
   "settings.notificationDescription": "任务完成、失败或需要确认时发送桌面通知。",
+  "settings.notificationPopup": "系统通知",
+  "settings.notificationPopupDescription": "网页在后台时弹出系统通知，需要浏览器授权。",
+  "settings.notificationPopupBridgeDescription": "KeepBrowser 直接支持系统通知，无需浏览器授权。",
+  "settings.notificationPopupDenied":
+    "浏览器已拒绝本站点的通知权限：请到浏览器站点设置改为「允许」；iOS 需先将网页添加到主屏幕。",
   "settings.notificationSound": "通知声音",
   "settings.notificationSoundDescription": "通知开启后，可单独关闭任务通知提示音。",
   "settings.sounds.title": "声音与提醒",

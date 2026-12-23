@@ -40,6 +40,10 @@ import {
   createNotificationSoundSlice,
   type NotificationSoundSlice,
 } from "@/store/notificationSoundSlice.js";
+import {
+  createNotificationPopupSlice,
+  type NotificationPopupSlice,
+} from "@/store/notificationPopupSlice.js";
 import type { Theme } from "../useTheme.js";
 import { applyTheme, normalizeThemePreference, resolveTheme } from "../useTheme.js";
 
@@ -103,7 +107,7 @@ function loadPerformanceMode(): boolean {
 // State 定义
 // ============================================================================
 
-export interface ZCodeState extends NotificationSoundSlice {
+export interface ZCodeState extends NotificationSoundSlice, NotificationPopupSlice {
   /** 展示详情偏好，不改变 Agent 权限或执行能力。 */
   interfaceMode: InterfaceMode;
   setInterfaceMode: (mode: InterfaceMode) => void;
@@ -314,6 +318,7 @@ export function createZCodeStore(
     },
 
     ...createNotificationSoundSlice(set as never, get as never, undefined as never),
+    ...createNotificationPopupSlice(set as never, get as never, undefined as never),
 
     user: null,
     authSessionSeq: 0,

@@ -2427,6 +2427,13 @@ const enUS: Record<string, string> = {
   "settings.notification": "Task notifications",
   "settings.notificationDescription":
     "Send desktop notifications when a task completes, fails, or needs approval.",
+  "settings.notificationPopup": "System notifications",
+  "settings.notificationPopupDescription":
+    "Show system notifications while the page is in the background; browser permission required.",
+  "settings.notificationPopupBridgeDescription":
+    "KeepBrowser supports system notifications directly; no browser permission needed.",
+  "settings.notificationPopupDenied":
+    "The browser denied notification permission for this site: allow it in the browser's site settings; on iOS, add the page to the Home Screen first.",
   "settings.notificationSound": "Notification sound",
   "settings.notificationSoundDescription":
     "When notifications are enabled, you can mute the task notification sound separately.",

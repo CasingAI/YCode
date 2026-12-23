@@ -88,6 +88,10 @@ export {
   previewSystemSound,
 } from "./lib/taskNotificationSound.js";
 export {
+  getTaskNotificationPopupPreference,
+  resolveEffectivePopupEnabled,
+} from "./lib/taskNotificationPreferences.js";
+export {
   applyUiFontSizePx,
   loadUiFontSizePx,
   subscribeToUiFontSizeStorageChanges,

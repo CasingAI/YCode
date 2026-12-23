@@ -1,6 +1,7 @@
 /* oxlint-disable eslint(max-lines) -- 平台事件和分享导入共用同一生命周期。 */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
+import { useZCodeStore } from "@/store/StoreProvider.js";
 import { type IPlatformService } from "@zcode/shared";
 import { isWorkspaceTab, type TabStoreState, type WindowTabState } from "@/store/tabStore.js";
 import { useTabStore, useTabStoreApi } from "@/store/TabStoreProvider.js";
@@ -314,6 +315,26 @@ export function useRootPlatformEffects({
       disposeUpdateCheckResult();
     };
   }, [activeWorkspaceIdentity, activeWorkspacePath, platform, tabs]);
+
+  // Web 端系统通知弹窗能力探测（docs/specs/web-task-notification.md）。桌面端不实现
+  // 该方法即视为 native，保持 store 默认值；Web 宿主创建平台时已启动桥探测，这里等
+  // Promise 落地后把结果写入 store，设置页「系统通知」行与闲时通知放开据此渲染。
+  const applyNotificationPopupSupport = useZCodeStore((s) => s.applyNotificationPopupSupport);
+  useEffect(() => {
+    const query = platform.getTaskPopupNotificationSupport?.bind(platform);
+    if (!query) return;
+    let cancelled = false;
+    void query()
+      .then((support) => {
+        if (!cancelled) applyNotificationPopupSupport(support);
+      })
+      .catch((error) => {
+        logger.warn("[Root] 查询系统通知弹窗能力失败，保持 native", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [platform, applyNotificationPopupSupport]);
 
   useEffect(() => {
     const pending = pendingShareImportRef.current;

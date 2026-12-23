@@ -260,6 +260,7 @@ export type {
   RemoteServiceSession,
   SSHConfigAliasOption,
   TaskNotificationPayload,
+  TaskPopupNotificationSupport,
   UpdateCheckResultPayload,
   UpdateStatePayload,
   WSLDistro,

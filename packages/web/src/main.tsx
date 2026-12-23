@@ -19,7 +19,9 @@ function markBootStage(stage: "modules" | "connecting" | "ready" | "failed"): vo
 markBootStage("modules");
 import {
   generateMobileDeviceFingerprint,
+  getTaskNotificationPopupPreference,
   playSoundForStatus,
+  resolveEffectivePopupEnabled,
   setStreamClientId,
   type Theme,
 } from "@zcode/ui";
@@ -33,7 +35,13 @@ import {
   type WebSocketConnection,
 } from "@zcode/client";
 import { WebApp } from "./WebApp.js";
-import { showWebTaskNotification } from "./webTaskNotification.js";
+import {
+  isKeepBrowserBridgeAvailable,
+  isSecureNotificationApiAvailable,
+  probeKeepBrowserBridge,
+  resolveWebTaskPopupSupport,
+  showWebTaskNotification,
+} from "./webTaskNotification.js";
 import { ResourceManagerPage } from "./ResourceManagerPage.js";
 import { WebCallbackPage } from "./auth/WebCallbackPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
@@ -218,6 +226,10 @@ function createWebPlatform(options: {
   /** 宿主是否提供进程资源采样（资源管理器数据源）。 */
   resourceUsageAvailable?: boolean;
 }): IPlatformService {
+  // KeepBrowser 原生桥探测：平台创建即启动，结果缓存后供弹窗路由与能力查询同步读取
+  //（docs/specs/web-task-notification.md 产品规则 C9：probe-ok 确认前一律走标准浏览器路径）。
+  const bridgeProbe = probeKeepBrowserBridge();
+  let taskNotificationClickHandler: ((taskId: string) => void) | null = null;
   return {
     canSelectFilePath: false,
     // Web 端无法打开系统目录选择框
@@ -273,7 +285,17 @@ function createWebPlatform(options: {
     notifyRendererReady: () => {},
     reportTelemetryEvent: async () => {},
     reportArmsCustomEvent: () => Promise.resolve(),
-    showTaskNotification: (payload) => showWebTaskNotification(payload, playSoundForStatus),
+    showTaskNotification: (payload) =>
+      showWebTaskNotification(payload, playSoundForStatus, {
+        bridgeAvailable: isKeepBrowserBridgeAvailable,
+        popupEnabled: () =>
+          resolveEffectivePopupEnabled(
+            getTaskNotificationPopupPreference(),
+            resolveWebTaskPopupSupport(isKeepBrowserBridgeAvailable()),
+          ),
+        onNotificationClick: (taskId) => taskNotificationClickHandler?.(taskId),
+      }),
+    getTaskPopupNotificationSupport: async () => resolveWebTaskPopupSupport(await bridgeProbe),
     // Web 端不需要跨窗口 tab 管理
     syncWindowTabs: () => {},
     // Web 端没有宿主层 Dock / 任务栏徽标，保持空实现以兼容统一平台接口
@@ -291,7 +313,13 @@ function createWebPlatform(options: {
     onNewTask: () => () => {},
     onOpenWorkspace: () => () => {},
     onWindowFullscreenChanged: () => () => {},
-    onTaskNotificationClick: () => () => {},
+    // 保存 UI 层注册的点击跳转回调；系统通知 onclick 触发时回传 taskId（spec 产品规则 B7）。
+    onTaskNotificationClick: (handler) => {
+      taskNotificationClickHandler = handler;
+      return () => {
+        taskNotificationClickHandler = null;
+      };
+    },
     exportLogs: () => Promise.resolve({ success: false, error: "Not supported in web mode" }),
     captureWindowScreenshot: () => Promise.resolve(null),
     importChromeBrowserData: (_options) =>
