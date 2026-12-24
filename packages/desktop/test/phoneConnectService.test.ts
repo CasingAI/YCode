@@ -138,7 +138,10 @@ describe("createPhoneConnectRuntime 失败语义", () => {
     });
     try {
       const devices = await runtime.service.listDevices();
-      assert.deepEqual(devices, [{ did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000 }]);
+      // 未查询账号（无 uidHash 缓存）→ 全部 unknown，不猜测归属。
+      assert.deepEqual(devices, [
+        { did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000, sameAccount: "unknown" },
+      ]);
       assert.equal((await runtime.service.getStatus()).state, "running");
     } finally {
       await runtime.dispose();
@@ -147,7 +150,8 @@ describe("createPhoneConnectRuntime 失败语义", () => {
 });
 
 describe("createPhoneConnectRuntime 账号与扫码登录", () => {
-  it("getAccount 按 mcl account 退出码投影登录状态；二进制缺失返回未登录", async () => {
+  it("getAccount 投影 loggedIn+certOk+uidHash；二进制缺失返回未登录", async () => {
+    // account 与 cert-status 两条探测并行发出。
     const probeArgs: string[][] = [];
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
@@ -155,19 +159,48 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
         ...createPorts(),
         runMclCommand: (binaryPath, args) => {
           probeArgs.push(args);
+          const exitCode = args.includes("account") || args.includes("cert-status") ? 0 : 1;
           return Promise.resolve({
-            exitCode: args.includes("account") ? 0 : 1,
-            stdout: "user id     ***",
+            exitCode,
+            stdout: args.includes("cert-status")
+              ? "bundle      C:/users/x/identity.json\nuid hash    A1B2\ndid short   ab12"
+              : "user id     ***",
             stderr: "",
           } satisfies MclCommandResult);
         },
       },
     });
     try {
-      assert.deepEqual(await runtime.service.getAccount(), { loggedIn: true });
-      assert.deepEqual(probeArgs.at(-1), ["account"]);
+      assert.deepEqual(await runtime.service.getAccount(), {
+        loggedIn: true,
+        certOk: true,
+        uidHash: "A1B2",
+      });
+      assert.ok(
+        probeArgs.some((args) => args.includes("cert-status")),
+        "证书包探测必须发出（已登录 ≠ 可用）",
+      );
     } finally {
       await runtime.dispose();
+    }
+
+    // 账号在、证书缺失（--no-enroll / enroll 失败过）：loggedIn=true 而 certOk=false。
+    const certMissing = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(),
+        runMclCommand: (binaryPath, args) =>
+          Promise.resolve({
+            exitCode: args.includes("account") ? 0 : 1,
+            stdout: "",
+            stderr: "",
+          } satisfies MclCommandResult),
+      },
+    });
+    try {
+      assert.deepEqual(await certMissing.service.getAccount(), { loggedIn: true, certOk: false });
+    } finally {
+      await certMissing.dispose();
     }
 
     const notLoggedIn = createPhoneConnectRuntime({
@@ -175,7 +208,7 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
       ports: createPorts(),
     });
     try {
-      assert.deepEqual(await notLoggedIn.service.getAccount(), { loggedIn: false });
+      assert.deepEqual(await notLoggedIn.service.getAccount(), { loggedIn: false, certOk: false });
     } finally {
       await notLoggedIn.dispose();
     }
@@ -185,15 +218,18 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
       ports: createPorts(),
     });
     try {
-      assert.deepEqual(await binaryMissing.service.getAccount(), { loggedIn: false });
+      assert.deepEqual(await binaryMissing.service.getAccount(), {
+        loggedIn: false,
+        certOk: false,
+      });
     } finally {
       await binaryMissing.dispose();
     }
   });
 
-  it("startLogin 解析 Login URL 行发出 waiting，退出码 0 收尾 success", async () => {
+  it("startLogin 解析 expires 与 Login URL 行发出 waiting，退出码 0 收尾 success", async () => {
     const login = createFakeLoginProcess();
-    const events: { phase: string; qrUrl?: string }[] = [];
+    const events: { phase: string; qrUrl?: string; expiresAt?: number }[] = [];
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
       ports: {
@@ -204,14 +240,25 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
     try {
       runtime.service.onDidChangeLogin((state) => events.push(state));
       await runtime.service.startLogin();
+      const beforeExpires = Date.now();
       login.emitLine("Xiaomi Passport QR login (expires in 300s):");
+      // expires 行先于 Login URL 行到达：waiting 先带过期时刻，再补登录链接。
+      assert.equal(events.length, 2);
+      assert.ok(
+        (events[1]?.expiresAt ?? 0) >= beforeExpires + 300_000 - 1000 &&
+          (events[1]?.expiresAt ?? 0) <= beforeExpires + 300_000 + 1000,
+        "expiresAt 必须等于收到行时刻 + N 秒",
+      );
       // UI 在面板内自绘二维码，内容本体是 Login URL（不是 QR image 图片外链）。
       login.emitLine("  QR image : https://account.xiaomi.com/qr-image/abc");
       login.emitLine("  Login URL: https://account.xiaomi.com/qr/abc");
       login.emitLine("saved standalone Xiaomi account to account.json (user ***, uid_hash abcd)");
-      assert.deepEqual(events, [
-        { phase: "waiting" },
-        { phase: "waiting", qrUrl: "https://account.xiaomi.com/qr/abc" },
+      assert.deepEqual(events.slice(2), [
+        {
+          phase: "waiting",
+          qrUrl: "https://account.xiaomi.com/qr/abc",
+          expiresAt: events[1]?.expiresAt,
+        },
         { phase: "enrolling" },
       ]);
       login.exit(0);
@@ -221,9 +268,9 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
     }
   });
 
-  it("登录失败（退出码非 0）以最后输出行收尾 failed", async () => {
+  it("登录失败按原始输出分类 errorCode：过期 → qr-expired，原文降级为详情", async () => {
     const login = createFakeLoginProcess();
-    const events: { phase: string; error?: string }[] = [];
+    const events: { phase: string; error?: string; errorCode?: string }[] = [];
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
       ports: {
@@ -234,20 +281,38 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
     try {
       runtime.service.onDidChangeLogin((state) => events.push(state));
       await runtime.service.startLogin();
-      login.emitLine("mcl: QR login expired; run `mcl login` again");
+      login.emitLine("mcl: QR login failed or expired: session closed");
       login.exit(1);
       assert.deepEqual(events.at(-1), {
         phase: "failed",
-        error: "mcl: QR login expired; run `mcl login` again",
+        errorCode: "qr-expired",
+        error: "mcl: QR login failed or expired: session closed",
       });
     } finally {
       await runtime.dispose();
     }
+
+    // 无过期特征的失败归 generic。
+    const generic = createFakeLoginProcess();
+    const genericEvents: { phase: string; errorCode?: string }[] = [];
+    const runtime2 = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: { ...createPorts(), spawnLogin: () => generic.process },
+    });
+    try {
+      runtime2.service.onDidChangeLogin((state) => genericEvents.push(state));
+      await runtime2.service.startLogin();
+      generic.emitLine("mcl: network unreachable");
+      generic.exit(1);
+      assert.deepEqual(genericEvents.at(-1)?.errorCode, "generic");
+    } finally {
+      await runtime2.dispose();
+    }
   });
 
-  it("cancelLogin 杀掉登录进程并以 failed(已取消) 收尾；流程结束后 startLogin 可重开", async () => {
+  it("cancelLogin 杀掉登录进程并以 failed(cancelled) 收尾；await 后可立即重新登录", async () => {
     const login = createFakeLoginProcess();
-    const events: { phase: string; error?: string }[] = [];
+    const events: { phase: string; errorCode?: string }[] = [];
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
       ports: {
@@ -260,8 +325,9 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
       await runtime.service.startLogin();
       await runtime.service.cancelLogin();
       assert.ok(login.isKilled(), "cancelLogin 必须杀掉登录进程");
-      assert.deepEqual(events.at(-1), { phase: "failed", error: "已取消登录" });
-      // failed 收尾后流程已结束，允许再次发起（重试路径）。
+      assert.deepEqual(events.at(-1), { phase: "failed", errorCode: "cancelled" });
+      // cancelLogin resolve 于退出回调完成之后：立即 startLogin 不应撞重入保护
+      // （「重新扫码」路径依赖这个顺序）。
       const retry = createFakeLoginProcess();
       const runtime2 = createPhoneConnectRuntime({
         resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
@@ -269,7 +335,9 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
       });
       try {
         await runtime2.service.startLogin();
-        await assert.rejects(runtime2.service.startLogin(), /已有扫码登录流程进行中/);
+        await runtime2.service.cancelLogin();
+        await runtime2.service.startLogin();
+        assert.ok(retry.isKilled());
       } finally {
         await runtime2.dispose();
       }
@@ -293,6 +361,149 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
     try {
       await assert.rejects(runtime.service.startLogin(), /未找到 mcl 二进制/);
       assert.equal(spawned, false);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("createPhoneConnectRuntime 设备账号比对", () => {
+  it("listDevices 用本地账号哈希标注 sameAccount 并排序：yes → unknown → no", async () => {
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"devices"')) {
+            return {
+              ok: true,
+              devices: [
+                // 故意乱序：daemon 发现顺序为 other → same → unknown。
+                {
+                  did: "d-other",
+                  name: "别人手机",
+                  ip: "192.168.1.3",
+                  port: 6000,
+                  account_hash: "FFFF",
+                },
+                {
+                  did: "d-same",
+                  name: "我的手机",
+                  ip: "192.168.1.2",
+                  port: 6000,
+                  account_hash: "A1B2",
+                },
+                {
+                  did: "d-unknown",
+                  name: "无广播",
+                  ip: "192.168.1.4",
+                  port: 6000,
+                  account_hash: null,
+                },
+              ],
+            } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        runMclCommand: (binaryPath, args) =>
+          Promise.resolve({
+            exitCode: args.includes("account") || args.includes("cert-status") ? 0 : 1,
+            stdout: args.includes("cert-status") ? "uid hash    A1B2" : "",
+            stderr: "",
+          } satisfies MclCommandResult),
+      },
+    });
+    try {
+      // 未查询账号前全部 unknown（不猜测归属）。
+      const before = await runtime.service.listDevices();
+      assert.deepEqual(
+        before.map((device) => device.sameAccount),
+        ["unknown", "unknown", "unknown"],
+      );
+      // 面板打开时查询账号 → 缓存 uidHash → 之后每次刷新都做比对。
+      await runtime.service.getAccount();
+      const devices = await runtime.service.listDevices();
+      assert.deepEqual(devices, [
+        { did: "d-same", name: "我的手机", ip: "192.168.1.2", port: 6000, sameAccount: "yes" },
+        { did: "d-unknown", name: "无广播", ip: "192.168.1.4", port: 6000, sameAccount: "unknown" },
+        { did: "d-other", name: "别人手机", ip: "192.168.1.3", port: 6000, sameAccount: "no" },
+      ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("createPhoneConnectRuntime 登录后的 daemon 重启", () => {
+  it("投屏中登录成功不打断会话；stopMirror 后补做重启（旧身份 daemon 不复用）", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let shutdownCount = 0;
+    let daemonKilled = false;
+    const login = createFakeLoginProcess();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          // daemon 未 spawn 前按"端点不存在"拒绝，逼 ensureDaemon 走 spawn 路径
+          // （重启语义只对自己 spawn 的实例生效，ownsDaemon 必须为 true）。
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            return { ok: true } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-stop"')) {
+            sessionActive = false;
+            return { ok: true } as ControlReply;
+          }
+          if (commandLine.includes('"shutdown"')) {
+            shutdownCount += 1;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        // 默认替身的 spawnDaemon 永不退出；这里换成可观察 kill 的替身。
+        spawnDaemon: () => {
+          daemonUp = true;
+          return {
+            pid: -2,
+            onExit: () => undefined,
+            kill: () => {
+              daemonKilled = true;
+            },
+          };
+        },
+        spawnLogin: () => login.process,
+      },
+    });
+    try {
+      const statusAfterEnsure = await runtime.service.ensureDaemon();
+      assert.equal(statusAfterEnsure.state, "running");
+      // 打开投屏会话（streaming = true）。
+      await runtime.service.startMirror("did:ab12");
+      assert.equal((await runtime.service.getStatus()).streaming, true);
+      // 投屏中登录成功：会话不打断，也不立刻重启 daemon。
+      // runtime 只在 startLogin 里才 spawn 登录进程并注册监听，必须先真正发起。
+      await runtime.service.startLogin();
+      login.emitLine("Xiaomi Passport QR login (expires in 300s):");
+      login.emitLine("  Login URL: https://account.xiaomi.com/qr/abc");
+      login.exit(0);
+      assert.equal(shutdownCount, 0, "投屏中登录成功不得立刻重启 daemon");
+      assert.equal(daemonKilled, false);
+      assert.equal((await runtime.service.getStatus()).streaming, true);
+      // 停止投屏 → 补做重启：shutdown 发出、kill 调用、状态回 stopped。
+      await runtime.service.stopMirror();
+      assert.equal(shutdownCount, 1, "stopMirror 后必须补做 daemon 重启");
+      assert.equal(daemonKilled, true);
+      const stopped = await runtime.service.getStatus();
+      assert.equal(stopped.state, "stopped");
+      assert.equal(stopped.streaming, false);
     } finally {
       await runtime.dispose();
     }

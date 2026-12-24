@@ -40,6 +40,7 @@ import {
   type MirrorServeDaemon,
 } from "@zcode/services/node";
 import { createServiceLogger } from "@zcode/services/node";
+import { sortDevicesBySameAccount, toContractDevice } from "./phoneConnectDevices.js";
 import { createPhoneConnectLoginController } from "./phoneConnectLogin.js";
 
 const logger = createServiceLogger("phone-connect");
@@ -140,6 +141,11 @@ export function createPhoneConnectRuntime(
   let exitListener: ((code: number | null) => void) | undefined;
   let ensureInFlight: Promise<PhoneConnectStatus> | null = null;
   let status: PhoneConnectStatus = { state: "stopped", streaming: false };
+  // 本地账号哈希（getAccount 时缓存）：listDevices 用它把设备的广播哈希
+  // 比对成 sameAccount。未查询过账号时为 undefined（全部 unknown）。
+  let cachedUidHash: string | undefined;
+  // 登录成功时 daemon 在投屏，无法立即重启：置位，stopMirror 完成后补做。
+  let pendingDaemonRestart = false;
   // stream watcher：openStream 计数驱动；计数归零断开 TCP，daemon 侧不感知差异。
   let streamRefCount = 0;
   let streamSocket: PhoneConnectStreamSocket | null = null;
@@ -286,10 +292,16 @@ export function createPhoneConnectRuntime(
 
   /**
    * 登录成功后停掉自己 spawn 的 daemon：daemon 启动时读取小米账号/证书材料，
-   * 登录前 spawn 的实例持有的是旧（空）身份；未在投屏时才停，投屏中的会话不打断。
+   * 登录前 spawn 的实例持有的是旧（空）身份。投屏中的会话不打断——置
+   * pendingDaemonRestart，由 stopMirror 在会话关闭后补做重启。
    */
   const restartOwnDaemonAfterLogin = async (): Promise<void> => {
-    if (!ownsDaemon || !daemon || status.streaming) return;
+    if (!ownsDaemon || !daemon) return;
+    if (status.streaming) {
+      pendingDaemonRestart = true;
+      return;
+    }
+    pendingDaemonRestart = false;
     try {
       await ports.sendCommand(JSON.stringify({ command: "shutdown" }));
     } catch {
@@ -370,7 +382,10 @@ export function createPhoneConnectRuntime(
         fail("command-failed", detail);
         throw new Error(detail);
       }
-      return decodeDevicesReply(reply);
+      // sameAccount 比对 + 同账号优先排序（稳定：同组内保持发现顺序）。
+      return sortDevicesBySameAccount(
+        decodeDevicesReply(reply).map((device) => toContractDevice(device, cachedUidHash)),
+      );
     },
     async startMirror(target: string) {
       // target 透传给 daemon：did:/name: 由 daemon 在发现快照里解析，ip:port 直连。
@@ -380,6 +395,11 @@ export function createPhoneConnectRuntime(
     },
     async stopMirror() {
       await runCommand(JSON.stringify({ command: "mirror-stop" }));
+      // 会话已关：补做登录成功时被投屏保护推迟的 daemon 重启（旧身份不可复用）。
+      if (pendingDaemonRestart) {
+        pendingDaemonRestart = false;
+        await restartOwnDaemonAfterLogin();
+      }
       return status;
     },
     async stopDaemon() {
@@ -404,7 +424,12 @@ export function createPhoneConnectRuntime(
     async input(action: PhoneConnectInputAction) {
       await runCommand(encodeInputCommand(action));
     },
-    getAccount: () => loginController.getAccount(),
+    getAccount: async () => {
+      const account = await loginController.getAccount();
+      // 缓存本地账号哈希：listDevices 的 sameAccount 比对要用（面板打开时查询）。
+      cachedUidHash = account.uidHash;
+      return account;
+    },
     startLogin: () => loginController.startLogin(),
     cancelLogin: () => loginController.cancelLogin(),
     async openStream() {

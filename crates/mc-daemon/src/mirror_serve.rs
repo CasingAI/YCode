@@ -468,6 +468,10 @@ pub struct DiscoveredDevice {
     pub ip: String,
     /// Link port the phone listens on next to the mDNS service.
     pub port: u16,
+    /// Advertised account hash (four uppercase hex chars, e.g. "A1B2");
+    /// `None` while the peer has no advert yet. Clients compare it with
+    /// their own uid hash to mark same-account devices.
+    pub account_hash: Option<String>,
 }
 
 /// How long `mirror-start` waits for a discovery query to resolve before
@@ -488,9 +492,24 @@ fn discovery_snapshot(browser: &Browser, identity: mc_proto::did::DidShort) -> V
                 name: peer.model_name().map_or_else(|| peer.did.to_text(), str::to_owned),
                 ip: endpoint.ip().to_string(),
                 port: endpoint.port(),
+                account_hash: peer.advert().map(|advert| {
+                    let [hi, lo] = advert.account_hash();
+                    format!("{hi:02X}{lo:02X}")
+                }),
             })
         })
         .collect()
+}
+
+/// JSON shape of one `devices` reply entry (kept testable in isolation).
+fn device_json(device: &DiscoveredDevice) -> Value {
+    json!({
+        "did": device.did,
+        "name": device.name,
+        "ip": device.ip,
+        "port": device.port,
+        "account_hash": device.account_hash,
+    })
 }
 
 /// Runs mDNS discovery in the background so `devices` and query targets of
@@ -1138,17 +1157,7 @@ fn handle_command(
         }
         MirrorCommand::Devices => {
             let snapshot = devices.lock().expect("discovery mutex");
-            let devices: Vec<Value> = snapshot
-                .iter()
-                .map(|device| {
-                    json!({
-                        "did": device.did,
-                        "name": device.name,
-                        "ip": device.ip,
-                        "port": device.port,
-                    })
-                })
-                .collect();
+            let devices: Vec<Value> = snapshot.iter().map(device_json).collect();
             json!({"ok": true, "devices": devices})
         }
         MirrorCommand::MirrorStart(peer) => match peer {
@@ -1677,12 +1686,14 @@ mod tests {
                 name: "Xiaomi 15 Pro".to_owned(),
                 ip: "192.168.1.8".to_owned(),
                 port: 7788,
+                account_hash: Some("A1B2".to_owned()),
             },
             DiscoveredDevice {
                 did: "ef56gh78".to_owned(),
                 name: "Redmi K70".to_owned(),
                 ip: "192.168.1.9".to_owned(),
                 port: 7788,
+                account_hash: None,
             },
         ];
         let address = |device: &DiscoveredDevice| {
@@ -1707,6 +1718,29 @@ mod tests {
         assert_eq!(resolve_peer("name:", &devices), None);
         assert_eq!(resolve_peer("  ", &devices), None);
         assert_eq!(resolve_peer("nothing matches", &devices), None);
+    }
+
+    #[test]
+    fn devices_reply_exposes_the_advertised_account_hash() {
+        let with_hash = device_json(&DiscoveredDevice {
+            did: "ab12cd34".to_owned(),
+            name: "Xiaomi 15 Pro".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 7788,
+            account_hash: Some("A1B2".to_owned()),
+        });
+        assert_eq!(with_hash["account_hash"], json!("A1B2"));
+
+        // No advert yet: the field is present but null, so clients can tell
+        // "unknown" apart from a hash that simply differs.
+        let without_hash = device_json(&DiscoveredDevice {
+            did: "ef56gh78".to_owned(),
+            name: "Redmi K70".to_owned(),
+            ip: "192.168.1.9".to_owned(),
+            port: 7788,
+            account_hash: None,
+        });
+        assert_eq!(without_hash["account_hash"], Value::Null);
     }
 
     #[test]

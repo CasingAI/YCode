@@ -341,19 +341,18 @@ export {
   resolveControlEndpointPath,
   resolveMirrorServeDir,
   resolveStreamEndpointPath,
-  runMclCommand,
   sendControlCommand,
-  spawnLoginProcess,
   spawnMirrorServeDaemon,
 } from "./phone-connect/daemonClient.js";
+export { runMclCommand, spawnLoginProcess } from "./phone-connect/mclProcess.js";
 export type {
   AuStreamFrame,
   ControlEndpoint,
   ControlReply,
-  MclCommandResult,
-  MclLoginProcess,
+  DaemonDiscoveredDevice,
   MirrorServeDaemon,
 } from "./phone-connect/daemonClient.js";
+export type { MclCommandResult, MclLoginProcess } from "./phone-connect/mclProcess.js";
 export { createCliProxyService, CLI_PROXY_DEFAULT_PORT } from "./cli-proxy/cliProxyService.js";
 export type { CliProxyServiceOptions } from "./cli-proxy/cliProxyService.js";
 export {

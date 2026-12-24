@@ -75,16 +75,16 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `getStatus()`                          | 快照：`state`（daemon 进程轴 stopped/starting/running/error）+ `streaming` + `stream?`（daemon meta 透传：codec/width/height）                                                                                                                                                                                                  |
 | `ensureDaemon()`                       | 幂等：端点文件可 ping 通则复用（含用户手工启动的实例，不接管），否则 spawn                                                                                                                                                                                                                                                      |
-| `listDevices()`                        | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 提示刷新重试）                                                                                                                                                                                                                                                       |
+| `listDevices()`                        | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 给排查清单）；Host 用本地账号哈希比对每台设备的广播 `account_hash`，标注 `sameAccount: "yes"\|"no"\|"unknown"`（未登录或广播缺失 → unknown）                                                                                                                          |
 | `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                                                                                                                                        |
 | `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
 | `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                                                                                                                                     |
 | `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                                                                                                                                  |
-| `getAccount()`                         | 本地小米账号状态（spawn `mcl account`，退出码 0 = 已登录）；二进制缺失时返回未登录，不抛错                                                                                                                                                                                                                                      |
-| `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `QR image : <url>` 行；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                                                          |
+| `getAccount()`                         | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态 |
+| `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                 |
 | `onVideo`                              | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）                                                                                                                 |
 | `onDidChangeStatus`                    | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                                                                                                                                 |
-| `onDidChangeLogin`                     | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, error?}`；`waiting` 携带登录链接（`mcl login` stdout 的 `Login URL:` 行，即二维码内容本体），UI 在**面板内**自绘二维码（复用 `useQrDataUrl`），不跳外部浏览器；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon（让下次连接用新身份重新 spawn） |
+| `onDidChangeLogin`                     | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, expiresAt?, errorCode?, error?}`；`waiting` 携带登录链接（`Login URL:` 行，即二维码内容本体）与 `expiresAt`（解析 `expires in Ns` 行，收到行时刻 + N 秒），UI 在**面板内**自绘二维码并显示剩余时长，不跳外部浏览器；`failed` 携带人话分类 `errorCode`（`qr-expired`/`cancelled`/`generic`），原始输出降级为 `error` 技术详情；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon，**在投屏则置 `pendingDaemonRestart`，停止投屏后再重启**（避免复用旧身份的 daemon） |
 
 ### 状态所有者与事件序
 
@@ -119,17 +119,20 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 ### 面板交互
 
-**连接优先（面板打开 ≠ 启动服务）**：打开面板只显示**引导页**，不 spawn daemon、不搜索设备——「打开一个面板」是最轻的动作，不该绑定「拉起常驻进程」这个最重的动作。引导页包含：小米账号状态行（未登录时给「扫码登录」）、主按钮**「连接手机」**、前置条件提示（同账号 + 同一 Wi-Fi）。用户点「连接手机」才执行 `ensureDaemon` + `devices` 搜索，成功后进入设备列表页。
+**连接优先（面板打开 ≠ 启动服务）**：打开面板只显示**引导页**，不 spawn daemon、不搜索设备——「打开一个面板」是最轻的动作，不该绑定「拉起常驻进程」这个最重的动作。引导页包含：小米账号状态行（含证书状态）、主按钮**「连接手机」**、前置条件提示（同账号 + 同一 Wi-Fi）。用户点「连接手机」才执行 `ensureDaemon` + `devices` 搜索，成功后进入设备列表页。
 
-**错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不再自建第二份错误状态——不允许出现「服务启动失败」与「正在搜索设备…」同时显示的矛盾态。错误卡片 = 人话主文案（按 errorCode 映射：binary-missing →「组件未随本机安装」、daemon-failed →「服务未能启动」、command-failed →「手机未响应操作」）+ 技术详情降级为次要行 + **重试**按钮。引导页不显示历史错误（用户还没做任何动作）。
+**登录/证书是连接的硬前置**：未登录或设备证书缺失时「连接手机」按钮**禁用**（无证书 mirror 握手必失败，禁用而不是放行后报错），禁用原因以按钮下方一行 subtle 文案说明，不加次级标签。扫码登录按钮此时是账号行的主操作。
 
-**小米账号登录（前置条件可就地解决）**：提示「需登录同一小米账号」就必须给出登录入口。账号状态在打开面板时查询（`mcl account` 退出码语义）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 stdout 的 `Login URL:` 行 → 事件下发 UI → UI 在**面板内**自绘二维码（登录链接用 `useQrDataUrl` 生成 data URL，不跳外部浏览器——扫码全程不离开面板）→ 手机确认后 mcl 就地 cert-enroll → `success` 事件 → 刷新账号状态。登录流程展示 waiting（二维码 + 可取消）/ enrolling / success / failed 四态；失败给原因与重试。
+**错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不自建第二份错误状态。错误呈现按所在页面分两形态：引导页/连接阶段失败 = 整卡（人话主文案按 errorCode 映射 + 技术详情次要行 + **重试** = 重新连接）；设备列表页内 `mirror-start` 失败 = 列表**上方横幅**（列表保留、可换设备），横幅的重试 = **重连上次选中的设备**。引导页不显示历史错误（用户还没做任何动作），此时状态徽章也固定中性「未连接」，不读 status。
+
+**小米账号登录（前置条件可就地解决）**：账号状态在打开面板时查询（`mcl account` + `mcl cert-status`）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 `Login URL:` 与 `expires in Ns` 行 → 事件下发 UI → UI 在**面板内**自绘二维码并显示剩余时长；到期仍在 waiting 时该块就地变为「二维码已过期」+「重新扫码」按钮——**不自动重启**（mcl 到期自行报错退出，自动重启会与退出回调竞态）。失败按 `errorCode` 人话化（qr-expired →「二维码已过期，请重新扫码」、cancelled →「已取消登录」、generic →「登录未完成，请重试」），原始输出降级为次要行。成功给显式确认态（「登录成功」），保持到下次 startLogin 或面板关闭；随后刷新账号状态，证书缺失时提示重新扫码修复。
+
+**设备列表页**：点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP，设备行**不展示 ip:port**（地址由 daemon 解析，排查信息归错误详情）。同账号标记：广播 `account_hash` 与本地账号哈希一致的设备带「同一账号」标记并排前，不一致的标「其他账号」排后（**不禁用点击**，失败走错误横幅），广播缺失的不标记。列表页提供返回引导页入口（想登录/换账号不必关面板）。空列表给排查清单（同一 Wi-Fi／手机互联服务已开启／手机登录同一账号）。投屏结束后回到列表页时自动重新搜索一次。
 
 其余：
 
 - 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。
 - 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。
-- 设备列表页：点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP；同小米账号的设备由 advert 的 account_hash 标记（一期 UI 不区分展示）。投屏结束后回到列表页时自动重新搜索一次（设备可能已移动）。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
 
 ## 插件形态（M4）
@@ -162,8 +165,10 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - 断流重连后画面从最新 IDR 恢复，控制不中断；
    - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；chrome「更多」菜单快捷入口可打开同一面板；
    - 打开面板只显示引导页（不 spawn daemon、不显示搜索转圈）；点「连接手机」才启动服务并搜索；手机与电脑同网段时设备列表出现（无需输 IP），点选即建会话；
-   - 未登录小米账号时引导页显示未登录态，点「扫码登录」后浏览器打开二维码，手机确认后面板显示登录成功且账号状态刷新；
-   - 服务启动失败时设备区不出现搜索转圈，错误卡片有人话主文案、技术详情与「重试」；
+   - 未登录小米账号时「连接手机」按钮禁用并说明原因，点「扫码登录」后二维码在面板内渲染并显示剩余时长，手机确认后面板显示登录成功且账号状态刷新；证书缺失时账号行显示证书缺失态并引导重新扫码；
+   - 登录失败按 errorCode 人话化（二维码过期 →「二维码已过期，请重新扫码」+ 重新扫码入口），不直出 mcl 英文原文；
+   - 服务启动失败时设备区不出现搜索转圈，错误卡片有人话主文案、技术详情与「重试」；设备列表页内点选投屏失败时列表保留（错误为上方横幅），横幅重试重连该设备；
+   - 已登录账号的设备列表中，同账号设备带「同一账号」标记排前，其他账号设备标「其他账号」排后，设备行不展示 ip:port；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
 
 ## 边界

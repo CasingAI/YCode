@@ -149,6 +149,7 @@ export type {
   PhoneConnectDevice,
   PhoneConnectErrorCode,
   PhoneConnectInputAction,
+  PhoneConnectLoginErrorCode,
   PhoneConnectLoginPhase,
   PhoneConnectLoginState,
   PhoneConnectNavKey,

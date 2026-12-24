@@ -9,6 +9,7 @@ import {
   TID_PHONE_CONNECT_NAV_HOME,
   TID_PHONE_CONNECT_NAV_RECENTS,
   TID_PHONE_CONNECT_RETRY,
+  TID_PHONE_CONNECT_RETRY_DEVICE,
   TID_PHONE_CONNECT_SCREEN,
   TID_PHONE_CONNECT_STATUS,
 } from "@zcode/shared";
@@ -27,6 +28,11 @@ import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
+import {
+  NavButton,
+  errorHeadlineId,
+  streamingStatusText,
+} from "@/phone-connect/PhoneConnectPanelParts.js";
 
 /** tap 与 swipe 的判定阈值：位移（canvas 显示像素）与按压时长。 */
 const SWIPE_DISTANCE_PX = 10;
@@ -34,13 +40,6 @@ const LONG_PRESS_MS = 500;
 
 /** 面板主区的两个页面：引导页（默认，未连接）与设备列表页。streaming 时整块被画面取代。 */
 type PhoneConnectPanelPhase = "guide" | "devices";
-
-/** errorCode → 人话主文案；技术详情（daemon/code 等）只作次要行。 */
-function errorHeadlineId(errorCode: string | undefined): string {
-  if (errorCode === "binary-missing") return "phoneConnect.error.binaryMissing";
-  if (errorCode === "command-failed") return "phoneConnect.error.commandFailed";
-  return "phoneConnect.error.daemonFailed";
-}
 
 /**
  * 手机互联面板。
@@ -192,6 +191,8 @@ export function PhoneConnectDialog({
   const [connectAttempted, setConnectAttempted] = useState(false);
   const [devices, setDevices] = useState<PhoneConnectDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  // mirror-start 失败的重连目标：横幅「重试」= 重连这台设备（不是重新搜索）。
+  const lastAttemptedDeviceRef = useRef<PhoneConnectDevice | null>(null);
 
   const refreshDevices = useCallback(async () => {
     setDevicesLoading(true);
@@ -247,16 +248,25 @@ export function PhoneConnectDialog({
   }, [stream, phase, refreshDevices]);
 
   const statusText =
-    status.state === "running"
-      ? streamingStatusText(intl, Boolean(stream))
-      : status.state === "starting"
-        ? intl.formatMessage({ id: "phoneConnect.status.starting" })
-        : status.state === "error"
-          ? intl.formatMessage({ id: "phoneConnect.status.error" })
-          : intl.formatMessage({ id: "phoneConnect.status.stopped" });
+    // 用户还没做任何动作时不读 status：上次失败残留的错误不该污染新面板
+    // （引导页不翻旧账，徽章同理固定中性「未连接」）。
+    !connectAttempted && !stream
+      ? intl.formatMessage({ id: "phoneConnect.status.stopped" })
+      : status.state === "running"
+        ? streamingStatusText(intl, Boolean(stream))
+        : status.state === "starting"
+          ? intl.formatMessage({ id: "phoneConnect.status.starting" })
+          : status.state === "error"
+            ? intl.formatMessage({ id: "phoneConnect.status.error" })
+            : intl.formatMessage({ id: "phoneConnect.status.stopped" });
 
-  // 错误卡片：只在用户已尝试连接后出现（引导页不翻旧账）；连接进行中不叠加。
-  const showErrorCard = !stream && connectAttempted && !connecting && status.state === "error";
+  // 错误呈现按所在页面分两形态（spec「面板交互」）：引导页/连接阶段失败 =
+  // 整卡（重试 = 重新连接）；设备列表页内 mirror-start 失败 = 列表上方横幅
+  // （列表保留、可换设备），重试 = 重连上次选中的设备。
+  const errorVisible = !stream && connectAttempted && !connecting && status.state === "error";
+  const showFullErrorCard = errorVisible && phase === "guide";
+  const showDevicesErrorBanner = errorVisible && phase === "devices";
+  const lastDevice = lastAttemptedDeviceRef.current;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -278,13 +288,15 @@ export function PhoneConnectDialog({
                 aria-hidden="true"
                 className={cn(
                   "size-1.5 rounded-full",
-                  stream
-                    ? "bg-success"
-                    : status.state === "running"
-                      ? "bg-warning"
-                      : status.state === "error"
-                        ? "bg-destructive"
-                        : "bg-foreground-subtlest",
+                  !connectAttempted && !stream
+                    ? "bg-foreground-subtlest"
+                    : stream
+                      ? "bg-success"
+                      : status.state === "running"
+                        ? "bg-warning"
+                        : status.state === "error"
+                          ? "bg-destructive"
+                          : "bg-foreground-subtlest",
                 )}
               />
               {statusText}
@@ -349,7 +361,7 @@ export function PhoneConnectDialog({
               </Button>
             </div>
           </>
-        ) : showErrorCard ? (
+        ) : showFullErrorCard ? (
           <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface px-4 py-5">
             <div data-testid={TID_PHONE_CONNECT_ERROR} role="alert" className="flex flex-col gap-1">
               <p className="text-ui-sm font-medium text-destructive">{errorMessage}</p>
@@ -376,53 +388,45 @@ export function PhoneConnectDialog({
         ) : phase === "guide" ? (
           <PhoneConnectGuide view={view} onConnect={() => void connect()} />
         ) : (
-          <PhoneConnectDeviceList
-            devices={devices}
-            loading={devicesLoading}
-            pending={view.pending}
-            onRefresh={() => void refreshDevices()}
-            onSelect={(device) => void view.startMirror(`did:${device.did}`)}
-          />
+          <div className="flex flex-col gap-3">
+            {showDevicesErrorBanner ? (
+              <div
+                data-testid={TID_PHONE_CONNECT_ERROR}
+                role="alert"
+                className="flex flex-col gap-2 rounded-xl border border-border bg-surface px-3 py-2.5"
+              >
+                <p className="text-ui-sm font-medium text-destructive">{errorMessage}</p>
+                {status.error ? (
+                  <p className="text-ui-xs break-words text-foreground-subtlest">{status.error}</p>
+                ) : null}
+                {lastDevice ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid={TID_PHONE_CONNECT_RETRY_DEVICE}
+                    disabled={view.pending}
+                    onClick={() => void view.startMirror(`did:${lastDevice.did}`)}
+                  >
+                    {intl.formatMessage({ id: "phoneConnect.retryDevice" })}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            <PhoneConnectDeviceList
+              devices={devices}
+              loading={devicesLoading}
+              pending={view.pending}
+              onRefresh={() => void refreshDevices()}
+              onBack={() => setPhase("guide")}
+              onSelect={(device) => {
+                lastAttemptedDeviceRef.current = device;
+                void view.startMirror(`did:${device.did}`);
+              }}
+            />
+          </div>
         )}
       </DialogContent>
     </Dialog>
   );
-}
-
-function streamingStatusText(
-  intl: { formatMessage: (descriptor: { id: string }) => string },
-  streaming: boolean,
-): string {
-  return intl.formatMessage({
-    id: streaming ? "phoneConnect.status.streaming" : "phoneConnect.status.idle",
-  });
-}
-
-function NavButton({
-  testId,
-  label,
-  view,
-}: {
-  testId: string;
-  label: string;
-  view: PhoneConnectView;
-}) {
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      data-testid={testId}
-      disabled={view.pending}
-      onClick={() => void view.input({ kind: "nav", nav: navKeyFor(testId) })}
-    >
-      {label}
-    </Button>
-  );
-}
-
-function navKeyFor(testId: string): "home" | "back" | "recents" {
-  if (testId === TID_PHONE_CONNECT_NAV_HOME) return "home";
-  if (testId === TID_PHONE_CONNECT_NAV_BACK) return "back";
-  return "recents";
 }

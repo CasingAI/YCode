@@ -31,9 +31,24 @@ export interface PhoneConnectStreamInfo {
   height: number;
 }
 
-/** 本地小米账号状态（`mcl account` 退出码语义的投影：0 = 已登录）。 */
+/**
+ * 本地小米账号状态。
+ *
+ * 「已登录」≠「可用」：`account.json` 在而设备证书包（identity.json）缺失
+ * （`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，
+ * mirror 握手必失败——UI 显示证书缺失态并引导重新扫码修复。
+ */
 export interface PhoneConnectAccount {
+  /** `mcl account` 退出码 0（账号文件存在）。 */
   loggedIn: boolean;
+  /** `mcl cert-status` 退出码 0（设备证书包在）。 */
+  certOk: boolean;
+  /**
+   * 本地账号哈希（`mcl cert-status` 的 `uid hash` 行，4 位大写 hex）。
+   *
+   * Host 缓存它用于设备列表的 sameAccount 比对；未登录或解析失败时缺省。
+   */
+  uidHash?: string;
 }
 
 /** 扫码登录流程的阶段。 */
@@ -47,6 +62,15 @@ export type PhoneConnectLoginPhase =
   | "success"
   | "failed";
 
+/** 登录失败的人话分类；UI 按 code 取文案，原始输出降级为技术详情。 */
+export type PhoneConnectLoginErrorCode =
+  /** 二维码会话过期（mcl 报 QR login failed or expired）。 */
+  | "qr-expired"
+  /** 用户主动取消。 */
+  | "cancelled"
+  /** 其余失败（网络、enroll 被拒等）。 */
+  | "generic";
+
 /** 扫码登录流程的快照（onDidChangeLogin 事件的 payload）。 */
 export interface PhoneConnectLoginState {
   phase: PhoneConnectLoginPhase;
@@ -58,7 +82,17 @@ export interface PhoneConnectLoginState {
    * 二维码图片外链），面板内渲染用不到它，不解析。
    */
   qrUrl?: string;
-  /** failed 阶段的失败原因。 */
+  /**
+   * waiting 二维码的过期时刻（epoch ms）。
+   *
+   * 来自 `mcl login` 首行 `expires in <N>s`（小米 passport 下发的会话时长，
+   * mcl 侧已 clamp 30–300s）。到期仍在 waiting 时 UI 就地提示过期，
+   * 不自动重启——mcl 到期自行报错退出，自动重启会与退出回调竞态。
+   */
+  expiresAt?: number;
+  /** failed 阶段的人话分类；UI 按 code 取主文案。 */
+  errorCode?: PhoneConnectLoginErrorCode;
+  /** failed 阶段的技术详情（mcl 的原始输出行），降级展示。 */
   error?: string;
 }
 
@@ -82,10 +116,10 @@ export interface PhoneConnectStatus {
 export type PhoneConnectNavKey = "home" | "back" | "recents";
 
 /**
- * 局域网自动发现的一台手机（daemon `devices` 命令的透传）。
+ * 局域网自动发现的一台手机（daemon `devices` 命令的透传 + Host 侧账号比对）。
  *
- * 来源是 mDNS `_lyra-mdns._udp` 广播；同一小米账号的设备由 advert 的
- * account_hash 标记，一期 UI 不区分展示。
+ * 来源是 mDNS `_lyra-mdns._udp` 广播；`sameAccount` 由 Host 把设备的广播
+ * `account_hash` 与本地账号哈希（`mcl cert-status` 的 uid hash）比对得出。
  */
 export interface PhoneConnectDevice {
   /** 手机短 DID（mDNS 实例名解码）。 */
@@ -96,6 +130,11 @@ export interface PhoneConnectDevice {
   ip: string;
   /** 手机链路端口。 */
   port: number;
+  /**
+   * 账号归属：`yes` = 与本地登录账号一致（可投屏），`no` = 明确不一致
+   * （仍允许尝试，UI 排后并标记），`unknown` = 本地未登录或广播缺失。
+   */
+  sameAccount: "yes" | "no" | "unknown";
 }
 
 /**
@@ -177,7 +216,7 @@ export interface IPhoneConnectService {
   getAccount(): Promise<PhoneConnectAccount>;
   /**
    * 开始扫码登录（spawn `mcl login`）。已有流程进行中或二进制缺失时抛错。
-   * 进度经 onDidChangeLogin 事件下发；二维码由 UI 用系统浏览器打开。
+   * 进度经 onDidChangeLogin 事件下发；二维码由 UI 在面板内自绘。
    */
   startLogin(): Promise<void>;
   /** 取消进行中的扫码登录（杀子进程，流程以 failed 收尾）。 */
@@ -204,10 +243,11 @@ export interface IPhoneConnectService {
    * 扫码登录流程事件。
    *
    * 流程由 `startLogin()` 触发（同一时刻只允许一个）；Host spawn `mcl login`
-   * 子进程并解析其 stdout：`Login URL:` 行 → `waiting`（UI 在面板内自绘
-   * 二维码），账号落盘 → `enrolling`，退出码 0 → `success`（此时 Host 会停掉
-   * 自己 spawn 且未在投屏的 daemon，让下次连接以新身份重新 spawn），否则
-   * `failed`。`cancelLogin()` 杀进程 → `failed`。
+   * 子进程并解析其 stdout：`expires in Ns` 行 → 记录过期时刻，`Login URL:`
+   * 行 → `waiting`（UI 在面板内自绘二维码），账号落盘 → `enrolling`，
+   * 退出码 0 → `success`（此时 Host 停掉自己 spawn 且未在投屏的 daemon，
+   * 在投屏则置 pendingDaemonRestart 于停止投屏后重启），否则 `failed`
+   * （按原始输出分类出 errorCode）。`cancelLogin()` 杀进程 → `failed`。
    */
   readonly onDidChangeLogin: Event<PhoneConnectLoginState>;
 }
