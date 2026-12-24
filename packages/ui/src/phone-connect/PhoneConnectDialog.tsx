@@ -37,6 +37,8 @@ import {
 /** tap 与 swipe 的判定阈值：位移（canvas 显示像素）与按压时长。 */
 const SWIPE_DISTANCE_PX = 10;
 const LONG_PRESS_MS = 500;
+/** 设备发现轮询间隔：mDNS 单轮发现通常 1–3 秒内出结果。 */
+const DEVICE_POLL_MS = 2000;
 
 /** 面板主区的两个页面：引导页（默认，未连接）与设备列表页。streaming 时整块被画面取代。 */
 type PhoneConnectPanelPhase = "guide" | "devices";
@@ -190,23 +192,8 @@ export function PhoneConnectDialog({
   const [connecting, setConnecting] = useState(false);
   const [connectAttempted, setConnectAttempted] = useState(false);
   const [devices, setDevices] = useState<PhoneConnectDevice[]>([]);
-  const [devicesLoading, setDevicesLoading] = useState(false);
   // mirror-start 失败的重连目标：横幅「重试」= 重连这台设备（不是重新搜索）。
   const lastAttemptedDeviceRef = useRef<PhoneConnectDevice | null>(null);
-
-  const refreshDevices = useCallback(async () => {
-    setDevicesLoading(true);
-    try {
-      setDevices(await view.listDevices());
-    } catch {
-      // 失败由 Host 状态事件呈现（错误卡片），这里只结束 loading。
-    } finally {
-      setDevicesLoading(false);
-    }
-    // 依赖必须是 listDevices 本身（useCallback([service])，引用稳定）而不是 view：
-    // view 是每次渲染新建的对象字面量，把它放进依赖会让下方 effect 每帧重跑
-    // listDevices → setState → 重渲染 → 无限循环，表现为面板高频闪烁。
-  }, [view.listDevices]);
 
   /** 连接 = ensureDaemon + 设备搜索；成功进设备列表页，失败由错误卡片呈现。 */
   const connect = useCallback(async () => {
@@ -235,17 +222,34 @@ export function PhoneConnectDialog({
     if (view.login.phase === "success") void view.refreshAccount();
   }, [view.login.phase, view.refreshAccount]);
 
-  // 投屏结束回到列表页时自动重新搜索一次（设备可能已变化）。
-  const wasStreamingRef = useRef(false);
+  // 设备列表页打开且未投屏：轮询 daemon 发现快照。mDNS 是渐进发现，
+  // daemon 刚启动时首查常为空表——不轮询的话设备永远「搜不到」，逼用户
+  // 手动刷新。查询间隔远大于 mDNS 单轮周期；失败静默（错误由 Host 状态
+  // 通道呈现），保留旧列表。投屏建立后停轮询（画面取代列表）；投屏结束
+  // effect 重跑立即补查一次（设备可能已变化）。
   useEffect(() => {
-    if (stream) {
-      wasStreamingRef.current = true;
-      return;
-    }
-    if (!wasStreamingRef.current) return;
-    wasStreamingRef.current = false;
-    if (phase === "devices") void refreshDevices();
-  }, [stream, phase, refreshDevices]);
+    if (!open || phase !== "devices" || stream) return;
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const next = await view.listDevices();
+        if (!cancelled) setDevices(next);
+      } catch {
+        // daemon 崩溃/重启的瞬时失败：保留旧列表，横幅由 status 事件呈现。
+      } finally {
+        inFlight = false;
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), DEVICE_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [open, phase, stream, view.listDevices]);
 
   const statusText =
     // 用户还没做任何动作时不读 status：上次失败残留的错误不该污染新面板
@@ -415,9 +419,7 @@ export function PhoneConnectDialog({
             ) : null}
             <PhoneConnectDeviceList
               devices={devices}
-              loading={devicesLoading}
               pending={view.pending}
-              onRefresh={() => void refreshDevices()}
               onBack={() => setPhase("guide")}
               onSelect={(device) => {
                 lastAttemptedDeviceRef.current = device;
