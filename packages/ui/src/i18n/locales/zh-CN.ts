@@ -6948,7 +6948,8 @@ const zhCN: Record<string, string> = {
   "cuaPermission.ready": "权限已就绪",
   "cuaPermission.ready.sessionValidationHint":
     "首个会话启动时，YCode 会针对该会话精确验证电脑控制工具。",
-  "settings.computerUse.title": "电脑控制",
+  // 分类名保留英文 "Computer Use"（产品要求字面使用，不译作「电脑控制」）。
+  "settings.computerUse.title": "Computer Use",
   "settings.computerUse.toggleLabel": "启用电脑控制",
   "settings.computerUse.toggleDescription": "开启后将启用电脑控制及其 MCP 与技能。",
   "settings.computerUse.composerEntry.label": "在输入框显示电脑操作按钮",

@@ -106,7 +106,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 3. `packages/services/src/accessor.ts`：`phoneConnectService?`（可选，缺失时入口隐藏）。
 4. `packages/client/src/remoteServiceAccess.ts`：`options.phoneConnect` 条件 proxy；桌面 renderer（main.tsx）传 true；远控 WebSocket / WebRTC 连接传 true（远端浏览器经既有远控链路看到同一画面并可注入）。
 5. `packages/desktop/src/host/`：runtime `phoneConnectService.ts` + `index.ts` 注册（`initializedServices.register`）；remote workspace attachment 的 `excludeChannelNames` 追加该 channel（桌面窗口级能力不进远程 workspace attachment）。
-6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ **设置页「电脑控制 (Computer Use)」分区入口**（attachment 提供该服务时渲染）。
+6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ **设置页 "Computer Use" 分类入口**（attachment 提供该服务时渲染）。分类名字面使用 "Computer Use"，不译作「电脑控制」。
 
 ### 设置页入口（Computer Use 分区）
 
@@ -148,7 +148,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - 远端浏览器（既有远控链路）看到同一画面并可注入；
    - 面板关闭不停止后端会话（解耦验证）；
    - 断流重连后画面从最新 IDR 恢复，控制不中断；
-   - 设置页「电脑控制」分区可见、小米手机控制入口可打开面板；手机与电脑同网段时设备列表自动出现（无需输 IP），点选即建会话；
+   - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；手机与电脑同网段时设备列表自动出现（无需输 IP），点选即建会话；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
 
 ## 边界
