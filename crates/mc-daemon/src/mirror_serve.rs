@@ -988,6 +988,13 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     });
     let stream_path = dir.join("stream.json");
     let stream = StreamServer::start()?;
+    // 首次运行时端点目录可能不存在（control bind 前就会写 stream.json），
+    // 与 bind_control 一致先建目录；否则 daemon 以 code=1 退出（YCode 面板
+    // 报"mirror-serve daemon 意外退出"，修复依据见仓库提交记录）。
+    if let Some(parent) = stream_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
     std::fs::write(&stream_path, json!({"port": stream.port}).to_string())
         .map_err(|error| format!("cannot write {}: {error}", stream_path.display()))?;
 
