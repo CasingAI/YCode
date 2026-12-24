@@ -79,7 +79,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                                                                                                                                        |
 | `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
 | `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                                                                                                                                     |
-| `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                                                                                                                                  |
+| `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）。UI 只表达订阅意愿：`openStream()` 失败**不抛错、不回滚计数**（面板先开、daemon 后起是连接优先面板的标准时序）；watcher TCP 的实际建立由 Host 状态驱动——每次 daemon `status` 刷新时若计数 >0 且无 socket 则自动补连，失败留待下次刷新重试。否则「打开面板时 daemon 未起 → 订阅失败被丢弃 → mirror-start 后无人重连」会让画面永久黑屏而状态徽章照常显示「投屏中」  |
 | `getAccount()`                         | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态 |
 | `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                 |
 | `onVideo`                              | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）                                                                                                                 |
@@ -98,7 +98,8 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 ```
 
 - Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
-- 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。
+- watcher socket 与 daemon 时序解耦（订阅意愿归 UI，连接建立归 Host 状态刷新）：`openStream()` 只登记意愿并尝试连接一次，失败保留计数；`refreshFromDaemon` 在 daemon 健康（status ok）时补连。socket 断开（daemon 退出/重启换端口）清空 socket 引用，由下一次状态刷新恢复。
+- 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。补连后同样从 IDR 冷启动，无需 Host 侧重放。
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
 - daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「daemon 源码仓库化 / 产物分发」。
 
@@ -160,6 +161,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - `screenshot` PNG 输出正确性（色彩/分辨率）。
 3. YCode 集成（M3）：
    - Host 能 spawn daemon、control ping、消费 AU 流并经 RPC 到 renderer 出画面；
+   - 黑屏回归：先打开面板（此时 daemon 未起）、再点「连接手机」完成投屏，画面必须出现——订阅在 daemon 未就绪时不丢失，状态刷新自动补连 watcher；
    - 远端浏览器（既有远控链路）看到同一画面并可注入；
    - 面板关闭不停止后端会话（解耦验证）；
    - 断流重连后画面从最新 IDR 恢复，控制不中断；

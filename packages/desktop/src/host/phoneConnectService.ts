@@ -150,6 +150,8 @@ export function createPhoneConnectRuntime(
   let streamRefCount = 0;
   let streamSocket: PhoneConnectStreamSocket | null = null;
   let streamAssembler = new AuStreamAssembler();
+  // openStreamSocket 建立中的标志：状态刷新补连与 openStream 并发时防重复连接。
+  let openingStream = false;
   const onDidChangeStatus = new Emitter<PhoneConnectStatus>();
   const onVideo = new Emitter<PhoneConnectVideoChunk>();
 
@@ -176,6 +178,9 @@ export function createPhoneConnectRuntime(
       if (reply.ok !== true) {
         return status;
       }
+      // 状态刷新是 watcher socket 的自愈时机：面板先开、daemon 后起（连接优先
+      // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
+      void tryOpenStreamSocket();
       return publish({ ...status, state: "running", ...projectDaemonReply(reply) });
     } catch (cause: unknown) {
       logger.warn("status 查询失败", {
@@ -363,6 +368,27 @@ export function createPhoneConnectRuntime(
     streamSocket = socket;
   };
 
+  /**
+   * 订阅意愿驱动的 socket 建立：幂等、防并发，失败不抛——面板先开、daemon 后起
+   * 是连接优先面板的标准时序，此时 stream 端点还不存在；订阅计数保留，
+   * daemon 就绪后的每次状态刷新（refreshFromDaemon）都会重试补连。
+   */
+  const tryOpenStreamSocket = (): Promise<void> => {
+    if (streamRefCount === 0 || streamSocket !== null || openingStream) {
+      return Promise.resolve();
+    }
+    openingStream = true;
+    return openStreamSocket()
+      .catch((cause: unknown) => {
+        logger.warn("stream watcher 暂不可连（待 daemon 就绪后补连）", {
+          message: cause instanceof Error ? cause.message : String(cause),
+        });
+      })
+      .finally(() => {
+        openingStream = false;
+      });
+  };
+
   const service: IPhoneConnectService = {
     getStatus: () => Promise.resolve(status),
     ensureDaemon,
@@ -434,15 +460,9 @@ export function createPhoneConnectRuntime(
     cancelLogin: () => loginController.cancelLogin(),
     async openStream() {
       streamRefCount += 1;
-      if (streamRefCount === 1 && streamSocket === null) {
-        // 第一个订阅者才建立 watcher：没有面板时零带宽零 CPU。
-        try {
-          await openStreamSocket();
-        } catch (cause: unknown) {
-          streamRefCount -= 1;
-          throw cause;
-        }
-      }
+      // 失败不抛也不回滚计数：订阅意愿已表达，daemon 就绪后由状态刷新补连
+      // （原先失败即抛会让「面板先开、daemon 后起」的时序永久黑屏且无提示）。
+      await tryOpenStreamSocket();
     },
     async closeStream() {
       streamRefCount = Math.max(0, streamRefCount - 1);

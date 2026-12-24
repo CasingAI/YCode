@@ -5,6 +5,7 @@ import type {
   MclCommandResult,
   MclLoginProcess,
   MirrorServeDaemon,
+  PhoneConnectStreamSocket,
 } from "@zcode/services/node";
 import { createPhoneConnectRuntime } from "../src/host/phoneConnectService.js";
 import type { PhoneConnectDaemonPorts } from "../src/host/phoneConnectService.js";
@@ -504,6 +505,141 @@ describe("createPhoneConnectRuntime 登录后的 daemon 重启", () => {
       const stopped = await runtime.service.getStatus();
       assert.equal(stopped.state, "stopped");
       assert.equal(stopped.streaming, false);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("createPhoneConnectRuntime stream watcher 自愈", () => {
+  /** 等待补连微任务链落地（refreshFromDaemon 里的补连是 void 不 await）。 */
+  async function waitForConnects(getCount: () => number, expected: number): Promise<void> {
+    for (let i = 0; i < 50 && getCount() < expected; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it("面板先开（daemon 未起）订阅不丢失，mirror-start 后状态刷新补连并转发帧", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let socketConnects = 0;
+    const dataListeners: ((chunk: Uint8Array) => void)[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          // daemon 未 spawn 前端点不存在：逼 ensureDaemon 走 spawn 路径。
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            return { ok: true } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-stop"')) {
+            sessionActive = false;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        // stream 端点文件随 daemon spawn 出现：未起时订阅必然连不上。
+        readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+        openStreamSocket: () => {
+          socketConnects += 1;
+          return Promise.resolve({
+            on: (event: string, listener: (chunk: Uint8Array) => void) => {
+              if (event === "data") dataListeners.push(listener);
+              return undefined;
+            },
+            destroy: () => undefined,
+          } as PhoneConnectStreamSocket);
+        },
+      },
+    });
+    try {
+      const videos: unknown[] = [];
+      runtime.service.onVideo((chunk) => videos.push(chunk));
+      // 连接优先面板的标准时序：订阅意愿先于 daemon 存在。原实现在此抛
+      // "stream 端点不存在"并回滚计数，mirror-start 后无人重连 → 永久黑屏。
+      await runtime.service.openStream();
+      assert.equal(socketConnects, 0, "daemon 未起时 readStreamPort 为 null，不得误连");
+
+      // 点「连接手机」：daemon spawn → mirror-start → 状态刷新补连 watcher。
+      await runtime.service.ensureDaemon();
+      await runtime.service.startMirror("did:ab12");
+      await waitForConnects(() => socketConnects, 1);
+      assert.equal(socketConnects, 1, "daemon 就绪后的状态刷新必须补连 watcher");
+
+      // 补连 socket 收到一帧视频 AU → assembler → onVideo 转发（keyframe）。
+      const payload = new Uint8Array([1, 2, 3, 4]);
+      const header = Buffer.alloc(14);
+      header.writeUInt8(1, 0); // kind = AU_KIND_VIDEO
+      header.writeUInt8(1, 1); // flags bit0 = keyframe
+      header.writeBigUInt64LE(0n, 2); // seq
+      header.writeUInt32BE(payload.length, 10);
+      for (const listener of dataListeners) {
+        listener(new Uint8Array(Buffer.concat([header, payload])));
+      }
+      assert.equal(videos.length, 1, "补连后视频帧必须转发到 onVideo");
+      assert.deepEqual(videos[0], [0, true, payload]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("订阅归零后状态刷新不再补连（计数语义不回归）", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let socketConnects = 0;
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+        openStreamSocket: () => {
+          socketConnects += 1;
+          return Promise.resolve({
+            on: () => undefined,
+            destroy: () => undefined,
+          } as PhoneConnectStreamSocket);
+        },
+      },
+    });
+    try {
+      // 打开后立即关闭面板：订阅归零，daemon 就绪后不得补连。
+      await runtime.service.openStream();
+      await runtime.service.closeStream();
+      await runtime.service.ensureDaemon();
+      await runtime.service.startMirror("did:ab12");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(socketConnects, 0, "无订阅者时状态刷新不得建立 watcher");
     } finally {
       await runtime.dispose();
     }
