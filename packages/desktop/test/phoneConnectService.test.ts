@@ -645,3 +645,148 @@ describe("createPhoneConnectRuntime stream watcher 自愈", () => {
     }
   });
 });
+
+describe("createPhoneConnectRuntime 注入与流投影稳定性", () => {
+  /** 等待异步条件成立（补连/刷新是 void 启动的微任务链）。 */
+  async function waitFor(cond: () => boolean): Promise<void> {
+    for (let i = 0; i < 50 && !cond(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  /** 构造一个 AU_KIND_META 帧（14 字节头：kind/flags/seq u64LE/len u32BE + JSON）。 */
+  function metaFrame(meta: { codec: string; width: number; height: number }): Uint8Array {
+    const payload = Buffer.from(JSON.stringify(meta), "utf8");
+    const header = Buffer.alloc(14);
+    header.writeUInt8(2, 0);
+    header.writeUInt8(0, 1);
+    header.writeBigUInt64LE(0n, 2);
+    header.writeUInt32BE(payload.length, 10);
+    return new Uint8Array(Buffer.concat([header, payload]));
+  }
+
+  it("input 注入不刷新 status、不触发状态事件（高频注入不得重置解码器）", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    const commands: string[] = [];
+    const statusEvents: unknown[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(
+          (commandLine) => {
+            if (commandLine.includes('"status"') && !daemonUp) return undefined;
+            if (commandLine.includes('"status"')) {
+              return {
+                ok: true,
+                running: sessionActive,
+                stream: sessionActive
+                  ? { codec: "h264", width: 1080, height: 2400 }
+                  : undefined,
+              } as ControlReply;
+            }
+            if (commandLine.includes('"mirror-start"')) {
+              sessionActive = true;
+              return { ok: true } as ControlReply;
+            }
+            return { ok: true } as ControlReply;
+          },
+          (commandLine) => commands.push(commandLine),
+        ),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+      },
+    });
+    try {
+      await runtime.service.startMirror("did:ab12");
+      runtime.service.onDidChangeStatus((next) => statusEvents.push(next));
+      commands.length = 0;
+      await runtime.service.input({ kind: "tap", x: 10, y: 20 });
+      assert.equal(statusEvents.length, 0, "注入不得 publish 状态事件（否则 UI 反复 reconfigure 丢帧）");
+      assert.equal(
+        commands.filter((c) => c.includes('"status"')).length,
+        0,
+        "注入不得附带 status 刷新与 ensureDaemon 探测",
+      );
+      assert.equal(commands.filter((c) => c.includes('"input"')).length, 1);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("meta 帧重发值未变复用 stream 引用；空 meta（手机端断开）清流回列表", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let streamMeta = { codec: "h264", width: 1080, height: 2400 };
+    const dataListeners: ((chunk: Uint8Array) => void)[] = [];
+    let statusEvents = 0;
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { ...streamMeta } : undefined,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+        openStreamSocket: () =>
+          Promise.resolve({
+            on: (event: string, listener: (chunk: Uint8Array) => void) => {
+              if (event === "data") dataListeners.push(listener);
+              return undefined;
+            },
+            destroy: () => undefined,
+          } as PhoneConnectStreamSocket),
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      const streamBefore = (await runtime.service.getStatus()).stream;
+      assert.ok(streamBefore, "投屏建立后 stream 投影必须存在");
+      runtime.service.onDidChangeStatus(() => {
+        statusEvents += 1;
+      });
+
+      // 同值 meta 帧重发（watcher 重连/状态刷新）→ Host 刷新后必须复用
+      // 同一个 stream 引用：引用不变 UI 解码器 effect 才不会 reconfigure。
+      dataListeners.forEach((listener) => listener(metaFrame(streamMeta)));
+      const target = statusEvents + 1;
+      await waitFor(() => statusEvents >= target);
+      const statusAfterMeta = await runtime.service.getStatus();
+      assert.equal(
+        statusAfterMeta.stream,
+        streamBefore,
+        "值未变时 refreshFromDaemon 必须复用 stream 对象引用",
+      );
+
+      // daemon Stopped 事件清空 meta（手机端断开/锁屏）：watcher 收到空
+      // meta 帧 → Host 投影 streaming=false → 面板退出画面回设备列表。
+      streamMeta = { codec: "", width: 0, height: 0 };
+      const endTarget = statusEvents + 1;
+      dataListeners.forEach((listener) => listener(metaFrame(streamMeta)));
+      await waitFor(() => statusEvents >= endTarget);
+      const statusAfterEnd = await runtime.service.getStatus();
+      assert.equal(statusAfterEnd.streaming, false, "空 meta 必须投影 streaming=false");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});

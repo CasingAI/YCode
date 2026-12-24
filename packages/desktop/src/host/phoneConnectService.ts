@@ -42,6 +42,7 @@ import {
 import { createServiceLogger } from "@zcode/services/node";
 import { sortDevicesBySameAccount, toContractDevice } from "./phoneConnectDevices.js";
 import { createPhoneConnectLoginController } from "./phoneConnectLogin.js";
+import { projectDaemonReply } from "./phoneConnectProjection.js";
 
 const logger = createServiceLogger("phone-connect");
 
@@ -109,28 +110,6 @@ export interface PhoneConnectRuntime {
   dispose(): Promise<void>;
 }
 
-/**
- * daemon `status` 回复 → 服务快照的投影。
- *
- * streaming 判定：daemon 有活跃会话（`running`）且 meta 已协商出编码——
- * fork 的 StreamMeta 在 Streaming 事件前是空 codec，未会话时不得展示流信息。
- */
-function projectDaemonReply(reply: ControlReply): Pick<PhoneConnectStatus, "streaming" | "stream"> {
-  const running = reply.running === true;
-  const stream = reply.stream;
-  const meta =
-    typeof stream === "object" && stream !== null
-      ? (stream as { codec?: unknown; width?: unknown; height?: unknown })
-      : undefined;
-  const codec = typeof meta?.codec === "string" ? meta.codec : "";
-  const width = typeof meta?.width === "number" ? meta.width : 0;
-  const height = typeof meta?.height === "number" ? meta.height : 0;
-  if (running && codec !== "" && width > 0 && height > 0) {
-    return { streaming: true, stream: { codec, width, height } };
-  }
-  return { streaming: false };
-}
-
 export function createPhoneConnectRuntime(
   options: PhoneConnectRuntimeOptions,
 ): PhoneConnectRuntime {
@@ -181,7 +160,7 @@ export function createPhoneConnectRuntime(
       // 状态刷新是 watcher socket 的自愈时机：面板先开、daemon 后起（连接优先
       // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
       void tryOpenStreamSocket();
-      return publish({ ...status, state: "running", ...projectDaemonReply(reply) });
+      return publish({ ...status, state: "running", ...projectDaemonReply(reply, status.stream) });
     } catch (cause: unknown) {
       logger.warn("status 查询失败", {
         message: cause instanceof Error ? cause.message : String(cause),
@@ -246,7 +225,9 @@ export function createPhoneConnectRuntime(
     if (ensureInFlight) return ensureInFlight;
     ensureInFlight = (async () => {
       if (status.state === "running" && (await pingControl())) {
-        return publish({ ...projectBase(), state: "running" });
+        // 已就绪且事实未变：不重复 publish（设备列表轮询每 2 秒会走到这里，
+        // 无谓广播只会让 UI 反复重渲染）。
+        return status;
       }
       if (await pingControl()) {
         // 复用现有实例（含用户手工启动的 daemon）：不接管，只标记 running。
@@ -263,15 +244,8 @@ export function createPhoneConnectRuntime(
     }
   };
 
-  /** ensureDaemon + 发命令 + 刷新会话投影；失败一律抛带可读文案的 Error。 */
-  const runCommand = async (commandLine: string): Promise<void> => {
-    const ensured = await ensureDaemon();
-    // ensureDaemon 失败只 publish 状态不抛错（其返回值是给 UI 的状态快照）。
-    // 命令路径必须在这里把失败转为异常：否则继续 sendCommand 会撞上
-    // "端点文件不存在"，让 binary-missing / 启动超时等真实根因被第二个错误掩盖。
-    if (ensured.state !== "running") {
-      throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
-    }
+  /** 发一条 control 命令并把失败转成异常（fail 同时 publish 错误状态）。 */
+  const sendCommandOrFail = async (commandLine: string): Promise<void> => {
     let reply: ControlReply;
     try {
       reply = await ports.sendCommand(commandLine, COMMAND_TIMEOUT_MS);
@@ -285,6 +259,18 @@ export function createPhoneConnectRuntime(
       fail("command-failed", detail);
       throw new Error(detail);
     }
+  };
+
+  /** ensureDaemon + 发命令 + 刷新会话投影；失败一律抛带可读文案的 Error。 */
+  const runCommand = async (commandLine: string): Promise<void> => {
+    const ensured = await ensureDaemon();
+    // ensureDaemon 失败只 publish 状态不抛错（其返回值是给 UI 的状态快照）。
+    // 命令路径必须在这里把失败转为异常：否则继续 sendCommand 会撞上
+    // "端点文件不存在"，让 binary-missing / 启动超时等真实根因被第二个错误掩盖。
+    if (ensured.state !== "running") {
+      throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
+    }
+    await sendCommandOrFail(commandLine);
     await refreshFromDaemon();
   };
 
@@ -448,7 +434,12 @@ export function createPhoneConnectRuntime(
       return publish({ state: "stopped", streaming: false });
     },
     async input(action: PhoneConnectInputAction) {
-      await runCommand(encodeInputCommand(action));
+      // 注入是高频操作（每次 tap/swipe 一条命令）：不 ensureDaemon（投屏中
+      // daemon 必然在跑；未起时 sendCommand 自报「daemon 未运行」），也不
+      // 刷新 status——注入不改变会话/流事实，而每次刷新 publish 都会推动
+      // UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下
+      // 画面冻结/跳变。失败仍走 fail() 的统一错误通道。
+      await sendCommandOrFail(encodeInputCommand(action));
     },
     getAccount: async () => {
       const account = await loginController.getAccount();

@@ -250,6 +250,25 @@ impl StreamShared {
         self.cond.notify_all();
     }
 
+    /// Clears the advertised header when the mirror session ends on the phone
+    /// side. Watchers immediately receive the empty meta frame, which tells
+    /// the host to re-project `streaming: false` — without this the panel stays
+    /// "mirroring" with a frozen picture forever after the phone disconnects.
+    fn clear_streaming(&self) {
+        let mut guard = self.meta.lock().expect("meta mutex");
+        let generation = guard.1 + 1;
+        *guard = (
+            StreamMeta {
+                codec: String::new(),
+                width: 0,
+                height: 0,
+            },
+            generation,
+        );
+        drop(guard);
+        self.cond.notify_all();
+    }
+
     /// Current header plus ring statistics, for `status` replies.
     #[must_use]
     pub fn stats(&self) -> (StreamMeta, usize, usize) {
@@ -1060,13 +1079,18 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
             move |au| video_shared.push_video(&au),
             |_| {},
             move |event| {
-                if let MirrorStateEvent::Streaming {
-                    width,
-                    height,
-                    codec,
-                } = &event
-                {
-                    state_shared.set_streaming(*width, *height, codec);
+                match &event {
+                    MirrorStateEvent::Streaming {
+                        width,
+                        height,
+                        codec,
+                    } => state_shared.set_streaming(*width, *height, codec),
+                    // 手机端断开/锁屏/网络断：会话结束。清空流 meta，watcher
+                    // 立即收到空 meta 帧 → Host 投影 streaming=false → 面板
+                    // 退出画面回到设备列表。不动 session：回调运行在
+                    // controller 线程内，take 会在此线程里 drop controller。
+                    MirrorStateEvent::Stopped { .. } => state_shared.clear_streaming(),
+                    _ => {}
                 }
                 *status_slot.lock().expect("status mutex") = serde_json::to_value(&event).ok();
             },
@@ -1581,6 +1605,23 @@ mod tests {
             is_keyframe: keyframe,
             annex_b: vec![0_u8; len],
         }
+    }
+
+    #[test]
+    fn stopped_session_clears_the_advertised_stream_meta() {
+        let shared = StreamShared::new();
+        shared.set_streaming(1080, 2400, "h264");
+        let (meta, _, _) = shared.stats();
+        assert_eq!(meta.codec, "h264");
+        assert_eq!(meta.width, 1080);
+        assert_eq!(meta.height, 2400);
+        // 手机端断开（Stopped 事件）→ clear_streaming → watcher 重发空 meta，
+        // Host 投影 streaming=false，面板不再永远停在「投屏中 + 冻结画面」。
+        shared.clear_streaming();
+        let (meta, _, _) = shared.stats();
+        assert_eq!(meta.codec, "");
+        assert_eq!(meta.width, 0);
+        assert_eq!(meta.height, 0);
     }
 
     #[test]

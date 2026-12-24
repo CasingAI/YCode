@@ -42,7 +42,13 @@ export class PhoneScreenDecoder {
       this.fatal = true;
       return;
     }
-    this.configuredKey = `${codecString}:${width}x${height}`;
+    const key = `${codecString}:${width}x${height}`;
+    // 值未变且解码器仍在运行：幂等跳过。重复的 meta（状态刷新、meta 帧
+    // 重发）不能重置解码器——close 后要等下一个 IDR，画面会无谓冻结。
+    if (key === this.configuredKey && !this.pendingKey && this.decoder?.state === "configured") {
+      return;
+    }
+    this.configuredKey = key;
     this.pendingKey = true;
     this.decoder?.close();
     this.decoder = null;
