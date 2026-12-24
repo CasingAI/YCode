@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Smartphone } from "lucide-react";
-import type { IPhoneConnectService, PhoneConnectDevice } from "@zcode/services";
+import { Loader2, Smartphone } from "lucide-react";
+import type { PhoneConnectDevice } from "@zcode/services";
 import {
   TID_PHONE_CONNECT_DIALOG,
   TID_PHONE_CONNECT_DISCONNECT,
@@ -8,6 +8,7 @@ import {
   TID_PHONE_CONNECT_NAV_BACK,
   TID_PHONE_CONNECT_NAV_HOME,
   TID_PHONE_CONNECT_NAV_RECENTS,
+  TID_PHONE_CONNECT_RETRY,
   TID_PHONE_CONNECT_SCREEN,
   TID_PHONE_CONNECT_STATUS,
 } from "@zcode/shared";
@@ -22,16 +23,33 @@ import {
 } from "@/components/ui/dialog.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
+import { usePlatform } from "@/hooks/usePlatform.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
+import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
 
 /** tap 与 swipe 的判定阈值：位移（canvas 显示像素）与按压时长。 */
 const SWIPE_DISTANCE_PX = 10;
 const LONG_PRESS_MS = 500;
 
+/** 面板主区的两个页面：引导页（默认，未连接）与设备列表页。streaming 时整块被画面取代。 */
+type PhoneConnectPanelPhase = "guide" | "devices";
+
+/** errorCode → 人话主文案；技术详情（daemon/code 等）只作次要行。 */
+function errorHeadlineId(errorCode: string | undefined): string {
+  if (errorCode === "binary-missing") return "phoneConnect.error.binaryMissing";
+  if (errorCode === "command-failed") return "phoneConnect.error.commandFailed";
+  return "phoneConnect.error.daemonFailed";
+}
+
 /**
  * 手机互联面板。
+ *
+ * 连接优先（spec「面板交互」）：打开只显示引导页，不 spawn daemon、不搜索设备；
+ * 用户点「连接手机」才开始。错误只有一个通道——Host 的 status 快照
+ * （state==="error"），设备区不自建第二份错误状态，避免
+ * 「服务启动失败」与「正在搜索设备…」同时出现的矛盾态。
  *
  * 纯展示 + 流消费：状态来自 usePhoneConnect（窗口 Host），画面经 service.onVideo
  * → PhoneScreenDecoder → canvas。关闭面板只断流（closeStream），**不**停止投屏
@@ -47,6 +65,7 @@ export function PhoneConnectDialog({
   view: PhoneConnectView;
 }) {
   const { intl } = useZCodeIntl();
+  const platform = usePlatform();
   const service = useOptionalServices()?.phoneConnectService;
   const { status } = view;
   const [decodeError, setDecodeError] = useState<string | null>(null);
@@ -61,17 +80,7 @@ export function PhoneConnectDialog({
   } | null>(null);
 
   const errorMessage = status.error
-    ? intl.formatMessage(
-        {
-          id:
-            status.errorCode === "binary-missing"
-              ? "phoneConnect.error.binaryMissing"
-              : status.errorCode === "command-failed"
-                ? "phoneConnect.error.commandFailed"
-                : "phoneConnect.error.daemonFailed",
-        },
-        { detail: status.error },
-      )
+    ? intl.formatMessage({ id: errorHeadlineId(status.errorCode) })
     : null;
 
   const stream = status.streaming ? status.stream : undefined;
@@ -178,18 +187,20 @@ export function PhoneConnectDialog({
     [toPhonePoint, view],
   );
 
-  // 设备列表状态归面板自管：失败不进 view.pending，避免卡住操作区按钮。
+  // 设备列表数据归面板自管；**错误不在这里落第二份**——Host 会把失败写入
+  // status（state=error），错误卡片按 status 渲染，保证全面板单一错误通道。
+  const [phase, setPhase] = useState<PhoneConnectPanelPhase>("guide");
+  const [connecting, setConnecting] = useState(false);
+  const [connectAttempted, setConnectAttempted] = useState(false);
   const [devices, setDevices] = useState<PhoneConnectDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
-  const [devicesError, setDevicesError] = useState<string | null>(null);
 
   const refreshDevices = useCallback(async () => {
     setDevicesLoading(true);
-    setDevicesError(null);
     try {
       setDevices(await view.listDevices());
-    } catch (cause: unknown) {
-      setDevicesError(cause instanceof Error ? cause.message : String(cause));
+    } catch {
+      // 失败由 Host 状态事件呈现（错误卡片），这里只结束 loading。
     } finally {
       setDevicesLoading(false);
     }
@@ -198,11 +209,53 @@ export function PhoneConnectDialog({
     // listDevices → setState → 重渲染 → 无限循环，表现为面板高频闪烁。
   }, [view.listDevices]);
 
-  // 未投屏时面板一打开就自动发现（daemon 的 mDNS 快照）；投屏中不刷列表。
+  /** 连接 = ensureDaemon + 设备搜索；成功进设备列表页，失败由错误卡片呈现。 */
+  const connect = useCallback(async () => {
+    setConnecting(true);
+    setConnectAttempted(true);
+    try {
+      setDevices(await view.listDevices());
+      setPhase("devices");
+    } catch {
+      // 失败原因已由 Host 写入 status；这里不落第二份错误态。
+    } finally {
+      setConnecting(false);
+    }
+  }, [view.listDevices]);
+
+  // 打开面板：回到引导页 + 查询账号状态。刻意不自动搜设备/启动服务。
   useEffect(() => {
-    if (!open || stream) return;
-    void refreshDevices();
-  }, [open, stream, refreshDevices]);
+    if (!open) return;
+    setPhase("guide");
+    setConnectAttempted(false);
+    void view.refreshAccount();
+  }, [open, view.refreshAccount]);
+
+  // 扫码登录成功 → 刷新账号状态（未登录 → 已登录）。
+  useEffect(() => {
+    if (view.login.phase === "success") void view.refreshAccount();
+  }, [view.login.phase, view.refreshAccount]);
+
+  // waiting 阶段用系统浏览器打开二维码图片（mcl 的 --open 在 Windows 无效）。
+  const qrUrl = view.login.phase === "waiting" ? view.login.qrUrl : undefined;
+  const openedQrRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!qrUrl || openedQrRef.current === qrUrl) return;
+    openedQrRef.current = qrUrl;
+    platform.openExternal(qrUrl);
+  }, [qrUrl, platform]);
+
+  // 投屏结束回到列表页时自动重新搜索一次（设备可能已变化）。
+  const wasStreamingRef = useRef(false);
+  useEffect(() => {
+    if (stream) {
+      wasStreamingRef.current = true;
+      return;
+    }
+    if (!wasStreamingRef.current) return;
+    wasStreamingRef.current = false;
+    if (phase === "devices") void refreshDevices();
+  }, [stream, phase, refreshDevices]);
 
   const statusText =
     status.state === "running"
@@ -212,6 +265,9 @@ export function PhoneConnectDialog({
         : status.state === "error"
           ? intl.formatMessage({ id: "phoneConnect.status.error" })
           : intl.formatMessage({ id: "phoneConnect.status.stopped" });
+
+  // 错误卡片：只在用户已尝试连接后出现（引导页不翻旧账）；连接进行中不叠加。
+  const showErrorCard = !stream && connectAttempted && !connecting && status.state === "error";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -250,15 +306,6 @@ export function PhoneConnectDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {!stream && errorMessage ? (
-          <div
-            data-testid={TID_PHONE_CONNECT_ERROR}
-            role="alert"
-            className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-ui-sm break-words whitespace-pre-wrap text-destructive"
-          >
-            {errorMessage}
-          </div>
-        ) : null}
         {stream && decodeError ? (
           <div
             role="alert"
@@ -313,11 +360,36 @@ export function PhoneConnectDialog({
               </Button>
             </div>
           </>
+        ) : showErrorCard ? (
+          <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface px-4 py-5">
+            <div data-testid={TID_PHONE_CONNECT_ERROR} role="alert" className="flex flex-col gap-1">
+              <p className="text-ui-sm font-medium text-destructive">{errorMessage}</p>
+              {status.error ? (
+                <p className="text-ui-xs break-words text-foreground-subtlest">{status.error}</p>
+              ) : null}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              data-testid={TID_PHONE_CONNECT_RETRY}
+              onClick={() => void connect()}
+            >
+              {intl.formatMessage({ id: "phoneConnect.retry" })}
+            </Button>
+          </div>
+        ) : connecting ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-8 text-center">
+            <Loader2 className="size-5 animate-spin text-foreground-subtle" aria-hidden="true" />
+            <p className="text-ui-sm text-foreground-subtle">
+              {intl.formatMessage({ id: "phoneConnect.connecting" })}
+            </p>
+          </div>
+        ) : phase === "guide" ? (
+          <PhoneConnectGuide view={view} onConnect={() => void connect()} />
         ) : (
           <PhoneConnectDeviceList
             devices={devices}
             loading={devicesLoading}
-            error={devicesError}
             pending={view.pending}
             onRefresh={() => void refreshDevices()}
             onSelect={(device) => void view.startMirror(`did:${device.did}`)}

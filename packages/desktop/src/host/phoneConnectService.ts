@@ -29,13 +29,18 @@ import {
   readControlEndpoint,
   readStreamPort,
   removeStaleEndpoints,
+  runMclCommand,
+  spawnLoginProcess,
   spawnMirrorServeDaemon,
   type AuStreamFrame,
   type ControlEndpoint,
   type ControlReply,
+  type MclCommandResult,
+  type MclLoginProcess,
   type MirrorServeDaemon,
 } from "@zcode/services/node";
 import { createServiceLogger } from "@zcode/services/node";
+import { createPhoneConnectLoginController } from "./phoneConnectLogin.js";
 
 const logger = createServiceLogger("phone-connect");
 
@@ -64,9 +69,13 @@ export interface PhoneConnectDaemonPorts {
   sendCommand(commandLine: string, timeoutMs?: number): Promise<ControlReply>;
   spawnDaemon(binaryPath: string): MirrorServeDaemon;
   openStreamSocket(port: number): Promise<PhoneConnectStreamSocket>;
+  /** 非交互 mcl 子命令（账号探测）；生产实现 spawn 真实进程，测试注入替身。 */
+  runMclCommand(binaryPath: string, args: string[], timeoutMs?: number): Promise<MclCommandResult>;
+  /** `mcl login` 扫码登录进程；生产实现 spawn 真实进程，测试注入替身。 */
+  spawnLogin(binaryPath: string): MclLoginProcess;
 }
 
-/** 生产端口：全部落在 daemonClient（loopback TCP / Unix socket）。 */
+/** 生产端口：全部落在 daemonClient（loopback TCP / Unix socket / 子进程）。 */
 export function createNodeDaemonPorts(): PhoneConnectDaemonPorts {
   return {
     readControlEndpoint: () => readControlEndpoint(),
@@ -75,6 +84,8 @@ export function createNodeDaemonPorts(): PhoneConnectDaemonPorts {
     // commandDaemon = 读端点文件 + 一连接一命令；端点缺失时它报"daemon 未运行"。
     sendCommand: (commandLine, timeoutMs) => commandDaemon(commandLine, timeoutMs),
     spawnDaemon: (binaryPath) => spawnMirrorServeDaemon(binaryPath),
+    runMclCommand: (binaryPath, args, timeoutMs) => runMclCommand(binaryPath, args, timeoutMs),
+    spawnLogin: (binaryPath) => spawnLoginProcess(binaryPath),
     openStreamSocket: (port) =>
       new Promise((resolve, reject) => {
         const socket = connect({ host: "127.0.0.1", port });
@@ -273,6 +284,33 @@ export function createPhoneConnectRuntime(
     return Promise.resolve();
   }
 
+  /**
+   * 登录成功后停掉自己 spawn 的 daemon：daemon 启动时读取小米账号/证书材料，
+   * 登录前 spawn 的实例持有的是旧（空）身份；未在投屏时才停，投屏中的会话不打断。
+   */
+  const restartOwnDaemonAfterLogin = async (): Promise<void> => {
+    if (!ownsDaemon || !daemon || status.streaming) return;
+    try {
+      await ports.sendCommand(JSON.stringify({ command: "shutdown" }));
+    } catch {
+      // daemon 可能已死：进程清理在下面兜底。
+    }
+    daemon?.kill();
+    daemon = null;
+    ownsDaemon = false;
+    await closeStreamSocket();
+    publish({ state: "stopped", streaming: false });
+  };
+
+  // 登录流程轴是独立状态机（spawn/解析/事件），daemon 轴只在成功后重启自己的实例。
+  const loginController = createPhoneConnectLoginController({
+    resolveBinaryPath: options.resolveBinaryPath,
+    ports: { runMclCommand: ports.runMclCommand, spawnLogin: ports.spawnLogin },
+    onLoginSuccess: () => {
+      void restartOwnDaemonAfterLogin();
+    },
+  });
+
   const openStreamSocket = async (): Promise<void> => {
     const port = await ports.readStreamPort();
     if (port === null) {
@@ -366,6 +404,9 @@ export function createPhoneConnectRuntime(
     async input(action: PhoneConnectInputAction) {
       await runCommand(encodeInputCommand(action));
     },
+    getAccount: () => loginController.getAccount(),
+    startLogin: () => loginController.startLogin(),
+    cancelLogin: () => loginController.cancelLogin(),
     async openStream() {
       streamRefCount += 1;
       if (streamRefCount === 1 && streamSocket === null) {
@@ -386,6 +427,7 @@ export function createPhoneConnectRuntime(
     },
     onVideo: onVideo.event,
     onDidChangeStatus: onDidChangeStatus.event,
+    onDidChangeLogin: loginController.onDidChangeLogin,
   };
 
   return {
@@ -394,6 +436,7 @@ export function createPhoneConnectRuntime(
       await closeStreamSocket();
       onVideo.dispose();
       onDidChangeStatus.dispose();
+      loginController.dispose();
       if (ownsDaemon && daemon) {
         try {
           await ports.sendCommand(JSON.stringify({ command: "shutdown" }));

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  PhoneConnectAccount,
   PhoneConnectDevice,
   PhoneConnectInputAction,
+  PhoneConnectLoginState,
   PhoneConnectStatus,
 } from "@zcode/services";
 import { logger } from "../logger.js";
@@ -11,6 +13,8 @@ const INITIAL_STATUS: PhoneConnectStatus = {
   state: "stopped",
   streaming: false,
 };
+
+const INITIAL_LOGIN: PhoneConnectLoginState = { phase: "idle" };
 
 export interface PhoneConnectView {
   /** 当前 attachment 是否提供手机互联服务；false 表示本平台不该出现入口。 */
@@ -33,6 +37,18 @@ export interface PhoneConnectView {
   stopDaemon: () => Promise<void>;
   /** 注入一次触控/文本/按键。 */
   input: (action: PhoneConnectInputAction) => Promise<void>;
+  /**
+   * 本地小米账号状态；null = 尚未查询（只在面板打开时查，避免入口挂载即 spawn 进程）。
+   */
+  account: PhoneConnectAccount | null;
+  /** 查询本地账号状态（打开面板时调用）。 */
+  refreshAccount: () => Promise<void>;
+  /** 扫码登录流程快照（Host 事件驱动）。 */
+  login: PhoneConnectLoginState;
+  /** 开始扫码登录；前置条件不满足（二进制缺失/已有流程）时抛错给调用方。 */
+  startLogin: () => Promise<void>;
+  /** 取消进行中的扫码登录。 */
+  cancelLogin: () => Promise<void>;
 }
 
 /**
@@ -47,16 +63,23 @@ export function usePhoneConnect(): PhoneConnectView {
   const service = services?.phoneConnectService;
   const [status, setStatus] = useState<PhoneConnectStatus>(INITIAL_STATUS);
   const [pending, setPending] = useState(false);
+  const [account, setAccount] = useState<PhoneConnectAccount | null>(null);
+  const [login, setLogin] = useState<PhoneConnectLoginState>(INITIAL_LOGIN);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     if (!service) {
       setStatus(INITIAL_STATUS);
+      setAccount(null);
+      setLogin(INITIAL_LOGIN);
       return;
     }
     const subscription = service.onDidChangeStatus((next) => {
       if (mountedRef.current) setStatus(next);
+    });
+    const loginSubscription = service.onDidChangeLogin((next) => {
+      if (mountedRef.current) setLogin(next);
     });
     void service.getStatus().then(
       (next) => {
@@ -69,6 +92,7 @@ export function usePhoneConnect(): PhoneConnectView {
     return () => {
       mountedRef.current = false;
       subscription.dispose();
+      loginSubscription.dispose();
     };
   }, [service]);
 
@@ -103,6 +127,17 @@ export function usePhoneConnect(): PhoneConnectView {
     [service],
   );
 
+  /** 打开面板时查询账号状态；失败不阻塞面板（渲染为未登录态）。 */
+  const refreshAccount = useCallback(async () => {
+    if (!service) return;
+    try {
+      const next = await service.getAccount();
+      if (mountedRef.current) setAccount(next);
+    } catch (cause: unknown) {
+      logger.warn("[phone-connect] 查询小米账号状态失败", { error: cause });
+    }
+  }, [service]);
+
   return {
     available: Boolean(service),
     status,
@@ -116,5 +151,16 @@ export function usePhoneConnect(): PhoneConnectView {
     stopMirror: useCallback(() => run("stopMirror"), [run]),
     stopDaemon: useCallback(() => run("stopDaemon"), [run]),
     input: useCallback((action: PhoneConnectInputAction) => run("input", action), [run]),
+    account,
+    refreshAccount,
+    login,
+    startLogin: useCallback(async () => {
+      if (!service) throw new Error("手机互联服务不可用");
+      await service.startLogin();
+    }, [service]),
+    cancelLogin: useCallback(async () => {
+      if (!service) return;
+      await service.cancelLogin();
+    }, [service]),
   };
 }

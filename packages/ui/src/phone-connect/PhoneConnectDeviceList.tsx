@@ -12,18 +12,19 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 /**
  * 设备列表：daemon 的 mDNS 发现快照。点选即 `mirror-start`（`did:` 目标由
  * daemon 在快照里解析地址），不要求手动输 IP——与小米官方互联一致。
+ *
+ * 失败不经此组件：错误由 Host 状态写入 status，由面板的错误卡片统一呈现
+ * （spec「面板交互」——全面板单一错误通道）。
  */
 export function PhoneConnectDeviceList({
   devices,
   loading,
-  error,
   pending,
   onRefresh,
   onSelect,
 }: {
   devices: PhoneConnectDevice[];
   loading: boolean;
-  error: string | null;
   pending: boolean;
   onRefresh: () => void;
   onSelect: (device: PhoneConnectDevice) => void;
@@ -52,14 +53,6 @@ export function PhoneConnectDeviceList({
           {intl.formatMessage({ id: "phoneConnect.devices.refresh" })}
         </Button>
       </div>
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-ui-sm break-words text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
       {devices.length > 0 ? (
         <div
           data-testid={TID_PHONE_CONNECT_DEVICE_LIST}

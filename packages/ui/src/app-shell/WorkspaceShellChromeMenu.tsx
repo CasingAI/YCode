@@ -4,6 +4,7 @@ import {
   DesktopCommandIds,
   TID_LOGOUT_BUTTON,
   TID_MOBILE_REMOTE_TRIGGER,
+  TID_PHONE_CONNECT_TRIGGER,
   TID_WEB_CONNECTION_INFO_TRIGGER,
   TID_WORKSPACE_SHELL_CHROME_MORE,
   TID_WORKSPACE_SHELL_CHROME_RESOURCE_MANAGER,
@@ -30,14 +31,17 @@ import {
   MoreHorizontal,
   Palette,
   PencilRuler,
+  ScreenShare,
   Smartphone,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useMobileRemoteControl } from "@/hooks/useMobileRemoteControl.js";
+import { usePhoneConnect } from "@/hooks/usePhoneConnect.js";
 import { useServiceConnection } from "@/hooks/useServices.js";
 import { MobileRemoteControlDialog } from "@/MobileRemoteControlDialog.js";
+import { PhoneConnectDialog } from "@/phone-connect/PhoneConnectDialog.js";
 import { WebConnectionInfoDialog } from "@/WebConnectionInfoDialog.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useShortcutCommandLabel } from "@/shortcuts/useShortcutBindings.js";
@@ -82,10 +86,12 @@ export function WorkspaceShellChromeMenu({
   const zoomOutShortcutLabel = useShortcutCommandLabel("zoomOut");
   const resetZoomShortcutLabel = useShortcutCommandLabel("resetZoom");
   const remote = useMobileRemoteControl();
+  const phoneConnect = usePhoneConnect();
   const connection = useServiceConnection();
   const connectionInfo = connection.connectionInfo;
   const [menuOpen, setMenuOpen] = useState(false);
   const [remoteDialogOpen, setRemoteDialogOpen] = useState(false);
+  const [phoneConnectDialogOpen, setPhoneConnectDialogOpen] = useState(false);
   const [webConnectionInfoDialogOpen, setWebConnectionInfoDialogOpen] = useState(false);
   const [desktopZoomLevel, setDesktopZoomLevel] = useState(0);
   const moreLabel = intl.formatMessage({ id: "common.more" });
@@ -162,6 +168,18 @@ export function WorkspaceShellChromeMenu({
               >
                 <Smartphone className="size-4" />
                 {remoteLabel}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          {phoneConnect.available ? (
+            <>
+              <DropdownMenuItem
+                data-testid={TID_PHONE_CONNECT_TRIGGER}
+                onSelect={() => setPhoneConnectDialogOpen(true)}
+              >
+                <ScreenShare className="size-4" />
+                {intl.formatMessage({ id: "phoneConnect.title" })}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
             </>
@@ -324,6 +342,13 @@ export function WorkspaceShellChromeMenu({
                 : undefined,
             );
           }}
+        />
+      ) : null}
+      {phoneConnect.available ? (
+        <PhoneConnectDialog
+          open={phoneConnectDialogOpen}
+          onOpenChange={setPhoneConnectDialogOpen}
+          view={phoneConnect}
         />
       ) : null}
     </div>

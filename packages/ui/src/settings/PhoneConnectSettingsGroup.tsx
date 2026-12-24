@@ -9,8 +9,8 @@ import { SettingsBadge, SettingsGroupCard, SettingsRow } from "@/settings/Settin
 import { PhoneConnectDialog } from "@/phone-connect/PhoneConnectDialog.js";
 
 /**
- * 「设置 → Computer Use → 小米手机控制」分区内容：手机互联的唯一 UI 入口
- * （spec「设置页入口」——chrome 菜单入口已移除，避免双入口）。
+ * 「设置 → Computer Use → 小米手机控制」分区内容：手机互联的主入口
+ * （spec「设置页入口」——chrome「更多」菜单另有一个快捷入口，指向同一面板）。
  *
  * 只在当前 attachment 提供手机互联服务时渲染（Web 直连 server 没有
  * 这个服务，分区本身也不出现）。页面头部大标题由 SettingsPage 按

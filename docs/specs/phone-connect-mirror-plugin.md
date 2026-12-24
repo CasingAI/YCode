@@ -80,8 +80,11 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `stopDaemon()`                       | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                              |
 | `input(action)`                      | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                     |
 | `openStream()` / `closeStream()`     | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                  |
+| `getAccount()`                       | 本地小米账号状态（spawn `mcl account`，退出码 0 = 已登录）；二进制缺失时返回未登录，不抛错                                                                                                                       |
+| `startLogin()` / `cancelLogin()`     | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `QR image : <url>` 行；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程 |
 | `onVideo`                            | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码） |
 | `onDidChangeStatus`                  | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                 |
+| `onDidChangeLogin`                   | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, error?}`；`waiting` 携带二维码图片 URL（UI 负责用系统浏览器打开）；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon（让下次连接用新身份重新 spawn） |
 
 ### 状态所有者与事件序
 
@@ -112,13 +115,21 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 - 设置侧边栏新增 **"Computer Use" 一级分组**（与「基础设置」「模型」平级，组标题字面使用 "Computer Use"，不译作「电脑控制」）；组下的分区条目是**「小米手机控制」**（`phoneConnect` 分区：入口行 + 打开面板 + 状态徽章）。
 - 手机控制条目只在 `phoneConnectService` 可用时渲染（Web 直连 server 端无此服务 → 分区与整组都不出现）；CUA（`computerUse`）条目继续留在隐藏清单（插件实体未开源，入口可见即报 Plugin not found），"Computer Use" 分组的可见性完全由手机控制条目驱动。
-- chrome「更多」菜单不再提供手机互联入口（入口唯一化在设置页）。
+- chrome「更多」菜单保留一个**快捷入口**（主入口仍在设置页）：可用性同样由 `phoneConnectService` 决定，点击打开同一个面板。命名统一：面板标题 = 设置条目 = 商店展示名，均为「小米手机控制」（zh）/ "Phone connect"（en）。
 
 ### 面板交互
 
+**连接优先（面板打开 ≠ 启动服务）**：打开面板只显示**引导页**，不 spawn daemon、不搜索设备——「打开一个面板」是最轻的动作，不该绑定「拉起常驻进程」这个最重的动作。引导页包含：小米账号状态行（未登录时给「扫码登录」）、主按钮**「连接手机」**、前置条件提示（同账号 + 同一 Wi-Fi）。用户点「连接手机」才执行 `ensureDaemon` + `devices` 搜索，成功后进入设备列表页。
+
+**错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不再自建第二份错误状态——不允许出现「服务启动失败」与「正在搜索设备…」同时显示的矛盾态。错误卡片 = 人话主文案（按 errorCode 映射：binary-missing →「组件未随本机安装」、daemon-failed →「服务未能启动」、command-failed →「手机未响应操作」）+ 技术详情降级为次要行 + **重试**按钮。引导页不显示历史错误（用户还没做任何动作）。
+
+**小米账号登录（前置条件可就地解决）**：提示「需登录同一小米账号」就必须给出登录入口。账号状态在打开面板时查询（`mcl account` 退出码语义）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 QR URL → 事件下发 UI → UI 用系统浏览器打开二维码图片 → 手机确认后 mcl 就地 cert-enroll → `success` 事件 → 刷新账号状态。登录流程展示 waiting（可取消）/ enrolling / success / failed 四态；失败给原因与重试。
+
+其余：
+
 - 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。
 - 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。
-- 未 streaming 时显示**设备列表**：面板打开时调 `devices` 命令自动发现（带手动刷新），用户点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP；同小米账号的设备由 advert 的 account_hash 标记（一期 UI 不区分展示）。
+- 设备列表页：点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP；同小米账号的设备由 advert 的 account_hash 标记（一期 UI 不区分展示）。投屏结束后回到列表页时自动重新搜索一次（设备可能已移动）。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
 
 ## 插件形态（M4）
@@ -149,7 +160,10 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - 远端浏览器（既有远控链路）看到同一画面并可注入；
    - 面板关闭不停止后端会话（解耦验证）；
    - 断流重连后画面从最新 IDR 恢复，控制不中断；
-   - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；手机与电脑同网段时设备列表自动出现（无需输 IP），点选即建会话；
+   - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；chrome「更多」菜单快捷入口可打开同一面板；
+   - 打开面板只显示引导页（不 spawn daemon、不显示搜索转圈）；点「连接手机」才启动服务并搜索；手机与电脑同网段时设备列表出现（无需输 IP），点选即建会话；
+   - 未登录小米账号时引导页显示未登录态，点「扫码登录」后浏览器打开二维码，手机确认后面板显示登录成功且账号状态刷新；
+   - 服务启动失败时设备区不出现搜索转圈，错误卡片有人话主文案、技术详情与「重试」；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
 
 ## 边界

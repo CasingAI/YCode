@@ -31,6 +31,31 @@ export interface PhoneConnectStreamInfo {
   height: number;
 }
 
+/** 本地小米账号状态（`mcl account` 退出码语义的投影：0 = 已登录）。 */
+export interface PhoneConnectAccount {
+  loggedIn: boolean;
+}
+
+/** 扫码登录流程的阶段。 */
+export type PhoneConnectLoginPhase =
+  /** 无进行中的登录流程。 */
+  | "idle"
+  /** 二维码已生成，等手机扫码确认（qrUrl 有效）。 */
+  | "waiting"
+  /** 手机已确认，正在登记账号与设备证书（mcl 就地 cert-enroll）。 */
+  | "enrolling"
+  | "success"
+  | "failed";
+
+/** 扫码登录流程的快照（onDidChangeLogin 事件的 payload）。 */
+export interface PhoneConnectLoginState {
+  phase: PhoneConnectLoginPhase;
+  /** waiting 阶段的二维码图片 URL；UI 负责用系统浏览器打开（mcl `--open` 在 Windows 无效）。 */
+  qrUrl?: string;
+  /** failed 阶段的失败原因。 */
+  error?: string;
+}
+
 /** 服务的只读快照。 */
 export interface PhoneConnectStatus {
   /** daemon 进程轴（spawn/退出），与投屏会话轴分开。 */
@@ -137,6 +162,20 @@ export interface IPhoneConnectService {
    * 提示由启动方管理。
    */
   stopDaemon(): Promise<PhoneConnectStatus>;
+  /**
+   * 查询本地小米账号状态（`mcl account`，退出码 0 = 已登录）。
+   *
+   * 二进制缺失时返回未登录而不抛错——调用方（面板引导页）此时展示未登录态，
+   * 真实的 binary-missing 根因由连接路径的错误卡片呈现。
+   */
+  getAccount(): Promise<PhoneConnectAccount>;
+  /**
+   * 开始扫码登录（spawn `mcl login`）。已有流程进行中或二进制缺失时抛错。
+   * 进度经 onDidChangeLogin 事件下发；二维码由 UI 用系统浏览器打开。
+   */
+  startLogin(): Promise<void>;
+  /** 取消进行中的扫码登录（杀子进程，流程以 failed 收尾）。 */
+  cancelLogin(): Promise<void>;
   /** 注入一次触控/文本/按键；mirror 会话未启动时 daemon 报 command-failed。 */
   input(action: PhoneConnectInputAction): Promise<void>;
   /**
@@ -155,6 +194,15 @@ export interface IPhoneConnectService {
   readonly onVideo: Event<PhoneConnectVideoChunk>;
   /** 状态变更事件（事件属性，ProxyChannel `on*` 约定）。 */
   readonly onDidChangeStatus: Event<PhoneConnectStatus>;
+  /**
+   * 扫码登录流程事件。
+   *
+   * 流程由 `startLogin()` 触发（同一时刻只允许一个）；Host spawn `mcl login`
+   * 子进程并解析其 stdout：QR URL → `waiting`，账号落盘 → `enrolling`，
+   * 退出码 0 → `success`（此时 Host 会停掉自己 spawn 且未在投屏的 daemon，
+   * 让下次连接以新身份重新 spawn），否则 `failed`。`cancelLogin()` 杀进程 → `failed`。
+   */
+  readonly onDidChangeLogin: Event<PhoneConnectLoginState>;
 }
 
 export const IPhoneConnectService = createServiceDescriptor<IPhoneConnectService>(
