@@ -827,6 +827,13 @@ export const TID_MOBILE_REMOTE_COPY_URL = "mobile-remote-copy-url";
 export const TID_MOBILE_REMOTE_QR = "mobile-remote-qr";
 export const TID_MOBILE_REMOTE_ERROR = "mobile-remote-error";
 export const TID_MOBILE_REMOTE_RESET_TOKEN = "mobile-remote-reset-token";
+export const TID_MOBILE_REMOTE_STATUS = "mobile-remote-status";
+export const TID_MOBILE_REMOTE_TAB_LAN = "mobile-remote-tab-lan";
+export const TID_MOBILE_REMOTE_TAB_PUBLIC = "mobile-remote-tab-public";
+export const TID_MOBILE_REMOTE_MORE = "mobile-remote-more";
+export const TID_MOBILE_REMOTE_RESET_TOKEN_CONFIRM = "mobile-remote-reset-token-confirm";
+export const TID_MOBILE_REMOTE_OTHER_ADDRESSES = "mobile-remote-other-addresses";
+export const TID_MOBILE_REMOTE_LINK_EXPAND = "mobile-remote-link-expand";
 
 /** Web「更多」菜单里的只读连接信息入口（桌面不渲染） */
 export const TID_WEB_CONNECTION_INFO_TRIGGER = "web-connection-info-trigger";
@@ -856,6 +863,7 @@ export const TID_MOBILE_REMOTE_PUBLIC_URL = "mobile-remote-public-url";
 export const TID_MOBILE_REMOTE_PUBLIC_QR = "mobile-remote-public-qr";
 export const TID_MOBILE_REMOTE_PUBLIC_COPY = "mobile-remote-public-copy";
 export const TID_MOBILE_REMOTE_PUBLIC_ERROR = "mobile-remote-public-error";
+export const TID_MOBILE_REMOTE_PUBLIC_RAW_LOG = "mobile-remote-public-raw-log";
 
 /** 网页版顶部标题栏（isDesktop=false 的 shell 顶部 48px 带子） */
 export const TID_WEB_TOP_BAR = "web-top-bar";

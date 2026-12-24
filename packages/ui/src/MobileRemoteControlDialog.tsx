@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Loader2, Smartphone } from "lucide-react";
-import QRCode from "qrcode";
+import { Loader2, MoreHorizontal, Smartphone } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog.js";
+import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import {
   Dialog,
@@ -9,19 +19,32 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog.js";
-import { toast } from "@/components/ui/toast.js";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu.js";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { writeTextToClipboard } from "@/lib/clipboard.js";
 import type { MobileRemoteControlView } from "@/hooks/useMobileRemoteControl.js";
+import { AccessCard, OtherAddressList } from "@/mobile-remote-control/AccessCard.js";
 import { PublicTunnelSection } from "@/mobile-remote-control/PublicTunnelSection.js";
 import {
   TID_MOBILE_REMOTE_COPY_URL,
   TID_MOBILE_REMOTE_DIALOG,
   TID_MOBILE_REMOTE_ERROR,
+  TID_MOBILE_REMOTE_LINK_EXPAND,
+  TID_MOBILE_REMOTE_MORE,
+  TID_MOBILE_REMOTE_OTHER_ADDRESSES,
   TID_MOBILE_REMOTE_QR,
   TID_MOBILE_REMOTE_RESET_TOKEN,
+  TID_MOBILE_REMOTE_RESET_TOKEN_CONFIRM,
   TID_MOBILE_REMOTE_START,
+  TID_MOBILE_REMOTE_STATUS,
   TID_MOBILE_REMOTE_STOP,
+  TID_MOBILE_REMOTE_TAB_LAN,
+  TID_MOBILE_REMOTE_TAB_PUBLIC,
 } from "@zcode/shared";
 
 /**
@@ -29,6 +52,11 @@ import {
  *
  * 纯展示：所有状态都来自 useMobileRemoteControl（也就是窗口 Host），
  * 弹窗自己不维护"已开启"之类的本地事实。
+ *
+ * 布局是「状态条 + 单一入口面板 + 固定操作区」：
+ * - 未开启时只有一张入口卡（唯一主按钮），不渲染链接/二维码/公网表单；
+ * - 运行时用「局域网 / 公网」两个 tab 切换，同一时刻只渲染一个入口面板；
+ * - 操作区只在 enabled 时出现，「重置 Token」收进「更多」菜单并二次确认。
  */
 export function MobileRemoteControlDialog({
   open,
@@ -43,51 +71,21 @@ export function MobileRemoteControlDialog({
 }) {
   const { intl } = useZCodeIntl();
   const { status } = view;
-  const accessUrl = status.accessUrl;
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  /** 最近一次复制成功的链接；用链接本身当标记，主链接与每条备选各自显示对勾。 */
-  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const running = status.state === "running";
+  const starting = status.state === "starting" || view.pending;
+  const [activeTab, setActiveTab] = useState<"lan" | "public">("lan");
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
+  const publicState = status.public?.state;
   useEffect(() => {
-    if (!accessUrl) {
-      setQrDataUrl(null);
-      return;
+    // 公网创建成功自动切到公网 tab；公网关闭后切回局域网，
+    // 不让用户停留在一个已经失效的空表单上。
+    if (publicState === "running") {
+      setActiveTab("public");
+    } else if (publicState === undefined) {
+      setActiveTab((tab) => (tab === "public" ? "lan" : tab));
     }
-    let cancelled = false;
-    void QRCode.toDataURL(accessUrl, { width: 440, margin: 2 }).then(
-      (url) => {
-        if (!cancelled) setQrDataUrl(url);
-      },
-      () => {
-        // 二维码只是入口的便捷形式，生成失败不影响链接本身可用。
-        if (!cancelled) setQrDataUrl(null);
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [accessUrl]);
-
-  useEffect(() => {
-    if (!copiedUrl) return;
-    const timer = setTimeout(() => setCopiedUrl(null), 2000);
-    return () => clearTimeout(timer);
-  }, [copiedUrl]);
-
-  const handleCopy = (url: string) => {
-    void writeTextToClipboard(url).then(
-      () => setCopiedUrl(url),
-      (error: unknown) => {
-        toast(
-          intl.formatMessage(
-            { id: "clipboard.copyFailed" },
-            { error: error instanceof Error ? error.message : String(error) },
-          ),
-          { variant: "warning" },
-        );
-      },
-    );
-  };
+  }, [publicState]);
 
   const errorMessage = status.error
     ? status.errorCode === "web-root-missing"
@@ -95,179 +93,245 @@ export function MobileRemoteControlDialog({
       : intl.formatMessage({ id: "mobileRemote.error.startFailed" }, { detail: status.error })
     : null;
 
+  const statusText = running
+    ? `${intl.formatMessage({ id: "mobileRemote.status.on" })} · ${intl.formatMessage(
+        { id: "mobileRemote.status.devices" },
+        { count: status.connectedClients },
+      )}`
+    : status.state === "starting"
+      ? intl.formatMessage({ id: "mobileRemote.status.starting" })
+      : intl.formatMessage({ id: "mobileRemote.status.off" });
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid={TID_MOBILE_REMOTE_DIALOG}
-        // 内容（二维码 + 链接 + 多网卡地址）高于视口时会被裁掉。
-        // 这里限高，并分成「标题 / 可滚动内容 / 操作区」三行：
-        // 中间行自己滚，标题与操作区始终留在原位，不会出现内容被腰斩、
-        // 操作区压在内容上、按钮与说明文字互相错位的观感。
-        className="max-h-[calc(100dvh-2rem)] w-[min(420px,calc(100vw-2rem))] grid-rows-[auto_minmax(0,1fr)_auto] overflow-clip"
+        // 内容高于视口时会被裁掉：限高并让中间行自己滚动，标题与操作区留在原位。
+        className="flex max-h-[calc(100dvh-2rem)] w-[min(500px,calc(100vw-2rem))] flex-col gap-4 overflow-clip"
       >
         <DialogHeader className="pr-8">
-          <DialogTitle className="flex items-center gap-2 text-ui-lg font-medium text-foreground">
-            <Smartphone className="size-4" aria-hidden="true" />
-            {intl.formatMessage({ id: "mobileRemote.title" })}
-          </DialogTitle>
-          <DialogDescription className="text-ui-base text-foreground-subtle">
+          <div className="flex items-center gap-2">
+            <DialogTitle className="flex items-center gap-2 text-ui-lg font-medium text-foreground">
+              <Smartphone className="size-4" aria-hidden="true" />
+              {intl.formatMessage({ id: "mobileRemote.title" })}
+            </DialogTitle>
+            {/* 状态条是弹窗里唯一的运行状态反馈；悬停说明端口与 token 固定、链接可收藏。 */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  data-testid={TID_MOBILE_REMOTE_STATUS}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-2 py-0.5 text-ui-xs text-foreground-subtle"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      running
+                        ? "bg-success"
+                        : status.state === "starting"
+                          ? "bg-warning"
+                          : "bg-foreground-subtlest",
+                    )}
+                  />
+                  {statusText}
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>
+                {intl.formatMessage({ id: "mobileRemote.stableHint" })}
+              </TooltipContent>
+            </Tooltip>
+          </div>
+          {/* 长说明从视觉布局撤掉，仅保留给读屏器。 */}
+          <DialogDescription className="sr-only">
             {intl.formatMessage({ id: "mobileRemote.description" })}
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
-          {errorMessage ? (
+          {/* 开启失败只在入口卡上方报一次；运行态弹窗里不出现这条 */}
+          {!running && errorMessage ? (
             <div
               data-testid={TID_MOBILE_REMOTE_ERROR}
               role="alert"
-              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-ui-base break-words whitespace-pre-wrap text-destructive"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-ui-sm break-words whitespace-pre-wrap text-destructive"
             >
               {errorMessage}
             </div>
           ) : null}
 
-          {status.state === "running" && accessUrl ? (
-            <div className="flex min-w-0 flex-col gap-3">
-              <div className="flex min-w-0 items-center gap-2 overflow-hidden rounded-lg border border-border bg-surface px-3 py-2">
-                {/* 链接带 token，横向滚动会把 token 截断成看不出全貌的一截；
-                    这里换成换行显示，保证链接（含 token）完整可见。 */}
-                <code className="min-w-0 flex-1 text-ui-base break-all text-foreground">
-                  {accessUrl}
-                </code>
+          {running ? (
+            <>
+              <div
+                role="tablist"
+                aria-label={intl.formatMessage({ id: "mobileRemote.title" })}
+                className="flex gap-0.5 rounded-lg border border-border bg-surface p-0.5"
+              >
+                <ModeTab
+                  testId={TID_MOBILE_REMOTE_TAB_LAN}
+                  selected={activeTab === "lan"}
+                  label={intl.formatMessage({ id: "mobileRemote.tab.lan" })}
+                  onSelect={() => setActiveTab("lan")}
+                />
+                <ModeTab
+                  testId={TID_MOBILE_REMOTE_TAB_PUBLIC}
+                  selected={activeTab === "public"}
+                  label={intl.formatMessage({ id: "mobileRemote.tab.public" })}
+                  onSelect={() => setActiveTab("public")}
+                />
+              </div>
+
+              {activeTab === "lan" && status.accessUrl ? (
+                <AccessCard
+                  url={status.accessUrl}
+                  qrAlt={intl.formatMessage({ id: "mobileRemote.qrAlt" })}
+                  qrTestId={TID_MOBILE_REMOTE_QR}
+                  copyTestId={TID_MOBILE_REMOTE_COPY_URL}
+                  expandTestId={TID_MOBILE_REMOTE_LINK_EXPAND}
+                >
+                  <p className="text-ui-sm text-foreground-subtle">
+                    {intl.formatMessage({ id: "mobileRemote.scanHint" })}
+                  </p>
+                  <OtherAddressList
+                    urls={status.lanUrls.slice(1)}
+                    testId={TID_MOBILE_REMOTE_OTHER_ADDRESSES}
+                  />
+                  <p className="text-ui-xs text-foreground-subtlest">
+                    {intl.formatMessage({ id: "mobileRemote.tokenWarning" })}
+                  </p>
+                </AccessCard>
+              ) : null}
+              {activeTab === "public" ? <PublicTunnelSection view={view} /> : null}
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-surface px-6 py-8 text-center">
+              <div className="flex size-10 items-center justify-center rounded-lg bg-accent text-foreground-subtle">
+                <Smartphone className="size-5" aria-hidden="true" />
+              </div>
+              <p className="text-ui-base font-medium text-foreground">
+                {intl.formatMessage({ id: "mobileRemote.entry.title" })}
+              </p>
+              <p className="text-ui-sm text-foreground-subtle">
+                {intl.formatMessage({ id: "mobileRemote.entry.desc" })}
+              </p>
+              <Button
+                type="button"
+                size="lg"
+                className="mt-1"
+                data-testid={TID_MOBILE_REMOTE_START}
+                disabled={starting}
+                onClick={onStart}
+              >
+                {starting ? (
+                  <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
+                ) : null}
+                {intl.formatMessage({
+                  id: status.state === "error" ? "mobileRemote.retry" : "mobileRemote.start",
+                })}
+              </Button>
+              <p className="text-ui-xs text-foreground-subtlest">
+                {intl.formatMessage({ id: "mobileRemote.entry.hint" })}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* 操作区只在 enabled（用户开启过）时出现：
+            「重置 Token」是会让所有已保存链接失效的维护动作，收进「更多」菜单并二次确认，
+            右侧常驻停止。 */}
+        {status.enabled ? (
+          <div className="flex items-center justify-between gap-2 border-t border-border pt-3">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
-                  size="icon"
-                  data-testid={TID_MOBILE_REMOTE_COPY_URL}
-                  aria-label={intl.formatMessage({ id: "mobileRemote.copy" })}
-                  onClick={() => handleCopy(accessUrl)}
+                  size="sm"
+                  data-testid={TID_MOBILE_REMOTE_MORE}
                 >
-                  {copiedUrl === accessUrl ? (
-                    <Check className="size-4" />
-                  ) : (
-                    <Copy className="size-4" />
-                  )}
+                  {intl.formatMessage({ id: "mobileRemote.more" })}
+                  <MoreHorizontal className="size-4" />
                 </Button>
-              </div>
-              {qrDataUrl ? (
-                <img
-                  data-testid={TID_MOBILE_REMOTE_QR}
-                  src={qrDataUrl}
-                  alt={intl.formatMessage({ id: "mobileRemote.qrAlt" })}
-                  // 二维码随弹窗宽度收缩，窄窗口下不再撑破卡片；data URL 按 440px 生成，显示缩小后更清晰。
-                  className="mx-auto aspect-square w-full max-w-[200px] shrink-0 rounded-lg bg-white p-2"
-                />
-              ) : null}
-              <p className="text-ui-base text-foreground-subtle">
-                {intl.formatMessage({ id: "mobileRemote.scanHint" })}
-              </p>
-              <p className="text-ui-base text-foreground-subtle">
-                {intl.formatMessage({ id: "mobileRemote.stableHint" })}
-              </p>
-              <p className="text-ui-base text-foreground-subtle">
-                {intl.formatMessage(
-                  { id: "mobileRemote.connectedDevices" },
-                  { count: status.connectedClients },
-                )}
-              </p>
-              {status.lanUrls.length > 1 ? (
-                <div className="text-ui-base text-foreground-subtle">
-                  <p>{intl.formatMessage({ id: "mobileRemote.otherAddresses" })}</p>
-                  {/* 备选地址必须是可直接打开的完整链接（含 token）：
-                      之前只给半截 origin，用户得自己拼令牌才能用。
-                      第一项是主链接（已在上面完整展示），这里从第二项起逐条展示并配独立复制按钮。 */}
-                  <ul className="mt-1 flex flex-col gap-1">
-                    {status.lanUrls.slice(1).map((url) => (
-                      <li key={url} className="flex items-center gap-1">
-                        <code className="min-w-0 flex-1 font-mono break-all">{url}</code>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 shrink-0"
-                          aria-label={intl.formatMessage({ id: "mobileRemote.copy" })}
-                          onClick={() => handleCopy(url)}
-                        >
-                          {copiedUrl === url ? (
-                            <Check className="size-4" />
-                          ) : (
-                            <Copy className="size-4" />
-                          )}
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {/* 公网链接区块：独立成块，不与局域网链接混在一起。
-              它自己在需要远控 running 时才允许创建（按钮禁用并提示），所以未开启时也照常展示。 */}
-          <PublicTunnelSection view={view} />
-        </div>
-
-        {/* 操作区：动作一行、后果说明一行。
-            之前把「重置 Token」按钮、长说明和「开启/停止」挤在同一行 flex 里，
-            说明文字只能占一条窄列、折成两三行，脚部既高又与按钮错位。
-            现在按钮各自独占一行两端对齐，说明文字整行放在下面。 */}
-        <div className="flex flex-col gap-1.5 border-t border-border pt-3">
-          <div className="flex items-center justify-between gap-2">
-            {/* 重置 Token 是维护动作：只在用户开启过（有固定 token）时出现，
-                重置会让旧链接立刻失效，因此下面给一句后果说明而不是静默换掉。 */}
-            {status.enabled ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="lg"
-                className="shrink-0 text-foreground-subtle hover:text-foreground"
-                data-testid={TID_MOBILE_REMOTE_RESET_TOKEN}
-                disabled={view.pending}
-                onClick={() => void view.resetToken()}
-              >
-                {intl.formatMessage({ id: "mobileRemote.resetToken" })}
-              </Button>
-            ) : (
-              <span />
-            )}
-            <div className="flex shrink-0 items-center gap-2">
-              {status.state === "running" ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="lg"
-                  data-testid={TID_MOBILE_REMOTE_STOP}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                <DropdownMenuItem
+                  data-testid={TID_MOBILE_REMOTE_RESET_TOKEN}
                   disabled={view.pending}
-                  onClick={() => void view.stop()}
+                  onSelect={() => setResetConfirmOpen(true)}
                 >
-                  {intl.formatMessage({ id: "mobileRemote.stop" })}
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  variant="default"
-                  size="lg"
-                  data-testid={TID_MOBILE_REMOTE_START}
-                  disabled={view.pending || status.state === "starting"}
-                  onClick={onStart}
-                >
-                  {status.state === "starting" || view.pending ? (
-                    <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
-                  ) : null}
-                  {intl.formatMessage({
-                    id: status.state === "error" ? "mobileRemote.retry" : "mobileRemote.start",
-                  })}
-                </Button>
-              )}
-            </div>
+                  {intl.formatMessage({ id: "mobileRemote.resetToken" })}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid={TID_MOBILE_REMOTE_STOP}
+              disabled={view.pending}
+              onClick={() => void view.stop()}
+            >
+              {intl.formatMessage({ id: "mobileRemote.stop" })}
+            </Button>
           </div>
-          {status.enabled ? (
-            <p className="text-ui-xs text-foreground-subtlest">
-              {intl.formatMessage({ id: "mobileRemote.resetTokenHint" })}
-            </p>
-          ) : null}
-        </div>
+        ) : null}
       </DialogContent>
+
+      <AlertDialog open={resetConfirmOpen} onOpenChange={setResetConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {intl.formatMessage({ id: "mobileRemote.resetToken.confirmTitle" })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {intl.formatMessage({ id: "mobileRemote.resetTokenHint" })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>
+              {intl.formatMessage({ id: "mobileRemote.resetToken.cancel" })}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              data-testid={TID_MOBILE_REMOTE_RESET_TOKEN_CONFIRM}
+              disabled={view.pending}
+              onClick={() => {
+                // 确认即执行；AlertDialogAction 自带关闭，失败原因由 Host 广播回状态。
+                void view.resetToken();
+              }}
+            >
+              {intl.formatMessage({ id: "mobileRemote.resetToken.confirmAction" })}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
+  );
+}
+
+/** 分段式模式切换：选中项用更强的表面对比，不引入品牌色填充。 */
+function ModeTab({
+  selected,
+  label,
+  testId,
+  onSelect,
+}: {
+  selected: boolean;
+  label: string;
+  testId: string;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={selected}
+      data-testid={testId}
+      onClick={onSelect}
+      className={cn(
+        "min-w-0 flex-1 rounded-md px-3 py-1 text-ui-sm",
+        selected ? "bg-selected text-foreground" : "text-foreground-subtle hover:text-foreground",
+      )}
+    >
+      {label}
+    </button>
   );
 }
