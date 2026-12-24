@@ -143,6 +143,16 @@ export type {
   MobileRemoteControlStatus,
 } from "./mobile-remote-control/mobileRemoteControl.js";
 export { validateRemoteControlConfigPatch } from "./mobile-remote-control/mobileRemoteControl.js";
+export { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
+export type {
+  PhoneConnectErrorCode,
+  PhoneConnectInputAction,
+  PhoneConnectNavKey,
+  PhoneConnectState,
+  PhoneConnectStatus,
+  PhoneConnectStreamInfo,
+  PhoneConnectVideoChunk,
+} from "./phone-connect/phoneConnect.js";
 export {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   LOCALTUNNEL_HOST_CANDIDATES,

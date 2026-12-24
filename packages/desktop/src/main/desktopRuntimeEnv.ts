@@ -494,6 +494,13 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     hostProcessLocalEnv,
     resolveBundledCloudflaredBinaryPath(),
   );
+  // mcl（手机互联 daemon）：一期没有随包产物，只支持显式路径（开发者指向
+  // fork 构建的 mcl.exe / 二进制）；打包里程碑再补内置解析（bundledPath 传 undefined）。
+  const resolvedPhoneConnectBinaryPath = resolveHostProcessBinaryEnv(
+    "ZCODE_PHONE_CONNECT_BINARY",
+    hostProcessLocalEnv,
+    undefined,
+  );
   const resolvedGlmBinaryPath = resolveHostProcessBinaryEnv(
     "GLM_BINARY_PATH",
     hostProcessLocalEnv,
@@ -587,6 +594,9 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     // 由 main 解析后下发绝对路径（与 GLM_BINARY_PATH / ZCODE_LARK_CLI_BINARY 同法）。
     ...(resolvedCloudflaredBinaryPath
       ? { ZCODE_CLOUDFLARED_BINARY: resolvedCloudflaredBinaryPath }
+      : {}),
+    ...(resolvedPhoneConnectBinaryPath
+      ? { ZCODE_PHONE_CONNECT_BINARY: resolvedPhoneConnectBinaryPath }
       : {}),
     ...(bundledMobileWebRoot ? { ZCODE_MOBILE_WEB_ROOT: bundledMobileWebRoot } : {}),
   };

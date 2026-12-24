@@ -52,17 +52,66 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 命令（一行 JSON，回复一行 JSON）：
 
-| command | 参数 | 说明 |
-| --- | --- | --- |
-| `status` | — | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
-| `mirror-start` | `peer: "ip:port"` | 打开投屏会话 |
-| `mirror-stop` | — | 关闭会话 |
-| `input` | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码 | 注入；坐标为手机像素坐标 |
-| `screenshot` | `path` | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG |
-| `start-app` | `package` | 按包名在手机虚拟屏启动应用 |
-| `recent-apps` | — | 最近应用（需账号证书包） |
-| `request-idr` | — | 主动请求 IDR（弱网重同步入口） |
-| `shutdown` | — | 停止 daemon |
+| command        | 参数                                                          | 说明                                                                       |
+| -------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `status`       | —                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
+| `mirror-start` | `peer: "ip:port"`                                             | 打开投屏会话                                                               |
+| `mirror-stop`  | —                                                             | 关闭会话                                                                   |
+| `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码 | 注入；坐标为手机像素坐标                                                   |
+| `screenshot`   | `path`                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
+| `start-app`    | `package`                                                     | 按包名在手机虚拟屏启动应用                                                 |
+| `recent-apps`  | —                                                             | 最近应用（需账号证书包）                                                   |
+| `request-idr`  | —                                                             | 主动请求 IDR（弱网重同步入口）                                             |
+| `shutdown`     | —                                                             | 停止 daemon                                                                |
+
+## YCode 集成（M3）
+
+### 服务契约（`packages/services/src/phone-connect/`）
+
+`IPhoneConnectService`（channel `phone-connect`，经 `createServiceDescriptor` 注册，与 mobile-remote-control 同款窗口级服务）：
+
+| 成员                                 | 说明                                                                                                                                                                                                            |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getStatus()`                        | 快照：`state`（daemon 进程轴 stopped/starting/running/error）+ `streaming` + `stream?`（daemon meta 透传：codec/width/height）                                                                                  |
+| `ensureDaemon()`                     | 幂等：端点文件可 ping 通则复用（含用户手工启动的实例，不接管），否则 spawn                                                                                                                                      |
+| `startMirror(peer)` / `stopMirror()` | 转发 mirror-start / mirror-stop，返回刷新后的 status                                                                                                                                                            |
+| `stopDaemon()`                       | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                              |
+| `input(action)`                      | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                     |
+| `openStream()` / `closeStream()`     | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                  |
+| `onVideo`                            | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码） |
+| `onDidChangeStatus`                  | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                 |
+
+### 状态所有者与事件序
+
+```
+UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime)
+                                       │ daemon 进程轴的唯一所有者（spawn/退出监听/清理）
+                                       │ 不保存投屏业务状态：会话/流事实一律透传 daemon status
+  面板显隐（纯前端）                    │ stream watcher：openStream 计数驱动，归零断开
+                                       ▼
+                     mcl mirror-serve（daemon，会话唯一所有者）
+```
+
+- Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
+- 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（fork ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。
+- 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
+- daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。内置产物分发在打包里程碑落地。
+
+### 消费链路接入点
+
+1. `packages/shared/src/channels.ts`：`ServiceChannels.PhoneConnect`。
+2. `packages/services/src/index.ts` 导出契约；`packages/services/src/node.ts` 导出 daemonClient（control 客户端、AU 帧装配器、daemon spawn）。
+3. `packages/services/src/accessor.ts`：`phoneConnectService?`（可选，缺失时入口隐藏）。
+4. `packages/client/src/remoteServiceAccess.ts`：`options.phoneConnect` 条件 proxy；桌面 renderer（main.tsx）传 true；远控 WebSocket / WebRTC 连接传 true（远端浏览器经既有远控链路看到同一画面并可注入）。
+5. `packages/desktop/src/host/`：runtime `phoneConnectService.ts` + `index.ts` 注册（`initializedServices.register`）；remote workspace attachment 的 `excludeChannelNames` 追加该 channel（桌面窗口级能力不进远程 workspace attachment）。
+6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ 底栏「更多」菜单入口（attachment 提供该服务时渲染）。
+
+### 面板交互
+
+- 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。
+- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。
+- 未 streaming 时显示「连接手机」表单（peer `ip:port`，M1 真机项确定发现机制后替换为设备列表）。
+- 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
 
 ## 插件形态（M4）
 

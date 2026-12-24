@@ -865,6 +865,19 @@ export const TID_MOBILE_REMOTE_PUBLIC_COPY = "mobile-remote-public-copy";
 export const TID_MOBILE_REMOTE_PUBLIC_ERROR = "mobile-remote-public-error";
 export const TID_MOBILE_REMOTE_PUBLIC_RAW_LOG = "mobile-remote-public-raw-log";
 
+/** 手机互联（phone-connect）：面板、画面与操作区 */
+export const TID_PHONE_CONNECT_TRIGGER = "phone-connect-trigger";
+export const TID_PHONE_CONNECT_DIALOG = "phone-connect-dialog";
+export const TID_PHONE_CONNECT_STATUS = "phone-connect-status";
+export const TID_PHONE_CONNECT_ERROR = "phone-connect-error";
+export const TID_PHONE_CONNECT_PEER_INPUT = "phone-connect-peer-input";
+export const TID_PHONE_CONNECT_CONNECT = "phone-connect-connect";
+export const TID_PHONE_CONNECT_DISCONNECT = "phone-connect-disconnect";
+export const TID_PHONE_CONNECT_SCREEN = "phone-connect-screen";
+export const TID_PHONE_CONNECT_NAV_HOME = "phone-connect-nav-home";
+export const TID_PHONE_CONNECT_NAV_BACK = "phone-connect-nav-back";
+export const TID_PHONE_CONNECT_NAV_RECENTS = "phone-connect-nav-recents";
+
 /** 网页版顶部标题栏（isDesktop=false 的 shell 顶部 48px 带子） */
 export const TID_WEB_TOP_BAR = "web-top-bar";
 export const TID_WEB_TOP_BAR_TOGGLE_SIDEBAR = "web-top-bar-toggle-sidebar";

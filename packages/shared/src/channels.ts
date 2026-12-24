@@ -166,6 +166,8 @@ export const ServiceChannels = {
   OffPeakTask: "off-peak-task",
   /** 桌面 Host 的局域网手机远控服务（窗口级） */
   MobileRemoteControl: "mobile-remote-control",
+  /** 桌面 Host 的小米手机互联（phone-connect）服务：投屏流与注入转发（窗口级） */
+  PhoneConnect: "phone-connect",
   /** 桌面 Host 的 CLI Proxy 二进制插件运行时（窗口级） */
   CliProxy: "cli-proxy",
   /** CLI Proxy 的只读额度查询；手机远控可用，不含登录与管理操作。 */

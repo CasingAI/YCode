@@ -1,0 +1,132 @@
+import type { Event } from "@zcode/rpc";
+import { ServiceChannels } from "@zcode/shared";
+import { createServiceDescriptor } from "../descriptors.js";
+
+/**
+ * 小米手机互联（phone-connect）——桌面 Host 的窗口级服务契约。
+ *
+ * 会话唯一所有者是 `mcl mirror-serve` daemon（fork 的 mirror-serve 子命令）：
+ * Host 只做 daemon 生命周期管理、control 命令转发与 AU 流转发，
+ * 不在 daemon 之外保存投屏业务状态（分辨率/编码等事实一律透传 daemon）。
+ * 见 docs/specs/phone-connect-mirror-plugin.md。
+ */
+
+/** daemon 进程轴的生命周期状态。`starting` 只在 spawn/握手进行中存在。 */
+export type PhoneConnectState = "stopped" | "starting" | "running" | "error";
+
+/** 可本地化的失败原因；UI 按 code 取文案，detail 只作兜底展示。 */
+export type PhoneConnectErrorCode =
+  /** ZCODE_PHONE_CONNECT_BINARY 未解析到（未内置且环境变量未指向 mcl）。 */
+  | "binary-missing"
+  /** daemon spawn、端点握手或 control ping 失败。 */
+  | "daemon-failed"
+  /** 注入/会话命令被 daemon 拒绝（如 mirror 会话未启动时注入）。 */
+  | "command-failed";
+
+/** daemon 透传的流元信息；Host 不缓存第二份，随状态下发。 */
+export interface PhoneConnectStreamInfo {
+  /** 手机协商出的编码：`h264` 或 `hevc`。 */
+  codec: string;
+  width: number;
+  height: number;
+}
+
+/** 服务的只读快照。 */
+export interface PhoneConnectStatus {
+  /** daemon 进程轴（spawn/退出），与投屏会话轴分开。 */
+  state: PhoneConnectState;
+  /**
+   * 投屏会话是否 streaming（daemon `status` 回复的转发）。
+   *
+   * daemon 未运行时恒为 false；daemon 在跑但没有会话时也是 false。
+   */
+  streaming: boolean;
+  /** 流元信息；仅在 streaming 时提供。 */
+  stream?: PhoneConnectStreamInfo;
+  errorCode?: PhoneConnectErrorCode;
+  error?: string;
+}
+
+/** 导航键。daemon 侧 `which` 取 home/back/recents。 */
+export type PhoneConnectNavKey = "home" | "back" | "recents";
+
+/**
+ * 一次注入动作。坐标全部是**手机像素坐标**（与投屏帧分辨率一致）。
+ *
+ * kind 与 daemon `input` 命令一一对应；非法组合（缺坐标/文本）在
+ * encodePhoneConnectInput 构造命令行时抛错，而不是发到 daemon 才失败。
+ */
+export interface PhoneConnectInputAction {
+  kind: "tap" | "swipe" | "long-press" | "text" | "key" | "nav";
+  x?: number;
+  y?: number;
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  /** swipe/long-press 的时长（毫秒）；缺省由 daemon 决定（300/600）。 */
+  ms?: number;
+  text?: string;
+  /** Android keycode（down + up）。 */
+  key?: number;
+  nav?: PhoneConnectNavKey;
+}
+
+/**
+ * AU 帧事件 payload。
+ *
+ * **必须保持 tuple 而不是对象**：RPC 二进制序列化对数组逐元素编码，
+ * Uint8Array 元素走零拷贝 Buffer 标签；对象字段会落到 JSON fallback，
+ * 整帧 base64（+33% 体积且每帧多两次编解码）。
+ * `[seq, keyframe, data]`；data 是手机编码的 H.264/HEVC Annex-B。
+ */
+export type PhoneConnectVideoChunk = [seq: number, keyframe: boolean, data: Uint8Array];
+
+/**
+ * 桌面 Host 的窗口级手机互联服务。
+ *
+ * 状态唯一所有者是本服务实例（daemon 进程轴）；UI 不缓存状态，
+ * 只渲染 getStatus() 快照与 onDidChangeStatus 事件。
+ */
+export interface IPhoneConnectService {
+  getStatus(): Promise<PhoneConnectStatus>;
+  /**
+   * 幂等：确保 daemon 在跑。
+   *
+   * 端点文件可 ping 通时复用现有实例（包括用户手工启动的 `mcl mirror-serve`，
+   * 不接管它的生命周期——stopDaemon 对这类实例拒绝）；端点文件缺失或 ping
+   * 不通时清掉陈旧文件并 spawn 新 daemon。
+   */
+  ensureDaemon(): Promise<PhoneConnectStatus>;
+  /** 打开投屏会话。`peer` 是手机 `ip:port`。 */
+  startMirror(peer: string): Promise<PhoneConnectStatus>;
+  /** 关闭投屏会话（daemon 保留在跑）。 */
+  stopMirror(): Promise<PhoneConnectStatus>;
+  /**
+   * 停止 daemon。只对自己 spawn 的实例生效；复用的外部实例拒绝，
+   * 提示由启动方管理。
+   */
+  stopDaemon(): Promise<PhoneConnectStatus>;
+  /** 注入一次触控/文本/按键；mirror 会话未启动时 daemon 报 command-failed。 */
+  input(action: PhoneConnectInputAction): Promise<void>;
+  /**
+   * 打开 AU 流转发（幂等计数）。
+   *
+   * 每个消费者（面板）打开时计数 +1 并建立（或复用）watcher 连接；
+   * 计数归零时断开 watcher——没有订阅者就不该有带宽和 CPU 消耗。
+   */
+  openStream(): Promise<void>;
+  /** 关闭本消费者的流转发（计数 -1，归零断开 watcher）。 */
+  closeStream(): Promise<void>;
+  /**
+   * AU 帧事件。仅在 openStream 后开始 fire；首帧总是当前 GOP 的 IDR。
+   * tuple 形状的原因见 PhoneConnectVideoChunk 注释。
+   */
+  readonly onVideo: Event<PhoneConnectVideoChunk>;
+  /** 状态变更事件（事件属性，ProxyChannel `on*` 约定）。 */
+  readonly onDidChangeStatus: Event<PhoneConnectStatus>;
+}
+
+export const IPhoneConnectService = createServiceDescriptor<IPhoneConnectService>(
+  ServiceChannels.PhoneConnect,
+);

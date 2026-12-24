@@ -468,6 +468,8 @@ class ManagedWebSocketConnection implements WebSocketConnection {
     });
     const services = new RemoteServiceAccess(client, {
       cliProxyQuota: this.options.cliProxyQuota === true,
+      // 远控浏览器也消费手机互联：同一窗口 Host 的 AU 流经这条 WS 转发。
+      phoneConnect: true,
     });
     const active: ActiveConnection = {
       raw,

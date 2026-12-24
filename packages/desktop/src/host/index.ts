@@ -47,6 +47,7 @@ import {
   ISettingService,
   IWindowControllerService,
   IMobileRemoteControlService,
+  IPhoneConnectService,
   ICliProxyQuotaService,
   createCliProxyQuotaService,
   ICliProxyService,
@@ -63,6 +64,7 @@ import {
   collectServiceMemoryDiagnostics,
 } from "@zcode/services";
 import { createMobileRemoteControlRuntime } from "./mobileRemoteControlService.js";
+import { createPhoneConnectRuntime } from "./phoneConnectService.js";
 import {
   createLocalServices,
   getOffPeakRequestAuthBuilder,
@@ -2018,6 +2020,17 @@ const mobileRemoteControlRuntime = createMobileRemoteControlRuntime({
 });
 
 /**
+ * 手机互联（phone-connect）runtime（窗口级）。
+ *
+ * 只拥有 daemon 进程轴：会话/流事实一律透传 daemon，Host 不缓存第二份。
+ * mcl 二进制由 main 经 ZCODE_PHONE_CONNECT_BINARY 下发；未解析到时
+ * ensureDaemon 明确报 binary-missing，不崩溃（spec「YCode 集成」）。
+ */
+const phoneConnectRuntime = createPhoneConnectRuntime({
+  resolveBinaryPath: () => process.env.ZCODE_PHONE_CONNECT_BINARY,
+});
+
+/**
  * CLI Proxy 二进制插件运行时（窗口级）。
  *
  * 与远控同为 Host 持有的窗口级 runtime：按需启动（不存在依赖 provider 时不拉起），
@@ -2431,6 +2444,7 @@ function exposeServicesOnMessagePort(
       attachmentScope.kind === "remote"
         ? [
             IMobileRemoteControlService.channelName,
+            IPhoneConnectService.channelName,
             ICliProxyService.channelName,
             IChatGPTPlanService.channelName,
             ICliProxyQuotaService.channelName,
@@ -2549,6 +2563,10 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
     // CLI Proxy 同理：收回监听但保留版本落盘，下次启动按需恢复。
     await cliProxyRuntime.suspend().catch((error: unknown) => {
       logger.warn("failed to suspend cli-proxy", error);
+    });
+    // 手机互联：窗口销毁后 daemon（自己 spawn 的）一并停止；复用的外部实例不动。
+    await phoneConnectRuntime.dispose().catch((error: unknown) => {
+      logger.warn("failed to dispose phone-connect", error);
     });
     for (const key of Array.from(cronRunSubscriptions.keys())) {
       disposeCronRunSubscription(key);
@@ -3335,6 +3353,8 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
               IMobileRemoteControlService,
               mobileRemoteControlRuntime.service,
             );
+            // 手机互联同法：同一实例，renderer 与远控浏览器经 RPC 消费流转发与注入。
+            initializedServices.register(IPhoneConnectService, phoneConnectRuntime.service);
             // 注册 CLI Proxy 运行时：同一实例，renderer 经 RPC 消费快照。
             initializedServices.register(ICliProxyService, cliProxyRuntime);
             initializedServices.register(

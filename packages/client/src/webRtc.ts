@@ -762,6 +762,8 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
     });
     const services = new RemoteServiceAccess(client, {
       cliProxyQuota: this.options.cliProxyQuota === true,
+      // 与 WS 链路同语义：远控浏览器经 DataChannel 消费同一窗口 Host 的手机互联服务。
+      phoneConnect: true,
     });
     session.socket = socket;
     session.protocol = protocol;

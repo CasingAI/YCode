@@ -291,7 +291,10 @@ export { AutomationService, InvalidCronExprError } from "./session/automationSer
 export { OffPeakTaskRepo, OFF_PEAK_CLAIM_STALE_MS } from "./session/offPeakTaskRepo.js";
 // host 域终态回填 files_changed 复用现有 task diff 汇总。
 export { buildTaskChangeSummary } from "./session/taskChangeSummary.js";
-export type { ChatDbTaskBackfillResult, ChatDbTaskBackfillRun } from "./session/chatDbTaskBackfill.js";
+export type {
+  ChatDbTaskBackfillResult,
+  ChatDbTaskBackfillRun,
+} from "./session/chatDbTaskBackfill.js";
 export { OffPeakTaskService } from "./session/offPeakTaskService.js";
 export { IOffPeakTaskService } from "./session/offPeakTask.js";
 export { createOffPeakServerClient, OffPeakServerError } from "./session/offPeakServerClient.js";
@@ -322,6 +325,29 @@ export {
   resolveMobileRemoteControlStatePath,
 } from "./mobile-remote-control/mobileRemoteControlStateStore.js";
 export type { MobileRemoteControlStateStore } from "./mobile-remote-control/mobileRemoteControlStateStore.js";
+// phone-connect 的 mcl mirror-serve daemon 客户端：Host runtime 复用，测试可直接覆盖。
+export {
+  AU_HEADER_SIZE,
+  AU_KIND_META,
+  AU_KIND_VIDEO,
+  AuStreamAssembler,
+  commandDaemon,
+  encodeInputCommand,
+  readControlEndpoint,
+  readStreamPort,
+  removeStaleEndpoints,
+  resolveControlEndpointPath,
+  resolveMirrorServeDir,
+  resolveStreamEndpointPath,
+  sendControlCommand,
+  spawnMirrorServeDaemon,
+} from "./phone-connect/daemonClient.js";
+export type {
+  AuStreamFrame,
+  ControlEndpoint,
+  ControlReply,
+  MirrorServeDaemon,
+} from "./phone-connect/daemonClient.js";
 export { createCliProxyService, CLI_PROXY_DEFAULT_PORT } from "./cli-proxy/cliProxyService.js";
 export type { CliProxyServiceOptions } from "./cli-proxy/cliProxyService.js";
 export {

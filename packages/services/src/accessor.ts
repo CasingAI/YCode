@@ -45,10 +45,8 @@ import type { IFeedbackService } from "./feedback/feedback.js";
 import type { IPromptAttachmentTransferService } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
 import type { IWindowControllerService } from "./window-controller/windowController.js";
 import type { IMobileRemoteControlService } from "./mobile-remote-control/mobileRemoteControl.js";
-import type {
-  ICliProxyQuotaService,
-  ICliProxyService,
-} from "./cli-proxy/cliProxy.js";
+import type { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
+import type { ICliProxyQuotaService, ICliProxyService } from "./cli-proxy/cliProxy.js";
 import type { IConversationShareService } from "./conversation-share/conversationShare.js";
 
 /** UI 层消费的统一服务接口 */
@@ -74,6 +72,13 @@ export interface IServiceAccessor {
    * 都不暴露该 channel，入口据此自动隐藏。
    */
   readonly mobileRemoteControlService?: IMobileRemoteControlService;
+  /**
+   * 小米手机互联（phone-connect，桌面本地窗口 Host 能力）。
+   *
+   * 与远控同款可选模式：只在桌面本地窗口 Host 与其远控链接上存在，
+   * 远程 workspace attachment 不暴露，入口据此自动隐藏。
+   */
+  readonly phoneConnectService?: IPhoneConnectService;
   /**
    * CLI Proxy 二进制插件运行时（桌面本地窗口 Host 能力）。
    *

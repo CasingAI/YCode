@@ -46,6 +46,7 @@ import {
   IPromptAttachmentTransferService,
   IWindowControllerService,
   IMobileRemoteControlService,
+  IPhoneConnectService,
   ICliProxyQuotaService,
   ICliProxyService,
   IChatGPTPlanService,
@@ -61,6 +62,8 @@ import {
 export interface RemoteServiceAccessOptions {
   /** 该 attachment 是否注册了手机远控 channel；仅桌面本地窗口 Host 为 true。 */
   mobileRemoteControl?: boolean;
+  /** 该 attachment 是否注册了手机互联 channel；桌面本地窗口 Host 与其远控链接为 true。 */
+  phoneConnect?: boolean;
   /** 该 attachment 是否注册了 CLI Proxy 管理 channel；仅桌面 Renderer 本地连接为 true。 */
   cliProxy?: boolean;
   /** 本地桌面账户管理能力，与 CLI Proxy 插件无关。 */
@@ -88,6 +91,11 @@ export class RemoteServiceAccess implements IServiceAccessor {
    * 存在即代表该 attachment 真的能提供远控。
    */
   readonly mobileRemoteControlService?: IMobileRemoteControlService;
+  /**
+   * 手机互联与远控同款可选模式：只在桌面本地窗口 Host（及其远控链接）上注册，
+   * 远程 workspace attachment 与独立 web server 不暴露，入口据此自动隐藏。
+   */
+  readonly phoneConnectService?: IPhoneConnectService;
   /**
    * CLI Proxy 二进制插件运行时（桌面本地窗口 Host 能力）。
    *
@@ -179,6 +187,11 @@ export class RemoteServiceAccess implements IServiceAccessor {
     if (options?.mobileRemoteControl === true) {
       this.mobileRemoteControlService = ProxyChannel.toService<IMobileRemoteControlService>(
         channelClient.getChannel(IMobileRemoteControlService.channelName),
+      );
+    }
+    if (options?.phoneConnect === true) {
+      this.phoneConnectService = ProxyChannel.toService<IPhoneConnectService>(
+        channelClient.getChannel(IPhoneConnectService.channelName),
       );
     }
     if (options?.chatGPTPlan === true) {

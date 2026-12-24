@@ -322,6 +322,7 @@ function initializeBusinessRoot(port: MessagePort): void {
   appInitialized = true;
   const services = connectViaMessagePort(port, {
     mobileRemoteControl: true,
+    phoneConnect: true,
     cliProxy: true,
     chatGPTPlan: true,
   });
