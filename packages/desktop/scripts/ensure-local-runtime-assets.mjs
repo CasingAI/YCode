@@ -113,9 +113,10 @@ const REQUIRED_LOCAL_RUNTIME_ASSETS = [
     },
   },
   {
-    // 手机互联 mcl 内置二进制：只能从本地 fork 构建（ZCODE_PHONE_CONNECT_MCL_REPO），
-    // 没配 fork 的机器视为就绪（不准备、不挡 dev，功能侧报"未找到 mcl"）；
-    // 配了 fork 的机器首次 dev 自动构建拷入。fork 更新后重跑 prepare:phone-connect。
+    // 手机互联 mcl 内置二进制：从仓库内 crates/ Rust workspace 构建（需要 cargo）。
+    // 没有 Rust 工具链的机器视为就绪（不准备、不挡 dev，功能侧报"未找到 mcl"，
+    // 可显式路径兜底）；装了 cargo 的机器首次 dev 自动构建拷入。源码变更后重跑
+    // prepare:phone-connect（增量构建）刷新产物。
     label: "phone-connect bundled binary (mcl)",
     script: "prepare:phone-connect",
     optional: true,

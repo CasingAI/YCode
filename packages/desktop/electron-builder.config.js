@@ -490,9 +490,9 @@ function assertPackagedCloudflaredBinary(context) {
 }
 
 function assertPackagedPhoneConnectBinary(context) {
-  // mcl 只能从本地 fork 构建（ZCODE_PHONE_CONNECT_MCL_REPO），无 fork 的机器没有
-  // 产物可打包：与 cloudflared 同款条件断言——本机未内置不阻断打包（运行时报
-  // "未找到 mcl"并可显式路径兜底）；本机有产物却没打进包，则必须阻断。
+  // mcl 由 prepare:phone-connect 从仓库内 crates/ 构建，需要 Rust 工具链：无 cargo
+  // 的机器没有产物可打包，与 cloudflared 同款条件断言——本机未内置不阻断打包
+  // （运行时报"未找到 mcl"并可显式路径兜底）；本机有产物却没打进包，则必须阻断。
   if (!hasBundledPhoneConnect(targetPlatform.key)) return;
   const dir = resolve(resolvePackagedResourcesDir(context), "tools", "phone-connect");
   const binaryPath = resolve(dir, phoneConnectBinaryFileName(targetPlatform.key));
@@ -745,9 +745,9 @@ export default {
     ...(hasBundledPhoneConnect(targetPlatform.key)
       ? [
           {
-            // 手机互联 mcl 内置二进制（fork mc-daemon 构建产物，prepare:phone-connect
-            // 从本地 fork 拷入）：随包分发到 resources/tools/phone-connect。
-            // 无 fork 的机器没有产物，不内置（运行时报"未找到 mcl"，可显式路径兜底）。
+            // 手机互联 mcl 内置二进制（prepare:phone-connect 从仓库内 crates/ 构建）：
+            // 随包分发到 resources/tools/phone-connect。无 Rust 工具链的机器没有产物，
+            // 不内置（运行时报"未找到 mcl"，可显式路径兜底）。
             from: `bundled-tools/${targetPlatform.key}/phone-connect`,
             to: "tools/phone-connect",
             filter: ["**/*"],

@@ -4,7 +4,7 @@
 
 让 YCode（桌面与远端浏览器）能控制一台已登录同一小米账号的 HyperOS 手机：看到手机画面（截图与实时流）、注入触控/文本/按键、启动应用。面向所有用户分发。
 
-实现复用 mi-connect-lite fork（`C:/Users/MPC/projects/phone-control/mi-connect-lite`，分支 `phone-connect`）的 `mcl mirror-serve` 常驻服务：fork 负责小米 Lyra/miexpress 私有协议握手、WFD 投屏会话与输入注入（这部分无法在 YCode 仓库内实现）；YCode 负责插件封装、daemon 生命周期、AU 流消费与 UI。产品全貌与分期见 `C:/Users/MPC/projects/phone-control/PRD.md`（v0.2）。
+实现复用仓库内 `crates/` Rust workspace（mi-connect-lite 源码化，见 M4「插件形态」）的 `mcl mirror-serve` 常驻服务：daemon 负责小米 Lyra/miexpress 私有协议握手、WFD 投屏会话与输入注入；YCode 负责插件封装、daemon 生命周期、AU 流消费与 UI。产品全貌与分期见 mi-connect-lite 上游 PRD（v0.2，未随源码搬入）。
 
 ## 已决事项（与 PRD 一致）
 
@@ -21,7 +21,7 @@
 
 ```
 手机(HyperOS/WFD)
-  └─ RTSP/RTP(TCP interleaved) ─▶ mcl mirror-serve（fork daemon，唯一会话所有者）
+  └─ RTSP/RTP(TCP interleaved) ─▶ mcl mirror-serve（crates/ daemon，唯一会话所有者）
        ├─ MirrorController：会话生命周期、注入、open_window、query_recent、request_keyframe
        ├─ AuRingBuffer：仅保留当前 GOP（IDR 清空前序、超限逐出最老）
        ├─ StreamServer：loopback TCP 出口，[kind u8][flags u8][seq u64 LE][len u32 BE][payload]
@@ -46,7 +46,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 - Host 不在 daemon 之外维护镜像分辨率/编码参数等事实；一切以 `status` 回复与 stream meta 为准。
 - 前端不直接连 daemon（loopback 边界）：桌面 renderer 与远端浏览器统一走 Host 转发，远端场景天然复用既有远控鉴权链路。
 
-## 控制协议（fork 已实现，YCode 消费）
+## 控制协议（crates/ 已实现，YCode 消费）
 
 `mcl mirror-serve` 子命令：`--to <did|name|ip:port>`（缺省则等 control 命令）、`--did/--name/--width/--height`。
 
@@ -95,9 +95,9 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 ```
 
 - Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
-- 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（fork ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。
+- 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
-- daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「fork 产物分发」。
+- daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「daemon 源码仓库化 / 产物分发」。
 
 ### 消费链路接入点
 
@@ -128,14 +128,15 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
   1. `apps/zcode-cli/packages/bootstrap/src/app/official-plugin-definitions.ts`：官方插件定义（listing + requiredSeedPaths + rootCandidates）——Agent 首启 seed 与商店列表的数据源；
   2. `packages/desktop/scripts/stage-official-plugins.mjs` 的 `OFFICIAL_PLUGIN_STAGING_LIST`：桌面打包/开发暂存清单——把插件包拷进 `bundled-agents/<platform>/glm/packages/`。
 - 本插件为纯内容型（manifest + skill 正文 + scripts，无 runtime 构建产物），对齐 `plugin-creator` / `sandbox` 模式，`defaultEnabled: true`。
-- doctor 检查项：fork 产物（`mcl`）存在与版本、`mirror-serve` 端点文件可读、control ping 通、小米账号证书包存在（`recent-apps`/通知同步需要）。
-- fork 产物分发（已落地）：随 YCode 桌面安装包内置 `mcl`（Windows 为 `mcl.exe`）；`pnpm prepare:phone-connect` 从 `ZCODE_PHONE_CONNECT_MCL_REPO` 指定的本地 mi-connect-lite 克隆（mirror-serve 扩展提交在 phone-connect 分支，作者为用户本人，托管于 CakeAL 名下）取 `target/release` 产物（缺失时 `cargo build --release -p mc-daemon`）拷入 `bundled-tools/<platform>/phone-connect/`，VERSION 记录 fork commit 作缓存标记。三方对账：`phone-connect-release-plan.mjs` 提供路径/文件名/就绪判定，electron-builder 按文件存在性条件映射 extraResources（`resources/tools/phone-connect`）并在 afterPack 断言，dev 自检（ensure-local-runtime-assets）标 optional——无 fork 的机器不阻断 dev/打包，运行时报 `binary-missing` 并可 `ZCODE_PHONE_CONNECT_BINARY` 显式路径兜底；运行时解析优先随包产物（`resolveBundledPhoneConnectBinaryPath`），未内置才退显式路径。fork 更新代码后重跑 prepare 刷新。
+- doctor 检查项：内置产物（`mcl`）存在与版本、`mirror-serve` 端点文件可读、control ping 通、小米账号证书包存在（`recent-apps`/通知同步需要）。
+- daemon 源码仓库化（已落地）：mi-connect-lite Rust workspace 整体搬入本仓库 `crates/`（10 个 crate；上游 GUI `apps/`、`mc-ffi`、CI、docs 不搬）。上游为 CakeAL/mi-connect-lite（MIT，基线 711aa3e），mirror-serve 扩展（AU 流出口、control 命令、devices 自动发现）为本仓库新增，托管登记见 `third-party/copied-components.json`。**commit 即版本，无版本钉**：daemon 与 YCode 侧协议改动（mcl 命令 ↔ `decodeDevicesReply` 等）在同一提交内原子完成；上游不再同步。
+- 产物分发：`pnpm prepare:phone-connect` 在仓库内 `cargo build --release -p mc-daemon`（增量幂等，重跑即刷新）拷入 `bundled-tools/<platform>/phone-connect/`，VERSION 记录 commit 供诊断；`phone-connect-release-plan.mjs` 三方对账（prepare/dev 自检/打包）。electron-builder 按产物存在性条件映射 extraResources（`resources/tools/phone-connect`）并在 afterPack 断言；dev 自检（ensure-local-runtime-assets）标 optional——无 cargo 的机器不阻断 dev（警告 + rustup 指引），运行时报 `binary-missing` 并可 `ZCODE_PHONE_CONNECT_BINARY` 显式路径兜底；运行时解析优先随包产物（`resolveBundledPhoneConnectBinaryPath`）。打包机（内部 CI）需安装 Rust 工具链；macOS 产物需 chmod +x 与 ad-hoc codesign（prepare 脚本已处理）。
 
 ## 验收场景
 
 一期（无真机可验部分已完成；真机项待用户安排）：
 
-1. fork：`cargo check --workspace` 清零、`cargo test -p mc-daemon` 全过、clippy 全绿（已达成）。
+1. crates/：`cargo check --workspace` 清零、`cargo test -p mc-daemon` 全过、clippy 全绿（已达成）。
 2. 真机 M1 验证清单（等真机）：
    - AU 流实际参数（GOP 长度/码率/自适应行为）；
    - 能否协商固定 H.264（排除 HEVC 分支）；

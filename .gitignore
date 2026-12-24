@@ -11,6 +11,8 @@ mock-cdn/
 packages/desktop/bundled-resources/
 packages/desktop/bundled-agents/
 packages/desktop/bundled-tools/
+# Rust workspace（crates/，小米手机互联 daemon）的构建产物不入库。
+crates/target/
 packages/desktop/mock-cdn/
 *.tsbuildinfo
 .DS_Store

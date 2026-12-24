@@ -324,5 +324,19 @@
     ],
     "scope": "Upstream flag image assets and preserved upstream public-domain license/readme files only.",
     "license": "Public Domain"
+  },
+  {
+    "id": "mi-connect-lite Rust workspace (crates/)",
+    "referenceRevision": "711aa3e45294a67754aadcaf584f1be45fa93370",
+    "source": "https://raw.githubusercontent.com/cakeal/mi-connect-lite/711aa3e45294a67754aadcaf584f1be45fa93370/LICENSE",
+    "file": "third-party/upstream/cd5fffaa2f2ff0703643d5274da19c375d54b1e4dee1d779ddb1a7161111d508.txt",
+    "sha256": "cd5fffaa2f2ff0703643d5274da19c375d54b1e4dee1d779ddb1a7161111d508",
+    "importRevision": "7297cca2315a52e7623127655bb5fa03e4c30555",
+    "provenance": "Imported from CakeAL/mi-connect-lite at upstream revision 711aa3e45294a67754aadcaf584f1be45fa93370 (MIT); the import revision additionally contains the ZCode phone-connect extension commits (b6deb75, 19b3bd2, 7297cca) authored in this project before the workspace was moved in-tree. apps/ (upstream GUI), mc-ffi, CI workflows and docs were not imported.",
+    "roots": [
+      "crates/"
+    ],
+    "scope": "Upstream-derived Rust workspace plus the ZCode-specific mirror-serve extension (mc-daemon mirror-serve subcommand, devices discovery command, PNG screenshot path). Maintained in this repository from the import revision onward; upstream is no longer synced. crates/Cargo.toml workspace members drop mc-ffi (upstream GUI FFI, unused by YCode).",
+    "license": "MIT"
   }
 ]

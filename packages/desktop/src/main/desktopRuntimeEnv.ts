@@ -506,9 +506,9 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     hostProcessLocalEnv,
     resolveBundledCloudflaredBinaryPath(),
   );
-  // mcl（手机互联 daemon）：优先用随包分发的 fork 构建产物
-  // （prepare:phone-connect 从 ZCODE_PHONE_CONNECT_MCL_REPO 指定的 fork 拷入）；
-  // 未内置时允许显式路径兜底（开发者指向自己构建的 mcl）。
+  // mcl（手机互联 daemon）：优先用随包分发的产物（prepare:phone-connect 从
+  // 仓库内 crates/ Rust workspace 构建）；未内置时允许显式路径兜底
+  // （开发者指向自己构建的 mcl）。
   const resolvedPhoneConnectBinaryPath = resolveHostProcessBinaryEnv(
     "ZCODE_PHONE_CONNECT_BINARY",
     hostProcessLocalEnv,

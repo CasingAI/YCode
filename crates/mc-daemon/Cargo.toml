@@ -1,0 +1,42 @@
+[package]
+name = "mc-daemon"
+description = "Background daemon binary that ties the protocol crates together."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mcl"
+path = "src/main.rs"
+
+[dependencies]
+mc-core.workspace = true
+mc-proto.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+mc-discovery.workspace = true
+mc-identity.workspace = true
+mc-transport.workspace = true
+mc-express.workspace = true
+mc-clipboard.workspace = true
+mc-ble.workspace = true
+mc-mirror.workspace = true
+sha2.workspace = true
+ring.workspace = true
+signal-hook.workspace = true
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+# Software screenshot decoding for the mirror-serve `screenshot` command.
+windows = { version = "0.101", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true
