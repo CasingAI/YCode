@@ -635,6 +635,12 @@ function ConversationComposerImpl({
   // submit 经 ref 读取最新文本，避免回调随每次输入变更引用。
   const textRef = useRef("");
   const contentRevisionRef = useRef(0);
+  // 组合代际守卫（docs/specs/composer-ime-composition-safety.md 第五节）：发送 ACK 到达时
+  // 要区分「输入法组合内的收尾变化」（语音提交补标点、IME 重上屏）与「组合外用户手敲」。
+  // compositionActiveRef 跟踪组合存活；revisionAtLastCompositionEndRef 在每次组合收尾
+  // （含排队回放落定）后快照一次 revision，供 finalize 判定「组合结束后是否还有新编辑」。
+  const compositionActiveRef = useRef(false);
+  const revisionAtLastCompositionEndRef = useRef(0);
   // 一次点击形成一次提交 attempt（docs/specs/web-remote-command-recovery.md
   // 「提交 attempt 有会话归属」）：home 记录发起会话（draft 发起记为 null）。
   // 在途态（Spinner + 闸门 + pending 派生的按钮状态）只属于该会话：固定 key 的
@@ -1394,8 +1400,14 @@ function ConversationComposerImpl({
       };
       const finalizeSubmittedDraft = () => {
         if (!draftSubmissionClaimed) return;
-        // 等待期间用户又敲了字时，当前正文是更新的事实，不能被这次发送的收尾清掉。
-        const untouched = contentRevisionRef.current === cleanupRevision;
+        // 等待期间的正文变化分两类：输入法组合内的收尾变化是已发送正文的收尾产物，
+        // 组合外的手敲才是用户新草稿（后者不能被这次发送的收尾清掉）。revision 单一计数
+        // 区分不了两类，按三路判定：快路径 revision 未变；组合仍存活（此刻内容归输入法，
+        // clear 经门控排队）；或当前 revision 仍等于组合收尾快照（变化全部落在组合内）。
+        const untouched =
+          contentRevisionRef.current === cleanupRevision ||
+          compositionActiveRef.current ||
+          contentRevisionRef.current === revisionAtLastCompositionEndRef.current;
         suppressDraftPersistRef.current = false;
         draftSubmissionClaimed = false;
         if (!untouched) return;
@@ -1629,6 +1641,20 @@ function ConversationComposerImpl({
     },
     [conversationTelemetry, scheduleDraftPersist, updateComposerContent, updateText],
   );
+
+  // 组合态登记：组合结束快照排到微任务——compositionend 同一轮里门控还会回放排队写入，
+  // 快照要等回放造成的 onChange 落定后再取；期间若又开了新组合则放弃本轮快照。
+  const handleComposerCompositionStateChange = useCallback((composing: boolean) => {
+    if (composing) {
+      compositionActiveRef.current = true;
+      return;
+    }
+    compositionActiveRef.current = false;
+    queueMicrotask(() => {
+      if (compositionActiveRef.current) return;
+      revisionAtLastCompositionEndRef.current = contentRevisionRef.current;
+    });
+  }, []);
 
   const handleEditorFocus = useCallback(() => {
     conversationTelemetry?.recordComposerFocus();
@@ -2452,6 +2478,7 @@ function ConversationComposerImpl({
           submitControl={submitControlNode}
           className="p-0"
           onChange={handleEditorChange}
+          onCompositionStateChange={handleComposerCompositionStateChange}
           onFocus={handleEditorFocus}
           onSubmit={handleEditorSubmit}
           onWhiteboardMentionSelected={attachmentsApi.handleWhiteboardMentionSelected}

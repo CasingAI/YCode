@@ -32,7 +32,25 @@ Web 端 composer 有两类动作会在组合进行中**打断浏览器组合**�
 - `GoalScopeDecorationPlugin` 的 `normalizeGoalScopeDecoration` 会在 token 处 `splitText`。组合期间跳过，`compositionend` 之后由下一次 TextNode transform 补算（与 `TopLevelCommandPlacementPlugin` 既有的组合态门控同一口径：组合期不动树，结束后补）。
 - 装饰是纯视觉，跳过期间只是少一次高亮刷新，不改变 canonical 序列化与发送内容。
 
-### 四、边界与不做的事
+### 四、跨组合的排队写入一律作废
+
+- 排队写入针对的是「排队那一刻的编辑器内容」。组合结束后用户又开始新组合（连续口述、下一句听写）时，上一组合期间排下的写入已经失去目标——回放会毁掉新组合的文字。实测复现（KeepBrowser 手机语音）：发送 ACK 在组合存活时到达 → `clear()` 排队 → 用户开始下一段口述 → 旧 `clear` 在新组合 `compositionend` 后回放 → 新口述整段被清。
+- 规则：`compositionstart` 时清空 `pendingWrites`（同键覆盖语义只作用于同一组合内）。`pendingEditable` 不清：可编辑态目标值与内容无关，丢弃会让 `disabled` 状态卡住；它的回放窗口不因新组合作废。
+- 作废是安全方向的失败：被作废的写入表现为「没生效」（如发送后的清空被跳过、mention 没插上），而不是「毁掉用户正在输入的内容」。发送收尾的清空由第五节的代际守卫兜底，不依赖跨组合回放。
+
+### 五、发送收尾判定：组合内的变化不算用户编辑
+
+- 发送发起（submit）到 ACK 之间，编辑器里仍可能发生内容变化，它们分两类：
+  1. **输入法组合态内的变化**：语音听写收尾提交（如提交时补标点）、组合文本被 IME 替换重上屏。这是已发送正文的收尾产物，不是新草稿。
+  2. **组合态外的用户编辑**：等待期间用户手敲新内容。当前正文是更新的事实，不能被这次发送的收尾清掉。
+- `contentRevisionRef` 单一计数无法区分两类（都走 onChange）。因此收尾守卫按三路判定，满足任一路即视为「正文未被用户改动」，允许清空：
+  1. `contentRevisionRef.current === cleanupRevision`：等待期无任何变化（快路径）。
+  2. 组合态仍存活（compositionstart 至 compositionend 收尾之间）：此刻编辑器内容归输入法所有，`clear()` 经门控排队，compositionend 后回放清空。
+  3. 变化全部落在组合内：组合结束（compositionend 微任务收尾后）快照一次 `contentRevisionRef`；收尾时当前 revision 等于该快照，说明组合结束后没有新编辑。
+- 组合态快照由 ConversationComposer 本地登记（`onCompositionStateChange` 从 `ComposerCompositionGatePlugin` 上报），不经过草稿 store，不触发重渲染。
+- 已知边界（安全方向偏置）：compositionend 同一轮里门控回放排队写入造成的 revision 推进发生在快照之后，会被第 3 路误判为用户编辑而放弃清空——表现为文字多留一会儿，不会吞字。输入法在组合外直接 commitText（不产生组合事件）的输入按用户编辑处理。
+
+### 六、边界与不做的事
 
 - **不改草稿持久化时机**：正文仍在每次 onChange 同步进内存草稿，350ms 防抖补充 Lexical JSON。本 spec 只约束「写回编辑器」，不约束「写草稿」。
 - **不改组合态下用户输入的既有行为**：`onChange`、`recordInputLag`、Enter/Backspace 的 `isComposing` 门控、mention/slash 面板重算的既有判定保持原样。
@@ -44,7 +62,8 @@ Web 端 composer 有两类动作会在组合进行中**打断浏览器组合**�
 ```
 用户口述（长组合）
   compositionstart（root 监听）
-    └─ compositionGate.active = true
+    ├─ compositionGate.active = true
+    └─ pendingWrites.clear()（第四节：上一组合的排队写入作废）
   beforeinput(insertCompositionText) / input
     ├─ Lexical 把 DOM 文本同步进 state → TextContentPlugin → onChange → 草稿（照常）
     └─ 任意程序化写入请求（草稿恢复 / 外部预填 / clear / mention）
@@ -67,3 +86,6 @@ Web 端 composer 有两类动作会在组合进行中**打断浏览器组合**�
 3. **组合期间 `disabled` 抖动**：`errored → false → errored` 连续翻转 → 组合期间 `contentEditable` 不变；结束后只应用最后一次目标值。
 4. **组合结束后连续写入**：连续两次 `setText` → 排队合并为最后一次，组合文本不被中途回放覆盖。
 5. **非组合路径零变化**：`isComposing()` 为假且无组合事件时，所有写入与 `setEditable` 都是同步执行，时序与改动前逐字一致（行内编辑卡的 `initialValue` 回填、explicit 聚焦路径不受影响）。
+6. **发送后开始新口述不吞字**：组合存活期间发送 ACK 到达 → `clear()` 排队；用户随后开始新组合 → 新组合 `compositionend` 后编辑器内容是新口述文字，旧 `clear` 已随 `compositionstart` 作废，不得回放。
+7. **IME 收尾提交不阻断发送清空**：发送发起时组合存活、ACK 到达前组合结束且收尾提交改写了正文（如补句号）→ 当前 revision 等于组合结束快照 → 清空照常执行，已发送文字与其收尾产物一并清掉，不写回草稿。
+8. **等待期手敲新内容仍受保护**：组合结束后用户手敲新内容（组合事件推进快照或直接无组合输入）→ revision 不再等于组合结束快照 → 收尾放弃清空，用户新正文保留。

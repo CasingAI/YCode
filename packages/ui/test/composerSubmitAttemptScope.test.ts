@@ -106,14 +106,21 @@ test("切到无关会话解除转圈，回到发起会话恢复显示，promotio
 
 test("迟到成功不清当前会话编辑器里的新正文", () => {
   const finalize = bodyOf("finalizeSubmittedDraft");
-  const untouchedAt = finalize.indexOf("const untouched = contentRevisionRef.current === cleanupRevision;");
+  // 收尾守卫升级为三路判定（快路径 revision / 组合存活 / 组合收尾快照），
+  // 但守卫求值仍必须整体先于归属校验与清空。
+  const untouchedAt = finalize.indexOf("const untouched =");
+  const revisionGuardAt = finalize.indexOf(
+    "contentRevisionRef.current === cleanupRevision",
+  );
   const releaseAt = finalize.indexOf("suppressDraftPersistRef.current = false;");
   const ownsAt = finalize.indexOf("if (!attemptOwnsCurrentScope()) return;");
   const clearAt = finalize.indexOf('updateComposerContent({ text: "" })');
-  assert.notEqual(untouchedAt, -1, "revision 守卫必须保留");
+  assert.notEqual(untouchedAt, -1, "收尾守卫必须保留");
+  assert.notEqual(revisionGuardAt, -1, "快路径 revision 比对必须保留");
+  assert.ok(revisionGuardAt > untouchedAt, "revision 比对是守卫表达式的一部分");
   assert.notEqual(releaseAt, -1, "草稿在途标记仍必须释放（迟到成功也要解除落盘抑制）");
   assert.notEqual(ownsAt, -1, "清空前必须校验 attempt 归属");
-  assert.ok(untouchedAt < ownsAt, "归属校验不得替代 revision 守卫（用户敲字判定在前）");
+  assert.ok(untouchedAt < ownsAt, "归属校验不得替代收尾守卫（用户敲字判定在前）");
   assert.ok(releaseAt < ownsAt, "在途标记的释放不得被归属校验拦截");
   assert.ok(ownsAt < clearAt, "归属校验必须先于编辑器/草稿清空");
 });

@@ -63,6 +63,12 @@ export function notifyCompositionStart(editor: CompositionGateEditor) {
   const state = readGateState(editor);
   state.composing = true;
   state.epoch += 1;
+  // 排队写入针对的是「排队那一刻的编辑器内容」。上一组合排下的请求一旦跨进新组合，
+  // 目标内容已被输入法取代，回放会毁掉新组合的文字（实测：发送 ACK 期间排下的 clear
+  // 在下一段口述 compositionend 后回放，把新口述整段清掉）。新组合开始时一律作废；
+  // 作废是安全方向的失败（写入没生效），发送收尾由调用方的组合代际守卫兜底。
+  // pendingEditable 不作废：可编辑态目标与内容无关，丢弃会让 disabled 卡住。
+  state.pendingWrites.clear();
 }
 
 /**

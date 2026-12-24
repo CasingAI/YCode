@@ -92,6 +92,7 @@ export function ChatPromptEditor({
   appSlashCommands,
   onCommandMentionChange,
   enableMentionPanel,
+  onCompositionStateChange,
   restoreMentionNodes = false,
   restoreGoalCommandChip = false,
 }: {
@@ -169,6 +170,8 @@ export function ChatPromptEditor({
   onCommandMentionChange?: (commandName: string | null) => void;
   /** mention 面板开关（透传 LexicalChatInput）。 */
   enableMentionPanel?: boolean;
+  /** 组合态变化上报（透传 LexicalChatInput）；发送收尾的组合代际守卫消费。 */
+  onCompositionStateChange?: (composing: boolean) => void;
   /**
    * 行内编辑专用：initialValue 回填时把 canonical 链接还原成 mention 芯片节点。
    * 缺省关闭，主 composer 草稿恢复仍走纯文本老路径。
@@ -446,6 +449,7 @@ export function ChatPromptEditor({
           appSlashCommands={appSlashCommands}
           onCommandMentionChange={onCommandMentionChange}
           enableMentionPanel={enableMentionPanel}
+          onCompositionStateChange={onCompositionStateChange}
         />
         <div
           ref={toolbarRef}

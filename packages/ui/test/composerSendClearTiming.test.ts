@@ -58,7 +58,19 @@ test("等待期间用户又敲了字时，不清掉他更新的正文", () => {
   const finalize = bodyOf("finalizeSubmittedDraft");
   assert.ok(
     finalize.includes("contentRevisionRef.current === cleanupRevision"),
-    "清空前必须比对内容版本号",
+    "清空前必须比对内容版本号（快路径）",
+  );
+  // 收尾守卫三路判定（docs/specs/composer-ime-composition-safety.md 第五节）：
+  // 输入法组合内的收尾变化不算用户编辑，组合外的手敲才算。
+  assert.ok(
+    finalize.includes("compositionActiveRef.current ||"),
+    "组合存活时变化归输入法，不得据此放弃清空",
+  );
+  assert.ok(
+    finalize.includes(
+      "contentRevisionRef.current === revisionAtLastCompositionEndRef.current",
+    ),
+    "变化全部落在组合内（组合收尾快照）时清空照常执行",
   );
   assert.ok(finalize.includes("if (!untouched) return;"), "用户动过时必须放弃清空");
 });

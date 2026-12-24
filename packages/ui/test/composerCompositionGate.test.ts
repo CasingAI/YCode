@@ -116,27 +116,54 @@ test("可编辑态翻转在组合期间只保留最后一次目标值", async ()
   assert.deepEqual(editableCalls, [false], "组合结束后只应用最后一次目标值");
 });
 
-test("组合结束与新组合落在同一轮时，等下一次 compositionend 再回放", async () => {
+test("跨组合的排队写入随新组合开始作废，此后不再回放", async () => {
   const { editor, setComposing } = createFakeEditor();
   const applied: string[] = [];
 
   notifyCompositionStart(editor);
   setComposing(true);
-  runWhenCompositionSettles(editor, "replace", () => applied.push("pending"));
+  runWhenCompositionSettles(editor, "clear", () => applied.push("pending"));
 
   setComposing(false);
   notifyCompositionEnd(editor);
-  // 上一句提交后输入法立刻开始下一句：新组合已经置位，此时回放会打断新组合。
+  // 上一句提交后输入法立刻开始下一句：排队写入针对的旧内容已被新组合取代。
+  // 此前「等下一次 compositionend 再回放」的语义会把新口述整段清掉（吞字）。
   notifyCompositionStart(editor);
   setComposing(true);
   await settle();
 
-  assert.deepEqual(applied, [], "新组合开始时不能回放排队写入");
+  assert.deepEqual(applied, [], "新组合开始时不能回放上一组合的排队写入");
 
   setComposing(false);
   notifyCompositionEnd(editor);
   await settle();
-  assert.deepEqual(applied, ["pending"]);
+  assert.deepEqual(applied, [], "已作废的写入即使等到下一次 compositionend 也不得回放");
+});
+
+test("新组合作废排队写入，但保留未决可编辑态目标", async () => {
+  const { editor, editableCalls, setComposing } = createFakeEditor();
+  const applied: string[] = [];
+
+  notifyCompositionStart(editor);
+  setComposing(true);
+  runWhenCompositionSettles(editor, "clear", () => applied.push("pending"));
+  setEditableWhenCompositionSettles(editor, false);
+
+  setComposing(false);
+  notifyCompositionEnd(editor);
+  // 同轮开启新组合：组合收尾的微任务回放被代际校验跳过，pendingEditable 悬挂到下一轮。
+  notifyCompositionStart(editor);
+  setComposing(true);
+  await settle();
+
+  assert.deepEqual(applied, [], "排队写入已作废");
+  assert.deepEqual(editableCalls, [], "可编辑态目标未被应用，悬挂到下一次组合收尾");
+
+  setComposing(false);
+  notifyCompositionEnd(editor);
+  await settle();
+  assert.deepEqual(applied, [], "作废的写入不得回放");
+  assert.deepEqual(editableCalls, [false], "可编辑态目标与内容无关，最终必须应用");
 });
 
 test("只有 editor.isComposing() 为真（缺少组合事件）时也推迟写入", async () => {

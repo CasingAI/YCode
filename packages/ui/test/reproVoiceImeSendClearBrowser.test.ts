@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadChromium, uiRoot } from "./helpers/chromiumFixture.js";
 
-// 复现脚本（用户报告：手机 KeepBrowser 语音输入场景）。
+// 回归测试（用户报告：手机 KeepBrowser 语音输入场景）。
 //
 //   问题 3：点发送后消息发出去了，输入框文字不消失。
 //   问题 2：语音输入完文字经常消失。
@@ -12,8 +12,9 @@ import { loadChromium, uiRoot } from "./helpers/chromiumFixture.js";
 // 与桌面的关键差异：Android 点按钮不让编辑器失焦，组合在点击发送后仍存活——
 // 用 form.requestSubmit() 模拟「点击发送但编辑器不失焦」。
 //
-// 这两个用例当前断言的是【当前的错误行为】（特征化测试）：跑通即为 bug 复现。
-// 修复后需要把断言翻转成正确行为，作为回归测试保留。
+// 修复依据 docs/specs/composer-ime-composition-safety.md 第四、五节：
+// - 组合存活期间排队的 clear 不得跨组合回放（新组合开始即作废）；
+// - 发送收尾判定：组合内的收尾变化（补标点、IME 重上屏）不算用户编辑。
 
 const MSG_A = "帮我看看这个构建日志报了什么错误";
 const MSG_A_COMMIT = "帮我看看这个构建日志报了什么错误。"; // 语音输入提交时常补标点
@@ -228,7 +229,7 @@ async function buildReproBundle() {
 }
 
 test(
-  "复现问题3+2：发送 ACK 时组合仍存活 → 文字不清空，排队 clear 吞掉下一段口述",
+  "回归问题3+2：发送 ACK 时组合仍存活 → 组合收尾即清空，下一段口述不被吞",
   { timeout: 120_000 },
   async (t) => {
     const browser = await loadChromium();
@@ -259,14 +260,29 @@ test(
         await page.waitForTimeout(200);
         const afterAck = await readEditor(page);
         assert.deepEqual(afterAck.sent, [MSG_A], "消息本身已发出（用户报告：消息确实发出去了）");
-        // 当前错误行为：文字留在输入框。修复后应改为 editor === ""。
+        // 组合态内的物理约束：编辑器内容归输入法，不可打断（否则整段口述被丢弃）。
+        // 清空已排队，组合收尾那一刻兑现；草稿此刻必须已清空。
         assert.equal(
           afterAck.editor,
           MSG_A,
-          "【问题3】发送成功后输入框文字没有消失",
+          "组合存活期间内容归输入法所有，程序化清空必须排队等待收尾",
         );
-        assert.equal(afterAck.draft, "", "草稿已被 claim 清空，但可见编辑器仍是旧文字");
-        // 下一段口述：组合文本被替换，然后 compositionend 提交
+        assert.equal(afterAck.draft, "", "草稿已在 claim/finalize 清空，可见文字只是排队待清");
+        // 语音输入法收尾：提交组合原文（内容不变）→ compositionend → 排队 clear 回放
+        await cdp.send("Input.insertText", { text: MSG_A });
+        await page.waitForFunction(
+          () => (window as unknown as { __probe: () => Probe }).__probe().editor === "",
+          undefined,
+          { timeout: 5_000 },
+        );
+        const afterCompositionSettle = await readEditor(page);
+        assert.equal(
+          afterCompositionSettle.editor,
+          "",
+          "【问题3】组合收尾那一刻输入框文字必须消失",
+        );
+        // 下一段口述：新组合 → compositionend 提交。修复前上一条消息遗留的排队 clear
+        // 会在此刻回放，把新口述整段吞掉。
         await cdp.send("Input.imeSetComposition", {
           text: MSG_B,
           selectionStart: MSG_B.length,
@@ -276,14 +292,12 @@ test(
         await cdp.send("Input.insertText", { text: MSG_B });
         await page.waitForTimeout(300);
         const afterNextDictation = await readEditor(page);
-        // 当前错误行为：上一条消息遗留的排队 clear 在 compositionend 后回放，新口述被吞。
-        // 修复后应改为 editor === MSG_B。
         assert.equal(
           afterNextDictation.editor,
-          "",
-          "【问题2】下一段口述提交后文字被上一条消息遗留的排队 clear 整段吞掉",
+          MSG_B,
+          "【问题2】下一段口述提交后必须完整保留，不得被遗留的排队 clear 吞掉",
         );
-        assert.equal(afterNextDictation.draft, "", "被吞的口述也同步清掉了草稿");
+        assert.equal(afterNextDictation.draft, MSG_B, "新口述同步进草稿");
         assert.deepEqual(errors, []);
       } catch (error) {
         const detail = errors.join(" | ");
@@ -302,7 +316,7 @@ test(
 );
 
 test(
-  "复现问题3变体：IME 收尾提交在发送之后到达 → 收尾提交被误判为用户改动，放弃清空",
+  "回归问题3变体：IME 收尾提交在发送之后到达 → 组合内变化不算用户编辑，清空照常执行",
   { timeout: 120_000 },
   async (t) => {
     const browser = await loadChromium();
@@ -334,17 +348,15 @@ test(
         await page.waitForTimeout(200);
         const afterAck = await readEditor(page);
         assert.deepEqual(afterAck.sent, [MSG_A], "消息已发出");
-        // 当前错误行为：IME 收尾提交推进内容版本号，收尾守卫误判「用户动过」而放弃清空。
-        // 修复后应改为 editor === ""（或按产品语义保留，需在 spec 里定）。
         assert.equal(
           afterAck.editor,
-          MSG_A_COMMIT,
-          "【问题3变体】IME 收尾提交推进内容版本后，发送收尾放弃清空，文字留在输入框",
+          "",
+          "【问题3变体】IME 收尾提交属于组合内变化，不得被误判为用户改动而放弃清空",
         );
         assert.equal(
           afterAck.draft,
-          MSG_A_COMMIT,
-          "【问题3连带】已发送文字被收尾提交重新写回草稿",
+          "",
+          "【问题3连带】已发送文字与其收尾产物一并清掉，不写回草稿",
         );
         assert.deepEqual(errors, []);
       } catch (error) {

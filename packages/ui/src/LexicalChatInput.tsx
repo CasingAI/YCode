@@ -902,20 +902,36 @@ function TextContentPlugin({
  * 组合态登记插件：组合事件是唯一的事实源，其余插件只读这里的判定。
  * 见 docs/specs/composer-ime-composition-safety.md。
  */
-function ComposerCompositionGatePlugin() {
+function ComposerCompositionGatePlugin({
+  onCompositionStateChange,
+}: {
+  onCompositionStateChange?: (composing: boolean) => void;
+}) {
   const [editor] = useLexicalComposerContext();
+  // 回调经 ref 转发：组合事件监听只挂一次，不随调用方回调身份重建（重建会 dispose 门控状态）。
+  const stateChangeRef = useRef(onCompositionStateChange);
+  stateChangeRef.current = onCompositionStateChange;
 
   useEffect(() => {
-    const handleCompositionStart = () => notifyCompositionStart(editor);
+    const handleCompositionStart = () => {
+      notifyCompositionStart(editor);
+      stateChangeRef.current?.(true);
+    };
     // blur 兜底：部分输入法在失焦时直接中止组合、不发 compositionend，
     // 不兜底会让排队中的写入永远等不到回放。
-    const handleCompositionStop = () => notifyCompositionEnd(editor);
+    const handleCompositionStop = () => {
+      notifyCompositionEnd(editor);
+      // compositionend 同步期上报 false；排队的回放在随后的微任务里，
+      // 调用方如需「回放落定后」的快照，自行排微任务（见 ConversationComposer 收尾守卫）。
+      stateChangeRef.current?.(false);
+    };
 
     const unregisterRoot = editor.registerRootListener((rootElement, previousRootElement) => {
       if (previousRootElement && previousRootElement !== rootElement) {
         // root 换代时旧组合随元素一起消失，浏览器不会再补 compositionend；
         // 不在这里收尾，排队写入会永远等不到回放。
         notifyCompositionEnd(editor);
+        stateChangeRef.current?.(false);
       }
       previousRootElement?.removeEventListener("compositionstart", handleCompositionStart);
       previousRootElement?.removeEventListener("compositionend", handleCompositionStop);
@@ -1528,6 +1544,11 @@ interface LexicalChatInputProps {
   onCommandMentionChange?: (commandName: string | null) => void;
   /** mention（@/#）面板开关。v4 数据面未就绪时显式关闭，入口保留。 */
   enableMentionPanel?: boolean;
+  /**
+   * 组合态变化上报（compositionstart / compositionend、blur 与 root 换代兜底）。
+   * 业务层用于发送收尾的「组合代际守卫」，见 docs/specs/composer-ime-composition-safety.md 第五节。
+   */
+  onCompositionStateChange?: (composing: boolean) => void;
 }
 
 const EDITOR_THEME = {
@@ -1559,6 +1580,7 @@ export function LexicalChatInput({
   appSlashCommands,
   onCommandMentionChange,
   enableMentionPanel = true,
+  onCompositionStateChange,
 }: LexicalChatInputProps) {
   const inputMountedAtRef = useRef(Date.now());
   const lastReadyLogKeyRef = useRef<string | null>(null);
@@ -1678,7 +1700,7 @@ export function LexicalChatInput({
           <HistoryPlugin />
           <ComposerEditTargetPlugin />
           <PromptClipboardPlugin />
-          <ComposerCompositionGatePlugin />
+          <ComposerCompositionGatePlugin onCompositionStateChange={onCompositionStateChange} />
           <TextContentPlugin onChange={onChange} taskId={taskId} />
           <KeyboardPlugin
             onSubmit={handleSubmit}
