@@ -8,14 +8,17 @@ import zhCN from "../src/i18n/locales/zh-CN.js";
  * 「设置 → 网络 → 远程控制」高级配置分组的接线校验。
  *
  * 本包没有 DOM 渲染基建，沿用仓库的源码断言风格：只校验结构关键点，
- * 不作为浏览器交互验证。交互验收场景见 docs/specs/mobile-remote-control.md（35–39）。
+ * 不作为浏览器交互验证。交互验收场景见 docs/specs/mobile-remote-control.md（35–43）。
  */
 
 const groupSource = readFileSync(
   new URL("../src/settings/RemoteControlSettingsGroup.tsx", import.meta.url),
   "utf8",
 );
-const settingsPageSource = readFileSync(new URL("../src/SettingsPage.tsx", import.meta.url), "utf8");
+const settingsPageSource = readFileSync(
+  new URL("../src/SettingsPage.tsx", import.meta.url),
+  "utf8",
+);
 const publicSectionSource = readFileSync(
   new URL("../src/mobile-remote-control/PublicTunnelSection.tsx", import.meta.url),
   "utf8",
@@ -32,7 +35,11 @@ const specSource = readFileSync(
 test("设置组走远控服务 RPC，不走全局 settings patch（凭据不进 settings.json 链路）", () => {
   assert.match(groupSource, /useMobileRemoteControl/, "读写必须经远控服务的 hook");
   assert.match(groupSource, /view\.updateConfig/, "保存必须走 updateConfig 单一命令入口");
-  assert.doesNotMatch(groupSource, /useSettings|settingsStore|patchSettings/, "不允许接全局设置链路");
+  assert.doesNotMatch(
+    groupSource,
+    /useSettings|settingsStore|patchSettings/,
+    "不允许接全局设置链路",
+  );
 });
 
 test("Web 端没有远控服务时不渲染该分组", () => {
@@ -100,6 +107,34 @@ test("弹窗公网 tab：named 无子域名输入、凭据摘要或引导、未�
   );
 });
 
+test("named 配置完整性与清除：徽标共用判定，保存清空 token，支持清除配置", () => {
+  assert.match(groupSource, /isNamedPublicTunnelConfigured/);
+  assert.match(groupSource, /const namedConfigured = isNamedPublicTunnelConfigured\(config\)/);
+  assert.match(groupSource, /namedConfigured\s*\?\s*"settings\.remoteControl\.named\.configured"/);
+  assert.match(
+    groupSource,
+    /applyPatch\(patch\)\.then\(\(saved\) => \{[\s\S]*?if \(saved\) setLocalNamedToken\(""\)/,
+    "保存成功后清空 token 输入框，不在渲染层滞留凭据",
+  );
+  assert.match(groupSource, /handleNamedClear/);
+  assert.match(
+    groupSource,
+    /applyPatch\(\{ cloudflareNamedToken: null, cloudflarePublicUrl: null \}\)/,
+    "清除配置同时撤销 token 与公网地址",
+  );
+  assert.match(groupSource, /onClick=\{handleNamedClear\}/);
+  assert.match(groupSource, /settings\.remoteControl\.named\.clear/);
+  assert.match(groupSource, /settings\.remoteControl\.named\.target/);
+});
+
+test("创建公网链接不占用全局 pending，创建期间取消与停止仍可点", () => {
+  assert.match(hookSource, /if \(action !== "createPublicUrl"\) setPending\(true\)/);
+  assert.match(
+    hookSource,
+    /if \(action !== "createPublicUrl" && mountedRef\.current\) setPending\(false\)/,
+  );
+});
+
 test("hook 提供 updateConfig 且只对它冒泡异常（其余动作的失败由状态事件广播）", () => {
   assert.match(hookSource, /updateConfig: \(patch: MobileRemoteControlConfigPatch\)/);
   assert.match(
@@ -115,6 +150,8 @@ test("中英文提供设置分组所需的全部文案", () => {
     "mobileRemote.public.providerHint.cloudflare-named",
     "mobileRemote.public.named.summary",
     "mobileRemote.public.named.needsConfig",
+    "mobileRemote.public.named.target",
+    "mobileRemote.public.named.portDrift",
     "settings.remoteControl.title",
     "settings.remoteControl.description",
     "settings.remoteControl.port.label",
@@ -131,6 +168,8 @@ test("中英文提供设置分组所需的全部文案", () => {
     "settings.remoteControl.named.publicUrlPlaceholder",
     "settings.remoteControl.named.configured",
     "settings.remoteControl.named.notConfigured",
+    "settings.remoteControl.named.target",
+    "settings.remoteControl.named.clear",
     "settings.remoteControl.portRestart.title",
     "settings.remoteControl.portRestart.body",
     "settings.remoteControl.portRestart.confirm",

@@ -146,29 +146,75 @@ export function validatePublicTunnelParams(params: PublicTunnelCreateParams): st
   return undefined;
 }
 
-/** 归一化用户填写的 named 公网地址：去空白、去尾部斜杠，落盘与拼链接用同一形态。 */
+/**
+ * named 隧道是否已配置完整：token 与公网地址缺一不可。
+ *
+ * 设置里的"已配置"徽标与弹窗里的创建按钮共用这一判定——只保存 token 或只保存
+ * 地址时链接都不可达，不能一边显示已配置、另一边禁用创建。
+ */
+export function isNamedPublicTunnelConfigured(config: {
+  cloudflareNamedTokenSet?: boolean | undefined;
+  cloudflarePublicUrl?: string | undefined;
+}): boolean {
+  return Boolean(config.cloudflareNamedTokenSet && config.cloudflarePublicUrl?.trim());
+}
+
+/**
+ * 校验 named 隧道目标端口是否与固定端口一致。
+ *
+ * Cloudflare 面板的 Public Hostname 只能指向一个本地端口（用户的固定端口）。
+ * 固定端口被占用时远控本次会临时让位到其它端口；此时 tunnel 即使连上，
+ * 流量也会被 Cloudflare 转回固定端口，公网链接实际不可用，必须在启动前拦下。
+ */
+export function validatePublicTunnelPort(params: {
+  provider: PublicTunnelProviderId;
+  port: number;
+  fixedPort?: number | undefined;
+}): string | undefined {
+  if (params.provider !== "cloudflare-named" || params.fixedPort === undefined) return undefined;
+  if (params.port === params.fixedPort) return undefined;
+  return `远控固定端口 ${params.fixedPort} 被占用，本次临时改用端口 ${params.port}；Cloudflare 自建隧道的 Public Hostname 仍指向固定端口 ${params.fixedPort}，无法转发。请先释放端口 ${params.fixedPort}，或改用其他隧道服务商`;
+}
+
+/** 归一化用户填写的 named 公网地址：去空白、规范 origin（去尾部斜杠、主机名小写）。 */
 export function normalizeNamedPublicUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, "");
+  const trimmed = raw.trim();
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
 }
 
 /**
  * 校验 named 公网地址；返回可读错误，undefined 表示通过。
  *
  * named 模式的地址 YCode 解析不到，只能靠用户填对，所以格式必须当场拦下：
- * 空值、非 https、拼不出来的地址都直接报错，不留给启动阶段才失败。
+ * 只接受 https origin（`https://域名[:端口]`），路径/查询/片段/用户名密码都会让
+ * `buildPublicAccessUrl` 拼出畸形链接或指向错误入口，直接拒绝，不留给启动阶段才失败。
  */
 export function validateNamedPublicUrl(raw: string | undefined): string | undefined {
   const publicUrl = raw?.trim();
   if (!publicUrl) {
     return "尚未配置公网地址，请先在设置 → 网络 → 远程控制里填写 Cloudflare 面板 Public Hostname 的地址";
   }
+  let parsed: URL;
   try {
-    const parsed = new URL(publicUrl);
-    if (parsed.protocol !== "https:") {
-      return "公网地址必须是 https:// 开头的完整地址";
-    }
+    parsed = new URL(publicUrl);
   } catch {
     return "公网地址格式不正确，请填写完整的 https 地址（含域名）";
+  }
+  if (parsed.protocol !== "https:") {
+    return "公网地址必须是 https:// 开头的完整地址";
+  }
+  if (!parsed.hostname) {
+    return "公网地址格式不正确，请填写完整的 https 地址（含域名）";
+  }
+  if (parsed.username || parsed.password) {
+    return "公网地址不能包含用户名或密码，只填写 https://域名";
+  }
+  if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+    return "公网地址只填写 https://域名（可带端口），不要包含路径、查询参数或 # 片段";
   }
   return undefined;
 }

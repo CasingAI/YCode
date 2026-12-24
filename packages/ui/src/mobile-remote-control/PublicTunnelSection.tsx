@@ -3,10 +3,12 @@ import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
 import {
   PUBLIC_TUNNEL_PROVIDERS,
   findPublicTunnelProvider,
+  isNamedPublicTunnelConfigured,
   validatePublicTunnelParams,
   type PublicTunnelProviderId,
 } from "@zcode/services";
 import {
+  TID_MOBILE_REMOTE_PUBLIC_CANCEL,
   TID_MOBILE_REMOTE_PUBLIC_CLOSE,
   TID_MOBILE_REMOTE_PUBLIC_COPY,
   TID_MOBILE_REMOTE_PUBLIC_CREATE,
@@ -40,8 +42,9 @@ import { AccessCard } from "@/mobile-remote-control/AccessCard.js";
  * Provider 目录读的是服务层的 `PUBLIC_TUNNEL_PROVIDERS`，UI 不维护第二份清单；
  * 子域名的合法性也用服务层同一套校验，不在 UI 里另写一份正则。
  *
- * 失败展示：Host 的 error 首行是人话摘要（含识别出的限流处置建议），
- * 其余是隧道进程原始输出，折叠在「查看原始日志」里，不再整段撑满弹窗。
+ * 失败展示：错误只归属失败时使用的 Provider，切走即隐藏、切回仍可见；
+ * Host 的 error 首行是完整人话摘要（含退出码/归因/最后一行原因），其余是隧道进程
+ * 原始输出，折叠在「查看原始日志」里，不再整段撑满弹窗。
  */
 export function PublicTunnelSection({ view }: { view: MobileRemoteControlView }) {
   const { intl } = useZCodeIntl();
@@ -54,8 +57,6 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
   const [subdomain, setSubdomain] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [rawLogOpen, setRawLogOpen] = useState(false);
-  /** 用户点了「改用固定域名隧道」后收起错误、回到表单；换一条错误会重新展开。 */
-  const [errorDismissed, setErrorDismissed] = useState(false);
 
   useEffect(() => {
     setProvider(status.config.defaultPublicProvider);
@@ -67,13 +68,18 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
   const descriptor = findPublicTunnelProvider(provider);
   const needsSubdomain = descriptor?.requiresSubdomain ?? false;
   const needsCredential = descriptor?.requiresToken ?? false;
-  // named 的凭据在设置里配置，弹窗创建时不收集参数：没配好就本地禁用创建并引导过去。
-  const namedConfigured =
-    status.config.cloudflareNamedTokenSet && Boolean(status.config.cloudflarePublicUrl);
+  // named 的凭证在设置里配置，弹窗创建时不收集参数；token 与公网地址都齐才算已配置。
+  const namedConfigured = isNamedPublicTunnelConfigured(status.config);
+  // 可替代动作按目录生成：当前 Provider 与尚未配齐凭据的 named 不出现。
+  const alternativeProviders = PUBLIC_TUNNEL_PROVIDERS.filter(
+    (item) => item.id !== provider && (!item.requiresToken || namedConfigured),
+  );
 
-  // 错误按首个换行拆成「摘要 + 原始日志」：首行是 Host 拼的可读原因，
-  // 其余是进程输出。没有换行就只有摘要、没有日志区。
-  const rawError = publicStatus?.state === "error" ? (publicStatus.error ?? "") : "";
+  // 错误归属失败时的 Provider：切换下拉后旧错误不应挂在另一个表单上。
+  const rawError =
+    publicStatus?.state === "error" && publicStatus.provider === provider
+      ? (publicStatus.error ?? "")
+      : "";
   const newlineIndex = rawError.indexOf("\n");
   const errorSummary =
     rawError.length > 0
@@ -85,9 +91,21 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
   const errorLog = newlineIndex === -1 ? null : rawError.slice(newlineIndex + 1);
 
   useEffect(() => {
-    setErrorDismissed(false);
     setRawLogOpen(false);
   }, [rawError]);
+
+  // named 的 Public Hostname 只能指向固定端口：临时让位时创建必然失败，本地先拦下。
+  const namedTargetPort = status.config.port ?? status.port;
+  const namedPortDriftMessage =
+    provider === "cloudflare-named" &&
+    status.port !== undefined &&
+    status.config.port !== undefined &&
+    status.port !== status.config.port
+      ? intl.formatMessage(
+          { id: "mobileRemote.public.named.portDrift" },
+          { fixedPort: status.config.port, port: status.port },
+        )
+      : null;
 
   const handleCreate = () => {
     if (!remoteRunning) return;
@@ -103,6 +121,12 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
       provider,
       ...(needsSubdomain && trimmed ? { subdomain: trimmed } : {}),
     });
+  };
+
+  const handleSwitchProvider = (next: PublicTunnelProviderId): void => {
+    setProvider(next);
+    setFormError(null);
+    setRawLogOpen(false);
   };
 
   if (publicUrl) {
@@ -142,7 +166,7 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      {errorSummary && !errorDismissed ? (
+      {errorSummary ? (
         <div
           data-testid={TID_MOBILE_REMOTE_PUBLIC_ERROR}
           role="alert"
@@ -161,20 +185,25 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
             >
               {intl.formatMessage({ id: "mobileRemote.retry" })}
             </Button>
-            {provider !== "localtunnel" ? (
+            {alternativeProviders.map((item) => (
               <Button
+                key={item.id}
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => {
-                  setProvider("localtunnel");
-                  setFormError(null);
-                  setErrorDismissed(true);
-                }}
+                disabled={creating || view.pending}
+                onClick={() => handleSwitchProvider(item.id)}
               >
-                {intl.formatMessage({ id: "mobileRemote.public.switchProvider" })}
+                {intl.formatMessage(
+                  { id: "mobileRemote.public.switchToProvider" },
+                  {
+                    provider: intl.formatMessage({
+                      id: `mobileRemote.public.provider.${item.id}`,
+                    }),
+                  },
+                )}
               </Button>
-            ) : null}
+            ))}
           </div>
           {errorLog ? (
             <div>
@@ -209,10 +238,7 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
           </Label>
           <Select
             value={provider}
-            onValueChange={(next) => {
-              setProvider(next as PublicTunnelProviderId);
-              setFormError(null);
-            }}
+            onValueChange={(next) => handleSwitchProvider(next as PublicTunnelProviderId)}
             disabled={creating || view.pending}
           >
             <SelectTrigger
@@ -240,12 +266,25 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
 
         {/* named 的凭据在设置里配置：这里只显示摘要或引导，创建参数由宿主从落盘配置取。 */}
         {needsCredential ? (
-          <div className="rounded-lg bg-surface px-3 py-2">
+          <div className="flex flex-col gap-1 rounded-lg bg-surface px-3 py-2">
             {namedConfigured ? (
-              <p className="text-ui-xs break-all text-foreground-subtle">
-                {intl.formatMessage({ id: "mobileRemote.public.named.summary" })}{" "}
-                <span className="font-mono">{status.config.cloudflarePublicUrl}</span>
-              </p>
+              <>
+                <p className="text-ui-xs break-all text-foreground-subtle">
+                  {intl.formatMessage({ id: "mobileRemote.public.named.summary" })}{" "}
+                  <span className="font-mono">{status.config.cloudflarePublicUrl}</span>
+                </p>
+                {namedTargetPort !== undefined ? (
+                  <p className="text-ui-xs text-foreground-subtlest">
+                    {intl.formatMessage(
+                      { id: "mobileRemote.public.named.target" },
+                      { port: namedTargetPort },
+                    )}
+                  </p>
+                ) : null}
+                {namedPortDriftMessage ? (
+                  <p className="text-ui-xs text-destructive">{namedPortDriftMessage}</p>
+                ) : null}
+              </>
             ) : (
               <p className="text-ui-xs text-foreground-subtlest">
                 {intl.formatMessage({ id: "mobileRemote.public.named.needsConfig" })}
@@ -283,23 +322,40 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
 
         {formError ? <p className="text-ui-sm break-words text-destructive">{formError}</p> : null}
 
-        <Button
-          type="button"
-          variant="default"
-          className="w-full"
-          data-testid={TID_MOBILE_REMOTE_PUBLIC_CREATE}
-          disabled={
-            !remoteRunning || creating || view.pending || (needsCredential && !namedConfigured)
-          }
-          onClick={handleCreate}
-        >
+        <div className="flex gap-2">
+          <Button
+            type="button"
+            variant="default"
+            className="flex-1"
+            data-testid={TID_MOBILE_REMOTE_PUBLIC_CREATE}
+            disabled={
+              !remoteRunning ||
+              creating ||
+              view.pending ||
+              Boolean(namedPortDriftMessage) ||
+              (needsCredential && !namedConfigured)
+            }
+            onClick={handleCreate}
+          >
+            {creating ? (
+              <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
+            ) : null}
+            {intl.formatMessage({
+              id: creating ? "mobileRemote.public.creating" : "mobileRemote.public.create",
+            })}
+          </Button>
           {creating ? (
-            <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
+            <Button
+              type="button"
+              variant="outline"
+              data-testid={TID_MOBILE_REMOTE_PUBLIC_CANCEL}
+              disabled={view.pending}
+              onClick={() => void view.closePublicUrl()}
+            >
+              {intl.formatMessage({ id: "mobileRemote.public.cancel" })}
+            </Button>
           ) : null}
-          {intl.formatMessage({
-            id: creating ? "mobileRemote.public.creating" : "mobileRemote.public.create",
-          })}
-        </Button>
+        </div>
         {remoteRunning ? null : (
           <p className="text-ui-xs text-foreground-subtlest">
             {intl.formatMessage({ id: "mobileRemote.public.needsRunning" })}

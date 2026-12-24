@@ -7,6 +7,7 @@ import { after, before, describe, it } from "node:test";
 import { ServiceCollection } from "@zcode/services";
 import type { MobileRemoteControlStatus, PublicTunnelStatus } from "@zcode/services";
 import { createMemoryMobileRemoteControlStateStore } from "@zcode/services/node";
+import type { MobileRemoteControlStateStore } from "@zcode/services/node";
 import type { LocaltunnelClient } from "localtunnel";
 import { createMobileRemoteControlRuntime } from "../src/host/mobileRemoteControlService.js";
 import { createFakeTunnelBinary, fakeTunnelSupported } from "./helpers/fakeTunnelBinary.js";
@@ -23,6 +24,7 @@ function createRuntime(
       host: string;
       port: number;
     }) => LocaltunnelClient;
+    stateStore?: MobileRemoteControlStateStore;
   } = {},
 ) {
   return createMobileRemoteControlRuntime({
@@ -31,7 +33,7 @@ function createRuntime(
     exposeServices: () => () => undefined,
     logger: silentLogger,
     logRpc: () => undefined,
-    stateStore: createMemoryMobileRemoteControlStateStore(),
+    stateStore: options.stateStore ?? createMemoryMobileRemoteControlStateStore(),
     resolveTunnelBinaryPath: () => options.tunnelBinaryPath,
     ...(options.createLocaltunnelClient
       ? { createLocaltunnelClient: options.createLocaltunnelClient }
@@ -176,6 +178,89 @@ describe("公网链接的运行时行为", () => {
       assert.equal(again.public?.state, "running");
       assert.match(again.public?.url ?? "", /^https:\/\/my-fixed-name\.loca\.lt\/\?token=/);
       assert.deepEqual(requested, ["my-fixed-name", "my-fixed-name"]);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("localtunnel 子域名只在成功建立后落盘：失败不污染，重试成功才写入", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    let attempts = 0;
+    const runtime = createRuntime({
+      stateStore,
+      createLocaltunnelClient: (options) => {
+        attempts += 1;
+        const client = new FakeLocaltunnelClient();
+        queueMicrotask(() => {
+          // 第一次模拟名字被占用：服务端返回了另一个随机子域名。
+          client.emit(
+            "url",
+            attempts === 1
+              ? "https://someone-else.loca.lt"
+              : `https://${options.subdomain}.loca.lt`,
+          );
+        });
+        return client as unknown as LocaltunnelClient;
+      },
+    });
+    try {
+      await runtime.service.start();
+      const failed = await runtime.service.createPublicUrl({
+        provider: "localtunnel",
+        subdomain: "taken-name",
+      });
+      assert.equal(failed.public?.state, "error");
+      assert.match(failed.public?.error ?? "", /已被占用/);
+      assert.equal((await stateStore.read())?.publicSubdomain, undefined);
+
+      const created = await runtime.service.createPublicUrl({
+        provider: "localtunnel",
+        subdomain: "taken-name",
+      });
+      assert.equal(created.public?.state, "running");
+      assert.equal((await stateStore.read())?.publicSubdomain, "taken-name");
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("localtunnel 自动生成失败不落盘，重试会生成新的候选", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const candidates: string[] = [];
+    let attempts = 0;
+    const runtime = createRuntime({
+      stateStore,
+      createLocaltunnelClient: (options) => {
+        attempts += 1;
+        candidates.push(options.subdomain);
+        const client = new FakeLocaltunnelClient();
+        queueMicrotask(() => {
+          client.emit(
+            "url",
+            attempts === 1
+              ? "https://occupied-name.loca.lt"
+              : `https://${options.subdomain}.loca.lt`,
+          );
+        });
+        return client as unknown as LocaltunnelClient;
+      },
+    });
+    try {
+      await runtime.service.start();
+      const failed = await runtime.service.createPublicUrl({ provider: "localtunnel" });
+      assert.equal(failed.public?.state, "error");
+      assert.equal((await stateStore.read())?.publicSubdomain, undefined);
+      assert.equal(candidates.length, 1);
+
+      const created = await runtime.service.createPublicUrl({ provider: "localtunnel" });
+      assert.equal(created.public?.state, "running");
+      assert.equal(candidates.length, 2);
+      assert.notEqual(candidates[0], candidates[1]);
+      assert.equal((await stateStore.read())?.publicSubdomain, candidates[1]);
+      assert.match(
+        created.public?.url ?? "",
+        new RegExp(`^https://${String(candidates[1])}\\.loca\\.lt/\\?token=`),
+      );
     } finally {
       runtime.dispose();
     }

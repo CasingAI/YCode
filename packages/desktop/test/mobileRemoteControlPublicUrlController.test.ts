@@ -239,6 +239,86 @@ describe("公网链接控制器：创建与关闭不能交叉", () => {
     assert.match(controller.status?.error ?? "", /隧道进程已退出/);
   });
 
+  it("named 端口漂移时直接报错且不启动隧道，提示包含当前与固定端口", async () => {
+    const { starter, calls } = createStarter();
+    const controller = createPublicUrlController({
+      resolveBinaryPath: () => undefined,
+      logger: silentLogger,
+      onStatus: () => undefined,
+      startTunnel: starter,
+    });
+
+    await controller.create(
+      {
+        provider: "cloudflare-named",
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+      },
+      () => ({
+        ...runningContext(),
+        port: 40000,
+        fixedPort: 53211,
+      }),
+    );
+
+    assert.equal(calls.length, 0);
+    assert.equal(controller.status?.state, "error");
+    assert.match(controller.status?.error ?? "", /53211/);
+    assert.match(controller.status?.error ?? "", /40000/);
+    assert.match(controller.status?.error ?? "", /Public Hostname/);
+  });
+
+  it("named 端口与固定端口一致时正常启动，公网地址取配置入口", async () => {
+    const { starter, calls, resolveAt } = createStarter();
+    const controller = createPublicUrlController({
+      resolveBinaryPath: () => undefined,
+      logger: silentLogger,
+      onStatus: () => undefined,
+      startTunnel: starter,
+    });
+
+    const creating = controller.create(
+      {
+        provider: "cloudflare-named",
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+      },
+      () => ({
+        ...runningContext(),
+        port: 53211,
+        fixedPort: 53211,
+      }),
+    );
+    assert.equal(calls.length, 1);
+    resolveAt(0, createHandle("https://rme.example.com").handle);
+    await creating;
+
+    assert.equal(controller.status?.state, "running");
+    assert.match(controller.status?.url ?? "", /^https:\/\/rme\.example\.com\/\?token=/);
+  });
+
+  it("端口漂移不拦其它 Provider：Quick 仍可正常创建", async () => {
+    const { starter, calls, resolveAt } = createStarter();
+    const controller = createPublicUrlController({
+      resolveBinaryPath: () => undefined,
+      logger: silentLogger,
+      onStatus: () => undefined,
+      startTunnel: starter,
+    });
+
+    const creating = controller.create({ provider: "cloudflare-quick" }, () => ({
+      ...runningContext(),
+      port: 40000,
+      fixedPort: 53211,
+    }));
+    assert.equal(calls.length, 1);
+    resolveAt(0, createHandle("https://quick.trycloudflare.com").handle);
+    await creating;
+
+    assert.equal(controller.status?.state, "running");
+    assert.match(controller.status?.url ?? "", /quick\.trycloudflare\.com/);
+  });
+
   it("远控没开时直接报错，不去起隧道", async () => {
     const { starter, calls } = createStarter();
     const controller = createPublicUrlController({

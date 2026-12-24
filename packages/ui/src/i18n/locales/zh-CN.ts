@@ -2259,7 +2259,7 @@ const zhCN: Record<string, string> = {
     "手机或电脑浏览器远程访问当前工作区的高级配置。配置保存在本机，凭据不随通用配置导出。",
   "settings.remoteControl.port.label": "固定端口",
   "settings.remoteControl.port.description":
-    "首次开启远程控制时选定并固定，链接因此跨重启可用。运行中修改会重建监听并断开已连接的设备。",
+    "首次开启远程控制时选定并固定，链接因此跨重启可用。运行中修改会重建监听、断开已连接的设备并关闭当前公网链接；清空后下次开启重新选定。",
   "settings.remoteControl.port.placeholder": "例如 53211",
   "settings.remoteControl.preferredAddress.label": "首选网卡地址",
   "settings.remoteControl.preferredAddress.description":
@@ -2269,14 +2269,17 @@ const zhCN: Record<string, string> = {
   "settings.remoteControl.defaultProvider.description": "弹窗里创建公网链接时默认选中的隧道。",
   "settings.remoteControl.named.title": "自建 Cloudflare Tunnel",
   "settings.remoteControl.named.description":
-    "用你自己 Cloudflare 账号的 Tunnel 建立公网入口：在 Dashboard（Zero Trust → Networks → Tunnels）创建隧道后粘贴 connector token，并把面板 Public Hostname 的服务指向 http://127.0.0.1:<固定端口>。",
+    "用你自己 Cloudflare 账号的 Tunnel 建立公网入口：在 Dashboard（Zero Trust → Networks → Tunnels）创建隧道后粘贴 connector token，并把面板 Public Hostname 的服务指向 http://127.0.0.1:<固定端口>。token 与公网地址都填好才算配置完成。",
   "settings.remoteControl.named.tokenPlaceholder": "粘贴 Dashboard 提供的 Tunnel token",
   "settings.remoteControl.named.publicUrlPlaceholder": "https://rme.example.com",
+  "settings.remoteControl.named.target":
+    "Cloudflare 面板的 Public Hostname 请指向 http://127.0.0.1:{port}。",
   "settings.remoteControl.named.configured": "已配置",
   "settings.remoteControl.named.notConfigured": "未配置",
+  "settings.remoteControl.named.clear": "清除配置",
   "settings.remoteControl.portRestart.title": "重建远程控制监听？",
   "settings.remoteControl.portRestart.body":
-    "修改端口会按新端口重建监听：已连接的设备会断开，需要用新链接重新打开。访问令牌不变。",
+    "修改端口会按新端口重建监听：已连接的设备会断开，当前公网链接也会关闭，需要用新链接重新打开。访问令牌不变。",
   "settings.remoteControl.portRestart.confirm": "重建监听",
   "settings.remoteControl.portRestart.cancel": "取消",
   "settings.desktopChromiumHardwareAcceleration": "Chrome 硬件加速",
@@ -7009,7 +7012,7 @@ const zhCN: Record<string, string> = {
     "通过加密隧道把这份远程控制暴露到公网，手机不用和电脑连同一个 Wi-Fi 也能打开。",
   "mobileRemote.public.badge": "公网",
   "mobileRemote.public.qrHint": "手机扫码即可打开，不要求同一 Wi-Fi。",
-  "mobileRemote.public.switchProvider": "改用固定域名隧道",
+  "mobileRemote.public.switchToProvider": "改用 {provider}",
   "mobileRemote.public.rawLog": "查看原始日志",
   "mobileRemote.public.providerLabel": "隧道服务商",
   "mobileRemote.public.provider.cloudflare-quick": "Cloudflare 临时隧道",
@@ -7022,14 +7025,19 @@ const zhCN: Record<string, string> = {
   "mobileRemote.public.providerHint.cloudflare-named":
     "用你自己 Cloudflare 账号里的 Tunnel 建立入口，公网地址完全固定；先在 设置 → 网络 → 远程控制 里配置凭据。",
   "mobileRemote.public.named.summary": "凭据来自设置 → 网络 → 远程控制，公网地址：",
+  "mobileRemote.public.named.target":
+    "Cloudflare 面板的 Public Hostname 需指向 http://127.0.0.1:{port}。",
+  "mobileRemote.public.named.portDrift":
+    "固定端口 {fixedPort} 被占用，本次远控临时使用端口 {port}；自建隧道仍会指向固定端口，请先释放端口或改用其他隧道服务商。",
   "mobileRemote.public.named.needsConfig":
-    "还没有配置自建隧道的凭据：先到 设置 → 网络 → 远程控制 里粘贴 Cloudflare Dashboard 的 Tunnel token，并填写面板 Public Hostname 的公网地址。",
+    "还没有配置自建隧道的凭据：先到 设置 → 网络 → 远程控制 里粘贴 Cloudflare Dashboard 的 Tunnel token，并填写面板 Public Hostname 的公网地址，两项都填好才算配置完成。",
   "mobileRemote.public.subdomainLabel": "公网子域名",
   "mobileRemote.public.subdomainPlaceholder": "留空则沿用上次的子域名，例如 ycode-a1b2c3d4",
   "mobileRemote.public.subdomainHint":
     "只能包含小写字母、数字和连字符。子域名就是公网地址本身，填了就固定成这个。",
   "mobileRemote.public.create": "创建公网链接",
   "mobileRemote.public.creating": "创建中…",
+  "mobileRemote.public.cancel": "取消",
   "mobileRemote.public.close": "关闭公网链接",
   "mobileRemote.public.copy": "复制公网链接",
   "mobileRemote.public.qrAlt": "公网链接二维码",

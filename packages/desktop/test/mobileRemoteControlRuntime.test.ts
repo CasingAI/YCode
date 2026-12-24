@@ -348,6 +348,121 @@ describe("mobile remote control runtime", () => {
     }
   });
 
+  it("固定端口被占用且使用 named 时：直接报端口漂移，不启动隧道；其它 Provider 仍可用", async () => {
+    const blocker = createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, "0.0.0.0", () => resolve()));
+    const blockedPort = (blocker.address() as AddressInfo).port;
+    const stateStore = createMemoryMobileRemoteControlStateStore({
+      enabled: true,
+      port: blockedPort,
+      token: "persisted-token",
+      cloudflareNamedToken: "cf-token",
+      cloudflarePublicUrl: "https://rme.example.com",
+    });
+    let tunnelCalls = 0;
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async (params) => {
+        tunnelCalls += 1;
+        return {
+          url:
+            params.provider === "cloudflare-quick"
+              ? "https://quick.trycloudflare.com"
+              : "https://rme.example.com",
+          stop: async () => undefined,
+        };
+      },
+    });
+    try {
+      const status = await runtime.service.start();
+      assert.equal(status.state, "running");
+      assert.notEqual(status.port, blockedPort);
+
+      const blocked = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
+      assert.equal(blocked.state, "running");
+      assert.equal(blocked.public?.state, "error");
+      assert.match(blocked.public?.error ?? "", new RegExp(String(blockedPort)));
+      assert.match(blocked.public?.error ?? "", new RegExp(String(status.port)));
+      assert.equal(tunnelCalls, 0);
+
+      const quick = await runtime.service.createPublicUrl({ provider: "cloudflare-quick" });
+      assert.equal(quick.public?.state, "running");
+      assert.equal(tunnelCalls, 1);
+    } finally {
+      runtime.dispose();
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  it("named 凭据变化时关闭当前 named 公网隧道并清空状态，不影响其它 Provider", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    let stopCount = 0;
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async (params) => ({
+        url:
+          params.provider === "cloudflare-named"
+            ? (params.publicUrl ?? "")
+            : "https://quick.trycloudflare.com",
+        stop: async () => {
+          stopCount += 1;
+        },
+      }),
+    });
+    try {
+      await runtime.service.start();
+      await runtime.service.updateConfig({
+        cloudflareNamedToken: "cf-token",
+        cloudflarePublicUrl: "https://rme.example.com/",
+      });
+      const created = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
+      assert.equal(created.public?.state, "running");
+      assert.equal(stopCount, 0);
+
+      const changed = await runtime.service.updateConfig({
+        cloudflarePublicUrl: "https://new.example.com",
+      });
+      assert.equal(changed.state, "running");
+      assert.equal(changed.public, undefined);
+      assert.equal(stopCount, 1);
+
+      const quick = await runtime.service.createPublicUrl({ provider: "cloudflare-quick" });
+      assert.equal(quick.public?.state, "running");
+      const cleared = await runtime.service.updateConfig({
+        cloudflareNamedToken: null,
+        cloudflarePublicUrl: null,
+      });
+      assert.equal(cleared.public?.state, "running");
+      assert.match(cleared.public?.url ?? "", /quick\.trycloudflare\.com/);
+      assert.equal(stopCount, 1);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("named 凭据变化也清空 named 失败态", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async () => {
+        throw new Error("named 启动失败");
+      },
+    });
+    try {
+      await runtime.service.start();
+      await runtime.service.updateConfig({
+        cloudflareNamedToken: "cf-token",
+        cloudflarePublicUrl: "https://rme.example.com",
+      });
+      const failed = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
+      assert.equal(failed.public?.state, "error");
+      const cleared = await runtime.service.updateConfig({ cloudflareNamedToken: null });
+      assert.equal(cleared.public, undefined);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it("手机连接计入 connectedClients，断开后归零", async () => {
     const runtime = createRuntime();
     let socket: WebSocket | undefined;
@@ -558,10 +673,7 @@ describe("mobile remote control runtime", () => {
     const runtime = createRuntime({ stateStore });
     try {
       await assert.rejects(runtime.service.updateConfig({ port: 70000 }), /端口/);
-      await assert.rejects(
-        runtime.service.updateConfig({ preferredAddress: "not-an-ip" }),
-        /IPv4/,
-      );
+      await assert.rejects(runtime.service.updateConfig({ preferredAddress: "not-an-ip" }), /IPv4/);
       await assert.rejects(
         runtime.service.updateConfig({ cloudflarePublicUrl: "not-a-url" }),
         /公网地址/,

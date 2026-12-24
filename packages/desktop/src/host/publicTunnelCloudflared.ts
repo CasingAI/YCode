@@ -98,6 +98,22 @@ interface CloudflaredSpawnSpec {
 }
 
 /**
+ * 组装启动失败文案：首行是可读摘要，后续行是原始输出。
+ *
+ * UI 按首个换行拆「摘要 + 原始日志」，所以真实原因/处置建议必须留在首行，
+ * 不能以冒号结尾把原因丢进折叠区。没有识别出归因时用最后一行输出作摘要原因。
+ */
+export function formatStartupFailureMessage(
+  base: string,
+  attribution: string | undefined,
+  recentLines: string[],
+): string {
+  const hint = attribution ?? recentLines.at(-1);
+  const summary = hint ? `${base}：${hint}` : base;
+  return recentLines.length > 0 ? `${summary}\n${recentLines.join("\n")}` : summary;
+}
+
+/**
  * spawn cloudflared 并等待就绪；两种隧道模式共用的生命周期骨架。
  *
  * 失败一律抛可读错误：二进制缺失、启动超时、子进程立刻退出，
@@ -162,8 +178,16 @@ async function spawnCloudflaredAndWait(spec: CloudflaredSpawnSpec): Promise<Publ
       if (recentLines.length > 0) {
         spec.logger.warn("public tunnel startup output", { lines: recentLines });
       }
-      const detail = recentLines.length > 0 ? `：\n${recentLines.join("\n")}` : "";
-      reject(new Error(`隧道启动超时（${spec.timeoutMs / 1000} 秒）${detail}`));
+      const attribution = spec.attributeFailure?.(startupOutput);
+      reject(
+        new Error(
+          formatStartupFailureMessage(
+            `隧道启动超时（${spec.timeoutMs / 1000} 秒）`,
+            attribution,
+            recentLines,
+          ),
+        ),
+      );
     }, spec.timeoutMs);
 
     /** 取消处理器；注册后再赋值，cleanup 需要能把它摘掉。 */
@@ -208,7 +232,9 @@ async function spawnCloudflaredAndWait(spec: CloudflaredSpawnSpec): Promise<Publ
       if (parsed !== undefined) finish(parsed);
     });
 
-    child.once("exit", (code: number | null) => {
+    // 用 close 而不是 exit：exit 可能在 stdout/stderr 缓冲排空之前触发，
+    // 那时 startupOutput 还是空的，错误摘要就只剩退出码。close 保证两路输出都已读完。
+    child.once("close", (code: number | null) => {
       // 修复依据 2026-11-30 真机复现：Cloudflare 对 Quick Tunnel 申请按来源地址限流，
       // cloudflared 打出「provisioning failed with status 429」后自行退出（code=1），
       // 用户此前只能看到裸退出码，无从判断是限流还是环境坏了。
@@ -218,12 +244,13 @@ async function spawnCloudflaredAndWait(spec: CloudflaredSpawnSpec): Promise<Publ
         spec.logger.warn("public tunnel startup output", { lines: recentLines });
       }
       const attribution = spec.attributeFailure?.(startupOutput);
-      const detail = [attribution, ...recentLines].filter(Boolean).join("\n");
       fail(
         new Error(
-          detail
-            ? `隧道进程已退出（code=${String(code)}）：\n${detail}`
-            : `隧道进程已退出（code=${String(code)}）`,
+          formatStartupFailureMessage(
+            `隧道进程已退出（code=${String(code)}）`,
+            attribution,
+            recentLines,
+          ),
         ),
       );
     });

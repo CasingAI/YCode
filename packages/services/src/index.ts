@@ -170,11 +170,13 @@ export {
   findPublicTunnelProvider,
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,
+  isNamedPublicTunnelConfigured,
   normalizeLocaltunnelSubdomain,
   normalizeNamedPublicUrl,
   parseQuickTunnelUrl,
   validateNamedPublicUrl,
   validatePublicTunnelParams,
+  validatePublicTunnelPort,
 } from "./mobile-remote-control/publicTunnel.js";
 export type {
   LocaltunnelOptions,

@@ -18,6 +18,7 @@ import {
   buildPublicAccessUrl,
   findPublicTunnelProvider,
   validatePublicTunnelParams,
+  validatePublicTunnelPort,
   type PublicTunnelCreateParams,
   type PublicTunnelStatus,
 } from "@zcode/services";
@@ -36,6 +37,8 @@ export interface PublicUrlContext {
   running: boolean;
   /** 远控监听端口；隧道目标端口。 */
   port: number | undefined;
+  /** 落盘的固定端口；named 面板只能指向它，用于拦住临时让位后的端口漂移。 */
+  fixedPort?: number | undefined;
   /** 本次监听的 token；公网链接复用它，公网与局域网因此是同一套凭据。 */
   token: string | undefined;
 }
@@ -237,6 +240,17 @@ export function createPublicUrlController(
         state: "error",
         error: `未知的隧道服务商：${params.provider}`,
       });
+      return;
+    }
+    // named 在 Cloudflare 面板里只能指向固定端口；固定端口被占临时让位时，
+    // 起隧道只会把公网流量转回错误端口，必须在启动前拦下。
+    const portError = validatePublicTunnelPort({
+      provider: params.provider,
+      port: context.port,
+      fixedPort: context.fixedPort,
+    });
+    if (portError) {
+      setStatus({ provider: params.provider, state: "error", error: portError });
       return;
     }
     const token = context.token;

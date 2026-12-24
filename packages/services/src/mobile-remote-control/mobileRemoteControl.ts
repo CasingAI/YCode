@@ -1,10 +1,7 @@
 import type { Event } from "@zcode/rpc";
 import { ServiceChannels } from "@zcode/shared";
 import { createServiceDescriptor } from "../descriptors.js";
-import {
-  findPublicTunnelProvider,
-  validateNamedPublicUrl,
-} from "./publicTunnel.js";
+import { findPublicTunnelProvider, validateNamedPublicUrl } from "./publicTunnel.js";
 import type {
   PublicTunnelCreateParams,
   PublicTunnelProviderId,
@@ -50,8 +47,11 @@ export interface MobileRemoteControlStatus {
   /**
    * 公网临时链接状态（可选）。
    *
-   * 它是本状态的**增量视图**而不是独立状态轴：公网隧道转发的就是远控服务本身，
-   * 因此 `public` 存在 ⟺ `state === "running"`。公网链接不落盘，重启后不恢复。
+   * 它是本状态的**增量视图**而不是独立状态轴：`public.state === "running"`
+   * 只能出现在远控 `state === "running"` 时；远控停止/暂停会清空 `public`。
+   * 对 stopped 状态直接调用 `createPublicUrl` 只在该增量字段上报 error，
+   * 不改变远控 `state`（下次启动前清空），因此 `public` 存在不等价于 running。
+   * 公网链接不落盘，重启后不恢复。
    */
   public?: PublicTunnelStatus;
   /**
@@ -115,7 +115,7 @@ export interface MobileRemoteControlPersistedState {
    * 固定公网子域名（localtunnel）。
    *
    * 子域名决定公网地址本身：`https://<子域名>.loca.lt`。它必须跨重启固定，
-   * 否则用户收藏的链接每次都变。因此它在创建隧道时确定并落盘，下次直接复用。
+   * 否则用户收藏的链接每次都变。因此它只在隧道实际建立成功后落盘，失败不污染落盘值。
    */
   publicSubdomain?: string;
   /**
@@ -174,7 +174,8 @@ export interface IMobileRemoteControlService {
    *
    * 全部配置落盘到 mobile-remote-control.json（凭据不进 settings.json），
    * 返回值与后续事件都带最新的 config 快照。端口在运行中被修改时按同 token
-   * 重建监听（已连接设备会断开）；其余配置立即生效或下次使用时生效。
+   * 重建监听并关闭当前公网链接（已连接设备会断开）；named 凭据发生变化时
+   * 关闭并清空当前属于 cloudflare-named 的公网状态，避免旧隧道沿用旧配置。
    * 参数非法抛带可读文案的 Error（文案由 validateRemoteControlConfigPatch 提供）。
    */
   updateConfig(patch: MobileRemoteControlConfigPatch): Promise<MobileRemoteControlStatus>;

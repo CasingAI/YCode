@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   PUBLIC_TUNNEL_PROVIDERS,
+  isNamedPublicTunnelConfigured,
   validateRemoteControlConfigPatch,
   type MobileRemoteControlConfigPatch,
   type PublicTunnelProviderId,
@@ -45,9 +46,7 @@ export function RemoteControlSettingsGroup() {
   // 每行独立本地草稿（对齐 NetworkSettingsSection 的「填写 + 保存」模式）；
   // Host 的 config 事件回流后草稿被重置，UI 不缓存第二份事实。
   const [localPort, setLocalPort] = useState(config.port === undefined ? "" : String(config.port));
-  const [localPreferredAddress, setLocalPreferredAddress] = useState(
-    config.preferredAddress ?? "",
-  );
+  const [localPreferredAddress, setLocalPreferredAddress] = useState(config.preferredAddress ?? "");
   const [localNamedToken, setLocalNamedToken] = useState("");
   const [localNamedPublicUrl, setLocalNamedPublicUrl] = useState(config.cloudflarePublicUrl ?? "");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -66,17 +65,19 @@ export function RemoteControlSettingsGroup() {
   }, [config.cloudflarePublicUrl]);
 
   /** 统一的提交出口：契约校验 → RPC → 失败把 Host 的可读文案显示在分组底部。 */
-  const applyPatch = async (patch: MobileRemoteControlConfigPatch): Promise<void> => {
+  const applyPatch = async (patch: MobileRemoteControlConfigPatch): Promise<boolean> => {
     setActionError(null);
     const invalid = validateRemoteControlConfigPatch(patch);
     if (invalid) {
       setActionError(invalid);
-      return;
+      return false;
     }
     try {
       await view.updateConfig(patch);
+      return true;
     } catch (cause: unknown) {
       setActionError(cause instanceof Error ? cause.message : String(cause));
+      return false;
     }
   };
 
@@ -105,6 +106,8 @@ export function RemoteControlSettingsGroup() {
   };
 
   const savedNamedUrl = config.cloudflarePublicUrl ?? "";
+  const namedConfigured = isNamedPublicTunnelConfigured(config);
+  const hasNamedConfig = config.cloudflareNamedTokenSet || Boolean(config.cloudflarePublicUrl);
   const isNamedDirty =
     localNamedToken.trim() !== "" || localNamedPublicUrl.trim() !== savedNamedUrl;
   const handleNamedSave = (): void => {
@@ -120,7 +123,17 @@ export function RemoteControlSettingsGroup() {
     if (patch.cloudflareNamedToken === undefined && patch.cloudflarePublicUrl === undefined) {
       return;
     }
-    void applyPatch(patch);
+    void applyPatch(patch).then((saved) => {
+      // 保存成功后不在渲染层滞留刚粘贴的凭据。
+      if (saved) setLocalNamedToken("");
+    });
+  };
+  const handleNamedClear = (): void => {
+    void applyPatch({ cloudflareNamedToken: null, cloudflarePublicUrl: null }).then((saved) => {
+      if (!saved) return;
+      setLocalNamedToken("");
+      setLocalNamedPublicUrl("");
+    });
   };
 
   if (!view.available) {
@@ -227,7 +240,7 @@ export function RemoteControlSettingsGroup() {
               {intl.formatMessage({ id: "settings.remoteControl.named.title" })}
               <SettingsBadge>
                 {intl.formatMessage({
-                  id: config.cloudflareNamedTokenSet
+                  id: namedConfigured
                     ? "settings.remoteControl.named.configured"
                     : "settings.remoteControl.named.notConfigured",
                 })}
@@ -273,6 +286,27 @@ export function RemoteControlSettingsGroup() {
                 }}
                 className="font-mono"
               />
+              {config.port !== undefined ? (
+                <p className="text-ui-xs text-foreground-subtlest">
+                  {intl.formatMessage(
+                    { id: "settings.remoteControl.named.target" },
+                    { port: config.port },
+                  )}
+                </p>
+              ) : null}
+              {hasNamedConfig ? (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="lg"
+                    disabled={view.pending}
+                    onClick={handleNamedClear}
+                  >
+                    {intl.formatMessage({ id: "settings.remoteControl.named.clear" })}
+                  </Button>
+                </div>
+              ) : null}
             </div>
           }
         />

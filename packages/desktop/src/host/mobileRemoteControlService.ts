@@ -20,6 +20,7 @@ import { createLanHttpServer, type LanHttpServer } from "@zcode/server";
 import {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   IMobileRemoteControlService,
+  isExpectedLocaltunnelUrl,
   normalizeNamedPublicUrl,
   validatePublicTunnelParams,
   validateRemoteControlConfigPatch,
@@ -182,9 +183,7 @@ export function createMobileRemoteControlRuntime(
   let resetInFlight: Promise<MobileRemoteControlStatus> | undefined;
   let disposed = false;
 
-  const publish = (
-    next: Omit<MobileRemoteControlStatus, "config">,
-  ): MobileRemoteControlStatus => {
+  const publish = (next: Omit<MobileRemoteControlStatus, "config">): MobileRemoteControlStatus => {
     // config 快照在发布时统一注入：落盘状态是唯一权威来源，任何一条状态轴变化
     // 都携带最新配置视图，UI 不需要单独的"配置变更"事件。
     status = { ...next, config: configSnapshot() };
@@ -203,7 +202,7 @@ export function createMobileRemoteControlRuntime(
     ...(persisted.preferredAddress === undefined
       ? {}
       : { preferredAddress: persisted.preferredAddress }),
-    defaultPublicProvider: persisted.defaultPublicProvider ?? "cloudflare-quick",
+    defaultPublicProvider: persisted.defaultPublicProvider ?? DEFAULT_PUBLIC_TUNNEL_PROVIDER,
     cloudflareNamedTokenSet: Boolean(persisted.cloudflareNamedToken),
     ...(persisted.cloudflarePublicUrl === undefined
       ? {}
@@ -657,11 +656,21 @@ export function createMobileRemoteControlRuntime(
     }
     const portChanged =
       next.port !== undefined && persisted.port !== undefined && persisted.port !== next.port;
+    // 在 persistState 改写内存副本之前比较，判断 named 凭据是否真的变化。
+    const namedCredentialsChanged =
+      next.cloudflareNamedToken !== persisted.cloudflareNamedToken ||
+      next.cloudflarePublicUrl !== persisted.cloudflarePublicUrl;
     await persistState(next);
     options.logger.info("mobile remote control config updated", {
       portChanged,
       namedTokenSet: Boolean(next.cloudflareNamedToken),
     });
+
+    // named 凭据变更（含清除）后，旧 named 隧道不能继续按旧配置运行，
+    // 旧错误也不能继续展示：当前 public 属于 named 就关闭清空。
+    if (namedCredentialsChanged && publicUrl.status?.provider === "cloudflare-named") {
+      await publicUrl.close();
+    }
 
     const wasRunning = status.state === "running" || status.state === "starting";
     if (portChanged && wasRunning) {
@@ -710,16 +719,15 @@ export function createMobileRemoteControlRuntime(
   ): Promise<MobileRemoteControlStatus> => {
     await ensurePersistedLoaded();
     let resolvedParams = params;
+    let pendingSubdomain: string | undefined;
     if (params.provider === "localtunnel" && !validatePublicTunnelParams(params)) {
-      // 只有校验通过才落盘子域名：非法输入不该污染落盘状态（错误由控制器如实报给 UI）。
-      resolvedParams = {
-        ...params,
-        subdomain: await resolvePublicSubdomain({
-          requested: params.subdomain,
-          persisted,
-          persist: persistState,
-        }),
-      };
+      // 只决定本次候选子域名，先不落盘：创建失败（被占用/超时）不能污染落盘值；
+      // 成功并核对地址确实命中候选后再写，见下方。
+      pendingSubdomain = resolvePublicSubdomain({
+        requested: params.subdomain,
+        persisted,
+      });
+      resolvedParams = { ...params, subdomain: pendingSubdomain };
     }
     if (params.provider === "cloudflare-named") {
       // named 凭据从落盘配置取：设置是唯一输入入口，弹窗创建时不收集参数。
@@ -736,8 +744,20 @@ export function createMobileRemoteControlRuntime(
       disposed,
       running: status.state === "running" && Boolean(lan),
       port: status.port,
+      fixedPort: persisted.port,
       token: currentToken,
     }));
+    const activePublic = publicUrl.status;
+    if (
+      pendingSubdomain &&
+      activePublic?.provider === "localtunnel" &&
+      activePublic.state === "running" &&
+      isExpectedLocaltunnelUrl(activePublic.url ?? "", pendingSubdomain) &&
+      persisted.publicSubdomain !== pendingSubdomain
+    ) {
+      // 子域名是用户收藏链接的一部分：只有隧道真正拿到这个名字后才落盘。
+      await persistState({ ...persisted, publicSubdomain: pendingSubdomain });
+    }
     return status;
   };
 

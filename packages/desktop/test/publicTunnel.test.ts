@@ -11,14 +11,20 @@ import {
   findPublicTunnelProvider,
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,
+  isNamedPublicTunnelConfigured,
   normalizeLocaltunnelSubdomain,
   normalizeNamedPublicUrl,
   parseQuickTunnelUrl,
   validateNamedPublicUrl,
   validatePublicTunnelParams,
+  validatePublicTunnelPort,
   validateRemoteControlConfigPatch,
 } from "@zcode/services";
-import { startCloudflaredNamedTunnel, startCloudflaredTunnel } from "../src/host/publicTunnelCloudflared.js";
+import {
+  formatStartupFailureMessage,
+  startCloudflaredNamedTunnel,
+  startCloudflaredTunnel,
+} from "../src/host/publicTunnelCloudflared.js";
 import { createFakeTunnelBinary, fakeTunnelSupported } from "./helpers/fakeTunnelBinary.js";
 
 const silentLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
@@ -89,10 +95,7 @@ describe("validatePublicTunnelParams", () => {
   });
 
   it("named 缺 token 或缺公网地址都拒绝，并引导去设置", () => {
-    assert.match(
-      validatePublicTunnelParams({ provider: "cloudflare-named" }) ?? "",
-      /尚未配置/,
-    );
+    assert.match(validatePublicTunnelParams({ provider: "cloudflare-named" }) ?? "", /尚未配置/);
     assert.match(
       validatePublicTunnelParams({ provider: "cloudflare-named", token: "tok" }) ?? "",
       /尚未配置/,
@@ -222,8 +225,12 @@ describe("buildNamedTunnelArgs", () => {
 });
 
 describe("named 公网地址", () => {
-  it("归一化去空白与尾部斜杠", () => {
-    assert.equal(normalizeNamedPublicUrl("  https://rme.example.com/  "), "https://rme.example.com");
+  it("归一化去空白与尾部斜杠，规范为 origin", () => {
+    assert.equal(
+      normalizeNamedPublicUrl("  https://rme.example.com/  "),
+      "https://rme.example.com",
+    );
+    assert.equal(normalizeNamedPublicUrl("https://RME.Example.com/"), "https://rme.example.com");
   });
 
   it("validateNamedPublicUrl：空值、非 https、非法 URL 都给可读原因", () => {
@@ -232,6 +239,82 @@ describe("named 公网地址", () => {
     assert.match(validateNamedPublicUrl("http://rme.example.com") ?? "", /https/);
     assert.match(validateNamedPublicUrl("not a url") ?? "", /格式不正确/);
     assert.equal(validateNamedPublicUrl("https://rme.example.com/"), undefined);
+  });
+
+  it("validateNamedPublicUrl：只接受 https origin，拒绝路径/查询/片段/凭据", () => {
+    for (const raw of [
+      "https://rme.example.com/path",
+      "https://rme.example.com/?x=1",
+      "https://rme.example.com/#frag",
+      "https://user:pass@rme.example.com",
+      "https://user@rme.example.com",
+    ]) {
+      assert.match(validateNamedPublicUrl(raw) ?? "", /公网地址/, `应拒绝 ${raw}`);
+    }
+    assert.equal(validateNamedPublicUrl("https://rme.example.com:8443"), undefined);
+    assert.equal(
+      validateRemoteControlConfigPatch({ cloudflarePublicUrl: "https://rme.example.com/path" }) !==
+        undefined,
+      true,
+    );
+  });
+
+  it("isNamedPublicTunnelConfigured：token 与公网地址同时存在才算已配置", () => {
+    assert.equal(isNamedPublicTunnelConfigured({}), false);
+    assert.equal(
+      isNamedPublicTunnelConfigured({
+        cloudflareNamedTokenSet: true,
+        cloudflarePublicUrl: "https://rme.example.com",
+      }),
+      true,
+    );
+    assert.equal(isNamedPublicTunnelConfigured({ cloudflareNamedTokenSet: true }), false);
+    assert.equal(
+      isNamedPublicTunnelConfigured({
+        cloudflareNamedTokenSet: true,
+        cloudflarePublicUrl: "  ",
+      }),
+      false,
+    );
+    assert.equal(
+      isNamedPublicTunnelConfigured({ cloudflarePublicUrl: "https://rme.example.com" }),
+      false,
+    );
+  });
+});
+
+describe("validatePublicTunnelPort", () => {
+  it("只约束 named：其它 Provider 在端口漂移时仍然允许创建", () => {
+    assert.equal(
+      validatePublicTunnelPort({ provider: "cloudflare-quick", port: 40000, fixedPort: 53211 }),
+      undefined,
+    );
+    assert.equal(
+      validatePublicTunnelPort({ provider: "localtunnel", port: 40000, fixedPort: 53211 }),
+      undefined,
+    );
+  });
+
+  it("named 与固定端口一致或没有固定端口时通过", () => {
+    assert.equal(
+      validatePublicTunnelPort({ provider: "cloudflare-named", port: 53211 }),
+      undefined,
+    );
+    assert.equal(
+      validatePublicTunnelPort({ provider: "cloudflare-named", port: 53211, fixedPort: 53211 }),
+      undefined,
+    );
+  });
+
+  it("named 端口漂移时给出包含当前端口与固定端口的可读原因", () => {
+    const error = validatePublicTunnelPort({
+      provider: "cloudflare-named",
+      port: 40000,
+      fixedPort: 53211,
+    });
+    assert.match(error ?? "", /固定端口 53211/);
+    assert.match(error ?? "", /端口 40000/);
+    assert.match(error ?? "", /Public Hostname/);
   });
 });
 
@@ -249,10 +332,7 @@ describe("validateRemoteControlConfigPatch", () => {
       validateRemoteControlConfigPatch({ preferredAddress: "192.168.1.999" }) ?? "",
       /IPv4/,
     );
-    assert.match(
-      validateRemoteControlConfigPatch({ preferredAddress: "not-an-ip" }) ?? "",
-      /IPv4/,
-    );
+    assert.match(validateRemoteControlConfigPatch({ preferredAddress: "not-an-ip" }) ?? "", /IPv4/);
     assert.equal(validateRemoteControlConfigPatch({ preferredAddress: null }), undefined);
     assert.equal(validateRemoteControlConfigPatch({ preferredAddress: "" }), undefined);
     assert.equal(validateRemoteControlConfigPatch({ preferredAddress: "192.168.1.10" }), undefined);
@@ -271,10 +351,7 @@ describe("validateRemoteControlConfigPatch", () => {
       validateRemoteControlConfigPatch({ cloudflarePublicUrl: "ftp://x.example.com" }) ?? "",
       /https/,
     );
-    assert.equal(
-      validateRemoteControlConfigPatch({ cloudflarePublicUrl: null }),
-      undefined,
-    );
+    assert.equal(validateRemoteControlConfigPatch({ cloudflarePublicUrl: null }), undefined);
   });
 });
 
@@ -283,6 +360,51 @@ describe("buildPublicAccessUrl", () => {
     assert.equal(
       buildPublicAccessUrl("https://abc.trycloudflare.com", "tok en/1"),
       "https://abc.trycloudflare.com/?token=tok%20en%2F1",
+    );
+  });
+});
+
+describe("formatStartupFailureMessage", () => {
+  it("识别到归因时把归因放进首行摘要，原始输出放后续行", () => {
+    const message = formatStartupFailureMessage(
+      "隧道进程已退出（code=1）",
+      "Cloudflare 拒绝了本次临时域名申请（请求过多），通常是临时限流，请稍后再试",
+      [
+        "INF Requesting new quick Tunnel on trycloudflare.com...",
+        "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+      ],
+    );
+    const [summary, ...logLines] = message.split("\n");
+    assert.match(summary ?? "", /隧道进程已退出（code=1）：.*限流/);
+    assert.match(summary ?? "", /稍后再试/);
+    assert.equal(summary?.endsWith("："), false);
+    assert.deepEqual(logLines, [
+      "INF Requesting new quick Tunnel on trycloudflare.com...",
+      "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+    ]);
+  });
+
+  it("未识别归因时用最后一行输出作为首行原因，不以冒号结尾", () => {
+    const message = formatStartupFailureMessage("隧道进程已退出（code=1）", undefined, [
+      "2026-01-01T00:00:00Z INF Starting tunnel",
+      "Cannot reach the provided Tunnel ID: tunnel not found",
+    ]);
+    const [summary, ...logLines] = message.split("\n");
+    assert.equal(
+      summary,
+      "隧道进程已退出（code=1）：Cannot reach the provided Tunnel ID: tunnel not found",
+    );
+    assert.equal(summary?.endsWith("："), false);
+    assert.deepEqual(logLines, [
+      "2026-01-01T00:00:00Z INF Starting tunnel",
+      "Cannot reach the provided Tunnel ID: tunnel not found",
+    ]);
+  });
+
+  it("没有任何输出时只保留基础摘要，不拼空冒号", () => {
+    assert.equal(
+      formatStartupFailureMessage("隧道启动超时（30 秒）", undefined, []),
+      "隧道启动超时（30 秒）",
     );
   });
 });
@@ -327,22 +449,18 @@ describe("startCloudflaredTunnel", () => {
     );
   });
 
-  it(
-    "启动途中被取消时立刻失败，不等启动超时",
-    { skip: !fakeTunnelSupported },
-    async () => {
-      const binaryPath = await createFakeTunnelBinary("silent");
-      const controller = new AbortController();
-      const starting = startCloudflaredTunnel({
-        binaryPath,
-        target: "http://127.0.0.1:1",
-        logger: silentLogger,
-        signal: controller.signal,
-      });
-      controller.abort();
-      await assert.rejects(starting, /已取消/);
-    },
-  );
+  it("启动途中被取消时立刻失败，不等启动超时", { skip: !fakeTunnelSupported }, async () => {
+    const binaryPath = await createFakeTunnelBinary("silent");
+    const controller = new AbortController();
+    const starting = startCloudflaredTunnel({
+      binaryPath,
+      target: "http://127.0.0.1:1",
+      logger: silentLogger,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await assert.rejects(starting, /已取消/);
+  });
 
   it(
     "启动阶段自行退出时，错误信息带退出码、输出现场与限流归因",
@@ -356,19 +474,23 @@ describe("startCloudflaredTunnel", () => {
           warnings.push({ message, details });
         },
       };
-      const error = await assert.rejects(
+      const error = (await assert.rejects(
         startCloudflaredTunnel({
           binaryPath,
           target: "http://127.0.0.1:1",
           logger,
         }),
         (error: unknown) => error,
-      ) as Error;
+      )) as Error;
       // 退出码保留：未知失败仍能拿到最基础的证据。
       assert.match(error.message, /隧道进程已退出（code=1）/);
-      // 可识别的失败带处置建议。
-      assert.match(error.message, /限流/);
+      // 可识别的失败带处置建议，且建议在首行摘要里，不会被折叠隐藏。
+      const [summary, ...logLines] = error.message.split("\n");
+      assert.match(summary ?? "", /隧道进程已退出（code=1）：.*限流/);
+      assert.match(summary ?? "", /稍后再试/);
+      assert.equal(summary?.endsWith("："), false);
       // 原始输出原样在场：cloudflared 文案变化时用户依然看得到真实原因。
+      assert.ok(logLines.some((line) => /provisioning failed with status 429/.test(line)));
       assert.match(error.message, /provisioning failed with status 429/);
       // 现场同时进日志，生产环境查得到。
       assert.ok(
@@ -395,21 +517,25 @@ describe("startCloudflaredNamedTunnel", () => {
     );
   });
 
-  it("连接注册后即就绪，句柄地址就是用户配置的公网地址", { skip: !fakeTunnelSupported }, async () => {
-    const binaryPath = await createFakeTunnelBinary("named");
-    const handle = await startCloudflaredNamedTunnel({
-      binaryPath,
-      token: "cf-token",
-      publicUrl: "https://rme.example.com",
-      logger: silentLogger,
-    });
-    try {
-      // named 模式输出里没有地址可解析：句柄地址必须原样来自用户配置。
-      assert.equal(handle.url, "https://rme.example.com");
-    } finally {
-      await handle.stop();
-    }
-  });
+  it(
+    "连接注册后即就绪，句柄地址就是用户配置的公网地址",
+    { skip: !fakeTunnelSupported },
+    async () => {
+      const binaryPath = await createFakeTunnelBinary("named");
+      const handle = await startCloudflaredNamedTunnel({
+        binaryPath,
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+        logger: silentLogger,
+      });
+      try {
+        // named 模式输出里没有地址可解析：句柄地址必须原样来自用户配置。
+        assert.equal(handle.url, "https://rme.example.com");
+      } finally {
+        await handle.stop();
+      }
+    },
+  );
 
   it("信号已经取消时直接失败，不拉起子进程", async () => {
     const controller = new AbortController();
@@ -441,7 +567,12 @@ describe("startCloudflaredNamedTunnel", () => {
         (error: unknown) => error,
       )) as Error;
       assert.match(error.message, /隧道进程已退出（code=1）/);
+      // 未识别归因时把最后一行输出带进首行摘要，原因不能藏在折叠区。
+      const [summary, ...logLines] = error.message.split("\n");
+      assert.match(summary ?? "", /隧道进程已退出（code=1）：.*tunnel not found/);
+      assert.equal(summary?.endsWith("："), false);
       // 原始输出在场，用户能看到真实原因。
+      assert.ok(logLines.some((line) => /tunnel not found/.test(line)));
       assert.match(error.message, /tunnel not found/);
       // 凭据不得随错误信息与日志泄露。
       assert.equal(error.message.includes("cf-secret-token"), false);

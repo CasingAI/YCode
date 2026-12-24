@@ -21,7 +21,7 @@ export interface MobileRemoteControlView {
   /** 当前 attachment 是否提供远控服务；false 表示本平台不该出现入口。 */
   available: boolean;
   status: MobileRemoteControlStatus;
-  /** start/stop 等请求进行中，用于禁用按钮而不是自己维护状态机。 */
+  /** start/stop/重置等短请求进行中；创建公网链接是长操作，由 public.state 自己驱动。 */
   pending: boolean;
   start: (params?: MobileRemoteControlStartParams) => Promise<void>;
   stop: () => Promise<void>;
@@ -80,10 +80,13 @@ export function useMobileRemoteControl(): MobileRemoteControlView {
         | "createPublicUrl"
         | "closePublicUrl"
         | "updateConfig",
-      params?: MobileRemoteControlStartParams | PublicTunnelCreateParams | MobileRemoteControlConfigPatch,
+      params?:
+        | MobileRemoteControlStartParams
+        | PublicTunnelCreateParams
+        | MobileRemoteControlConfigPatch,
     ) => {
       if (!service) return;
-      setPending(true);
+      if (action !== "createPublicUrl") setPending(true);
       try {
         const next =
           action === "start"
@@ -106,7 +109,8 @@ export function useMobileRemoteControl(): MobileRemoteControlView {
           throw cause;
         }
       } finally {
-        if (mountedRef.current) setPending(false);
+        // 创建隧道可能等待 30–60 秒：不能把停止、取消一起锁住，状态由 public.state 驱动。
+        if (action !== "createPublicUrl" && mountedRef.current) setPending(false);
       }
     },
     [service],

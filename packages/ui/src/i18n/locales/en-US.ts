@@ -2418,7 +2418,7 @@ const enUS: Record<string, string> = {
     "Advanced configuration for opening this workspace from a phone or computer browser. Settings stay on this machine; credentials are never exported with general settings.",
   "settings.remoteControl.port.label": "Fixed port",
   "settings.remoteControl.port.description":
-    "Chosen on first start and kept fixed so links keep working across restarts. Changing it while running rebuilds the listener and disconnects connected devices.",
+    "Chosen on first start and kept fixed so links keep working across restarts. Changing it while running rebuilds the listener, disconnects connected devices, and closes the current public link; clearing it picks a new port on next start.",
   "settings.remoteControl.port.placeholder": "e.g. 53211",
   "settings.remoteControl.preferredAddress.label": "Preferred network address",
   "settings.remoteControl.preferredAddress.description":
@@ -2429,14 +2429,17 @@ const enUS: Record<string, string> = {
     "Preselected in the dialog when you create a public link.",
   "settings.remoteControl.named.title": "Cloudflare own tunnel",
   "settings.remoteControl.named.description":
-    "Expose the public entry through a Tunnel in your own Cloudflare account: create a Tunnel in the Dashboard (Zero Trust → Networks → Tunnels), paste its connector token, and point the Public Hostname service at http://127.0.0.1:<fixed port>.",
+    "Expose the public entry through a Tunnel in your own Cloudflare account: create a Tunnel in the Dashboard (Zero Trust → Networks → Tunnels), paste its connector token, and point the Public Hostname service at http://127.0.0.1:<fixed port>. Both the token and the public address are required.",
   "settings.remoteControl.named.tokenPlaceholder": "Paste the Tunnel token from the Dashboard",
   "settings.remoteControl.named.publicUrlPlaceholder": "https://rme.example.com",
+  "settings.remoteControl.named.target":
+    "Point the Cloudflare Public Hostname at http://127.0.0.1:{port}.",
   "settings.remoteControl.named.configured": "Configured",
   "settings.remoteControl.named.notConfigured": "Not configured",
+  "settings.remoteControl.named.clear": "Clear configuration",
   "settings.remoteControl.portRestart.title": "Rebuild the remote access listener?",
   "settings.remoteControl.portRestart.body":
-    "Changing the port rebuilds the listener: connected devices are disconnected and need to reopen the new link. The access token stays the same.",
+    "Changing the port rebuilds the listener: connected devices are disconnected and the current public link is closed, so you need to reopen the new link. The access token stays the same.",
   "settings.remoteControl.portRestart.confirm": "Rebuild listener",
   "settings.remoteControl.portRestart.cancel": "Cancel",
   "settings.desktopChromiumHardwareAcceleration": "Chrome hardware acceleration",
@@ -7366,7 +7369,7 @@ const enUS: Record<string, string> = {
     "Expose this remote session over an encrypted tunnel so a phone can open it without being on the same Wi-Fi.",
   "mobileRemote.public.badge": "Public",
   "mobileRemote.public.qrHint": "Scan to open from anywhere — same Wi-Fi not required.",
-  "mobileRemote.public.switchProvider": "Switch to fixed-domain tunnel",
+  "mobileRemote.public.switchToProvider": "Switch to {provider}",
   "mobileRemote.public.rawLog": "View raw log",
   "mobileRemote.public.providerLabel": "Tunnel provider",
   "mobileRemote.public.provider.cloudflare-quick": "Cloudflare quick tunnel",
@@ -7380,8 +7383,12 @@ const enUS: Record<string, string> = {
     "Runs through a Tunnel in your own Cloudflare account; the public address is fully fixed. Configure the credentials in Settings → Network → Remote access first.",
   "mobileRemote.public.named.summary":
     "Credentials come from Settings → Network → Remote access. Public address:",
+  "mobileRemote.public.named.target":
+    "Point the Cloudflare Public Hostname at http://127.0.0.1:{port}.",
+  "mobileRemote.public.named.portDrift":
+    "Fixed port {fixedPort} is in use, so remote access is temporarily on port {port}; the own tunnel would still target the fixed port. Free the port or switch providers.",
   "mobileRemote.public.named.needsConfig":
-    "The own-tunnel credentials are not configured yet: paste the Tunnel token from the Cloudflare Dashboard and the Public Hostname address in Settings → Network → Remote access first.",
+    "The own-tunnel credentials are not configured yet: paste the Tunnel token from the Cloudflare Dashboard and the Public Hostname address in Settings → Network → Remote access. Both are required.",
   "mobileRemote.public.subdomainLabel": "Public subdomain",
   "mobileRemote.public.subdomainPlaceholder":
     "Leave empty to reuse the last subdomain, e.g. ycode-a1b2c3d4",
@@ -7389,6 +7396,7 @@ const enUS: Record<string, string> = {
     "Lowercase letters, digits and hyphens only. The subdomain is the public address itself, so whatever you type becomes permanent.",
   "mobileRemote.public.create": "Create public link",
   "mobileRemote.public.creating": "Creating…",
+  "mobileRemote.public.cancel": "Cancel",
   "mobileRemote.public.close": "Close public link",
   "mobileRemote.public.copy": "Copy public link",
   "mobileRemote.public.qrAlt": "Public link QR code",

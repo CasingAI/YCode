@@ -858,6 +858,7 @@ export const TID_WEB_CONNECTION_INFO_RECEIVED_BYTES = "web-connection-info-recei
 export const TID_MOBILE_REMOTE_PUBLIC_PROVIDER = "mobile-remote-public-provider";
 export const TID_MOBILE_REMOTE_PUBLIC_SUBDOMAIN = "mobile-remote-public-subdomain";
 export const TID_MOBILE_REMOTE_PUBLIC_CREATE = "mobile-remote-public-create";
+export const TID_MOBILE_REMOTE_PUBLIC_CANCEL = "mobile-remote-public-cancel";
 export const TID_MOBILE_REMOTE_PUBLIC_CLOSE = "mobile-remote-public-close";
 export const TID_MOBILE_REMOTE_PUBLIC_URL = "mobile-remote-public-url";
 export const TID_MOBILE_REMOTE_PUBLIC_QR = "mobile-remote-public-qr";

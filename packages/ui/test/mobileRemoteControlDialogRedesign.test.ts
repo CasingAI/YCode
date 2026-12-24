@@ -97,10 +97,10 @@ test("重置 Token 收进「更多」菜单并经确认框二次确认", () => {
   );
 });
 
-test("公网失败拆「摘要 + 原始日志」，日志默认折叠，换隧道动作在非 localtunnel 时出现", () => {
+test("公网失败拆「摘要 + 原始日志」，日志默认折叠，错误只归属失败 Provider 并提供替代动作", () => {
   assert.match(
     publicSectionSource,
-    /rawError\.indexOf\("\\n"\)/,
+    /const newlineIndex = rawError\.indexOf\("\\n"\)/,
     "错误必须按首个换行拆分摘要与日志",
   );
   assert.match(
@@ -108,9 +108,42 @@ test("公网失败拆「摘要 + 原始日志」，日志默认折叠，换隧�
     /const \[rawLogOpen, setRawLogOpen\] = useState\(false\)/,
     "原始日志必须默认折叠",
   );
-  assert.match(publicSectionSource, /provider !== "localtunnel"/, "已是固定域名隧道时不再提供切换");
-  assert.match(publicSectionSource, /mobileRemote\.public\.switchProvider/);
+  assert.match(
+    publicSectionSource,
+    /publicStatus\?\.state === "error" && publicStatus\.provider === provider/,
+    "错误卡只归属失败时使用的 Provider",
+  );
+  assert.match(
+    publicSectionSource,
+    /const alternativeProviders = PUBLIC_TUNNEL_PROVIDERS\.filter\(/,
+    "替代 Provider 按钮按目录生成",
+  );
+  assert.match(
+    publicSectionSource,
+    /item\.id !== provider && \(!item\.requiresToken \|\| namedConfigured\)/,
+    "排除当前 Provider 与未配齐凭据的 named",
+  );
+  assert.match(publicSectionSource, /mobileRemote\.public\.switchToProvider/);
   assert.match(publicSectionSource, /mobileRemote\.public\.rawLog/);
+  assert.doesNotMatch(
+    publicSectionSource,
+    /mobileRemote\.public\.switchProvider/,
+    "旧的单一替代文案不得回归",
+  );
+});
+
+test("创建中提供独立取消按钮并走 closePublicUrl，named 展示目标端口与漂移禁用", () => {
+  assert.match(
+    publicSectionSource,
+    /\{creating \? \([\s\S]*?TID_MOBILE_REMOTE_PUBLIC_CANCEL[\s\S]*?onClick=\{\(\) => void view\.closePublicUrl\(\)\}/,
+    "starting 时必须提供取消按钮并调用 closePublicUrl",
+  );
+  assert.match(publicSectionSource, /mobileRemote\.public\.cancel/);
+  assert.match(publicSectionSource, /provider === "cloudflare-named" &&/);
+  assert.match(publicSectionSource, /status\.port !== status\.config\.port/);
+  assert.match(publicSectionSource, /Boolean\(namedPortDriftMessage\)/);
+  assert.match(publicSectionSource, /mobileRemote\.public\.named\.target/);
+  assert.match(publicSectionSource, /mobileRemote\.public\.named\.portDrift/);
 });
 
 test("操作区只在 enabled 时渲染，停止按钮常驻右侧", () => {
@@ -145,14 +178,22 @@ test("中英文提供改版所需的全部文案，且被替换的旧文案已�
     "mobileRemote.resetToken.cancel",
     "mobileRemote.public.badge",
     "mobileRemote.public.qrHint",
-    "mobileRemote.public.switchProvider",
+    "mobileRemote.public.switchToProvider",
     "mobileRemote.public.rawLog",
+    "mobileRemote.public.cancel",
+    "mobileRemote.public.named.target",
+    "mobileRemote.public.named.portDrift",
+    "mobileRemote.public.named.needsConfig",
   ];
   for (const id of requiredIds) {
     assert.ok(id in zhCN, `zh-CN 缺少文案：${id}`);
     assert.ok(id in enUS, `en-US 缺少文案：${id}`);
   }
-  for (const removedId of ["mobileRemote.connectedDevices", "mobileRemote.public.title"]) {
+  for (const removedId of [
+    "mobileRemote.connectedDevices",
+    "mobileRemote.public.title",
+    "mobileRemote.public.switchProvider",
+  ]) {
     assert.ok(!(removedId in zhCN), `zh-CN 应删除不再使用的文案：${removedId}`);
     assert.ok(!(removedId in enUS), `en-US 应删除不再使用的文案：${removedId}`);
   }
@@ -161,5 +202,7 @@ test("中英文提供改版所需的全部文案，且被替换的旧文案已�
 test("spec 记录了新布局与错误展示规则", () => {
   assert.match(specSource, /状态条 \+ 单一入口面板 \+ 固定操作区/);
   assert.match(specSource, /查看原始日志/);
-  assert.match(specSource, /改用固定域名隧道/);
+  assert.match(specSource, /改用 <Provider 名称>/);
+  assert.match(specSource, /切换 Provider 后旧错误自动隐藏/);
+  assert.match(specSource, /独立的「取消」按钮/);
 });
