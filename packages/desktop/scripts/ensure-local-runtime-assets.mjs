@@ -15,6 +15,7 @@ import {
   cloudflaredBinaryFileName,
   hasBundledCloudflared,
 } from "./cloudflared-release-plan.mjs";
+import { hasBundledPhoneConnect } from "./phone-connect-release-plan.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const target = getTargetPlatform();
@@ -110,6 +111,15 @@ const REQUIRED_LOCAL_RUNTIME_ASSETS = [
         return false;
       }
     },
+  },
+  {
+    // 手机互联 mcl 内置二进制：只能从本地 fork 构建（ZCODE_PHONE_CONNECT_MCL_REPO），
+    // 没配 fork 的机器视为就绪（不准备、不挡 dev，功能侧报"未找到 mcl"）；
+    // 配了 fork 的机器首次 dev 自动构建拷入。fork 更新后重跑 prepare:phone-connect。
+    label: "phone-connect bundled binary (mcl)",
+    script: "prepare:phone-connect",
+    optional: true,
+    isReady: () => hasBundledPhoneConnect(target.key),
   },
   ...(nativeSearchReleasePlan.enabled
     ? [

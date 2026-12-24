@@ -13,7 +13,6 @@ import { connect } from "node:net";
 import { Emitter } from "@zcode/rpc";
 import {
   IPhoneConnectService,
-  type PhoneConnectDevice,
   type PhoneConnectErrorCode,
   type PhoneConnectInputAction,
   type PhoneConnectStatus,
@@ -244,7 +243,13 @@ export function createPhoneConnectRuntime(
 
   /** ensureDaemon + 发命令 + 刷新会话投影；失败一律抛带可读文案的 Error。 */
   const runCommand = async (commandLine: string): Promise<void> => {
-    await ensureDaemon();
+    const ensured = await ensureDaemon();
+    // ensureDaemon 失败只 publish 状态不抛错（其返回值是给 UI 的状态快照）。
+    // 命令路径必须在这里把失败转为异常：否则继续 sendCommand 会撞上
+    // "端点文件不存在"，让 binary-missing / 启动超时等真实根因被第二个错误掩盖。
+    if (ensured.state !== "running") {
+      throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
+    }
     let reply: ControlReply;
     try {
       reply = await ports.sendCommand(commandLine, COMMAND_TIMEOUT_MS);
@@ -312,7 +317,12 @@ export function createPhoneConnectRuntime(
     getStatus: () => Promise.resolve(status),
     ensureDaemon,
     async listDevices() {
-      await ensureDaemon();
+      const ensured = await ensureDaemon();
+      // 同 runCommand：daemon 未就绪时抛真实根因，不让 sendCommand 的
+      // "端点文件不存在"掩盖 binary-missing / 启动超时。
+      if (ensured.state !== "running") {
+        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
+      }
       const reply = await ports.sendCommand(
         JSON.stringify({ command: "devices" }),
         COMMAND_TIMEOUT_MS,

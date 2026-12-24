@@ -193,7 +193,10 @@ export function PhoneConnectDialog({
     } finally {
       setDevicesLoading(false);
     }
-  }, [view]);
+    // 依赖必须是 listDevices 本身（useCallback([service])，引用稳定）而不是 view：
+    // view 是每次渲染新建的对象字面量，把它放进依赖会让下方 effect 每帧重跑
+    // listDevices → setState → 重渲染 → 无限循环，表现为面板高频闪烁。
+  }, [view.listDevices]);
 
   // 未投屏时面板一打开就自动发现（daemon 的 mDNS 快照）；投屏中不刷列表。
   useEffect(() => {

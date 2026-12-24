@@ -97,7 +97,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
 - 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（fork ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
-- daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。内置产物分发在打包里程碑落地。
+- daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「fork 产物分发」。
 
 ### 消费链路接入点
 
@@ -129,7 +129,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
   2. `packages/desktop/scripts/stage-official-plugins.mjs` 的 `OFFICIAL_PLUGIN_STAGING_LIST`：桌面打包/开发暂存清单——把插件包拷进 `bundled-agents/<platform>/glm/packages/`。
 - 本插件为纯内容型（manifest + skill 正文 + scripts，无 runtime 构建产物），对齐 `plugin-creator` / `sandbox` 模式，`defaultEnabled: true`。
 - doctor 检查项：fork 产物（`mcl`）存在与版本、`mirror-serve` 端点文件可读、control ping 通、小米账号证书包存在（`recent-apps`/通知同步需要）。
-- fork 产物分发：一期随 YCode 桌面安装包内置 `mcl.exe`（Windows）；构建脚本从 fork `cargo build --release -p mc-daemon` 取产物。
+- fork 产物分发（已落地）：随 YCode 桌面安装包内置 `mcl`（Windows 为 `mcl.exe`）；`pnpm prepare:phone-connect` 从 `ZCODE_PHONE_CONNECT_MCL_REPO` 指定的本地 mi-connect-lite 克隆（mirror-serve 扩展提交在 phone-connect 分支，作者为用户本人，托管于 CakeAL 名下）取 `target/release` 产物（缺失时 `cargo build --release -p mc-daemon`）拷入 `bundled-tools/<platform>/phone-connect/`，VERSION 记录 fork commit 作缓存标记。三方对账：`phone-connect-release-plan.mjs` 提供路径/文件名/就绪判定，electron-builder 按文件存在性条件映射 extraResources（`resources/tools/phone-connect`）并在 afterPack 断言，dev 自检（ensure-local-runtime-assets）标 optional——无 fork 的机器不阻断 dev/打包，运行时报 `binary-missing` 并可 `ZCODE_PHONE_CONNECT_BINARY` 显式路径兜底；运行时解析优先随包产物（`resolveBundledPhoneConnectBinaryPath`），未内置才退显式路径。fork 更新代码后重跑 prepare 刷新。
 
 ## 验收场景
 

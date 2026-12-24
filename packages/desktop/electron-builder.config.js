@@ -25,6 +25,10 @@ import {
   cloudflaredBinaryFileName,
   hasBundledCloudflared,
 } from "./scripts/cloudflared-release-plan.mjs";
+import {
+  hasBundledPhoneConnect,
+  phoneConnectBinaryFileName,
+} from "./scripts/phone-connect-release-plan.mjs";
 import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/history-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
@@ -485,6 +489,19 @@ function assertPackagedCloudflaredBinary(context) {
     throw new Error(`cloudflared 内置二进制缺失: ${binaryPath}（先跑 pnpm prepare:cloudflared）`);
 }
 
+function assertPackagedPhoneConnectBinary(context) {
+  // mcl 只能从本地 fork 构建（ZCODE_PHONE_CONNECT_MCL_REPO），无 fork 的机器没有
+  // 产物可打包：与 cloudflared 同款条件断言——本机未内置不阻断打包（运行时报
+  // "未找到 mcl"并可显式路径兜底）；本机有产物却没打进包，则必须阻断。
+  if (!hasBundledPhoneConnect(targetPlatform.key)) return;
+  const dir = resolve(resolvePackagedResourcesDir(context), "tools", "phone-connect");
+  const binaryPath = resolve(dir, phoneConnectBinaryFileName(targetPlatform.key));
+  if (!existsSync(binaryPath))
+    throw new Error(
+      `手机互联 mcl 内置二进制缺失: ${binaryPath}（先跑 pnpm prepare:phone-connect）`,
+    );
+}
+
 function assertPackagedGlmAgentAssets(context) {
   // resources/glm 由 stage-agent-bundle 生成；这里只做存在性断言，不改 extraResources 结构。
   // Sandbox 的 Worker 与 QuickJS wasm 必须和 zcode.cjs 同级，缺任一文件都会让 Sandbox
@@ -623,6 +640,9 @@ export default {
     runTimedSync("afterPack:assertPackagedCloudflaredBinary", () =>
       assertPackagedCloudflaredBinary(context),
     );
+    runTimedSync("afterPack:assertPackagedPhoneConnectBinary", () =>
+      assertPackagedPhoneConnectBinary(context),
+    );
     runTimedSync("afterPack:assertPackagedGlmAgentAssets", () =>
       assertPackagedGlmAgentAssets(context),
     );
@@ -718,6 +738,18 @@ export default {
             // 上游无该平台资产时不内置（该平台公网链接降级为"未内置"提示）。
             from: `bundled-tools/${targetPlatform.key}/cloudflared`,
             to: "tools/cloudflared",
+            filter: ["**/*"],
+          },
+        ]
+      : []),
+    ...(hasBundledPhoneConnect(targetPlatform.key)
+      ? [
+          {
+            // 手机互联 mcl 内置二进制（fork mc-daemon 构建产物，prepare:phone-connect
+            // 从本地 fork 拷入）：随包分发到 resources/tools/phone-connect。
+            // 无 fork 的机器没有产物，不内置（运行时报"未找到 mcl"，可显式路径兜底）。
+            from: `bundled-tools/${targetPlatform.key}/phone-connect`,
+            to: "tools/phone-connect",
             filter: ["**/*"],
           },
         ]

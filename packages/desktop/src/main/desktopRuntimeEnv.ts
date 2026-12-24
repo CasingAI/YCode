@@ -411,6 +411,18 @@ export function resolveBundledCloudflaredBinaryPath(): string | undefined {
 }
 
 /**
+ * 内置 mcl 二进制路径（小米手机互联 daemon，fork mc-daemon 构建产物）。
+ *
+ * 打包态走 resources/tools/phone-connect；开发态走仓库内
+ * bundled-tools/<key>/phone-connect（prepare:phone-connect 从本地 fork 拷入）。
+ * 不存在返回 undefined —— 允许 ZCODE_PHONE_CONNECT_BINARY 显式路径兜底
+ * （无 fork 的机器），仍未命中时 Host 报 binary-missing。
+ */
+export function resolveBundledPhoneConnectBinaryPath(): string | undefined {
+  return resolveBundledRuntimeToolBinaryPath("phone-connect", "mcl");
+}
+
+/**
  * CLI Proxy 内置二进制目录（依据：docs/specs/plugin-cli-proxy-binary.md「内置分发」）。
  * 打包态走 resources/tools/cli-proxy；开发态走仓库内
  * bundled-tools/<key>/cli-proxy（prepare:cli-proxy 生成）。不存在返回 undefined，
@@ -494,12 +506,13 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     hostProcessLocalEnv,
     resolveBundledCloudflaredBinaryPath(),
   );
-  // mcl（手机互联 daemon）：一期没有随包产物，只支持显式路径（开发者指向
-  // fork 构建的 mcl.exe / 二进制）；打包里程碑再补内置解析（bundledPath 传 undefined）。
+  // mcl（手机互联 daemon）：优先用随包分发的 fork 构建产物
+  // （prepare:phone-connect 从 ZCODE_PHONE_CONNECT_MCL_REPO 指定的 fork 拷入）；
+  // 未内置时允许显式路径兜底（开发者指向自己构建的 mcl）。
   const resolvedPhoneConnectBinaryPath = resolveHostProcessBinaryEnv(
     "ZCODE_PHONE_CONNECT_BINARY",
     hostProcessLocalEnv,
-    undefined,
+    resolveBundledPhoneConnectBinaryPath(),
   );
   const resolvedGlmBinaryPath = resolveHostProcessBinaryEnv(
     "GLM_BINARY_PATH",
