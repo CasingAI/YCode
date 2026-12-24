@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>远程控制弹窗改版草图</title>
+<style>
+  :root {
+    --bg: #f4f4f5;
+    --popover: #ffffff;
+    --border: rgba(0, 0, 0, 0.1);
+    --fg: #18181b;
+    --fg-subtle: #71717a;
+    --fg-subtlest: #a1a1aa;
+    --surface: #fafafa;
+    --surface-hover: #f4f4f5;
+    --primary: #18181b;
+    --primary-fg: #ffffff;
+    --success: #16a34a;
+    --destructive: #dc2626;
+    --warning-bg: #fffbeb;
+    --warning-border: rgba(217, 119, 6, 0.3);
+    --warning-fg: #92400e;
+    --accent: #f4f4f5;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 40px 20px 60px;
+  }
+  .demo-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 28px;
+  }
+  .demo-bar button {
+    font: inherit;
+    font-size: 12px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--fg-subtle);
+    cursor: pointer;
+  }
+  .demo-bar button[aria-pressed="true"] {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-fg);
+  }
+
+  .dialog {
+    width: min(500px, 100%);
+    background: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .header h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .header .spacer { flex: 1; }
+  .close {
+    width: 28px; height: 28px;
+    display: grid; place-items: center;
+    border: 0; background: transparent; border-radius: 8px;
+    color: var(--fg-subtle); font-size: 18px; cursor: pointer;
+  }
+  .close:hover { background: var(--surface-hover); }
+
+  .status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--fg-subtle);
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-subtlest); }
+  .dot.on { background: var(--success); }
+
+  /* 关闭态入口卡 */
+  .start-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 28px 20px;
+    text-align: center;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .start-card .icon {
+    width: 40px; height: 40px;
+    border-radius: 10px;
+    background: var(--accent);
+    display: grid; place-items: center;
+    color: var(--fg-subtle);
+  }
+  .start-card .title { font-size: 14px; font-weight: 500; }
+  .start-card .desc { font-size: 12px; color: var(--fg-subtle); max-width: 300px; }
+
+  /* 模式切换 */
+  .tabs {
+    display: flex;
+    gap: 4px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .tabs button {
+    flex: 1;
+    font: inherit;
+    font-size: 13px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--fg-subtle);
+    cursor: pointer;
+  }
+  .tabs button[aria-selected="true"] {
+    background: #fff;
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  }
+
+  /* 接入卡 */
+  .access {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  .qr {
+    width: 160px; height: 160px;
+    flex: 0 0 160px;
+    border-radius: 10px;
+    background: #fff;
+    border: 1px solid var(--border);
+    padding: 10px;
+  }
+  .access-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .link-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: 8px;
+    padding: 6px 8px;
+  }
+  .link-box code {
+    flex: 1;
+    min-width: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .btn {
+    font: inherit;
+    font-size: 13px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--fg);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--surface-hover); }
+  .btn.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-fg);
+  }
+  .btn.ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--fg-subtle);
+  }
+  .btn.icon {
+    width: 32px; height: 32px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+    color: var(--fg-subtle);
+  }
+  .btn.icon:hover { background: var(--surface-hover); }
+  .btn.sm { font-size: 12px; padding: 4px 10px; }
+
+  .hint { font-size: 12px; color: var(--fg-subtle); }
+  .hint.weak { color: var(--fg-subtlest); }
+
+  .other-toggle {
+    font: inherit;
+    font-size: 12px;
+    color: var(--fg-subtle);
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+  }
+  .other-list {
+    margin: 8px 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .other-list li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--fg-subtle);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 6px;
+  }
+  .other-list li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hidden { display: none; }
+
+  /* 公网表单 */
+  .form { display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--fg); }
+  .field input, .field select {
+    font: inherit;
+    font-size: 13px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--fg);
+  }
+  .form .btn.primary { width: 100%; padding: 8px 12px; }
+
+  .alert {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-bg);
+    color: var(--warning-fg);
+    font-size: 13px;
+  }
+  .alert .actions { margin-top: 8px; display: flex; gap: 8px; }
+  .alert .detail {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--fg-subtle);
+  }
+  .alert .raw {
+    margin-top: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--fg-subtle);
+    background: rgba(0, 0, 0, 0.04);
+    border-radius: 6px;
+    padding: 6px 8px;
+    white-space: pre-wrap;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--accent);
+    color: var(--fg-subtle);
+  }
+
+  /* 底部操作区 */
+  .footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .footer .spacer { flex: 1; }
+
+  .more-wrap { position: relative; }
+  .menu {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 6px);
+    min-width: 140px;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    padding: 4px;
+    z-index: 2;
+  }
+  .menu button {
+    width: 100%;
+    font: inherit;
+    font-size: 13px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    color: var(--destructive);
+  }
+  .menu button:hover { background: var(--surface-hover); }
+</style>
+</head>
+<body>
+  <div class="demo-bar" role="group" aria-label="切换演示状态">
+    <button type="button" data-scene="stopped" aria-pressed="true">关闭态</button>
+    <button type="button" data-scene="lan" aria-pressed="false">局域网运行态</button>
+    <button type="button" data-scene="public" aria-pressed="false">公网运行态</button>
+    <button type="button" data-scene="error" aria-pressed="false">公网失败态</button>
+  </div>
+
+  <section class="dialog" aria-label="远程控制">
+    <div class="header">
+      <h1>远程控制</h1>
+      <span class="spacer"></span>
+      <span class="status-chip" id="status-chip"><span class="dot" id="status-dot"></span><span id="status-text">未开启</span></span>
+      <button type="button" class="close" aria-label="关闭">×</button>
+    </div>
+
+    <!-- 关闭态 -->
+    <div id="panel-stopped">
+      <div class="start-card">
+        <div class="icon" aria-hidden="true">▣</div>
+        <div class="title">让手机或电脑浏览器打开当前工作区</div>
+        <div class="desc">同一 Wi-Fi 下输入链接或扫码即可访问，不需要安装 App。</div>
+        <button type="button" class="btn primary" style="padding:8px 18px">开启远程控制</button>
+        <div class="hint weak">开启后会生成一个只属于当前工作区的访问令牌</div>
+      </div>
+    </div>
+
+    <!-- 运行态 -->
+    <div id="panel-running" class="hidden">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-lan" aria-selected="true">局域网</button>
+        <button type="button" role="tab" id="tab-public" aria-selected="false">公网</button>
+      </div>
+
+      <!-- 局域网 -->
+      <div id="lane-lan" style="margin-top:12px">
+        <div class="access">
+          <svg class="qr" viewBox="0 0 120 120" aria-label="二维码示意">
+            <rect width="120" height="120" fill="#fff"/>
+            <g fill="#18181b">
+              <rect x="8" y="8" width="28" height="28"/><rect x="14" y="14" width="16" height="16" fill="#fff"/><rect x="18" y="18" width="8" height="8"/>
+              <rect x="84" y="8" width="28" height="28"/><rect x="90" y="14" width="16" height="16" fill="#fff"/><rect x="94" y="18" width="8" height="8"/>
+              <rect x="8" y="84" width="28" height="28"/><rect x="14" y="90" width="16" height="16" fill="#fff"/><rect x="18" y="94" width="8" height="8"/>
+              <rect x="44" y="10" width="8" height="8"/><rect x="58" y="10" width="8" height="8"/><rect x="68" y="20" width="8" height="8"/>
+              <rect x="44" y="26" width="8" height="8"/><rect x="58" y="34" width="8" height="8"/><rect x="44" y="44" width="8" height="8"/>
+              <rect x="10" y="44" width="8" height="8"/><rect x="24" y="50" width="8" height="8"/><rect x="66" y="48" width="8" height="8"/>
+              <rect x="80" y="44" width="8" height="8"/><rect x="96" y="44" width="16" height="8"/><rect x="46" y="62" width="8" height="8"/>
+              <rect x="60" y="62" width="16" height="8"/><rect x="84" y="60" width="8" height="8"/><rect x="100" y="62" width="8" height="8"/>
+              <rect x="10" y="68" width="12" height="8"/><rect x="30" y="68" width="8" height="8"/><rect x="46" y="78" width="8" height="8"/>
+              <rect x="62" y="78" width="8" height="8"/><rect x="80" y="76" width="8" height="8"/><rect x="96" y="78" width="16" height="16"/>
+              <rect x="44" y="92" width="8" height="8"/><rect x="58" y="96" width="8" height="16"/><rect x="72" y="94" width="8" height="8"/>
+              <rect x="88" y="100" width="8" height="8"/>
+            </g>
+          </svg>
+          <div class="access-main">
+            <div class="link-box">
+              <code>http://192.168.31.135:58059/?token=8f3c2a91d4e7b6c0a1f2</code>
+              <button type="button" class="btn sm" aria-label="复制链接">复制</button>
+            </div>
+            <div class="hint">扫码，或复制链接在浏览器打开。</div>
+            <button type="button" class="other-toggle" id="other-toggle">▸ 其他网卡地址（2）</button>
+            <ul class="other-list hidden" id="other-list">
+              <li><span>http://10.0.0.12:58059/?token=8f3c2a91d4e7b6c0a1f2</span><button type="button" class="btn sm">复制</button></li>
+              <li><span>http://172.20.10.3:58059/?token=8f3c2a91d4e7b6c0a1f2</span><button type="button" class="btn sm">复制</button></li>
+            </ul>
+            <div class="hint weak">链接包含访问令牌，请勿转发给他人。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 公网 -->
+      <div id="lane-public" class="hidden" style="margin-top:12px">
+        <!-- 未创建 -->
+        <div id="public-form" class="form">
+          <div class="field">
+            <label for="provider">隧道服务商</label>
+            <select id="provider">
+              <option>Cloudflare 临时隧道（免账号）</option>
+              <option>localtunnel 固定域名隧道</option>
+            </select>
+            <div class="hint weak">免账号、免配置；域名随机生成，关闭即失效。</div>
+          </div>
+          <button type="button" class="btn primary" id="create-btn">创建公网链接</button>
+          <div class="hint weak">通过加密隧道把当前远程控制暴露到公网，手机不用和电脑连同一个 Wi-Fi。</div>
+        </div>
+
+        <!-- 已创建 -->
+        <div id="public-running" class="hidden">
+          <div class="access">
+            <svg class="qr" viewBox="0 0 120 120" aria-label="公网二维码示意">
+              <rect width="120" height="120" fill="#fff"/>
+              <g fill="#18181b">
+                <rect x="8" y="8" width="28" height="28"/><rect x="14" y="14" width="16" height="16" fill="#fff"/><rect x="18" y="18" width="8" height="8"/>
+                <rect x="84" y="8" width="28" height="28"/><rect x="90" y="14" width="16" height="16" fill="#fff"/><rect x="94" y="18" width="8" height="8"/>
+                <rect x="8" y="84" width="28" height="28"/><rect x="14" y="90" width="16" height="16" fill="#fff"/><rect x="18" y="94" width="8" height="8"/>
+                <rect x="44" y="12" width="8" height="8"/><rect x="58" y="22" width="8" height="8"/><rect x="70" y="12" width="8" height="8"/>
+                <rect x="44" y="34" width="8" height="8"/><rect x="58" y="42" width="8" height="8"/><rect x="72" y="36" width="8" height="8"/>
+                <rect x="10" y="46" width="8" height="8"/><rect x="26" y="48" width="8" height="8"/><rect x="46" y="56" width="8" height="8"/>
+                <rect x="62" y="58" width="16" height="8"/><rect x="84" y="48" width="8" height="8"/><rect x="96" y="46" width="16" height="8"/>
+                <rect x="10" y="66" width="16" height="8"/><rect x="32" y="68" width="8" height="8"/><rect x="46" y="76" width="8" height="8"/>
+                <rect x="62" y="80" width="8" height="8"/><rect x="82" y="74" width="8" height="8"/><rect x="96" y="78" width="16" height="16"/>
+                <rect x="44" y="94" width="8" height="8"/><rect x="58" y="96" width="8" height="16"/><rect x="74" y="94" width="8" height="8"/>
+                <rect x="88" y="100" width="8" height="8"/>
+              </g>
+            </svg>
+            <div class="access-main">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="badge">公网</span>
+                <span class="hint weak">凭据链接</span>
+              </div>
+              <div class="link-box">
+                <code>https://ycode-a1b2c3.trycloudflare.com/?token=8f3c2a91d4e7b6c0a1f2</code>
+                <button type="button" class="btn sm">复制</button>
+              </div>
+              <div class="hint">手机扫码即可打开，不要求同一 Wi-Fi。</div>
+              <div class="hint weak">这条链接等同于访问你电脑的凭据，请勿转发给他人。</div>
+              <button type="button" class="btn" style="align-self:flex-start">关闭公网链接</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 公网失败态（与公网 tab 共用布局，仅内容不同） -->
+    <div id="panel-error" class="hidden">
+      <div class="tabs" role="tablist">
+        <button type="button" class="btn ghost" style="flex:1">局域网</button>
+        <button type="button" class="btn" style="flex:1;background:#fff">公网</button>
+      </div>
+      <div class="alert" style="margin-top:12px">
+        <div style="flex:1;min-width:0">
+          <div>临时隧道暂时不可用，稍后重试，或改用固定域名隧道。</div>
+          <div class="actions">
+            <button type="button" class="btn sm">重试</button>
+            <button type="button" class="btn sm">改用固定域名隧道</button>
+          </div>
+          <button type="button" class="other-toggle" style="margin-top:8px">▸ 查看原始日志</button>
+          <div class="raw hidden">failed to request quick Tunnel: Post https://api.trycloudflare.com/tunnel: 429 Too Many Requests</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部操作区 -->
+    <div class="footer">
+      <div id="more-wrap" class="more-wrap hidden">
+        <button type="button" class="btn ghost" id="more-btn">更多 ⋯</button>
+        <div class="menu hidden" id="more-menu">
+          <button type="button">重置 Token…</button>
+        </div>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" class="btn" id="footer-action-running" style="display:none">停止远程控制</button>
+      <button type="button" class="btn primary" id="footer-action-stopped" style="display:none">开启远程控制</button>
+      <span class="hint weak" id="footer-note" style="display:none">点击后生成访问链接</span>
+    </div>
+  </section>
+
+<script>
+  const scenes = ["stopped", "lan", "public", "error"];
+  const panels = {
+    stopped: document.getElementById("panel-stopped"),
+    running: document.getElementById("panel-running"),
+    error: document.getElementById("panel-error"),
+  };
+  const laneLan = document.getElementById("lane-lan");
+  const lanePublic = document.getElementById("lane-public");
+  const tabLan = document.getElementById("tab-lan");
+  const tabPublic = document.getElementById("tab-public");
+  const statusDot = document.getElementById("status-dot");
+  const statusText = document.getElementById("status-text");
+  const moreWrap = document.getElementById("more-wrap");
+  const footerRunning = document.getElementById("footer-action-running");
+  const footerStopped = document.getElementById("footer-action-stopped");
+  const moreBtn = document.getElementById("more-btn");
+  const moreMenu = document.getElementById("more-menu");
+
+  function setScene(scene) {
+    document.querySelectorAll(".demo-bar button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.scene === scene));
+    });
+    panels.stopped.classList.toggle("hidden", scene !== "stopped");
+    panels.error.classList.toggle("hidden", scene !== "error");
+    panels.running.classList.toggle("hidden", !(scene === "lan" || scene === "public"));
+
+    const running = scene !== "stopped";
+    statusDot.classList.toggle("on", running);
+    statusText.textContent = running
+      ? scene === "lan" ? "已开启 · 0 台设备" : scene === "public" ? "已开启 · 公网 · 0 台设备" : "已开启 · 公网错误 · 0 台设备"
+      : "未开启";
+    moreWrap.classList.toggle("hidden", !running);
+    footerRunning.style.display = running ? "" : "none";
+    footerStopped.style.display = scene === "stopped" ? "" : "none";
+
+    if (scene === "lan" || scene === "public") {
+      const isPublic = scene === "public";
+      laneLan.classList.toggle("hidden", isPublic);
+      lanePublic.classList.toggle("hidden", !isPublic);
+      tabLan.setAttribute("aria-selected", String(!isPublic));
+      tabPublic.setAttribute("aria-selected", String(isPublic));
+      // 公网演示态直接展示已创建的链接
+      document.getElementById("public-form").classList.toggle("hidden", isPublic);
+      document.getElementById("public-running").classList.toggle("hidden", !isPublic);
+    }
+    moreMenu.classList.add("hidden");
+  }
+
+  document.querySelectorAll(".demo-bar button").forEach((b) => {
+    b.addEventListener("click", () => setScene(b.dataset.scene));
+  });
+  tabLan.addEventListener("click", () => setScene("lan"));
+  tabPublic.addEventListener("click", () => setScene("public"));
+  document.getElementById("other-toggle").addEventListener("click", (e) => {
+    const list = document.getElementById("other-list");
+    const open = list.classList.toggle("hidden") === false;
+    e.currentTarget.textContent = `${open ? "▾" : "▸"} 其他网卡地址（2）`;
+  });
+  moreBtn.addEventListener("click", () => moreMenu.classList.toggle("hidden"));
+  document.querySelector(".alert .other-toggle").addEventListener("click", (e) => {
+    const raw = e.currentTarget.nextElementSibling;
+    const open = raw.classList.toggle("hidden") === false;
+    e.currentTarget.textContent = `${open ? "▾" : "▸"} 查看原始日志`;
+  });
+  document.getElementById("create-btn").addEventListener("click", () => {
+    document.getElementById("public-form").classList.add("hidden");
+    document.getElementById("public-running").classList.remove("hidden");
+    statusText.textContent = "已开启 · 公网 · 0 台设备";
+  });
+</script>
+</body>
+</html>
