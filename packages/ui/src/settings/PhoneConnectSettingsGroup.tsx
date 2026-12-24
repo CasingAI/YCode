@@ -9,11 +9,12 @@ import { SettingsBadge, SettingsGroupCard, SettingsRow } from "@/settings/Settin
 import { PhoneConnectDialog } from "@/phone-connect/PhoneConnectDialog.js";
 
 /**
- * 「设置 → Computer Use → 小米手机控制」分组：手机互联的唯一 UI 入口
+ * 「设置 → Computer Use → 小米手机控制」分区内容：手机互联的唯一 UI 入口
  * （spec「设置页入口」——chrome 菜单入口已移除，避免双入口）。
  *
  * 只在当前 attachment 提供手机互联服务时渲染（Web 直连 server 没有
- * 这个服务，返回 null）。Dialog 状态自管；投屏会话状态归窗口 Host。
+ * 这个服务，分区本身也不出现）。页面头部大标题由 SettingsPage 按
+ * titleId 渲染，这里只渲染内容卡片。Dialog 状态自管；投屏会话状态归窗口 Host。
  */
 export function PhoneConnectSettingsGroup() {
   const { intl } = useZCodeIntl();
@@ -37,14 +38,6 @@ export function PhoneConnectSettingsGroup() {
 
   return (
     <section className="space-y-3" data-testid="settings-phone-connect">
-      <div>
-        <h3 className="text-ui-lg font-semibold text-foreground">
-          {intl.formatMessage({ id: "settings.phoneConnect.title" })}
-        </h3>
-        <p className="mt-1 text-ui-base leading-6 text-foreground-subtle">
-          {intl.formatMessage({ id: "settings.phoneConnect.description" })}
-        </p>
-      </div>
       <SettingsGroupCard>
         <SettingsRow
           label={

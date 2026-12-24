@@ -31,6 +31,7 @@ export const SETTINGS_SECTION_IDS = [
   "workspaceFileSearch",
   "filesEditor",
   "computerUse",
+  "phoneConnect",
   "automations",
   "experimental",
   "shortcuts",
@@ -59,11 +60,11 @@ const HIDDEN_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   // 工作区搜索（.zcodeignore）设置入口先隐藏：规则文件仍生效并可手动编辑，
   // 编辑页代码保留，放开时从这里移除即可。
   "workspaceFileSearch",
-  // computerUse 分区已恢复可见（docs/specs/phone-connect-mirror-plugin.md）：
-  // 分区里的 CUA 块由插件实体守卫（ComputerUseSection 早退），
-  // 手机控制入口在 phoneConnectService 可用时补位，不再出现「入口可见即报错」。
+  // CUA（zcode-cua 插件设置）条目继续隐藏：插件包与原生 Helper 不在开源仓库内，
+  // seed 不出插件实体，入口可见只会导致启用时报 Plugin not found。
+  // "Computer Use" 一级分组已让给「小米手机控制」条目（docs/specs/phone-connect-mirror-plugin.md）。
+  "computerUse",
 ]);
-
 interface SettingsSectionIntentEventDetail {
   section: SettingsSectionId;
   pluginTab?: SettingsPluginTabTarget;

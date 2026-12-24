@@ -7322,8 +7322,6 @@ const enUS: Record<string, string> = {
   "settings.computerUse.unsupported.badge": "Unavailable here",
   "settings.computerUse.unsupported.group": "Unavailable built-in capabilities",
   "settings.phoneConnect.title": "Xiaomi phone control",
-  "settings.phoneConnect.description":
-    "See and control Xiaomi phones on the same network from your computer.",
   "settings.phoneConnect.entry.label": "Phone mirroring",
   "settings.phoneConnect.open": "Open panel",
   "scheduledPreview.keepAwakeEnabled": "Keep awake enabled",

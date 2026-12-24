@@ -80,25 +80,37 @@ test("声音与提醒是基础分区、紧跟外观，并提供中英文文案",
   assert.equal(enUS["settings.sounds.pack.scifi"], "Sci-Fi");
 });
 
-test("Web 与 Desktop 都有存储分区，Computer Use 仍只有 Desktop 显示", () => {
+test("存储分区始终存在；Computer Use 分组与小米手机控制条目只在服务可用时出现", () => {
   for (const config of [
     createSettingsPageConfig(),
-    createSettingsPageConfig({ isDesktop: true }),
+    createSettingsPageConfig({ phoneConnectAvailable: true }),
   ]) {
     assert.ok(
       config.settingsSections.some((section) => section.id === "storage"),
     );
   }
+  // CUA（computerUse 条目）在隐藏清单里：插件实体未开源，入口可见即报 Plugin not found。
+  assert.equal(isSettingsSectionEnabled("computerUse"), false);
   assert.equal(
-    createSettingsPageConfig().settingsSections.some(
-      (s) => s.id === "computerUse",
-    ),
+    createSettingsPageConfig().settingsSections.some((s) => s.id === "phoneConnect"),
     false,
   );
-  assert.equal(
-    createSettingsPageConfig({ isDesktop: true }).settingsSections.some(
-      (s) => s.id === "computerUse",
-    ),
-    isSettingsSectionEnabled("computerUse"),
+
+  const withService = createSettingsPageConfig({ phoneConnectAvailable: true });
+  assert.ok(
+    withService.settingsSections.some((s) => s.id === "phoneConnect"),
+    "服务可用时应出现「小米手机控制」条目",
   );
+  const computerUseGroup = withService.settingsSectionGroups.find(
+    (group) => group.id === "computerUse",
+  );
+  assert.ok(computerUseGroup, "服务可用时应出现 Computer Use 一级分组");
+  assert.deepEqual(
+    computerUseGroup.sections.map((section) => section.id),
+    ["phoneConnect"],
+  );
+  // 组标题字面使用 "Computer Use"（不译作「电脑控制」）。
+  assert.equal(computerUseGroup.titleId, "settings.computerUse.title");
+  assert.equal(zhCN["settings.computerUse.title"], "Computer Use");
+  assert.equal(enUS["settings.computerUse.title"], "Computer Use");
 });

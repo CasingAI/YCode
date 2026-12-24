@@ -24,6 +24,7 @@ import {
   FileCode2,
   FlaskConical,
   Search,
+  Smartphone,
 } from "lucide-react";
 import { isSettingsSectionEnabled, type SettingsSectionId } from "@/lib/settingsNavigation.js";
 import type { Theme } from "@/useTheme.js";
@@ -37,7 +38,12 @@ export const THEME_MODES: Array<{
   { mode: "zai-light", icon: Sun },
 ];
 
-type SettingsSectionGroupId = "basics" | "models" | "agentCapabilities" | "dataAndStats";
+type SettingsSectionGroupId =
+  | "basics"
+  | "computerUse"
+  | "models"
+  | "agentCapabilities"
+  | "dataAndStats";
 
 interface SettingsSectionDefinition {
   id: SettingsSectionId;
@@ -53,6 +59,9 @@ const BASE_SETTINGS_SECTION_GROUPS: Array<{
   titleId: string;
 }> = [
   { id: "basics", titleId: "settings.sidebar.group.basics" },
+  // "Computer Use" 一级分组（docs/specs/phone-connect-mirror-plugin.md）：
+  // 组标题字面使用 "Computer Use"，与「基础设置」「模型」平级，组下是「小米手机控制」条目。
+  { id: "computerUse", titleId: "settings.computerUse.title" },
   {
     id: "models",
     titleId: "settings.sidebar.group.models",
@@ -163,15 +172,24 @@ const BASE_SETTINGS_SECTIONS: SettingsSectionDefinition[] = [
     titleId: "settings.browser.title",
     groupId: "basics",
   },
-  // Computer Use 紧跟「浏览器」：两者都是给 Agent 用的本机操控入口，
-  // 放在基础设置里让用户在同一处理解「控制浏览器 / 控制整台电脑」的关系。
+  // Computer Use 分组：CUA（zcode-cua）设置条目当前在隐藏清单里（插件实体未开源），
+  // 组下实际可见的是下面的「小米手机控制」条目。
   {
     id: "computerUse",
     icon: Monitor,
     titleId: "settings.computerUse.title",
-    groupId: "basics",
+    groupId: "computerUse",
   },
-  // 键盘快捷键紧跟 "Computer Use"：同属本机操控/效率配置，收纳在基础设置尾部。
+  // 「小米手机控制」是 "Computer Use" 一级分组下的条目（用户点进去看到手机控制入口）。
+  // 可见性由 createSettingsPageConfig 的 phoneConnectAvailable 控制（attachment 未提供
+  // 该服务时整组不出现，避免空分组）。
+  {
+    id: "phoneConnect",
+    icon: Smartphone,
+    titleId: "settings.phoneConnect.title",
+    groupId: "computerUse",
+  },
+  // 键盘快捷键属于基础设置的效率配置，收纳在基础设置尾部。
   {
     id: "shortcuts",
     icon: Keyboard,
@@ -226,20 +244,16 @@ interface SettingsPageConfigOptions {
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
-  // 手机互联服务可用（attachment 提供了 phoneConnectService）时，
-  // 即使不是桌面平台也显示 computerUse 分区（spec：分区可见性 = 桌面平台或该服务可用）。
+  // 手机互联服务可用（attachment 提供了 phoneConnectService）时才显示
+  // "Computer Use" 分组与「小米手机控制」条目；Web 直连 server 无此服务，整组不出现。
   phoneConnectAvailable?: boolean;
 }
 
 export function createSettingsPageConfig({
-  isDesktop = false,
-  isMacDesktop = false,
-  isWindowsDesktop = false,
   phoneConnectAvailable = false,
 }: SettingsPageConfigOptions = {}) {
-  const showComputerUse = isDesktop || isMacDesktop || isWindowsDesktop || phoneConnectAvailable;
   const settingsSections = BASE_SETTINGS_SECTIONS.filter((section) => {
-    if (section.id === "computerUse" && !showComputerUse) return false;
+    if (section.id === "phoneConnect" && !phoneConnectAvailable) return false;
     return isSettingsSectionEnabled(section.id);
   });
   const settingsSectionGroups = BASE_SETTINGS_SECTION_GROUPS.map((group) => ({

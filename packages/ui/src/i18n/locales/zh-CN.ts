@@ -6966,7 +6966,6 @@ const zhCN: Record<string, string> = {
   "settings.computerUse.unsupported.badge": "当前环境不可用",
   "settings.computerUse.unsupported.group": "不可用的内置能力",
   "settings.phoneConnect.title": "小米手机控制",
-  "settings.phoneConnect.description": "在电脑上查看与操作同一网络内的小米手机。",
   "settings.phoneConnect.entry.label": "手机投屏",
   "settings.phoneConnect.open": "打开面板",
   "scheduledPreview.keepAwakeEnabled": "已开启保持唤醒",

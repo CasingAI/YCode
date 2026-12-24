@@ -108,11 +108,11 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 5. `packages/desktop/src/host/`：runtime `phoneConnectService.ts` + `index.ts` 注册（`initializedServices.register`）；remote workspace attachment 的 `excludeChannelNames` 追加该 channel（桌面窗口级能力不进远程 workspace attachment）。
 6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ **设置页 "Computer Use" 分类入口**（attachment 提供该服务时渲染）。分类名字面使用 "Computer Use"，不译作「电脑控制」。
 
-### 设置页入口（Computer Use 分区）
+### 设置页入口（"Computer Use" 一级分组）
 
-- 入口唯一化在设置页：`computerUse` 分区从隐藏清单放开，分区下第一个分组是「小米手机控制」（入口行 + 打开面板），CUA 设置块保留在其后。
-- 手机控制组只在 `phoneConnectService` 可用时渲染（Web 直连 server 端无此服务 → 不渲染）；分区可见性 = 桌面平台或该服务可用。
-- CUA 块在插件实体 seed 不到时整块隐藏（`ComputerUseSection` 早退），不再出现「打开开关即报 Plugin not found」的入口——这是当年隐藏整个分区的原因，由手机控制入口补位后解除。
+- 设置侧边栏新增 **"Computer Use" 一级分组**（与「基础设置」「模型」平级，组标题字面使用 "Computer Use"，不译作「电脑控制」）；组下的分区条目是**「小米手机控制」**（`phoneConnect` 分区：入口行 + 打开面板 + 状态徽章）。
+- 手机控制条目只在 `phoneConnectService` 可用时渲染（Web 直连 server 端无此服务 → 分区与整组都不出现）；CUA（`computerUse`）条目继续留在隐藏清单（插件实体未开源，入口可见即报 Plugin not found），"Computer Use" 分组的可见性完全由手机控制条目驱动。
+- chrome「更多」菜单不再提供手机互联入口（入口唯一化在设置页）。
 
 ### 面板交互
 
