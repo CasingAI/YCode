@@ -191,7 +191,7 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
     }
   });
 
-  it("startLogin 解析 QR 行发出 waiting，退出码 0 收尾 success", async () => {
+  it("startLogin 解析 Login URL 行发出 waiting，退出码 0 收尾 success", async () => {
     const login = createFakeLoginProcess();
     const events: { phase: string; qrUrl?: string }[] = [];
     const runtime = createPhoneConnectRuntime({
@@ -205,7 +205,9 @@ describe("createPhoneConnectRuntime 账号与扫码登录", () => {
       runtime.service.onDidChangeLogin((state) => events.push(state));
       await runtime.service.startLogin();
       login.emitLine("Xiaomi Passport QR login (expires in 300s):");
-      login.emitLine("  QR image : https://account.xiaomi.com/qr/abc");
+      // UI 在面板内自绘二维码，内容本体是 Login URL（不是 QR image 图片外链）。
+      login.emitLine("  QR image : https://account.xiaomi.com/qr-image/abc");
+      login.emitLine("  Login URL: https://account.xiaomi.com/qr/abc");
       login.emitLine("saved standalone Xiaomi account to account.json (user ***, uid_hash abcd)");
       assert.deepEqual(events, [
         { phase: "waiting" },

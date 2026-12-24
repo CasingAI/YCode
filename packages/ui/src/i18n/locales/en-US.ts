@@ -7414,8 +7414,8 @@ const enUS: Record<string, string> = {
   "phoneConnect.account.state.loggedIn": "Signed in",
   "phoneConnect.account.state.loggedOut": "Not signed in",
   "phoneConnect.account.login": "Scan to sign in",
-  "phoneConnect.account.waiting":
-    "QR code opened in your browser — confirm on your Xiaomi phone…",
+  "phoneConnect.account.waiting": "Scan the QR code with your Xiaomi phone to confirm…",
+  "phoneConnect.account.qrAlt": "Xiaomi account sign-in QR code",
   "phoneConnect.account.enrolling": "Signed in — enrolling device certificates…",
   "phoneConnect.account.cancelLogin": "Cancel",
   "phoneConnect.devices.title": "Devices",

@@ -52,18 +52,18 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 命令（一行 JSON，回复一行 JSON）：
 
-| command        | 参数                                                                                      | 说明                                                                       |
-| -------------- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `status`       | —                                                                                         | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
-| `devices`      | —                                                                                         | 局域网已发现设备列表（mDNS `_lyra-mdns._udp`）：`{did, name, ip, port}[]`  |
+| command        | 参数                                                                                                                          | 说明                                                                       |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
+| `devices`      | —                                                                                                                             | 局域网已发现设备列表（mDNS `_lyra-mdns._udp`）：`{did, name, ip, port}[]`  |
 | `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名（daemon 内经发现表解析，最长等 4s，找不到报 `device not found`） | 打开投屏会话                                                               |
-| `mirror-stop`  | —                                                             | 关闭会话                                                                   |
-| `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码 | 注入；坐标为手机像素坐标                                                   |
-| `screenshot`   | `path`                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
-| `start-app`    | `package`                                                     | 按包名在手机虚拟屏启动应用                                                 |
-| `recent-apps`  | —                                                             | 最近应用（需账号证书包）                                                   |
-| `request-idr`  | —                                                             | 主动请求 IDR（弱网重同步入口）                                             |
-| `shutdown`     | —                                                             | 停止 daemon                                                                |
+| `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                   |
+| `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                   |
+| `screenshot`   | `path`                                                                                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
+| `start-app`    | `package`                                                                                                                     | 按包名在手机虚拟屏启动应用                                                 |
+| `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）                                                   |
+| `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                             |
+| `shutdown`     | —                                                                                                                             | 停止 daemon                                                                |
 
 ## YCode 集成（M3）
 
@@ -71,20 +71,20 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 `IPhoneConnectService`（channel `phone-connect`，经 `createServiceDescriptor` 注册，与 mobile-remote-control 同款窗口级服务）：
 
-| 成员                                 | 说明                                                                                                                                                                                                            |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `getStatus()`                        | 快照：`state`（daemon 进程轴 stopped/starting/running/error）+ `streaming` + `stream?`（daemon meta 透传：codec/width/height）                                                                                  |
-| `ensureDaemon()`                     | 幂等：端点文件可 ping 通则复用（含用户手工启动的实例，不接管），否则 spawn                                                                                                                                      |
-| `listDevices()`                      | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 提示刷新重试）                                                                                                                                       |
-| `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                        |
-| `stopDaemon()`                       | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                              |
-| `input(action)`                      | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                     |
-| `openStream()` / `closeStream()`     | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                  |
-| `getAccount()`                       | 本地小米账号状态（spawn `mcl account`，退出码 0 = 已登录）；二进制缺失时返回未登录，不抛错                                                                                                                       |
-| `startLogin()` / `cancelLogin()`     | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `QR image : <url>` 行；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程 |
-| `onVideo`                            | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码） |
-| `onDidChangeStatus`                  | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                 |
-| `onDidChangeLogin`                   | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, error?}`；`waiting` 携带二维码图片 URL（UI 负责用系统浏览器打开）；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon（让下次连接用新身份重新 spawn） |
+| 成员                                   | 说明                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getStatus()`                          | 快照：`state`（daemon 进程轴 stopped/starting/running/error）+ `streaming` + `stream?`（daemon meta 透传：codec/width/height）                                                                                                                                                                                                  |
+| `ensureDaemon()`                       | 幂等：端点文件可 ping 通则复用（含用户手工启动的实例，不接管），否则 spawn                                                                                                                                                                                                                                                      |
+| `listDevices()`                        | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 提示刷新重试）                                                                                                                                                                                                                                                       |
+| `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                                                                                                                                        |
+| `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
+| `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                                                                                                                                     |
+| `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                                                                                                                                  |
+| `getAccount()`                         | 本地小米账号状态（spawn `mcl account`，退出码 0 = 已登录）；二进制缺失时返回未登录，不抛错                                                                                                                                                                                                                                      |
+| `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `QR image : <url>` 行；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                                                          |
+| `onVideo`                              | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）                                                                                                                 |
+| `onDidChangeStatus`                    | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                                                                                                                                 |
+| `onDidChangeLogin`                     | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, error?}`；`waiting` 携带登录链接（`mcl login` stdout 的 `Login URL:` 行，即二维码内容本体），UI 在**面板内**自绘二维码（复用 `useQrDataUrl`），不跳外部浏览器；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon（让下次连接用新身份重新 spawn） |
 
 ### 状态所有者与事件序
 
@@ -123,7 +123,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 **错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不再自建第二份错误状态——不允许出现「服务启动失败」与「正在搜索设备…」同时显示的矛盾态。错误卡片 = 人话主文案（按 errorCode 映射：binary-missing →「组件未随本机安装」、daemon-failed →「服务未能启动」、command-failed →「手机未响应操作」）+ 技术详情降级为次要行 + **重试**按钮。引导页不显示历史错误（用户还没做任何动作）。
 
-**小米账号登录（前置条件可就地解决）**：提示「需登录同一小米账号」就必须给出登录入口。账号状态在打开面板时查询（`mcl account` 退出码语义）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 QR URL → 事件下发 UI → UI 用系统浏览器打开二维码图片 → 手机确认后 mcl 就地 cert-enroll → `success` 事件 → 刷新账号状态。登录流程展示 waiting（可取消）/ enrolling / success / failed 四态；失败给原因与重试。
+**小米账号登录（前置条件可就地解决）**：提示「需登录同一小米账号」就必须给出登录入口。账号状态在打开面板时查询（`mcl account` 退出码语义）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 stdout 的 `Login URL:` 行 → 事件下发 UI → UI 在**面板内**自绘二维码（登录链接用 `useQrDataUrl` 生成 data URL，不跳外部浏览器——扫码全程不离开面板）→ 手机确认后 mcl 就地 cert-enroll → `success` 事件 → 刷新账号状态。登录流程展示 waiting（二维码 + 可取消）/ enrolling / success / failed 四态；失败给原因与重试。
 
 其余：
 

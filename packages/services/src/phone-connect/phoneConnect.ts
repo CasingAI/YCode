@@ -50,7 +50,13 @@ export type PhoneConnectLoginPhase =
 /** 扫码登录流程的快照（onDidChangeLogin 事件的 payload）。 */
 export interface PhoneConnectLoginState {
   phase: PhoneConnectLoginPhase;
-  /** waiting 阶段的二维码图片 URL；UI 负责用系统浏览器打开（mcl `--open` 在 Windows 无效）。 */
+  /**
+   * waiting 阶段的登录链接（`mcl login` stdout 的 `Login URL:` 行）。
+   *
+   * 这是二维码的内容本体：UI 在面板内自绘二维码（`useQrDataUrl`），
+   * 不跳外部浏览器。mcl stdout 还有一行 `QR image : <url>`（小米现成的
+   * 二维码图片外链），面板内渲染用不到它，不解析。
+   */
   qrUrl?: string;
   /** failed 阶段的失败原因。 */
   error?: string;
@@ -198,9 +204,10 @@ export interface IPhoneConnectService {
    * 扫码登录流程事件。
    *
    * 流程由 `startLogin()` 触发（同一时刻只允许一个）；Host spawn `mcl login`
-   * 子进程并解析其 stdout：QR URL → `waiting`，账号落盘 → `enrolling`，
-   * 退出码 0 → `success`（此时 Host 会停掉自己 spawn 且未在投屏的 daemon，
-   * 让下次连接以新身份重新 spawn），否则 `failed`。`cancelLogin()` 杀进程 → `failed`。
+   * 子进程并解析其 stdout：`Login URL:` 行 → `waiting`（UI 在面板内自绘
+   * 二维码），账号落盘 → `enrolling`，退出码 0 → `success`（此时 Host 会停掉
+   * 自己 spawn 且未在投屏的 daemon，让下次连接以新身份重新 spawn），否则
+   * `failed`。`cancelLogin()` 杀进程 → `failed`。
    */
   readonly onDidChangeLogin: Event<PhoneConnectLoginState>;
 }

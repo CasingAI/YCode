@@ -2,12 +2,13 @@
  * 小米手机互联的扫码登录流程轴 —— 与 daemon 进程轴独立的状态机。
  *
  * 职责只有一个：spawn `mcl login` 子进程并解析其 stdout
- * （`QR image : <url>` 行 → waiting，账号落盘锚点 → enrolling，退出码 → success/failed），
+ * （`Login URL:` 行 → waiting，账号落盘锚点 → enrolling，退出码 → success/failed），
  * 以 onDidChangeLogin 事件驱动 UI。不触碰 daemon 与 control 端点；
  * 登录成功后的 daemon 重启由 Host 通过 onLoginSuccess 回调自行决定。
  *
- * `mcl login` 的 `--open` 不用：它调 macOS 的 `open` 命令，Windows 上静默失败；
- * 二维码图片 URL 解析出来后由 UI 用系统浏览器打开。
+ * 下发的是登录链接（二维码内容本体），UI 在面板内自绘二维码，全程不跳
+ * 外部浏览器；mcl 的 `--open` 参数不用（它调 macOS 的 `open` 命令，
+ * Windows 上静默失败，而且跳浏览器本来就是多余的环节）。
  */
 import { Emitter, type Event } from "@zcode/rpc";
 import type { PhoneConnectAccount, PhoneConnectLoginState } from "@zcode/services";
@@ -107,13 +108,15 @@ export function createPhoneConnectLoginController(
         const trimmed = line.trim();
         if (!trimmed) return;
         lastOutputLine = trimmed;
-        if (trimmed.startsWith("QR image :")) {
-          const qrUrl = trimmed.slice("QR image :".length).trim();
+        if (trimmed.startsWith("Login URL:")) {
+          // 二维码内容本体是登录链接：UI 在面板内自绘，不需要 mcl stdout 里的
+          // `QR image :` 图片外链（那才是之前跳浏览器的多余环节）。
+          const qrUrl = trimmed.slice("Login URL:".length).trim();
           try {
             new URL(qrUrl);
             publish({ phase: "waiting", qrUrl });
           } catch {
-            logger.warn("mcl login 输出的二维码 URL 无法解析", { line: trimmed.slice(0, 200) });
+            logger.warn("mcl login 输出的登录链接无法解析", { line: trimmed.slice(0, 200) });
           }
           return;
         }

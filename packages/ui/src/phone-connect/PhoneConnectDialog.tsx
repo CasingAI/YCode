@@ -23,7 +23,6 @@ import {
 } from "@/components/ui/dialog.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
-import { usePlatform } from "@/hooks/usePlatform.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
@@ -65,7 +64,6 @@ export function PhoneConnectDialog({
   view: PhoneConnectView;
 }) {
   const { intl } = useZCodeIntl();
-  const platform = usePlatform();
   const service = useOptionalServices()?.phoneConnectService;
   const { status } = view;
   const [decodeError, setDecodeError] = useState<string | null>(null);
@@ -235,15 +233,6 @@ export function PhoneConnectDialog({
   useEffect(() => {
     if (view.login.phase === "success") void view.refreshAccount();
   }, [view.login.phase, view.refreshAccount]);
-
-  // waiting 阶段用系统浏览器打开二维码图片（mcl 的 --open 在 Windows 无效）。
-  const qrUrl = view.login.phase === "waiting" ? view.login.qrUrl : undefined;
-  const openedQrRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!qrUrl || openedQrRef.current === qrUrl) return;
-    openedQrRef.current = qrUrl;
-    platform.openExternal(qrUrl);
-  }, [qrUrl, platform]);
 
   // 投屏结束回到列表页时自动重新搜索一次（设备可能已变化）。
   const wasStreamingRef = useRef(false);
