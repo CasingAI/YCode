@@ -532,6 +532,12 @@ importers:
         specifier: ^5.9.0
         version: 5.9.3
 
+  apps/zcode-cli/packages/phone-connect-plugin:
+    devDependencies:
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
   apps/zcode-cli/packages/sandbox-plugin: {}
 
   apps/zcode-cli/packages/shared-types:

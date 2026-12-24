@@ -1,0 +1,8 @@
+{
+  "name": "phone-connect",
+  "version": "0.1.0",
+  "description": "小米手机互联：连接同一小米账号的 HyperOS 手机，截图取屏、注入触控/文本/按键、启动应用，供 Agent 操控手机完成验证与演示任务。",
+  "author": { "name": "Z.ai" },
+  "license": "MIT",
+  "skills": "skills"
+}

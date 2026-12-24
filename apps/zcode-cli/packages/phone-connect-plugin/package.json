@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@zcode/phone-connect-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "小米手机互联（phone-connect）：连接 HyperOS 手机，取屏截图、注入触控/文本/按键、启动应用。控制面基于 mcl mirror-serve 的 loopback control 协议。",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "doctor": "node skills/control-phone/scripts/doctor.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}
