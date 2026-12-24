@@ -31,9 +31,6 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { MobileRemoteControlView } from "@/hooks/useMobileRemoteControl.js";
 import { AccessCard } from "@/mobile-remote-control/AccessCard.js";
 
-/** 默认 Provider：Cloudflare 临时隧道（免账号、免配置）。 */
-const DEFAULT_PROVIDER: PublicTunnelProviderId = "cloudflare-quick";
-
 /**
  * 「公网」tab 的面板。
  *
@@ -50,18 +47,29 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
   const { intl } = useZCodeIntl();
   const { status } = view;
   const publicStatus = status.public;
-  const [provider, setProvider] = useState<PublicTunnelProviderId>(DEFAULT_PROVIDER);
+  // 下拉初始选中项来自设置的「默认隧道服务商」；设置变化时跟随。
+  const [provider, setProvider] = useState<PublicTunnelProviderId>(
+    status.config.defaultPublicProvider,
+  );
   const [subdomain, setSubdomain] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [rawLogOpen, setRawLogOpen] = useState(false);
   /** 用户点了「改用固定域名隧道」后收起错误、回到表单；换一条错误会重新展开。 */
   const [errorDismissed, setErrorDismissed] = useState(false);
 
+  useEffect(() => {
+    setProvider(status.config.defaultPublicProvider);
+  }, [status.config.defaultPublicProvider]);
+
   const remoteRunning = status.state === "running";
   const creating = publicStatus?.state === "starting";
   const publicUrl = publicStatus?.state === "running" ? publicStatus.url : undefined;
   const descriptor = findPublicTunnelProvider(provider);
   const needsSubdomain = descriptor?.requiresSubdomain ?? false;
+  const needsCredential = descriptor?.requiresToken ?? false;
+  // named 的凭据在设置里配置，弹窗创建时不收集参数：没配好就本地禁用创建并引导过去。
+  const namedConfigured =
+    status.config.cloudflareNamedTokenSet && Boolean(status.config.cloudflarePublicUrl);
 
   // 错误按首个换行拆成「摘要 + 原始日志」：首行是 Host 拼的可读原因，
   // 其余是进程输出。没有换行就只有摘要、没有日志区。
@@ -230,6 +238,22 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
           </p>
         </div>
 
+        {/* named 的凭据在设置里配置：这里只显示摘要或引导，创建参数由宿主从落盘配置取。 */}
+        {needsCredential ? (
+          <div className="rounded-lg bg-surface px-3 py-2">
+            {namedConfigured ? (
+              <p className="text-ui-xs break-all text-foreground-subtle">
+                {intl.formatMessage({ id: "mobileRemote.public.named.summary" })}{" "}
+                <span className="font-mono">{status.config.cloudflarePublicUrl}</span>
+              </p>
+            ) : (
+              <p className="text-ui-xs text-foreground-subtlest">
+                {intl.formatMessage({ id: "mobileRemote.public.named.needsConfig" })}
+              </p>
+            )}
+          </div>
+        ) : null}
+
         {needsSubdomain ? (
           <div className="flex flex-col gap-1">
             <Label htmlFor="mobile-remote-public-subdomain" className="text-ui-sm">
@@ -264,7 +288,9 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
           variant="default"
           className="w-full"
           data-testid={TID_MOBILE_REMOTE_PUBLIC_CREATE}
-          disabled={!remoteRunning || creating || view.pending}
+          disabled={
+            !remoteRunning || creating || view.pending || (needsCredential && !namedConfigured)
+          }
           onClick={handleCreate}
         >
           {creating ? (

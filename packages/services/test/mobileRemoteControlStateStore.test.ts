@@ -29,7 +29,28 @@ describe("mobile remote control state store", () => {
     });
     // 落盘格式带 version，便于以后迁移。
     const raw = JSON.parse(await readFile(filePath, "utf-8"));
-    assert.equal(raw.version, 2);
+    assert.equal(raw.version, 3);
+  });
+
+  it("高级配置（首选地址、默认服务商、named 凭据）跟着一起落盘，读回来不变", async () => {
+    const filePath = join(dir, "advanced-config.json");
+    const store = createFileMobileRemoteControlStateStore(filePath);
+
+    await store.write({
+      enabled: false,
+      preferredAddress: "192.168.1.10",
+      defaultPublicProvider: "cloudflare-named",
+      cloudflareNamedToken: "cf-connector-token",
+      cloudflarePublicUrl: "https://rme.example.com",
+    });
+
+    assert.deepEqual(await store.read(), {
+      enabled: false,
+      preferredAddress: "192.168.1.10",
+      defaultPublicProvider: "cloudflare-named",
+      cloudflareNamedToken: "cf-connector-token",
+      cloudflarePublicUrl: "https://rme.example.com",
+    });
   });
 
   it("公网子域名跟着一起落盘，读回来不变", async () => {
@@ -62,6 +83,27 @@ describe("mobile remote control state store", () => {
       enabled: true,
       port: 39323,
       token: "legacy-token",
+    });
+  });
+
+  it("version 2 的旧文件照样能读，等价于还没配置过高级配置", async () => {
+    const filePath = join(dir, "legacy-v2.json");
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        version: 2,
+        enabled: true,
+        port: 39324,
+        token: "legacy-token",
+        publicSubdomain: "my-fixed-name",
+      }),
+    );
+
+    assert.deepEqual(await createFileMobileRemoteControlStateStore(filePath).read(), {
+      enabled: true,
+      port: 39324,
+      token: "legacy-token",
+      publicSubdomain: "my-fixed-name",
     });
   });
 

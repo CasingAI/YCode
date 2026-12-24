@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   PUBLIC_TUNNEL_PROVIDERS,
   buildLocaltunnelOptions,
+  buildNamedTunnelArgs,
   buildPublicAccessUrl,
   buildTunnelArgs,
   describeQuickTunnelFailure,
@@ -10,29 +12,47 @@ import {
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,
   normalizeLocaltunnelSubdomain,
+  normalizeNamedPublicUrl,
   parseQuickTunnelUrl,
+  validateNamedPublicUrl,
   validatePublicTunnelParams,
+  validateRemoteControlConfigPatch,
 } from "@zcode/services";
-import { startCloudflaredTunnel } from "../src/host/publicTunnelCloudflared.js";
+import { startCloudflaredNamedTunnel, startCloudflaredTunnel } from "../src/host/publicTunnelCloudflared.js";
 import { createFakeTunnelBinary, fakeTunnelSupported } from "./helpers/fakeTunnelBinary.js";
 
 const silentLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 
 describe("公网隧道 Provider 目录", () => {
-  it("目录里只有 Quick 与 localtunnel 两项，域名稳定性由数据表达", () => {
-    assert.equal(PUBLIC_TUNNEL_PROVIDERS.length, 2);
+  it("目录里有 Quick、localtunnel 与自建 named 三项，差异由数据表达", () => {
+    assert.equal(PUBLIC_TUNNEL_PROVIDERS.length, 3);
     const quick = findPublicTunnelProvider("cloudflare-quick");
     assert.ok(quick);
     assert.equal(quick.requiresSubdomain, false);
     assert.equal(quick.stableDomain, false);
+    assert.equal(quick.requiresToken, false);
+    assert.equal(quick.userProvidesUrl, false);
     const localtunnel = findPublicTunnelProvider("localtunnel");
     assert.ok(localtunnel);
     assert.equal(localtunnel.requiresSubdomain, true);
     assert.equal(localtunnel.stableDomain, true);
+    assert.equal(localtunnel.requiresToken, false);
+    assert.equal(localtunnel.userProvidesUrl, false);
+    const named = findPublicTunnelProvider("cloudflare-named");
+    assert.ok(named);
+    // named 的地址由用户在自己账号里配置：完全固定，凭据也必须先在设置里配好。
+    assert.equal(named.requiresSubdomain, false);
+    assert.equal(named.stableDomain, true);
+    assert.equal(named.requiresToken, true);
+    assert.equal(named.userProvidesUrl, true);
   });
 
   it("未知 Provider 返回 undefined，不静默兜底", () => {
     assert.equal(findPublicTunnelProvider("nope"), undefined);
+  });
+
+  it("默认 Provider 是免账号的临时隧道", () => {
+    assert.equal(DEFAULT_PUBLIC_TUNNEL_PROVIDER, "cloudflare-quick");
   });
 });
 
@@ -66,6 +86,41 @@ describe("validatePublicTunnelParams", () => {
 
   it("未知 Provider 直接拒绝", () => {
     assert.match(validatePublicTunnelParams({ provider: "unknown" as never }) ?? "", /服务商/);
+  });
+
+  it("named 缺 token 或缺公网地址都拒绝，并引导去设置", () => {
+    assert.match(
+      validatePublicTunnelParams({ provider: "cloudflare-named" }) ?? "",
+      /尚未配置/,
+    );
+    assert.match(
+      validatePublicTunnelParams({ provider: "cloudflare-named", token: "tok" }) ?? "",
+      /尚未配置/,
+    );
+    assert.match(
+      validatePublicTunnelParams({
+        provider: "cloudflare-named",
+        token: "tok",
+        publicUrl: "http://rme.example.com",
+      }) ?? "",
+      /公网地址必须是 https/,
+    );
+    assert.match(
+      validatePublicTunnelParams({
+        provider: "cloudflare-named",
+        token: "tok",
+        publicUrl: "not-a-url",
+      }) ?? "",
+      /公网地址格式不正确/,
+    );
+    assert.equal(
+      validatePublicTunnelParams({
+        provider: "cloudflare-named",
+        token: "tok",
+        publicUrl: "https://rme.example.com",
+      }),
+      undefined,
+    );
   });
 });
 
@@ -151,6 +206,75 @@ describe("buildTunnelArgs", () => {
       "--metrics",
       "127.0.0.1:0",
     ]);
+  });
+});
+
+describe("buildNamedTunnelArgs", () => {
+  it("named 是显式 run 子命令 + dashboard token，地址不进参数", () => {
+    assert.deepEqual(buildNamedTunnelArgs("cf-token"), [
+      "tunnel",
+      "--no-autoupdate",
+      "run",
+      "--token",
+      "cf-token",
+    ]);
+  });
+});
+
+describe("named 公网地址", () => {
+  it("归一化去空白与尾部斜杠", () => {
+    assert.equal(normalizeNamedPublicUrl("  https://rme.example.com/  "), "https://rme.example.com");
+  });
+
+  it("validateNamedPublicUrl：空值、非 https、非法 URL 都给可读原因", () => {
+    assert.match(validateNamedPublicUrl(undefined) ?? "", /尚未配置/);
+    assert.match(validateNamedPublicUrl("  ") ?? "", /尚未配置/);
+    assert.match(validateNamedPublicUrl("http://rme.example.com") ?? "", /https/);
+    assert.match(validateNamedPublicUrl("not a url") ?? "", /格式不正确/);
+    assert.equal(validateNamedPublicUrl("https://rme.example.com/"), undefined);
+  });
+});
+
+describe("validateRemoteControlConfigPatch", () => {
+  it("端口必须是 1–65535 的整数；null 表示清除，合法", () => {
+    assert.match(validateRemoteControlConfigPatch({ port: 0 }) ?? "", /端口/);
+    assert.match(validateRemoteControlConfigPatch({ port: 70000 }) ?? "", /端口/);
+    assert.match(validateRemoteControlConfigPatch({ port: 1.5 }) ?? "", /端口/);
+    assert.equal(validateRemoteControlConfigPatch({ port: null }), undefined);
+    assert.equal(validateRemoteControlConfigPatch({ port: 53211 }), undefined);
+  });
+
+  it("首选网卡地址必须是 IPv4；空串与 null 都表示清除", () => {
+    assert.match(
+      validateRemoteControlConfigPatch({ preferredAddress: "192.168.1.999" }) ?? "",
+      /IPv4/,
+    );
+    assert.match(
+      validateRemoteControlConfigPatch({ preferredAddress: "not-an-ip" }) ?? "",
+      /IPv4/,
+    );
+    assert.equal(validateRemoteControlConfigPatch({ preferredAddress: null }), undefined);
+    assert.equal(validateRemoteControlConfigPatch({ preferredAddress: "" }), undefined);
+    assert.equal(validateRemoteControlConfigPatch({ preferredAddress: "192.168.1.10" }), undefined);
+  });
+
+  it("未知隧道服务商拒绝；named 公网地址沿用同一套 https 校验", () => {
+    assert.match(
+      validateRemoteControlConfigPatch({ defaultPublicProvider: "nope" as never }) ?? "",
+      /服务商/,
+    );
+    assert.equal(
+      validateRemoteControlConfigPatch({ defaultPublicProvider: "cloudflare-named" }),
+      undefined,
+    );
+    assert.match(
+      validateRemoteControlConfigPatch({ cloudflarePublicUrl: "ftp://x.example.com" }) ?? "",
+      /https/,
+    );
+    assert.equal(
+      validateRemoteControlConfigPatch({ cloudflarePublicUrl: null }),
+      undefined,
+    );
   });
 });
 
@@ -254,6 +378,73 @@ describe("startCloudflaredTunnel", () => {
             JSON.stringify(details).includes("Tunnelstore request failed"),
         ),
       );
+    },
+  );
+});
+
+describe("startCloudflaredNamedTunnel", () => {
+  it("二进制不存在时给出可读错误", async () => {
+    await assert.rejects(
+      startCloudflaredNamedTunnel({
+        binaryPath: "/nonexistent/cloudflared",
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+        logger: silentLogger,
+      }),
+      /隧道进程/,
+    );
+  });
+
+  it("连接注册后即就绪，句柄地址就是用户配置的公网地址", { skip: !fakeTunnelSupported }, async () => {
+    const binaryPath = await createFakeTunnelBinary("named");
+    const handle = await startCloudflaredNamedTunnel({
+      binaryPath,
+      token: "cf-token",
+      publicUrl: "https://rme.example.com",
+      logger: silentLogger,
+    });
+    try {
+      // named 模式输出里没有地址可解析：句柄地址必须原样来自用户配置。
+      assert.equal(handle.url, "https://rme.example.com");
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it("信号已经取消时直接失败，不拉起子进程", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      startCloudflaredNamedTunnel({
+        binaryPath: "/nonexistent/cloudflared",
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+        logger: silentLogger,
+        signal: controller.signal,
+      }),
+      /已取消/,
+    );
+  });
+
+  it(
+    "启动阶段自行退出时，错误信息带退出码与输出现场（token 不进错误信息）",
+    { skip: !fakeTunnelSupported },
+    async () => {
+      const binaryPath = await createFakeTunnelBinary("named-fail-fast");
+      const error = (await assert.rejects(
+        startCloudflaredNamedTunnel({
+          binaryPath,
+          token: "cf-secret-token",
+          publicUrl: "https://rme.example.com",
+          logger: silentLogger,
+        }),
+        (error: unknown) => error,
+      )) as Error;
+      assert.match(error.message, /隧道进程已退出（code=1）/);
+      // 原始输出在场，用户能看到真实原因。
+      assert.match(error.message, /tunnel not found/);
+      // 凭据不得随错误信息与日志泄露。
+      assert.equal(error.message.includes("cf-secret-token"), false);
     },
   );
 });

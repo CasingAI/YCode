@@ -1,7 +1,15 @@
 import type { Event } from "@zcode/rpc";
 import { ServiceChannels } from "@zcode/shared";
 import { createServiceDescriptor } from "../descriptors.js";
-import type { PublicTunnelCreateParams, PublicTunnelStatus } from "./publicTunnel.js";
+import {
+  findPublicTunnelProvider,
+  validateNamedPublicUrl,
+} from "./publicTunnel.js";
+import type {
+  PublicTunnelCreateParams,
+  PublicTunnelProviderId,
+  PublicTunnelStatus,
+} from "./publicTunnel.js";
 
 /** 远控服务生命周期状态。`starting` 只在 start() 进行中存在。 */
 export type MobileRemoteControlState = "stopped" | "starting" | "running" | "error";
@@ -46,8 +54,44 @@ export interface MobileRemoteControlStatus {
    * 因此 `public` 存在 ⟺ `state === "running"`。公网链接不落盘，重启后不恢复。
    */
   public?: PublicTunnelStatus;
+  /**
+   * 高级配置快照（「设置 → 网络 → 远程控制」分组的事实来源）。
+   *
+   * 它是落盘配置的**只读视图**，随每次状态发布下发，UI 不缓存第二份：
+   * named tunnel 的 token 原文不回流（凭据不该在 RPC 与渲染层之间往返），
+   * UI 只需要"是否已配置"这一布尔。
+   */
+  config: MobileRemoteControlConfigSnapshot;
   errorCode?: MobileRemoteControlErrorCode;
   error?: string;
+}
+
+/** 高级配置的只读快照；token 原文不出服务边界。 */
+export interface MobileRemoteControlConfigSnapshot {
+  /** 固定端口（落盘值）；未开启过时为 undefined。 */
+  port?: number;
+  /** 首选网卡地址（IPv4）；空表示自动探测默认路由。 */
+  preferredAddress?: string;
+  /** 公网链接的默认隧道服务商。 */
+  defaultPublicProvider: PublicTunnelProviderId;
+  /** named tunnel 的 connector token 是否已配置（不回传原文）。 */
+  cloudflareNamedTokenSet: boolean;
+  /** named tunnel 的公网地址（用户在 Cloudflare 面板配置的 Public Hostname）。 */
+  cloudflarePublicUrl?: string;
+}
+
+/**
+ * 高级配置的增量补丁。
+ *
+ * `null` 表示清除该配置（首选地址清空 = 恢复自动探测；named token 清空 = 撤销凭据）；
+ * `undefined` 表示保持不变。校验用 `validateRemoteControlConfigPatch`，UI 与 Host 同一套规则。
+ */
+export interface MobileRemoteControlConfigPatch {
+  port?: number | null;
+  preferredAddress?: string | null;
+  defaultPublicProvider?: PublicTunnelProviderId;
+  cloudflareNamedToken?: string | null;
+  cloudflarePublicUrl?: string | null;
 }
 
 /** start() 的入参：把桌面当前展示的 workspace 交给远控，让手机落在同一个工作区。 */
@@ -74,6 +118,19 @@ export interface MobileRemoteControlPersistedState {
    * 否则用户收藏的链接每次都变。因此它在创建隧道时确定并落盘，下次直接复用。
    */
   publicSubdomain?: string;
+  /**
+   * 首选网卡地址（用户在设置里指定的 IPv4）。
+   *
+   * 开启远控时它命中候选就排到主链接首位（用户显式指定优先于默认路由探测）；
+   * 未命中静默退回探测结果，不报错——多网卡机器的地址会随网络环境变化。
+   */
+  preferredAddress?: string;
+  /** 公网链接的默认隧道服务商（弹窗下拉的初始选中项）。 */
+  defaultPublicProvider?: PublicTunnelProviderId;
+  /** cloudflare-named 的 connector token；凭据，只落盘不回流 UI。 */
+  cloudflareNamedToken?: string;
+  /** cloudflare-named 的公网地址（Cloudflare 面板 Public Hostname）。 */
+  cloudflarePublicUrl?: string;
 }
 
 /**
@@ -113,12 +170,62 @@ export interface IMobileRemoteControlService {
    */
   closePublicUrl(): Promise<MobileRemoteControlStatus>;
   /**
+   * 更新高级配置（「设置 → 网络 → 远程控制」分组的唯一命令入口）。
+   *
+   * 全部配置落盘到 mobile-remote-control.json（凭据不进 settings.json），
+   * 返回值与后续事件都带最新的 config 快照。端口在运行中被修改时按同 token
+   * 重建监听（已连接设备会断开）；其余配置立即生效或下次使用时生效。
+   * 参数非法抛带可读文案的 Error（文案由 validateRemoteControlConfigPatch 提供）。
+   */
+  updateConfig(patch: MobileRemoteControlConfigPatch): Promise<MobileRemoteControlStatus>;
+  /**
    * 状态变更事件。
    *
    * 必须声明为**事件属性**而不是方法：ProxyChannel 按 `on*` 命名约定把该属性直接映射成
    * 可订阅的 Event（方法会被当成 RPC 调用，客户端拿到的是返回值而不是 Event 函数）。
    */
   readonly onDidChangeStatus: Event<MobileRemoteControlStatus>;
+}
+
+/** IPv4：四段十进制，每段 ≤255。首选网卡地址的格式门槛，填错当场报而不是静默失效。 */
+const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function isIpv4(value: string): boolean {
+  const match = IPV4_PATTERN.exec(value);
+  if (!match) return false;
+  return match.slice(1).every((part) => Number(part) <= 255);
+}
+
+/**
+ * 校验高级配置补丁；返回可读错误文案，undefined 表示通过。
+ *
+ * 与 validatePublicTunnelParams 同一设计：规则放在契约层，设置页与 Host 用同一套，
+ * 不会出现"UI 放行但 Host 拒绝"的分裂。空串与 null 都表示"清除该配置"，合法。
+ */
+export function validateRemoteControlConfigPatch(
+  patch: MobileRemoteControlConfigPatch,
+): string | undefined {
+  if (patch.port !== undefined && patch.port !== null) {
+    if (!Number.isInteger(patch.port) || patch.port < 1 || patch.port > 65535) {
+      return "端口必须是 1–65535 之间的整数";
+    }
+  }
+  if (patch.preferredAddress !== undefined && patch.preferredAddress !== null) {
+    const address = patch.preferredAddress.trim();
+    if (address && !isIpv4(address)) {
+      return "首选网卡地址格式不正确，请填写本机网卡的 IPv4 地址（如 192.168.1.10）";
+    }
+  }
+  if (
+    patch.defaultPublicProvider !== undefined &&
+    !findPublicTunnelProvider(patch.defaultPublicProvider)
+  ) {
+    return `未知的隧道服务商：${String(patch.defaultPublicProvider)}`;
+  }
+  if (patch.cloudflarePublicUrl !== undefined && patch.cloudflarePublicUrl !== null) {
+    return validateNamedPublicUrl(patch.cloudflarePublicUrl);
+  }
+  return undefined;
 }
 
 export const IMobileRemoteControlService = createServiceDescriptor<IMobileRemoteControlService>(

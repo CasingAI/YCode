@@ -78,6 +78,7 @@ import { WebSearchSettingsSection } from "@/settings/WebSearchSettingsSection.js
 import { ExperimentalFeaturesSection } from "@/settings/ExperimentalFeaturesSection.js";
 import { BrowserSettingsSection } from "@/settings/BrowserSettingsSection.js";
 import { NetworkSettingsSection } from "@/settings/NetworkSettingsSection.js";
+import { RemoteControlSettingsGroup } from "@/settings/RemoteControlSettingsGroup.js";
 import { ComputerUseSection } from "@/settings/ComputerUseSection.js";
 import { ShortcutSettingsSection } from "@/settings/ShortcutSettingsSection.js";
 import { MigrationSection } from "@/settings/MigrationSection.js";
@@ -1800,18 +1801,22 @@ export function SettingsPage({
                   }
                 />
               ) : activeSection === "network" ? (
-                <NetworkSettingsSection
-                  httpProxyEnabled={httpProxyEnabled}
-                  httpProxy={httpProxy}
-                  httpProxyNoProxy={httpProxyNoProxy}
-                  httpProxyCaCertPath={httpProxyCaCertPath}
-                  embeddedBrowserProxy={embeddedBrowserProxy}
-                  onHttpProxyEnabledChange={handleHttpProxyEnabledChange}
-                  onHttpProxyChange={handleHttpProxyChange}
-                  onHttpProxyNoProxyChange={handleHttpProxyNoProxyChange}
-                  onHttpProxyCaCertPathChange={handleHttpProxyCaCertPathChange}
-                  onEmbeddedBrowserProxyChange={handleEmbeddedBrowserProxyChange}
-                />
+                <>
+                  <NetworkSettingsSection
+                    httpProxyEnabled={httpProxyEnabled}
+                    httpProxy={httpProxy}
+                    httpProxyNoProxy={httpProxyNoProxy}
+                    httpProxyCaCertPath={httpProxyCaCertPath}
+                    embeddedBrowserProxy={embeddedBrowserProxy}
+                    onHttpProxyEnabledChange={handleHttpProxyEnabledChange}
+                    onHttpProxyChange={handleHttpProxyChange}
+                    onHttpProxyNoProxyChange={handleHttpProxyNoProxyChange}
+                    onHttpProxyCaCertPathChange={handleHttpProxyCaCertPathChange}
+                    onEmbeddedBrowserProxyChange={handleEmbeddedBrowserProxyChange}
+                  />
+                  {/* 远控高级配置自管可用性：Web 端没有远控服务，组件返回 null。 */}
+                  <RemoteControlSettingsGroup />
+                </>
               ) : activeSection === "appearance" ? (
                 <AppearanceSectionContent
                   codePreviewSettings={codePreviewSettings}

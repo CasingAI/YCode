@@ -18,8 +18,11 @@ import { basename, join } from "node:path";
 import { Emitter, type IChannelServer } from "@zcode/rpc";
 import { createLanHttpServer, type LanHttpServer } from "@zcode/server";
 import {
+  DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   IMobileRemoteControlService,
+  normalizeNamedPublicUrl,
   validatePublicTunnelParams,
+  validateRemoteControlConfigPatch,
   type MobileRemoteControlErrorCode,
   type MobileRemoteControlPersistedState,
   type MobileRemoteControlStartParams,
@@ -28,6 +31,7 @@ import {
   type PublicTunnelStatus,
   type ServiceCollection,
 } from "@zcode/services";
+import type { MobileRemoteControlConfigPatch } from "@zcode/services";
 import {
   buildLanAccessView,
   createAccessToken,
@@ -119,8 +123,8 @@ export interface MobileRemoteControlRuntime {
   dispose(): void;
 }
 
-/** stopped 态的固定形状：只有用户意图会变。 */
-function idleStatus(enabled: boolean): MobileRemoteControlStatus {
+/** stopped 态的固定形状：只有用户意图会变。config 快照由 publish 注入。 */
+function idleStatus(enabled: boolean): Omit<MobileRemoteControlStatus, "config"> {
   return { state: "stopped", enabled, lanUrls: [], connectedClients: 0 };
 }
 
@@ -148,7 +152,14 @@ export function createMobileRemoteControlRuntime(
 ): MobileRemoteControlRuntime {
   const changed = new Emitter<MobileRemoteControlStatus>();
   const stateStore = options.stateStore ?? createFileMobileRemoteControlStateStore();
-  let status: MobileRemoteControlStatus = idleStatus(false);
+  let status: MobileRemoteControlStatus = {
+    ...idleStatus(false),
+    // 落盘加载前的占位快照；ensurePersistedLoaded 之后所有发布都经 publish 重新注入。
+    config: {
+      defaultPublicProvider: DEFAULT_PUBLIC_TUNNEL_PROVIDER,
+      cloudflareNamedTokenSet: false,
+    },
+  };
   let lan: LanHttpServer | undefined;
   /**
    * 唯一被允许接入的 listener。
@@ -171,11 +182,33 @@ export function createMobileRemoteControlRuntime(
   let resetInFlight: Promise<MobileRemoteControlStatus> | undefined;
   let disposed = false;
 
-  const publish = (next: MobileRemoteControlStatus): MobileRemoteControlStatus => {
-    status = next;
-    changed.fire(next);
+  const publish = (
+    next: Omit<MobileRemoteControlStatus, "config">,
+  ): MobileRemoteControlStatus => {
+    // config 快照在发布时统一注入：落盘状态是唯一权威来源，任何一条状态轴变化
+    // 都携带最新配置视图，UI 不需要单独的"配置变更"事件。
+    status = { ...next, config: configSnapshot() };
+    changed.fire(status);
     return status;
   };
+
+  /**
+   * 高级配置的只读快照。
+   *
+   * token 原文不出服务边界：凭据不该在 RPC 与渲染层之间往返，UI 只需要
+   * "是否已配置"这一布尔来判断创建入口是否可用。
+   */
+  const configSnapshot = (): MobileRemoteControlStatus["config"] => ({
+    ...(persisted.port === undefined ? {} : { port: persisted.port }),
+    ...(persisted.preferredAddress === undefined
+      ? {}
+      : { preferredAddress: persisted.preferredAddress }),
+    defaultPublicProvider: persisted.defaultPublicProvider ?? "cloudflare-quick",
+    cloudflareNamedTokenSet: Boolean(persisted.cloudflareNamedToken),
+    ...(persisted.cloudflarePublicUrl === undefined
+      ? {}
+      : { cloudflarePublicUrl: persisted.cloudflarePublicUrl }),
+  });
 
   /**
    * 只更新公网隧道这一段状态。
@@ -359,10 +392,12 @@ export function createMobileRemoteControlRuntime(
     // 端口与 token 都沿用落盘值：手机端链接因此跨重启稳定。
     const token = persisted.token ?? createAccessToken();
     currentToken = token;
-    // 候选地址按默认路由优先排序：字符串排序会把虚拟网卡（172.*）顶在真实网卡
-    // （192.168.*）之前，二维码里的地址手机永远连不上。探测失败退回原顺序，
-    // 用户仍能从「其他可用地址」的完整链接里选。
-    const addresses = await listLanAddressesPrioritized();
+    // 候选地址排序：设置里的首选网卡地址命中就排首位（用户显式指定优先于探测），
+    // 未命中/未配置退回默认路由探测。字符串排序会把虚拟网卡（172.*）顶在真实网卡
+    // （192.168.*）之前，二维码里的地址手机永远连不上。
+    const addresses = await listLanAddressesPrioritized(
+      persisted.preferredAddress ? { preferredAddress: persisted.preferredAddress } : {},
+    );
     // 真实绑定端口只有 listening 之后才确定：请求的端口可能被占用后让位，pickFreePort 的结果也可能
     // 被别的进程抢占，所以用 onListening 回调把实际端口捞出来，不能想当然认为等于入参。
     // 此前这里漏了这一步（tryListen 只返回 server，调用方读 started.port 得到 undefined），
@@ -562,6 +597,87 @@ export function createMobileRemoteControlRuntime(
     return resetInFlight;
   };
 
+  /**
+   * 更新高级配置（设置 → 网络 → 远程控制）。
+   *
+   * 落盘是唯一动作（所有配置立即持久化）；端口是唯一的例外——它在运行中被修改时
+   * 必须按同 token 重建监听（监听建立时端口就绑定了），复用 resetToken 的重建路径：
+   * 等 in-flight 启动收尾 → closeListener → start(同 workspace)。重建会断开已连接
+   * 设备，UI 在保存前已用确认框说明这一点，Host 不再二次确认。
+   */
+  const updateConfig = async (
+    patch: MobileRemoteControlConfigPatch,
+  ): Promise<MobileRemoteControlStatus> => {
+    if (disposed) {
+      throw new Error("窗口 Host 已释放");
+    }
+    await ensurePersistedLoaded();
+    // 参数非法直接抛：设置页在保存前会用契约层的同一套校验拦截，正常路径到不了这里；
+    // RPC 直连时也不能让非法值静默落盘。
+    const invalid = validateRemoteControlConfigPatch(patch);
+    if (invalid) {
+      throw new Error(invalid);
+    }
+    const next: MobileRemoteControlPersistedState = { ...persisted };
+    // 空串与 null 都表示"清除该配置"：清首选地址 = 恢复自动探测，清端口 = 回到
+    // "首次开启时选定"，清 named 凭据 = 撤销自建隧道。
+    if (patch.port !== undefined) {
+      if (patch.port === null) {
+        delete next.port;
+      } else {
+        next.port = patch.port;
+      }
+    }
+    if (patch.preferredAddress !== undefined) {
+      const address = patch.preferredAddress?.trim();
+      if (!address) {
+        delete next.preferredAddress;
+      } else {
+        next.preferredAddress = address;
+      }
+    }
+    if (patch.defaultPublicProvider !== undefined) {
+      next.defaultPublicProvider = patch.defaultPublicProvider;
+    }
+    if (patch.cloudflareNamedToken !== undefined) {
+      const token = patch.cloudflareNamedToken?.trim();
+      if (!token) {
+        delete next.cloudflareNamedToken;
+      } else {
+        next.cloudflareNamedToken = token;
+      }
+    }
+    if (patch.cloudflarePublicUrl !== undefined) {
+      const url = patch.cloudflarePublicUrl?.trim();
+      if (!url) {
+        delete next.cloudflarePublicUrl;
+      } else {
+        next.cloudflarePublicUrl = normalizeNamedPublicUrl(url);
+      }
+    }
+    const portChanged =
+      next.port !== undefined && persisted.port !== undefined && persisted.port !== next.port;
+    await persistState(next);
+    options.logger.info("mobile remote control config updated", {
+      portChanged,
+      namedTokenSet: Boolean(next.cloudflareNamedToken),
+    });
+
+    const wasRunning = status.state === "running" || status.state === "starting";
+    if (portChanged && wasRunning) {
+      // 与 resetToken 同序：先等旧启动收尾（旧启动会把旧端口发布回来），再重建。
+      const inFlightStart = status.state === "starting" ? startInFlight : undefined;
+      if (inFlightStart) {
+        await inFlightStart.catch(() => undefined);
+      }
+      await closeListener();
+      return startInternal(startParams);
+    }
+    // 非重建路径：重新发布当前状态。publish 会重新注入 config 快照，
+    // 订阅者（设置页与弹窗）由此拿到最新配置，不需要单独的配置事件。
+    return publish(status);
+  };
+
   const resumeIfEnabled = async (params?: MobileRemoteControlStartParams): Promise<void> => {
     await ensurePersistedLoaded();
     if (disposed || !persisted.enabled) {
@@ -603,6 +719,15 @@ export function createMobileRemoteControlRuntime(
           persisted,
           persist: persistState,
         }),
+      };
+    }
+    if (params.provider === "cloudflare-named") {
+      // named 凭据从落盘配置取：设置是唯一输入入口，弹窗创建时不收集参数。
+      // 未配置时字段为 undefined，契约层校验直接报「尚未配置…」引导去设置。
+      resolvedParams = {
+        provider: params.provider,
+        token: persisted.cloudflareNamedToken,
+        publicUrl: persisted.cloudflarePublicUrl,
       };
     }
     // 现场用读取函数而不是快照：创建可能被排在一次关闭之后才执行，
@@ -650,6 +775,7 @@ export function createMobileRemoteControlRuntime(
       resetToken,
       createPublicUrl,
       closePublicUrl,
+      updateConfig,
       // 事件属性：直接给出 Emitter 的 event，ProxyChannel.fromService 会按 on* 约定注册为事件。
       onDidChangeStatus: changed.event,
     },

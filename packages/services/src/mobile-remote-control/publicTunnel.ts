@@ -11,7 +11,10 @@
  */
 
 /** 公网隧道 Provider 标识。 */
-export type PublicTunnelProviderId = "cloudflare-quick" | "localtunnel";
+export type PublicTunnelProviderId = "cloudflare-quick" | "localtunnel" | "cloudflare-named";
+
+/** 未做过任何配置时的默认 Provider：免账号免配置的临时隧道。 */
+export const DEFAULT_PUBLIC_TUNNEL_PROVIDER: PublicTunnelProviderId = "cloudflare-quick";
 
 export interface PublicTunnelProviderDescriptor {
   id: PublicTunnelProviderId;
@@ -20,21 +23,48 @@ export interface PublicTunnelProviderDescriptor {
    *
    * localtunnel 的子域名由服务端长期保留（名字与 URL 绑定，隧道关闭后名字仍在），
    * 所以它算固定域名；Cloudflare Quick Tunnel 每次重建都是随机域名。
+   * cloudflare-named 用的是用户自己面板里配置的 Public Hostname，完全固定。
    */
   stableDomain: boolean;
   /** 是否需要一个公网子域名（用户可填，留空则沿用已保存的或自动生成一个）。 */
   requiresSubdomain: boolean;
+  /**
+   * 是否需要用户先在设置里配置凭据（cloudflare-named 的 connector token）。
+   * true 时创建参数不带 token 就是非法输入，UI 据此禁用创建入口并引导去设置。
+   */
+  requiresToken: boolean;
+  /** 公网地址是否由用户提供（YCode 无法从进程输出解析，只能由用户在面板配置后填进来）。 */
+  userProvidesUrl: boolean;
 }
 
 /**
  * Provider 目录。
  *
- * 这是 UI 下拉与子域名输入区的唯一数据来源：桌面端不认 Provider 名字之外的约定，
+ * 这是 UI 下拉与表单区的唯一数据来源：桌面端不认 Provider 名字之外的约定，
  * 也不维护第二份清单。
  */
 export const PUBLIC_TUNNEL_PROVIDERS: readonly PublicTunnelProviderDescriptor[] = [
-  { id: "cloudflare-quick", stableDomain: false, requiresSubdomain: false },
-  { id: "localtunnel", stableDomain: true, requiresSubdomain: true },
+  {
+    id: "cloudflare-quick",
+    stableDomain: false,
+    requiresSubdomain: false,
+    requiresToken: false,
+    userProvidesUrl: false,
+  },
+  {
+    id: "localtunnel",
+    stableDomain: true,
+    requiresSubdomain: true,
+    requiresToken: false,
+    userProvidesUrl: false,
+  },
+  {
+    id: "cloudflare-named",
+    stableDomain: true,
+    requiresSubdomain: false,
+    requiresToken: true,
+    userProvidesUrl: true,
+  },
 ];
 
 /** 按 id 查 Provider；未知 id 返回 undefined（调用方据此报错，不静默兜底）。 */
@@ -51,6 +81,20 @@ export interface PublicTunnelCreateParams {
    * 留空表示"用上次保存的，没有就自动生成一个"——由宿主决定，UI 只负责收集。
    */
   subdomain?: string;
+  /**
+   * cloudflare-named 的 connector token。
+   *
+   * 由宿主从落盘配置取（设置里保存过），UI 不经手原文；它是启动 named tunnel
+   * 的唯一凭据，缺失时 validatePublicTunnelParams 直接报"未配置"。
+   */
+  token?: string;
+  /**
+   * cloudflare-named 的公网地址（用户在 Cloudflare 面板 Public Hostname 配置的那条）。
+   *
+   * YCode 无法从 cloudflared 输出解析 named 模式的地址，只能由用户提供；
+   * 校验必须是 https URL。
+   */
+  publicUrl?: string;
 }
 
 export type PublicTunnelState = "starting" | "running" | "error" | "stopped";
@@ -82,6 +126,14 @@ export function validatePublicTunnelParams(params: PublicTunnelCreateParams): st
   if (!provider) {
     return `未知的隧道服务商：${String(params.provider)}`;
   }
+  // named 凭据必须成对配置：token 是启动隧道的凭据，公网地址是它对外承诺的入口，
+  // 缺任何一个这条链接都不可达，必须在创建前拦下而不是让用户等启动失败。
+  if (provider.requiresToken) {
+    if (!params.token?.trim()) {
+      return "尚未配置 Cloudflare Tunnel token，请先在设置 → 网络 → 远程控制里配置";
+    }
+    return validateNamedPublicUrl(params.publicUrl);
+  }
   if (!provider.requiresSubdomain) {
     return undefined;
   }
@@ -90,6 +142,33 @@ export function validatePublicTunnelParams(params: PublicTunnelCreateParams): st
   if (!subdomain) return undefined;
   if (!LOCALTUNNEL_SUBDOMAIN_PATTERN.test(normalizeLocaltunnelSubdomain(subdomain))) {
     return "公网子域名只能包含小写字母、数字和连字符，且不能以连字符开头或结尾";
+  }
+  return undefined;
+}
+
+/** 归一化用户填写的 named 公网地址：去空白、去尾部斜杠，落盘与拼链接用同一形态。 */
+export function normalizeNamedPublicUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+/**
+ * 校验 named 公网地址；返回可读错误，undefined 表示通过。
+ *
+ * named 模式的地址 YCode 解析不到，只能靠用户填对，所以格式必须当场拦下：
+ * 空值、非 https、拼不出来的地址都直接报错，不留给启动阶段才失败。
+ */
+export function validateNamedPublicUrl(raw: string | undefined): string | undefined {
+  const publicUrl = raw?.trim();
+  if (!publicUrl) {
+    return "尚未配置公网地址，请先在设置 → 网络 → 远程控制里填写 Cloudflare 面板 Public Hostname 的地址";
+  }
+  try {
+    const parsed = new URL(publicUrl);
+    if (parsed.protocol !== "https:") {
+      return "公网地址必须是 https:// 开头的完整地址";
+    }
+  } catch {
+    return "公网地址格式不正确，请填写完整的 https 地址（含域名）";
   }
   return undefined;
 }
@@ -210,6 +289,17 @@ export function describeQuickTunnelFailure(lines: string[]): string | undefined 
  */
 export function buildTunnelArgs(target: string): string[] {
   return ["tunnel", "--url", target, "--no-autoupdate", "--metrics", "127.0.0.1:0"];
+}
+
+/**
+ * 拼 cloudflared named tunnel（dashboard token 模式）的命令行参数。
+ *
+ * Quick Tunnel 是 `tunnel --url <target>`（隐式运行）；named 模式是显式 `run`
+ * 子命令 + `--token`，公网入口由用户在 Cloudflare 面板的 Public Hostname 决定，
+ * 进程输出里没有地址可解析。`--no-autoupdate` 沿用 Quick 的用法（`tunnel` 级选项）。
+ */
+export function buildNamedTunnelArgs(token: string): string[] {
+  return ["tunnel", "--no-autoupdate", "run", "--token", token];
 }
 
 /** 公网根地址 + 现有远控 token，拼成可直接打开的链接。 */

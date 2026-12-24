@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  MobileRemoteControlConfigPatch,
   MobileRemoteControlStartParams,
   MobileRemoteControlStatus,
   PublicTunnelCreateParams,
@@ -12,13 +13,15 @@ const INITIAL_STATUS: MobileRemoteControlStatus = {
   enabled: false,
   lanUrls: [],
   connectedClients: 0,
+  // config 是必填快照：Host 发布的每份状态都带；这里的默认值对应"从未配置过"。
+  config: { defaultPublicProvider: "cloudflare-quick", cloudflareNamedTokenSet: false },
 };
 
 export interface MobileRemoteControlView {
   /** 当前 attachment 是否提供远控服务；false 表示本平台不该出现入口。 */
   available: boolean;
   status: MobileRemoteControlStatus;
-  /** start/stop 请求进行中，用于禁用按钮而不是自己维护状态机。 */
+  /** start/stop 等请求进行中，用于禁用按钮而不是自己维护状态机。 */
   pending: boolean;
   start: (params?: MobileRemoteControlStartParams) => Promise<void>;
   stop: () => Promise<void>;
@@ -28,12 +31,14 @@ export interface MobileRemoteControlView {
   createPublicUrl: (params: PublicTunnelCreateParams) => Promise<void>;
   /** 关闭公网链接：终止隧道进程，公网地址立即失效。 */
   closePublicUrl: () => Promise<void>;
+  /** 更新高级配置（设置 → 网络 → 远程控制）；参数非法时 Host 抛带可读文案的 Error。 */
+  updateConfig: (patch: MobileRemoteControlConfigPatch) => Promise<void>;
 }
 
 /**
  * 订阅窗口 Host 的远控状态。
  *
- * UI 不持有状态：这里只把 Host 的快照与事件转成 React 状态，start/stop 一律回落 Host。
+ * UI 不持有状态：这里只把 Host 的快照与事件转成 React 状态，所有变更一律回落 Host。
  */
 export function useMobileRemoteControl(): MobileRemoteControlView {
   const services = useOptionalServices();
@@ -68,8 +73,14 @@ export function useMobileRemoteControl(): MobileRemoteControlView {
 
   const run = useCallback(
     async (
-      action: "start" | "stop" | "resetToken" | "createPublicUrl" | "closePublicUrl",
-      params?: MobileRemoteControlStartParams | PublicTunnelCreateParams,
+      action:
+        | "start"
+        | "stop"
+        | "resetToken"
+        | "createPublicUrl"
+        | "closePublicUrl"
+        | "updateConfig",
+      params?: MobileRemoteControlStartParams | PublicTunnelCreateParams | MobileRemoteControlConfigPatch,
     ) => {
       if (!service) return;
       setPending(true);
@@ -83,11 +94,17 @@ export function useMobileRemoteControl(): MobileRemoteControlView {
                 ? await service.resetToken()
                 : action === "createPublicUrl"
                   ? await service.createPublicUrl(params as PublicTunnelCreateParams)
-                  : await service.closePublicUrl();
+                  : action === "updateConfig"
+                    ? await service.updateConfig(params as MobileRemoteControlConfigPatch)
+                    : await service.closePublicUrl();
         if (mountedRef.current) setStatus(next);
       } catch (cause: unknown) {
         // 失败原因由 Host 通过状态事件广播；这里只记日志，不另造一份错误态。
+        // 唯一例外是 updateConfig：参数校验错误 Host 抛可读文案，设置页要拿它展示。
         logger.warn(`[mobile-remote] 远控 ${action} 失败`, { error: cause });
+        if (action === "updateConfig") {
+          throw cause;
+        }
       } finally {
         if (mountedRef.current) setPending(false);
       }
@@ -107,5 +124,10 @@ export function useMobileRemoteControl(): MobileRemoteControlView {
       [run],
     ),
     closePublicUrl: useCallback(() => run("closePublicUrl"), [run]),
+    // 校验错误要冒泡给设置页展示，所以 updateConfig 不吞异常。
+    updateConfig: useCallback(
+      (patch: MobileRemoteControlConfigPatch) => run("updateConfig", patch),
+      [run],
+    ),
   };
 }

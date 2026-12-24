@@ -6,7 +6,7 @@
  * 隧道失败绝不能把远控本身打成 error，局域网链接还得继续能用。
  *
  * 因此这里只管三件事：起隧道、停隧道、把「公网这一段的状态」如实报给宿主。
- * Provider 分派也发生在这里：两个 Provider 的差别只在"怎么把端口暴露出去"，
+ * Provider 分派也发生在这里：各 Provider 的差别只在"怎么把端口暴露出去"，
  * 之后的生命周期管理（起、停）是同一套。
  *
  * **创建与关闭不能交叉**：这一点用「生命周期代次」表达——每次创建、每次关闭都推进代次，
@@ -21,7 +21,7 @@ import {
   type PublicTunnelCreateParams,
   type PublicTunnelStatus,
 } from "@zcode/services";
-import { startCloudflaredTunnel } from "./publicTunnelCloudflared.js";
+import { startCloudflaredNamedTunnel, startCloudflaredTunnel } from "./publicTunnelCloudflared.js";
 import {
   startLocaltunnelTunnel,
   type LocaltunnelClientFactory,
@@ -167,7 +167,7 @@ export function createPublicUrlController(
   };
 
   /**
-   * 默认启动器：按 Provider 分派到两个 launcher。
+   * 默认启动器：按 Provider 分派到三个 launcher。
    *
    * 分派在这里是因为"怎么把端口暴露出去"是 Provider 的差别；
    * "起来之后怎么管"是控制器的事，两边不混。
@@ -182,6 +182,18 @@ export function createPublicUrlController(
         ...(options.createLocaltunnelClient
           ? { createClient: options.createLocaltunnelClient }
           : {}),
+      });
+    }
+    if (params.provider === "cloudflare-named") {
+      // named 的公网地址由用户在 Cloudflare 面板配置，输出里没有地址可解析；
+      // 句柄 url 直接用创建参数里带来的那条（宿主从落盘配置取）。
+      return startCloudflaredNamedTunnel({
+        binaryPath: resolveCloudflaredBinary(),
+        token: params.token ?? "",
+        publicUrl: params.publicUrl ?? "",
+        logger: options.logger,
+        signal: target.signal,
+        ...(target.onUnexpectedExit ? { onUnexpectedExit: target.onUnexpectedExit } : {}),
       });
     }
     return startCloudflaredTunnel({

@@ -34,19 +34,45 @@ echo "quick tunnel provisioning failed with status 429: [10000] Tunnelstore requ
 exit 1
 `;
 
+/** Named tunnel：打印连接注册日志（真 cloudflared 的就绪标志）后常驻。 */
+const NAMED_SCRIPT = `#!/bin/sh
+echo "2026-01-01T00:00:00Z INF Registered tunnel connection connIndex=0"
+exec sleep 300
+`;
+
+/** Named tunnel 启动即失败：token 无效类报错后退出（非零）。 */
+const NAMED_FAIL_FAST_SCRIPT = `#!/bin/sh
+echo "Cannot reach the provided Tunnel ID: tunnel not found" >&2
+exit 1
+`;
+
 /**
  * 创建一个假的 cloudflared，返回其绝对路径。
  *
  * `quick` 会打印出临时域名；`silent` 只保持进程存活，用来复现"隧道一直没就绪"；
- * `fail-fast` 打一行限流报错后立刻退出，用来复现"启动阶段进程自行退出"。
+ * `fail-fast` 打一行限流报错后立刻退出，用来复现"启动阶段进程自行退出"；
+ * `named` 打印 named 模式的就绪日志后常驻；`named-fail-fast` 打一行隧道缺失报错后退出。
  */
 export async function createFakeTunnelBinary(
-  variant: "quick" | "silent" | "fail-fast" = "quick",
+  variant:
+    | "quick"
+    | "silent"
+    | "fail-fast"
+    | "named"
+    | "named-fail-fast" = "quick",
 ): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "zcode-fake-tunnel-"));
   const file = join(dir, "cloudflared");
   const script =
-    variant === "silent" ? SILENT_SCRIPT : variant === "fail-fast" ? FAIL_FAST_SCRIPT : QUICK_SCRIPT;
+    variant === "silent"
+      ? SILENT_SCRIPT
+      : variant === "fail-fast"
+        ? FAIL_FAST_SCRIPT
+        : variant === "named"
+          ? NAMED_SCRIPT
+          : variant === "named-fail-fast"
+            ? NAMED_FAIL_FAST_SCRIPT
+            : QUICK_SCRIPT;
   await writeFile(file, script, "utf8");
   await chmod(file, 0o755);
   return file;

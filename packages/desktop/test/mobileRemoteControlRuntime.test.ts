@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { WebSocket } from "ws";
 import { ServiceCollection } from "@zcode/services";
-import type { MobileRemoteControlStatus } from "@zcode/services";
+import type { MobileRemoteControlStatus, PublicTunnelCreateParams } from "@zcode/services";
 import { createMemoryMobileRemoteControlStateStore } from "@zcode/services/node";
 import { createMobileRemoteControlRuntime } from "../src/host/mobileRemoteControlService.js";
 import type { MobileRemoteControlRuntimeOptions } from "../src/host/mobileRemoteControlService.js";
@@ -517,6 +517,131 @@ describe("mobile remote control runtime", () => {
       const restarted = await runtime.service.start();
       assert.equal(restarted.port, port);
       assert.notEqual(tokenOf(restarted.accessUrl), oldToken);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("未运行时保存高级配置：落盘并随状态回流 config 快照，token 原文不出服务边界", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const runtime = createRuntime({ stateStore });
+    try {
+      const updated = await runtime.service.updateConfig({
+        preferredAddress: "192.168.1.10",
+        defaultPublicProvider: "cloudflare-named",
+        cloudflareNamedToken: "cf-token",
+        cloudflarePublicUrl: "https://rme.example.com/",
+      });
+      assert.equal(updated.state, "stopped");
+      assert.deepEqual(updated.config, {
+        preferredAddress: "192.168.1.10",
+        defaultPublicProvider: "cloudflare-named",
+        cloudflareNamedTokenSet: true,
+        // 公网地址被归一化（去尾部斜杠）。
+        cloudflarePublicUrl: "https://rme.example.com",
+      });
+      const persisted = await stateStore.read();
+      assert.equal(persisted?.cloudflareNamedToken, "cf-token");
+      assert.equal(persisted?.preferredAddress, "192.168.1.10");
+
+      // null / 空串都是清除语义：清首选地址 = 恢复自动探测。
+      const cleared = await runtime.service.updateConfig({ preferredAddress: null });
+      assert.equal(cleared.config.preferredAddress, undefined);
+      assert.equal((await stateStore.read())?.preferredAddress, undefined);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("updateConfig 参数非法时抛可读错误，不落盘", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const runtime = createRuntime({ stateStore });
+    try {
+      await assert.rejects(runtime.service.updateConfig({ port: 70000 }), /端口/);
+      await assert.rejects(
+        runtime.service.updateConfig({ preferredAddress: "not-an-ip" }),
+        /IPv4/,
+      );
+      await assert.rejects(
+        runtime.service.updateConfig({ cloudflarePublicUrl: "not-a-url" }),
+        /公网地址/,
+      );
+      assert.equal((await stateStore.read())?.port, undefined);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("运行中修改固定端口：按同 token 重建监听，旧端口不再可达", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const runtime = createRuntime({ stateStore });
+    try {
+      const started = await runtime.service.start();
+      const oldPort = started.port;
+      assert.ok(oldPort);
+      const token = tokenOf(started.accessUrl);
+
+      const updated = await withTimeout(runtime.service.updateConfig({ port: oldPort + 1 }));
+      assert.equal(updated.state, "running");
+      assert.equal(updated.port, oldPort + 1);
+      // 重建走的是同 token：链接只有端口部分变化，手机端换端口即可继续用。
+      assert.equal(tokenOf(updated.accessUrl), token);
+      assert.equal((await stateStore.read())?.port, oldPort + 1);
+
+      await assert.rejects(
+        fetch(`http://127.0.0.1:${oldPort}/api/server-info?token=${token}`),
+        () => true,
+      );
+      const newLink = await fetch(`http://127.0.0.1:${oldPort + 1}/api/server-info?token=${token}`);
+      assert.equal(newLink.status, 200);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("named 凭据从落盘配置注入 createPublicUrl，弹窗创建不需要带参数", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const seenParams: PublicTunnelCreateParams[] = [];
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async (params) => {
+        seenParams.push(params);
+        return { url: "https://rme.example.com", stop: async () => undefined };
+      },
+    });
+    try {
+      await runtime.service.start();
+      await runtime.service.updateConfig({
+        cloudflareNamedToken: "cf-token",
+        cloudflarePublicUrl: "https://rme.example.com/",
+      });
+      const created = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
+      assert.equal(created.public?.state, "running");
+      assert.equal(seenParams[0]?.token, "cf-token");
+      assert.equal(seenParams[0]?.publicUrl, "https://rme.example.com");
+      // 公网链接 = 用户配置的公网地址 + 现有远控 token。
+      assert.match(created.public?.url ?? "", /^https:\/\/rme\.example\.com\/\?token=/);
+      // config 快照只回"是否已配置"，token 原文不回流 UI。
+      assert.equal(created.config.cloudflareNamedTokenSet, true);
+      assert.equal(JSON.stringify(created.config).includes("cf-token"), false);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("named 凭据未配置时创建直接报「尚未配置」，不起隧道", async () => {
+    const runtime = createRuntime({
+      startPublicTunnel: async () => {
+        throw new Error("不应起隧道");
+      },
+    });
+    try {
+      await runtime.service.start();
+      const created = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
+      assert.equal(created.public?.state, "error");
+      assert.match(created.public?.error ?? "", /尚未配置/);
+      // 远控本身不受公网失败影响。
+      assert.equal(created.state, "running");
     } finally {
       runtime.dispose();
     }

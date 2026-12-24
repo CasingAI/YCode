@@ -136,15 +136,29 @@ export interface ListLanAddressesPrioritizedOptions {
   interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
   /** 注入探测函数（测试用）；缺省走 detectEgressAddress。 */
   probe?: () => Promise<string | undefined>;
+  /**
+   * 用户在设置里指定的首选网卡地址（IPv4）。
+   *
+   * 命中候选就排到主链接首位——用户显式指定优先于默认路由探测（探测到的可能
+   * 是 VPN 虚拟网卡，用户比探测更清楚哪块网卡手机可达）。未命中静默退回探测
+   * 结果，不报错：网卡地址会随网络环境变化，配置过期的地址不该堵住远控开启。
+   */
+  preferredAddress?: string;
 }
 
-/** 枚举候选并把默认路由地址排到首位；≤1 个候选时跳过探测，不多付一次路由查询。 */
+/** 枚举候选并决定主链接排序；≤1 个候选时跳过探测，不多付一次路由查询。 */
 export async function listLanAddressesPrioritized(
   options: ListLanAddressesPrioritizedOptions = {},
 ): Promise<string[]> {
   const addresses = listLanAddresses(options.interfaces);
   if (addresses.length <= 1) return addresses;
-  const preferred = await (options.probe ?? (() => detectEgressAddress()))();
+  const detected = await (options.probe ?? (() => detectEgressAddress()))();
+  // 优先级：用户显式指定（且命中候选）> 默认路由探测 > 原字符串排序。
+  // 配置过期的首选地址（网卡换了、地址变了）静默退回探测结果，不堵住远控开启。
+  const preferred =
+    options.preferredAddress !== undefined && addresses.includes(options.preferredAddress)
+      ? options.preferredAddress
+      : detected;
   return rankAddresses(addresses, preferred);
 }
 

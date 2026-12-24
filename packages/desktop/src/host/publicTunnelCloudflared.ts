@@ -1,16 +1,25 @@
 /**
- * Cloudflare 临时隧道（Quick Tunnel）进程管理 —— 桌面 Host 侧。
+ * Cloudflare 隧道进程管理（Quick Tunnel 与用户自建的 named tunnel）—— 桌面 Host 侧。
  *
  * 职责很窄：把远控服务端口通过隧道暴露到公网，并把「隧道起来了 / 起不来 / 中途死了」
  * 这三件事如实报告给调用方。它**不持有任何业务状态**——token、鉴权、会话全部还是
  * 远控服务自己的，隧道只是转发。
  *
- * 只支持 Quick Tunnel：它免账号、免配置，公网地址从进程输出里解析，
- * 域名随机、每次重建都变。
+ * 两种模式的差别只在「怎么起」与「怎么判断就绪」：
+ * - Quick：免账号免配置，`tunnel --url <target>`，公网地址从进程输出里解析，
+ *   域名随机、每次重建都变；
+ * - Named：用户自己的 Cloudflare 账号（Dashboard connector token），`tunnel run --token`，
+ *   公网地址由用户在面板 Public Hostname 配置，输出里没有地址可解析。
+ * 起来之后的生命周期（意外退出、终止、取消）两者完全一致，收敛在同一个骨架里。
  */
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
-import { buildTunnelArgs, describeQuickTunnelFailure, parseQuickTunnelUrl } from "@zcode/services";
+import {
+  buildNamedTunnelArgs,
+  buildTunnelArgs,
+  describeQuickTunnelFailure,
+  parseQuickTunnelUrl,
+} from "@zcode/services";
 import type { PublicTunnelHandle, PublicTunnelLogger } from "./publicTunnelTypes.js";
 
 /** 启动超时：超过这个时间还没就绪就判定失败并回收进程。 */
@@ -22,6 +31,15 @@ const STARTUP_OUTPUT_MAX_LINES = 8;
 const STARTUP_OUTPUT_MAX_LINE_LENGTH = 300;
 /** 拼进错误信息的输出行数：界面错误框与日志里带最后 3 行即可。 */
 const FAILURE_DETAIL_MAX_LINES = 3;
+
+/**
+ * named 模式连接建立的标志。
+ *
+ * cloudflared 把每条 edge 连接注册完都打一行 `Registered tunnel connection`；
+ * 内置二进制版本由 prepare-cloudflared.mjs 固定，输出格式风险可控。Quick 靠解析
+ * URL 判就绪，named 没有地址可解析，只能靠这个标志。
+ */
+const NAMED_TUNNEL_READY_PATTERN = /Registered tunnel connection/i;
 
 /**
  * 隧道子进程类型。
@@ -48,26 +66,52 @@ export interface CloudflaredTunnelOptions {
   signal?: AbortSignal;
 }
 
+export interface CloudflaredNamedTunnelOptions {
+  /** cloudflared 可执行文件的绝对路径。 */
+  binaryPath: string;
+  /** Dashboard connector token；凭据，只进命令行参数，不进日志与错误信息。 */
+  token: string;
+  /** 用户在 Cloudflare 面板配置的公网地址；就绪后原样作为句柄的公网地址返回。 */
+  publicUrl: string;
+  logger: PublicTunnelLogger;
+  timeoutMs?: number;
+  /** 隧道进程意外退出（非主动 stop）时回调，调用方据此回落状态。 */
+  onUnexpectedExit?: (exitCode: number | null) => void;
+  /** 取消信号：语义与 Quick 相同。 */
+  signal?: AbortSignal;
+}
+
+/** spawn 骨架的两种模式差异：参数怎么拼、就绪怎么判、失败怎么归因。 */
+interface CloudflaredSpawnSpec {
+  binaryPath: string;
+  args: string[];
+  logger: PublicTunnelLogger;
+  timeoutMs: number;
+  onUnexpectedExit?: (exitCode: number | null) => void;
+  signal?: AbortSignal;
+  /** 每行输出喂进来；返回非 undefined 表示就绪，返回值就是句柄的公网地址。 */
+  resolveReadyUrl: (line: string) => string | undefined;
+  /** 退出时对启动输出做归因（可选）；undefined 表示只原样展示输出，不硬套解释。 */
+  attributeFailure?: (lines: string[]) => string | undefined;
+  /** 就绪日志里的模式名（cloudflare quick / cloudflare named），不进用户可见文案。 */
+  providerLabel: string;
+}
+
 /**
- * 启动隧道并等待就绪。
+ * spawn cloudflared 并等待就绪；两种隧道模式共用的生命周期骨架。
  *
  * 失败一律抛可读错误：二进制缺失、启动超时、子进程立刻退出，
  * 都要让用户看到"为什么没成"，而不是一个空状态。
  */
-export async function startCloudflaredTunnel(
-  options: CloudflaredTunnelOptions,
-): Promise<PublicTunnelHandle> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-  const args = buildTunnelArgs(options.target);
-
+async function spawnCloudflaredAndWait(spec: CloudflaredSpawnSpec): Promise<PublicTunnelHandle> {
   // 取消先于启动：已经作废的请求不该再拉起一个子进程。
-  if (options.signal?.aborted) {
+  if (spec.signal?.aborted) {
     throw new Error("隧道启动已取消");
   }
 
   let child: TunnelChild;
   try {
-    child = spawn(options.binaryPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(spec.binaryPath, spec.args, { stdio: ["ignore", "pipe", "pipe"] });
   } catch (error) {
     throw new Error(`启动隧道进程失败：${error instanceof Error ? error.message : String(error)}`);
   }
@@ -79,8 +123,8 @@ export async function startCloudflaredTunnel(
   let ready = false;
 
   // 启动阶段的输出行缓冲：失败时只有退出码没有原因，等于让用户猜。
-  // cloudflared 把真正的失败原因（比如 Cloudflare 限流 429）打进 stdout/stderr，
-  // 这里原样留下最近几行，退出时拼进错误信息与日志。
+  // cloudflared 把真正的失败原因打进 stdout/stderr，这里原样留下最近几行，
+  // 退出时拼进错误信息与日志。
   const startupOutput: string[] = [];
   const rememberStartupLine = (line: string): void => {
     const trimmed = line.trim().slice(0, STARTUP_OUTPUT_MAX_LINE_LENGTH);
@@ -96,16 +140,16 @@ export async function startCloudflaredTunnel(
   };
 
   child.once("error", (error: Error) => {
-    options.logger.error("public tunnel process error", { message: error.message });
+    spec.logger.error("public tunnel process error", { message: error.message });
     if (!stopping) {
-      options.onUnexpectedExit?.(null);
+      spec.onUnexpectedExit?.(null);
     }
   });
 
   child.once("exit", (code: number | null) => {
     if (!stopping && ready) {
-      options.logger.warn("public tunnel process exited unexpectedly", { code });
-      options.onUnexpectedExit?.(code);
+      spec.logger.warn("public tunnel process exited unexpectedly", { code });
+      spec.onUnexpectedExit?.(code);
     }
   });
 
@@ -116,18 +160,18 @@ export async function startCloudflaredTunnel(
       // 超时同样带上最后的输出：迟迟不就绪时，卡在哪一步就写在这些行里。
       const recentLines = startupOutput.slice(-FAILURE_DETAIL_MAX_LINES);
       if (recentLines.length > 0) {
-        options.logger.warn("public tunnel startup output", { lines: recentLines });
+        spec.logger.warn("public tunnel startup output", { lines: recentLines });
       }
       const detail = recentLines.length > 0 ? `：\n${recentLines.join("\n")}` : "";
-      reject(new Error(`隧道启动超时（${timeoutMs / 1000} 秒）${detail}`));
-    }, timeoutMs);
+      reject(new Error(`隧道启动超时（${spec.timeoutMs / 1000} 秒）${detail}`));
+    }, spec.timeoutMs);
 
     /** 取消处理器；注册后再赋值，cleanup 需要能把它摘掉。 */
     let abortHandler: (() => void) | undefined;
 
     const cleanup = (): void => {
       clearTimeout(timer);
-      if (abortHandler) options.signal?.removeEventListener("abort", abortHandler);
+      if (abortHandler) spec.signal?.removeEventListener("abort", abortHandler);
     };
 
     const finish = (value: string): void => {
@@ -149,19 +193,19 @@ export async function startCloudflaredTunnel(
     abortHandler = (): void => {
       fail(new Error("隧道启动已取消"));
     };
-    options.signal?.addEventListener("abort", abortHandler, { once: true });
+    spec.signal?.addEventListener("abort", abortHandler, { once: true });
 
     // cloudflared 把关键信息打到 stdout 还是 stderr 并不固定，两路都要读。
     // 就绪前的每一行都进缓冲：拿到地址前的输出，失败时就是唯一的现场证据。
     readLines(child.stdout, (line) => {
       if (!settled) rememberStartupLine(line);
-      const parsed = parseQuickTunnelUrl(line);
-      if (parsed) finish(parsed);
+      const parsed = spec.resolveReadyUrl(line);
+      if (parsed !== undefined) finish(parsed);
     });
     readLines(child.stderr, (line) => {
       if (!settled) rememberStartupLine(line);
-      const parsed = parseQuickTunnelUrl(line);
-      if (parsed) finish(parsed);
+      const parsed = spec.resolveReadyUrl(line);
+      if (parsed !== undefined) finish(parsed);
     });
 
     child.once("exit", (code: number | null) => {
@@ -171,9 +215,9 @@ export async function startCloudflaredTunnel(
       // 这里把最后的输出与可识别的归因一起拼进错误信息，并把输出记入日志。
       const recentLines = startupOutput.slice(-FAILURE_DETAIL_MAX_LINES);
       if (recentLines.length > 0) {
-        options.logger.warn("public tunnel startup output", { lines: recentLines });
+        spec.logger.warn("public tunnel startup output", { lines: recentLines });
       }
-      const attribution = describeQuickTunnelFailure(startupOutput);
+      const attribution = spec.attributeFailure?.(startupOutput);
       const detail = [attribution, ...recentLines].filter(Boolean).join("\n");
       fail(
         new Error(
@@ -192,8 +236,53 @@ export async function startCloudflaredTunnel(
     throw error instanceof Error ? error : new Error(String(error));
   });
 
-  options.logger.info("cloudflare quick tunnel started", { url });
+  spec.logger.info(`${spec.providerLabel} tunnel started`, { url });
   return { url, stop };
+}
+
+/**
+ * 启动 Quick Tunnel 并等待就绪。
+ *
+ * 失败一律抛可读错误：二进制缺失、启动超时、子进程立刻退出，
+ * 都要让用户看到"为什么没成"，而不是一个空状态。
+ */
+export async function startCloudflaredTunnel(
+  options: CloudflaredTunnelOptions,
+): Promise<PublicTunnelHandle> {
+  return spawnCloudflaredAndWait({
+    binaryPath: options.binaryPath,
+    args: buildTunnelArgs(options.target),
+    logger: options.logger,
+    timeoutMs: options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS,
+    ...(options.onUnexpectedExit ? { onUnexpectedExit: options.onUnexpectedExit } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+    resolveReadyUrl: (line) => parseQuickTunnelUrl(line),
+    attributeFailure: (lines) => describeQuickTunnelFailure(lines),
+    providerLabel: "cloudflare quick",
+  });
+}
+
+/**
+ * 启动用户自建的 named tunnel（dashboard token 模式）并等待连接建立。
+ *
+ * 与 Quick 的差别只在就绪判定：named 模式的输出里没有公网地址可解析，
+ * 就绪标志是 `Registered tunnel connection`；句柄地址来自用户配置
+ * （options.publicUrl），原样返回。token 只进命令行参数，不进日志。
+ */
+export async function startCloudflaredNamedTunnel(
+  options: CloudflaredNamedTunnelOptions,
+): Promise<PublicTunnelHandle> {
+  return spawnCloudflaredAndWait({
+    binaryPath: options.binaryPath,
+    args: buildNamedTunnelArgs(options.token),
+    logger: options.logger,
+    timeoutMs: options.timeoutMs ?? DEFAULT_START_TIMEOUT_MS,
+    ...(options.onUnexpectedExit ? { onUnexpectedExit: options.onUnexpectedExit } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+    resolveReadyUrl: (line) =>
+      NAMED_TUNNEL_READY_PATTERN.test(line) ? options.publicUrl : undefined,
+    providerLabel: "cloudflare named",
+  });
 }
 
 /** 把流按行切开喂给回调（stdout/stderr 的分块不一定落在行边界）。 */

@@ -134,16 +134,21 @@ export {
 
 export { IMobileRemoteControlService } from "./mobile-remote-control/mobileRemoteControl.js";
 export type {
+  MobileRemoteControlConfigPatch,
+  MobileRemoteControlConfigSnapshot,
   MobileRemoteControlErrorCode,
   MobileRemoteControlPersistedState,
   MobileRemoteControlStartParams,
   MobileRemoteControlState,
   MobileRemoteControlStatus,
 } from "./mobile-remote-control/mobileRemoteControl.js";
+export { validateRemoteControlConfigPatch } from "./mobile-remote-control/mobileRemoteControl.js";
 export {
+  DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   LOCALTUNNEL_HOST_CANDIDATES,
   PUBLIC_TUNNEL_PROVIDERS,
   buildLocaltunnelOptions,
+  buildNamedTunnelArgs,
   buildPublicAccessUrl,
   buildTunnelArgs,
   describeQuickTunnelFailure,
@@ -151,7 +156,9 @@ export {
   generateLocaltunnelSubdomain,
   isExpectedLocaltunnelUrl,
   normalizeLocaltunnelSubdomain,
+  normalizeNamedPublicUrl,
   parseQuickTunnelUrl,
+  validateNamedPublicUrl,
   validatePublicTunnelParams,
 } from "./mobile-remote-control/publicTunnel.js";
 export type {

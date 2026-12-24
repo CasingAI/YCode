@@ -2413,6 +2413,32 @@ const enUS: Record<string, string> = {
     "Optional. Set a PEM root certificate path to inject it as NODE_EXTRA_CA_CERTS for models, MCP, and command tools, and to trust it in renderer certificate verification. Restart the app to take effect.",
   "settings.httpProxyCaCertPathPlaceholder": "e.g. /Users/name/certs/root-ca.pem",
   "settings.httpProxySavedHint": "Network proxy settings saved. Restart the app to take effect.",
+  "settings.remoteControl.title": "Remote access",
+  "settings.remoteControl.description":
+    "Advanced configuration for opening this workspace from a phone or computer browser. Settings stay on this machine; credentials are never exported with general settings.",
+  "settings.remoteControl.port.label": "Fixed port",
+  "settings.remoteControl.port.description":
+    "Chosen on first start and kept fixed so links keep working across restarts. Changing it while running rebuilds the listener and disconnects connected devices.",
+  "settings.remoteControl.port.placeholder": "e.g. 53211",
+  "settings.remoteControl.preferredAddress.label": "Preferred network address",
+  "settings.remoteControl.preferredAddress.description":
+    "By default the egress interface is auto-detected; if that is not the one your phone can reach (VPN, virtual adapters), specify an interface IPv4 here. Leave empty to restore auto-detection.",
+  "settings.remoteControl.preferredAddress.placeholder": "e.g. 192.168.1.10, empty = auto",
+  "settings.remoteControl.defaultProvider.label": "Default tunnel provider",
+  "settings.remoteControl.defaultProvider.description":
+    "Preselected in the dialog when you create a public link.",
+  "settings.remoteControl.named.title": "Cloudflare own tunnel",
+  "settings.remoteControl.named.description":
+    "Expose the public entry through a Tunnel in your own Cloudflare account: create a Tunnel in the Dashboard (Zero Trust → Networks → Tunnels), paste its connector token, and point the Public Hostname service at http://127.0.0.1:<fixed port>.",
+  "settings.remoteControl.named.tokenPlaceholder": "Paste the Tunnel token from the Dashboard",
+  "settings.remoteControl.named.publicUrlPlaceholder": "https://rme.example.com",
+  "settings.remoteControl.named.configured": "Configured",
+  "settings.remoteControl.named.notConfigured": "Not configured",
+  "settings.remoteControl.portRestart.title": "Rebuild the remote access listener?",
+  "settings.remoteControl.portRestart.body":
+    "Changing the port rebuilds the listener: connected devices are disconnected and need to reopen the new link. The access token stays the same.",
+  "settings.remoteControl.portRestart.confirm": "Rebuild listener",
+  "settings.remoteControl.portRestart.cancel": "Cancel",
   "settings.desktopChromiumHardwareAcceleration": "Chrome hardware acceleration",
   "settings.desktopChromiumHardwareAccelerationDescription":
     "Turn this off to work around blank windows, crashes, or rendering issues caused by some GPUs or drivers. Restart the app to take effect.",
@@ -7342,10 +7368,17 @@ const enUS: Record<string, string> = {
   "mobileRemote.public.providerLabel": "Tunnel provider",
   "mobileRemote.public.provider.cloudflare-quick": "Cloudflare quick tunnel",
   "mobileRemote.public.provider.localtunnel": "localtunnel fixed-domain tunnel",
+  "mobileRemote.public.provider.cloudflare-named": "Cloudflare own tunnel",
   "mobileRemote.public.providerHint.cloudflare-quick":
     "No account, no setup. The domain is generated at random, dies as soon as you close it, and changes on every rebuild.",
   "mobileRemote.public.providerHint.localtunnel":
     "Open source and account-free. The subdomain stays the same, so the link can be bookmarked and keeps working after a restart.",
+  "mobileRemote.public.providerHint.cloudflare-named":
+    "Runs through a Tunnel in your own Cloudflare account; the public address is fully fixed. Configure the credentials in Settings → Network → Remote access first.",
+  "mobileRemote.public.named.summary":
+    "Credentials come from Settings → Network → Remote access. Public address:",
+  "mobileRemote.public.named.needsConfig":
+    "The own-tunnel credentials are not configured yet: paste the Tunnel token from the Cloudflare Dashboard and the Public Hostname address in Settings → Network → Remote access first.",
   "mobileRemote.public.subdomainLabel": "Public subdomain",
   "mobileRemote.public.subdomainPlaceholder":
     "Leave empty to reuse the last subdomain, e.g. ycode-a1b2c3d4",

@@ -159,6 +159,32 @@ describe("listLanAddressesPrioritized", () => {
     assert.deepEqual(addresses, ["192.168.31.135"]);
     assert.equal(probed, false);
   });
+
+  it("设置里的首选网卡地址命中候选时排到首位，优先于探测结果", async () => {
+    const addresses = await listLanAddressesPrioritized({
+      interfaces: {
+        eth0: [ipv4("172.19.16.1")],
+        wlan0: [ipv4("192.168.31.135")],
+        vpn: [ipv4("10.8.0.2")],
+      },
+      probe: async () => "10.8.0.2",
+      preferredAddress: "192.168.31.135",
+    });
+    assert.deepEqual(addresses, ["192.168.31.135", "10.8.0.2", "172.19.16.1"]);
+  });
+
+  it("首选网卡地址不在候选里时静默退回探测结果，不堵住排序", async () => {
+    const addresses = await listLanAddressesPrioritized({
+      interfaces: {
+        eth0: [ipv4("172.19.16.1")],
+        wlan0: [ipv4("192.168.31.135")],
+      },
+      probe: async () => "192.168.31.135",
+      // 网卡地址会随网络环境变化：配置过期的地址不该让远控开不起来。
+      preferredAddress: "192.168.50.50",
+    });
+    assert.deepEqual(addresses, ["192.168.31.135", "172.19.16.1"]);
+  });
 });
 
 describe("buildLanAccessView", () => {

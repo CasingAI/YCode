@@ -2254,6 +2254,32 @@ const zhCN: Record<string, string> = {
     "可选。填写 PEM 根证书路径后，会作为 NODE_EXTRA_CA_CERTS 注入模型、MCP 与命令工具，并用于渲染层证书校验。修改后需重启应用生效。",
   "settings.httpProxyCaCertPathPlaceholder": "例如 /Users/name/certs/root-ca.pem",
   "settings.httpProxySavedHint": "网络代理设置已保存，重启应用后生效",
+  "settings.remoteControl.title": "远程控制",
+  "settings.remoteControl.description":
+    "手机或电脑浏览器远程访问当前工作区的高级配置。配置保存在本机，凭据不随通用配置导出。",
+  "settings.remoteControl.port.label": "固定端口",
+  "settings.remoteControl.port.description":
+    "首次开启远程控制时选定并固定，链接因此跨重启可用。运行中修改会重建监听并断开已连接的设备。",
+  "settings.remoteControl.port.placeholder": "例如 53211",
+  "settings.remoteControl.preferredAddress.label": "首选网卡地址",
+  "settings.remoteControl.preferredAddress.description":
+    "默认自动探测承担外网流量的网卡；当探测到的不是手机可达的那块（VPN、虚拟网卡）时，在这里手动指定网卡的 IPv4。留空恢复自动探测。",
+  "settings.remoteControl.preferredAddress.placeholder": "例如 192.168.1.10，留空自动探测",
+  "settings.remoteControl.defaultProvider.label": "默认隧道服务商",
+  "settings.remoteControl.defaultProvider.description":
+    "弹窗里创建公网链接时默认选中的隧道。",
+  "settings.remoteControl.named.title": "自建 Cloudflare Tunnel",
+  "settings.remoteControl.named.description":
+    "用你自己 Cloudflare 账号的 Tunnel 建立公网入口：在 Dashboard（Zero Trust → Networks → Tunnels）创建隧道后粘贴 connector token，并把面板 Public Hostname 的服务指向 http://127.0.0.1:<固定端口>。",
+  "settings.remoteControl.named.tokenPlaceholder": "粘贴 Dashboard 提供的 Tunnel token",
+  "settings.remoteControl.named.publicUrlPlaceholder": "https://rme.example.com",
+  "settings.remoteControl.named.configured": "已配置",
+  "settings.remoteControl.named.notConfigured": "未配置",
+  "settings.remoteControl.portRestart.title": "重建远程控制监听？",
+  "settings.remoteControl.portRestart.body":
+    "修改端口会按新端口重建监听：已连接的设备会断开，需要用新链接重新打开。访问令牌不变。",
+  "settings.remoteControl.portRestart.confirm": "重建监听",
+  "settings.remoteControl.portRestart.cancel": "取消",
   "settings.desktopChromiumHardwareAcceleration": "Chrome 硬件加速",
   "settings.desktopChromiumHardwareAccelerationDescription":
     "关闭后可规避部分显卡或驱动导致的白屏、闪退、渲染异常。修改后需重启应用生效。",
@@ -6985,10 +7011,16 @@ const zhCN: Record<string, string> = {
   "mobileRemote.public.providerLabel": "隧道服务商",
   "mobileRemote.public.provider.cloudflare-quick": "Cloudflare 临时隧道",
   "mobileRemote.public.provider.localtunnel": "localtunnel 固定域名隧道",
+  "mobileRemote.public.provider.cloudflare-named": "Cloudflare 自建隧道",
   "mobileRemote.public.providerHint.cloudflare-quick":
     "免账号、免配置；域名随机生成，关闭即失效，每次重建都会变。",
   "mobileRemote.public.providerHint.localtunnel":
     "开源免注册；子域名固定不变，链接可以长期收藏，关掉再开还是同一个地址。",
+  "mobileRemote.public.providerHint.cloudflare-named":
+    "用你自己 Cloudflare 账号里的 Tunnel 建立入口，公网地址完全固定；先在 设置 → 网络 → 远程控制 里配置凭据。",
+  "mobileRemote.public.named.summary": "凭据来自设置 → 网络 → 远程控制，公网地址：",
+  "mobileRemote.public.named.needsConfig":
+    "还没有配置自建隧道的凭据：先到 设置 → 网络 → 远程控制 里粘贴 Cloudflare Dashboard 的 Tunnel token，并填写面板 Public Hostname 的公网地址。",
   "mobileRemote.public.subdomainLabel": "公网子域名",
   "mobileRemote.public.subdomainPlaceholder": "留空则沿用上次的子域名，例如 ycode-a1b2c3d4",
   "mobileRemote.public.subdomainHint":
