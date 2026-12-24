@@ -124,6 +124,7 @@ export function ComputerUseSection({
 
   // 总开关 = zcode-cua 插件启用态（读自插件管理 store；切换即同步启用/禁用插件及其 MCP + skill）。
   const plugins = usePluginManagementStore((state) => state.plugins);
+  const pluginsLoading = usePluginManagementStore((state) => state.loading);
   const setPluginEnabled = usePluginManagementStore((state) => state.setEnabled);
   const initializePlugins = usePluginManagementStore((state) => state.initialize);
   const togglingPluginId = usePluginManagementStore((state) => state.togglingPluginId);
@@ -699,6 +700,15 @@ export function ComputerUseSection({
         </p>
       </div>
     );
+  }
+
+  // CUA 插件实体 seed 不到时整块隐藏（docs/specs/phone-connect-mirror-plugin.md）：
+  // 开关读不到 enabled 态，启用只会报 Plugin not found——这是当年隐藏整个分区的原因，
+  // 现在分区可见性由手机控制入口补位，CUA 块自身按插件实体存在性守卫。
+  // 只在拿到 workspace 列表（store 初始化完成）后判定，避免首帧 plugins=[] 误隐藏；
+  // workspace 缺失时初始化不会跑，保留现有 UI（开关本来就 disabled）。
+  if (workspacePath && !pluginsLoading && !cuaPlugin) {
+    return null;
   }
 
   return (

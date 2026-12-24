@@ -145,6 +145,7 @@ export type {
 export { validateRemoteControlConfigPatch } from "./mobile-remote-control/mobileRemoteControl.js";
 export { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
 export type {
+  PhoneConnectDevice,
   PhoneConnectErrorCode,
   PhoneConnectInputAction,
   PhoneConnectNavKey,

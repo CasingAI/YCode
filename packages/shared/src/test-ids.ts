@@ -865,13 +865,14 @@ export const TID_MOBILE_REMOTE_PUBLIC_COPY = "mobile-remote-public-copy";
 export const TID_MOBILE_REMOTE_PUBLIC_ERROR = "mobile-remote-public-error";
 export const TID_MOBILE_REMOTE_PUBLIC_RAW_LOG = "mobile-remote-public-raw-log";
 
-/** 手机互联（phone-connect）：面板、画面与操作区 */
+/** 手机互联（phone-connect）：设置入口、面板、设备列表、画面与操作区 */
 export const TID_PHONE_CONNECT_TRIGGER = "phone-connect-trigger";
 export const TID_PHONE_CONNECT_DIALOG = "phone-connect-dialog";
 export const TID_PHONE_CONNECT_STATUS = "phone-connect-status";
 export const TID_PHONE_CONNECT_ERROR = "phone-connect-error";
-export const TID_PHONE_CONNECT_PEER_INPUT = "phone-connect-peer-input";
-export const TID_PHONE_CONNECT_CONNECT = "phone-connect-connect";
+export const TID_PHONE_CONNECT_DEVICE_LIST = "phone-connect-device-list";
+export const TID_PHONE_CONNECT_DEVICE_ITEM = "phone-connect-device-item";
+export const TID_PHONE_CONNECT_DEVICE_REFRESH = "phone-connect-device-refresh";
 export const TID_PHONE_CONNECT_DISCONNECT = "phone-connect-disconnect";
 export const TID_PHONE_CONNECT_SCREEN = "phone-connect-screen";
 export const TID_PHONE_CONNECT_NAV_HOME = "phone-connect-nav-home";

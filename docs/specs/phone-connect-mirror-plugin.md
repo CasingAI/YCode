@@ -52,10 +52,11 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 命令（一行 JSON，回复一行 JSON）：
 
-| command        | 参数                                                          | 说明                                                                       |
-| -------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `status`       | —                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
-| `mirror-start` | `peer: "ip:port"`                                             | 打开投屏会话                                                               |
+| command        | 参数                                                                                      | 说明                                                                       |
+| -------------- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `status`       | —                                                                                         | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件） |
+| `devices`      | —                                                                                         | 局域网已发现设备列表（mDNS `_lyra-mdns._udp`）：`{did, name, ip, port}[]`  |
+| `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名（daemon 内经发现表解析，最长等 4s，找不到报 `device not found`） | 打开投屏会话                                                               |
 | `mirror-stop`  | —                                                             | 关闭会话                                                                   |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码 | 注入；坐标为手机像素坐标                                                   |
 | `screenshot`   | `path`                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
@@ -74,7 +75,8 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `getStatus()`                        | 快照：`state`（daemon 进程轴 stopped/starting/running/error）+ `streaming` + `stream?`（daemon meta 透传：codec/width/height）                                                                                  |
 | `ensureDaemon()`                     | 幂等：端点文件可 ping 通则复用（含用户手工启动的实例，不接管），否则 spawn                                                                                                                                      |
-| `startMirror(peer)` / `stopMirror()` | 转发 mirror-start / mirror-stop，返回刷新后的 status                                                                                                                                                            |
+| `listDevices()`                      | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 提示刷新重试）                                                                                                                                       |
+| `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                        |
 | `stopDaemon()`                       | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                              |
 | `input(action)`                      | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）                                                                                                                                                     |
 | `openStream()` / `closeStream()`     | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）                                                                                                                                                  |
@@ -104,18 +106,28 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 3. `packages/services/src/accessor.ts`：`phoneConnectService?`（可选，缺失时入口隐藏）。
 4. `packages/client/src/remoteServiceAccess.ts`：`options.phoneConnect` 条件 proxy；桌面 renderer（main.tsx）传 true；远控 WebSocket / WebRTC 连接传 true（远端浏览器经既有远控链路看到同一画面并可注入）。
 5. `packages/desktop/src/host/`：runtime `phoneConnectService.ts` + `index.ts` 注册（`initializedServices.register`）；remote workspace attachment 的 `excludeChannelNames` 追加该 channel（桌面窗口级能力不进远程 workspace attachment）。
-6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ 底栏「更多」菜单入口（attachment 提供该服务时渲染）。
+6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ **设置页「电脑控制 (Computer Use)」分区入口**（attachment 提供该服务时渲染）。
+
+### 设置页入口（Computer Use 分区）
+
+- 入口唯一化在设置页：`computerUse` 分区从隐藏清单放开，分区下第一个分组是「小米手机控制」（入口行 + 打开面板），CUA 设置块保留在其后。
+- 手机控制组只在 `phoneConnectService` 可用时渲染（Web 直连 server 端无此服务 → 不渲染）；分区可见性 = 桌面平台或该服务可用。
+- CUA 块在插件实体 seed 不到时整块隐藏（`ComputerUseSection` 早退），不再出现「打开开关即报 Plugin not found」的入口——这是当年隐藏整个分区的原因，由手机控制入口补位后解除。
 
 ### 面板交互
 
 - 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。
 - 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。
-- 未 streaming 时显示「连接手机」表单（peer `ip:port`，M1 真机项确定发现机制后替换为设备列表）。
+- 未 streaming 时显示**设备列表**：面板打开时调 `devices` 命令自动发现（带手动刷新），用户点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP；同小米账号的设备由 advert 的 account_hash 标记（一期 UI 不区分展示）。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
 
 ## 插件形态（M4）
 
 - 插件包：`apps/zcode-cli/packages/phone-connect-plugin/`，对齐 `browser-use-plugin` 的结构（`.zcode-plugin/plugin.json` + `SKILL.md` + doctor）。
+- **注册链路（两处缺一不可，漏任一处插件商店都看不到该插件）**：
+  1. `apps/zcode-cli/packages/bootstrap/src/app/official-plugin-definitions.ts`：官方插件定义（listing + requiredSeedPaths + rootCandidates）——Agent 首启 seed 与商店列表的数据源；
+  2. `packages/desktop/scripts/stage-official-plugins.mjs` 的 `OFFICIAL_PLUGIN_STAGING_LIST`：桌面打包/开发暂存清单——把插件包拷进 `bundled-agents/<platform>/glm/packages/`。
+- 本插件为纯内容型（manifest + skill 正文 + scripts，无 runtime 构建产物），对齐 `plugin-creator` / `sandbox` 模式，`defaultEnabled: true`。
 - doctor 检查项：fork 产物（`mcl`）存在与版本、`mirror-serve` 端点文件可读、control ping 通、小米账号证书包存在（`recent-apps`/通知同步需要）。
 - fork 产物分发：一期随 YCode 桌面安装包内置 `mcl.exe`（Windows）；构建脚本从 fork `cargo build --release -p mc-daemon` 取产物。
 
@@ -135,7 +147,9 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - Host 能 spawn daemon、control ping、消费 AU 流并经 RPC 到 renderer 出画面；
    - 远端浏览器（既有远控链路）看到同一画面并可注入；
    - 面板关闭不停止后端会话（解耦验证）；
-   - 断流重连后画面从最新 IDR 恢复，控制不中断。
+   - 断流重连后画面从最新 IDR 恢复，控制不中断；
+   - 设置页「电脑控制」分区可见、小米手机控制入口可打开面板；手机与电脑同网段时设备列表自动出现（无需输 IP），点选即建会话；
+   - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
 
 ## 边界
 

@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PhoneConnectInputAction, PhoneConnectStatus } from "@zcode/services";
+import type {
+  PhoneConnectDevice,
+  PhoneConnectInputAction,
+  PhoneConnectStatus,
+} from "@zcode/services";
 import { logger } from "../logger.js";
 import { useOptionalServices } from "./useServices.js";
 
@@ -16,8 +20,13 @@ export interface PhoneConnectView {
   pending: boolean;
   /** 幂等确保 daemon 在跑（复用或 spawn）。 */
   ensureDaemon: () => Promise<void>;
-  /** 打开投屏会话；`peer` 是手机 `ip:port`。 */
-  startMirror: (peer: string) => Promise<void>;
+  /**
+   * 列出局域网自动发现的手机（内部先 ensureDaemon）。
+   * 失败直接抛错给调用方（面板自己渲染设备区的错误态），不走 pending。
+   */
+  listDevices: () => Promise<PhoneConnectDevice[]>;
+  /** 打开投屏会话；`target` 是 `did:xxx` / `name:xxx` / `ip:port`。 */
+  startMirror: (target: string) => Promise<void>;
   /** 关闭投屏会话（daemon 保留）。 */
   stopMirror: () => Promise<void>;
   /** 停止 daemon（只对自己 spawn 的实例生效）。 */
@@ -99,7 +108,11 @@ export function usePhoneConnect(): PhoneConnectView {
     status,
     pending,
     ensureDaemon: useCallback(() => run("ensureDaemon"), [run]),
-    startMirror: useCallback((peer: string) => run("startMirror", peer), [run]),
+    listDevices: useCallback(async (): Promise<PhoneConnectDevice[]> => {
+      if (!service) throw new Error("手机互联服务不可用");
+      return service.listDevices();
+    }, [service]),
+    startMirror: useCallback((target: string) => run("startMirror", target), [run]),
     stopMirror: useCallback(() => run("stopMirror"), [run]),
     stopDaemon: useCallback(() => run("stopDaemon"), [run]),
     input: useCallback((action: PhoneConnectInputAction) => run("input", action), [run]),

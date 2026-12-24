@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Smartphone } from "lucide-react";
-import type { IPhoneConnectService } from "@zcode/services";
+import { Smartphone } from "lucide-react";
+import type { IPhoneConnectService, PhoneConnectDevice } from "@zcode/services";
 import {
-  TID_PHONE_CONNECT_CONNECT,
   TID_PHONE_CONNECT_DIALOG,
   TID_PHONE_CONNECT_DISCONNECT,
   TID_PHONE_CONNECT_ERROR,
   TID_PHONE_CONNECT_NAV_BACK,
   TID_PHONE_CONNECT_NAV_HOME,
   TID_PHONE_CONNECT_NAV_RECENTS,
-  TID_PHONE_CONNECT_PEER_INPUT,
   TID_PHONE_CONNECT_SCREEN,
   TID_PHONE_CONNECT_STATUS,
 } from "@zcode/shared";
@@ -26,6 +24,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
+import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 
 /** tap 与 swipe 的判定阈值：位移（canvas 显示像素）与按压时长。 */
 const SWIPE_DISTANCE_PX = 10;
@@ -50,7 +49,6 @@ export function PhoneConnectDialog({
   const { intl } = useZCodeIntl();
   const service = useOptionalServices()?.phoneConnectService;
   const { status } = view;
-  const [peer, setPeer] = useState("");
   const [decodeError, setDecodeError] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const decoderRef = useRef<PhoneScreenDecoder | null>(null);
@@ -180,12 +178,28 @@ export function PhoneConnectDialog({
     [toPhonePoint, view],
   );
 
-  const handleConnect = useCallback(() => {
-    const trimmed = peer.trim();
-    if (!trimmed) return;
-    // daemon 未跑时 startMirror 内部会先 ensureDaemon（runCommand 语义）。
-    void view.startMirror(trimmed);
-  }, [peer, view]);
+  // 设备列表状态归面板自管：失败不进 view.pending，避免卡住操作区按钮。
+  const [devices, setDevices] = useState<PhoneConnectDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+
+  const refreshDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    setDevicesError(null);
+    try {
+      setDevices(await view.listDevices());
+    } catch (cause: unknown) {
+      setDevicesError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, [view]);
+
+  // 未投屏时面板一打开就自动发现（daemon 的 mDNS 快照）；投屏中不刷列表。
+  useEffect(() => {
+    if (!open || stream) return;
+    void refreshDevices();
+  }, [open, stream, refreshDevices]);
 
   const statusText =
     status.state === "running"
@@ -297,45 +311,14 @@ export function PhoneConnectDialog({
             </div>
           </>
         ) : (
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-6 text-center">
-              <div className="flex size-10 items-center justify-center rounded-lg bg-accent text-foreground-subtle">
-                <Smartphone className="size-5" aria-hidden="true" />
-              </div>
-              <p className="text-ui-base font-medium text-foreground">
-                {intl.formatMessage({ id: "phoneConnect.entry.title" })}
-              </p>
-              <p className="text-ui-sm text-foreground-subtle">
-                {intl.formatMessage({ id: "phoneConnect.entry.desc" })}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                data-testid={TID_PHONE_CONNECT_PEER_INPUT}
-                value={peer}
-                onChange={(event) => setPeer(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") handleConnect();
-                }}
-                placeholder={intl.formatMessage({ id: "phoneConnect.peerPlaceholder" })}
-                className="min-w-0 flex-1 rounded-md border border-border bg-surface px-2 py-1.5 text-ui-sm text-foreground outline-none placeholder:text-foreground-subtlest focus:border-accent"
-              />
-              <Button
-                type="button"
-                data-testid={TID_PHONE_CONNECT_CONNECT}
-                disabled={view.pending || peer.trim().length === 0}
-                onClick={handleConnect}
-              >
-                {view.pending ? (
-                  <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
-                ) : null}
-                {intl.formatMessage({ id: "phoneConnect.connect" })}
-              </Button>
-            </div>
-            <p className="text-ui-xs text-foreground-subtlest">
-              {intl.formatMessage({ id: "phoneConnect.entry.hint" })}
-            </p>
-          </div>
+          <PhoneConnectDeviceList
+            devices={devices}
+            loading={devicesLoading}
+            error={devicesError}
+            pending={view.pending}
+            onRefresh={() => void refreshDevices()}
+            onSelect={(device) => void view.startMirror(`did:${device.did}`)}
+          />
         )}
       </DialogContent>
     </Dialog>
@@ -378,9 +361,4 @@ function navKeyFor(testId: string): "home" | "back" | "recents" {
   if (testId === TID_PHONE_CONNECT_NAV_HOME) return "home";
   if (testId === TID_PHONE_CONNECT_NAV_BACK) return "back";
   return "recents";
-}
-
-/** 供菜单入口复用：service 存在性即 available（attachment 提供才注册）。 */
-export function usePhoneConnectService(): IPhoneConnectService | null {
-  return useOptionalServices()?.phoneConnectService ?? null;
 }

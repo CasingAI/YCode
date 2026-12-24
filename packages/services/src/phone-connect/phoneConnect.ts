@@ -51,6 +51,23 @@ export interface PhoneConnectStatus {
 export type PhoneConnectNavKey = "home" | "back" | "recents";
 
 /**
+ * 局域网自动发现的一台手机（daemon `devices` 命令的透传）。
+ *
+ * 来源是 mDNS `_lyra-mdns._udp` 广播；同一小米账号的设备由 advert 的
+ * account_hash 标记，一期 UI 不区分展示。
+ */
+export interface PhoneConnectDevice {
+  /** 手机短 DID（mDNS 实例名解码）。 */
+  did: string;
+  /** 机型名（advert 缺失时回退为 did）。 */
+  name: string;
+  /** 手机 IP。 */
+  ip: string;
+  /** 手机链路端口。 */
+  port: number;
+}
+
+/**
  * 一次注入动作。坐标全部是**手机像素坐标**（与投屏帧分辨率一致）。
  *
  * kind 与 daemon `input` 命令一一对应；非法组合（缺坐标/文本）在
@@ -98,8 +115,21 @@ export interface IPhoneConnectService {
    * 不通时清掉陈旧文件并 spawn 新 daemon。
    */
   ensureDaemon(): Promise<PhoneConnectStatus>;
-  /** 打开投屏会话。`peer` 是手机 `ip:port`。 */
-  startMirror(peer: string): Promise<PhoneConnectStatus>;
+  /**
+   * 列出局域网自动发现的手机（daemon `devices` 命令透传）。
+   *
+   * 空数组 = 尚未发现（刚入网或 discovery socket 失败），UI 提示刷新重试；
+   * daemon 未运行时先走 ensureDaemon 的等价路径（缺失端点时报错）。
+   */
+  listDevices(): Promise<PhoneConnectDevice[]>;
+  /**
+   * 打开投屏会话。
+   *
+   * `target` 是 `did:xxx` / `name:xxx` / `ip:port`；前两者由 daemon 在
+   * 发现快照里解析（最长等 4s），UI 正常只传 `did:` 前缀。手动输 IP 的
+   * 兼容路径保留给绕过发现的调试场景。
+   */
+  startMirror(target: string): Promise<PhoneConnectStatus>;
   /** 关闭投屏会话（daemon 保留在跑）。 */
   stopMirror(): Promise<PhoneConnectStatus>;
   /**

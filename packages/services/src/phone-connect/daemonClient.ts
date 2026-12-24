@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFile, rm } from "node:fs/promises";
 import type { Readable } from "node:stream";
-import type { PhoneConnectInputAction } from "./phoneConnect.js";
+import type { PhoneConnectDevice, PhoneConnectInputAction } from "./phoneConnect.js";
 
 /** control 命令的一问一答超时：daemon 侧也有对应上限，两边取同一量级。 */
 const CONTROL_TIMEOUT_MS = 15_000;
@@ -248,6 +248,33 @@ export async function commandDaemon(
     throw new Error("mirror-serve daemon 未运行（端点文件不存在）");
   }
   return sendControlCommand(commandLine, endpoint, timeoutMs);
+}
+
+/** 解析 daemon `devices` 命令回复；类型不完整的条目逐条丢弃而不是整表拒绝。 */
+export function decodeDevicesReply(reply: ControlReply): PhoneConnectDevice[] {
+  const raw = reply.devices;
+  if (!Array.isArray(raw)) return [];
+  const devices: PhoneConnectDevice[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as { did?: unknown; name?: unknown; ip?: unknown; port?: unknown };
+    if (
+      typeof record.did !== "string" ||
+      typeof record.name !== "string" ||
+      typeof record.ip !== "string" ||
+      typeof record.port !== "number"
+    ) {
+      continue;
+    }
+    devices.push({ did: record.did, name: record.name, ip: record.ip, port: record.port });
+  }
+  return devices;
+}
+
+/** 列出局域网自动发现的手机；daemon 未运行时抛错（调用方先 ensureDaemon）。 */
+export async function listDaemonDevices(timeoutMs?: number): Promise<PhoneConnectDevice[]> {
+  const reply = await commandDaemon(JSON.stringify({ command: "devices" }), timeoutMs);
+  return decodeDevicesReply(reply);
 }
 
 /** 组装好的一帧 AU / meta。 */

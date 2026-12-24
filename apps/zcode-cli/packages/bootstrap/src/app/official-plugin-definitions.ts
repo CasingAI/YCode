@@ -305,6 +305,35 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     version: "0.1.0",
   },
   {
+    // 小米手机互联：纯内容型插件（skill 正文 + doctor/操作脚本，无 MCP / 无 runtime
+    // 构建产物），对齐 plugin-creator 模式默认启用。Agent 经 control-phone skill 操控
+    // 同一小米账号的 HyperOS 手机；桌面投屏面板入口在设置页「电脑控制」分区
+    // （docs/specs/phone-connect-mirror-plugin.md「插件形态」）。
+    defaultEnabled: true,
+    listing: {
+      author: CASINGAI_AUTHOR,
+      category: "developer-tools",
+      displayName: "Phone Connect",
+      displayName_i18n: { "zh-CN": "小米手机控制" },
+      description_i18n: {
+        "zh-CN": "连接同一小米账号的 HyperOS 手机，截图取屏并注入触控与按键。",
+      },
+    },
+    name: "phone-connect",
+    requiredSeedPaths: [
+      "skills/control-phone/SKILL.md",
+      "skills/control-phone/scripts/doctor.mjs",
+      "skills/control-phone/scripts/phone-connect.mjs",
+    ],
+    rootCandidates: [
+      "packages/phone-connect-plugin",
+      "../phone-connect-plugin",
+      "../../phone-connect-plugin",
+      "../../../phone-connect-plugin",
+    ],
+    version: "0.1.0",
+  },
+  {
     listing: {
       author: CASINGAI_AUTHOR,
       category: "utilities",

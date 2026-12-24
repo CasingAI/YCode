@@ -80,6 +80,7 @@ import { BrowserSettingsSection } from "@/settings/BrowserSettingsSection.js";
 import { NetworkSettingsSection } from "@/settings/NetworkSettingsSection.js";
 import { RemoteControlSettingsGroup } from "@/settings/RemoteControlSettingsGroup.js";
 import { ComputerUseSection } from "@/settings/ComputerUseSection.js";
+import { PhoneConnectSettingsGroup } from "@/settings/PhoneConnectSettingsGroup.js";
 import { ShortcutSettingsSection } from "@/settings/ShortcutSettingsSection.js";
 import { MigrationSection } from "@/settings/MigrationSection.js";
 import { SETTINGS_FRAME_CONTENT_CLASSNAME } from "@/settings/SettingsPageParts.js";
@@ -330,14 +331,17 @@ export function SettingsPage({
   tasksTabEnabled?: boolean;
 }) {
   const { intl, localePreference, setLocalePreference } = useZCodeIntl();
+  // phoneConnectService 决定 computerUse 分区可见性，必须先于分区配置的 useMemo 取到。
+  const services = useServices();
   const { settingsSectionGroups, settingsSections } = useMemo(
     () =>
       createSettingsPageConfig({
         isDesktop: Boolean(isDesktop),
         isMacDesktop: Boolean(isMacDesktop),
         isWindowsDesktop: Boolean(isWindowsDesktop),
+        phoneConnectAvailable: Boolean(services.phoneConnectService),
       }),
-    [isDesktop, isMacDesktop, isWindowsDesktop],
+    [isDesktop, isMacDesktop, isWindowsDesktop, services.phoneConnectService],
   );
   const isLinuxDesktop = Boolean(isDesktop && !isMacDesktop && !isWindowsDesktop);
   const usesInlineWindowControls = Boolean(isWindowsDesktop || isLinuxDesktop);
@@ -833,7 +837,6 @@ export function SettingsPage({
     activeWorkspaceTab?.remoteTarget,
   );
   const selectDirectory = useSelectDirectory();
-  const services = useServices();
   const localHostServices = useBaseWorkspaceServices();
   const { settings: sharedSettings, update: updateSharedSettings } = useSettings();
   const memoryWorkspaceDisplayNames = useMemo(() => {
@@ -2069,16 +2072,21 @@ export function SettingsPage({
                   }
                 />
               ) : activeSection === "computerUse" ? (
-                <ComputerUseSection
-                  isDesktop={Boolean(isDesktop)}
-                  isMacDesktop={Boolean(isMacDesktop)}
-                  isWindowsDesktop={Boolean(isWindowsDesktop)}
-                  workspacePath={activeWorkspacePath}
-                  workspaceIdentity={activeWorkspaceIdentity}
-                  remoteSessionId={activeWorkspaceTab?.remoteSessionId}
-                  remoteTarget={activeWorkspaceTab?.remoteTarget}
-                  localWorkspacePath={activeWorkspaceTab?.localWorkspacePath}
-                />
+                // 分区第一个分组是手机控制入口（spec「设置页入口」）；CUA 块
+                // 在插件实体 seed 不到时整块隐藏（ComputerUseSection 早退）。
+                <div className="space-y-6">
+                  <PhoneConnectSettingsGroup />
+                  <ComputerUseSection
+                    isDesktop={Boolean(isDesktop)}
+                    isMacDesktop={Boolean(isMacDesktop)}
+                    isWindowsDesktop={Boolean(isWindowsDesktop)}
+                    workspacePath={activeWorkspacePath}
+                    workspaceIdentity={activeWorkspaceIdentity}
+                    remoteSessionId={activeWorkspaceTab?.remoteSessionId}
+                    remoteTarget={activeWorkspaceTab?.remoteTarget}
+                    localWorkspacePath={activeWorkspaceTab?.localWorkspacePath}
+                  />
+                </div>
               ) : activeSection === "experimental" ? (
                 <ExperimentalFeaturesSection
                   useIndependentDatabase={sharedSettings?.useIndependentDatabase === true}

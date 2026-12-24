@@ -59,10 +59,9 @@ const HIDDEN_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   // 工作区搜索（.zcodeignore）设置入口先隐藏：规则文件仍生效并可手动编辑，
   // 编辑页代码保留，放开时从这里移除即可。
   "workspaceFileSearch",
-  // 电脑控制（Computer Use）运行时未开源：插件包 zcode-cua-plugin 与原生 Helper
-  // 不在开源仓库内，seed 不出插件实体，入口可见只会导致启用时报 Plugin not found。
-  // 待 producer 仓库 bump 可用版本后再放开。
-  "computerUse",
+  // computerUse 分区已恢复可见（docs/specs/phone-connect-mirror-plugin.md）：
+  // 分区里的 CUA 块由插件实体守卫（ComputerUseSection 早退），
+  // 手机控制入口在 phoneConnectService 可用时补位，不再出现「入口可见即报错」。
 ]);
 
 interface SettingsSectionIntentEventDetail {

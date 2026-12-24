@@ -13,6 +13,7 @@ import { connect } from "node:net";
 import { Emitter } from "@zcode/rpc";
 import {
   IPhoneConnectService,
+  type PhoneConnectDevice,
   type PhoneConnectErrorCode,
   type PhoneConnectInputAction,
   type PhoneConnectStatus,
@@ -24,6 +25,7 @@ import {
   AU_KIND_VIDEO,
   AuStreamAssembler,
   commandDaemon,
+  decodeDevicesReply,
   encodeInputCommand,
   readControlEndpoint,
   readStreamPort,
@@ -309,8 +311,22 @@ export function createPhoneConnectRuntime(
   const service: IPhoneConnectService = {
     getStatus: () => Promise.resolve(status),
     ensureDaemon,
-    async startMirror(peer: string) {
-      await runCommand(JSON.stringify({ command: "mirror-start", peer }));
+    async listDevices() {
+      await ensureDaemon();
+      const reply = await ports.sendCommand(
+        JSON.stringify({ command: "devices" }),
+        COMMAND_TIMEOUT_MS,
+      );
+      if (reply.ok !== true) {
+        const detail = typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令";
+        fail("command-failed", detail);
+        throw new Error(detail);
+      }
+      return decodeDevicesReply(reply);
+    },
+    async startMirror(target: string) {
+      // target 透传给 daemon：did:/name: 由 daemon 在发现快照里解析，ip:port 直连。
+      await runCommand(JSON.stringify({ command: "mirror-start", peer: target }));
       // 会话协商需要几百毫秒到数秒；立即刷新一次，后续 meta 事件继续推进 streaming。
       return status;
     },
