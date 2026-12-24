@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -1038,6 +1038,9 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
 
     let session: Arc<Mutex<Option<MirrorController>>> = Arc::new(Mutex::new(None));
     let status: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    // 最近一次会话事件的递增序号：Host 用它区分「新发生的会话失败」与
+    // 早先已被处理过的同一条 Stopped 事件，避免每次刷新重复报错。
+    let state_seq: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let probe = options.identity_bundle.clone().map(|bundle| AccountProbe {
         identity: options.identity,
         name: options.name.clone(),
@@ -1064,6 +1067,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     let control_shared = Arc::clone(&stream_shared);
     let start_session = Arc::clone(&session);
     let start_status = Arc::clone(&status);
+    let start_seq = Arc::clone(&state_seq);
     let mirror_start = move |peer: SocketAddr| -> Value {
         let mut guard = start_session.lock().expect("session mutex");
         // A live session owns the phone's single mirror slot; restart from
@@ -1071,9 +1075,13 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         if let Some(mut current) = guard.take() {
             current.stop();
         }
+        // 新会话开始：清掉上一次会话留下的事件（含 stop 触发的 Stopped），
+        // 否则 Host 会把旧的失败原因当成这次会话的结果。
+        *start_status.lock().expect("status mutex") = None;
         let video_shared = Arc::clone(&control_shared);
         let state_shared = Arc::clone(&control_shared);
         let status_slot = Arc::clone(&start_status);
+        let seq_slot = Arc::clone(&start_seq);
         let controller = MirrorController::start_with_audio(
             build_options(peer),
             move |au| video_shared.push_video(&au),
@@ -1093,6 +1101,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                     _ => {}
                 }
                 *status_slot.lock().expect("status mutex") = serde_json::to_value(&event).ok();
+                seq_slot.fetch_add(1, Ordering::SeqCst);
             },
         );
         *guard = Some(controller);
@@ -1130,6 +1139,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                 command,
                 &session,
                 &status,
+                &state_seq,
                 probe.as_ref(),
                 &stream_shared,
                 stop,
@@ -1156,6 +1166,7 @@ fn handle_command(
     command: MirrorCommand,
     session: &Arc<Mutex<Option<MirrorController>>>,
     status: &Arc<Mutex<Option<Value>>>,
+    state_seq: &Arc<AtomicU64>,
     probe: Option<&AccountProbe>,
     shared: &Arc<StreamShared>,
     stop: &AtomicBool,
@@ -1177,6 +1188,7 @@ fn handle_command(
                     "bytes": bytes,
                 },
                 "state": status.lock().expect("status mutex").as_ref(),
+                "state_seq": state_seq.load(Ordering::SeqCst),
             })
         }
         MirrorCommand::Devices => {
@@ -1254,6 +1266,7 @@ fn handle_command(
                 return json!({"ok": false, "error": "mirror session is not running"});
             };
             let status_slot = Arc::clone(status);
+            let seq_slot = Arc::clone(state_seq);
             let package_name = package.clone();
             match controller.open_window(
                 package,
@@ -1264,6 +1277,7 @@ fn handle_command(
                 |_| {},
                 move |event| {
                     *status_slot.lock().expect("status mutex") = serde_json::to_value(&event).ok();
+                    seq_slot.fetch_add(1, Ordering::SeqCst);
                 },
             ) {
                 Ok(_) => json!({"ok": true, "package": package_name}),

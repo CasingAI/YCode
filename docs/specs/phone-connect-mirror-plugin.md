@@ -54,7 +54,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 | command        | 参数                                                                                                                          | 说明                                                                       |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧 |
+| `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、state 事件、`state_seq` 会话事件序号——每次状态事件递增）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧；`mirror-start` 建新会话前清空旧 state 槽（上一会话遗留的 Stopped 不能算作本次结果） |
 | `devices`      | —                                                                                                                             | 局域网已发现设备列表（mDNS `_lyra-mdns._udp`）：`{did, name, ip, port}[]`  |
 | `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名（daemon 内经发现表解析，最长等 4s，找不到报 `device not found`） | 打开投屏会话                                                               |
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                   |
@@ -78,7 +78,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `listDevices()`                        | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 给排查清单）；Host 用本地账号哈希比对每台设备的广播 `account_hash`，标注 `sameAccount: "yes"\|"no"\|"unknown"`（未登录或广播缺失 → unknown）                                                                                                                          |
 | `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                                                                                                                                        |
 | `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
-| `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）。**高频路径**：不 `ensureDaemon`（投屏中 daemon 必然在跑）、成功后**不刷新 status**——注入不改变会话/流事实，而每次刷新会 publish 新状态并推动 UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下画面冻结/跳变。失败走统一错误通道 |
+| `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）。**高频路径**：不 `ensureDaemon`（投屏中 daemon 必然在跑）、成功后**不刷新 status**——注入不改变会话/流事实，而每次刷新会 publish 新状态并推动 UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下画面冻结/跳变。失败也只抛给调用方（UI 记日志）：单次注入被拒不是会话事实，改写 status 会把徽章翻成「异常」而投屏视图看不到原因；进程/会话真的没了由 daemon 退出回调与 `Stopped` 事件归零流投影 |
 | `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）。UI 只表达订阅意愿：`openStream()` 失败**不抛错、不回滚计数**（面板先开、daemon 后起是连接优先面板的标准时序）；watcher TCP 的实际建立由 Host 状态驱动——每次 daemon `status` 刷新时若计数 >0 且无 socket 则自动补连，失败留待下次刷新重试。否则「打开面板时 daemon 未起 → 订阅失败被丢弃 → mirror-start 后无人重连」会让画面永久黑屏而状态徽章照常显示「投屏中」  |
 | `getAccount()`                         | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态 |
 | `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                 |
@@ -100,6 +100,9 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
 - watcher socket 与 daemon 时序解耦（订阅意愿归 UI，连接建立归 Host 状态刷新）：`openStream()` 只登记意愿并尝试连接一次，失败保留计数；`refreshFromDaemon` 在 daemon 健康（status ok）时补连。socket 断开（daemon 退出/重启换端口）清空 socket 引用，由下一次状态刷新恢复。
 - 会话结束的投影归零（daemon → Host → UI 单链路）：手机端断开/锁屏/网络断时 daemon 的 `Stopped` 事件**清空流 meta**（codec 空 / 尺寸 0），watcher 立即收到空 meta 帧 → Host `refreshFromDaemon` → `streaming=false` → 面板退出画面回设备列表。不清 session（回调在 controller 线程内，不能自锁 drop），`running` 保持 true 但 Host 投影由 codec 决定；再次 `mirror-start` 时 daemon take 旧 controller 换新。
+- 会话非正常结束投影为错误而不是静默归零：`Stopped` 的 `reason` 不是 `"stopped"`（手机拒绝投屏授权、握手失败、手机断开/断网）时，Host `sessionStopFailure` 投影为 `state:"error", errorCode:"command-failed", streaming:false`——设备列表上方横幅显示原因并可重连该设备，不再静默无反应。同一条 `Stopped` 由 `state_seq` 去重（`lastHandledStopSeq`：同一 seq 只报一次，后续状态刷新恢复 running 投影）；`state_seq` 回退（换了新 daemon、计数从 0 重来）或 `spawnDaemon` 时重置去重记录，避免新实例的序号撞号被当成已报过。
+- 进程轴失败归零流投影：`daemon-failed`（daemon 崩溃/不可达）发布 `streaming:false` 且不带 `stream`——保留 streaming=true 会让面板把冻结画面当活流渲染（错误卡片只在非投屏视图，用户看不到提示）；其余错误（`command-failed`/`binary-missing`）保留 `MirrorController` 事实（streaming 由 daemon 投影决定）。
+- 状态刷新投影不继承旧错误的 `errorCode/error`（只保留 `state/streaming/stream/errorCode/error` 的有效组合：错误字段只在 `state === "error"` 时存在）。
 - 流参数投影引用稳定：`projectDaemonReply` 在 codec/width/height 值未变时复用旧 `stream` 对象引用——`refreshFromDaemon` 每次 publish 新状态对象，UI 解码器 effect 按引用判断 reconfigure，无谓换引用会让每次状态刷新都重置解码器、丢掉后续 delta 帧直到下一个 IDR。UI 侧 `PhoneScreenDecoder.onStreamMeta` 同样值相同幂等跳过（纵深防御）。
 - 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。补连后同样从 IDR 冷启动，无需 Host 侧重放。
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
@@ -126,16 +129,16 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 **登录/证书是连接的硬前置**：未登录或设备证书缺失时「连接手机」按钮**禁用**（无证书 mirror 握手必失败，禁用而不是放行后报错），禁用原因以按钮下方一行 subtle 文案说明，不加次级标签。扫码登录按钮此时是账号行的主操作。
 
-**错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不自建第二份错误状态。错误呈现按所在页面分两形态：引导页/连接阶段失败 = 整卡（人话主文案按 errorCode 映射 + 技术详情次要行 + **重试** = 重新连接）；设备列表页内 `mirror-start` 失败 = 列表**上方横幅**（列表保留、可换设备），横幅的重试 = **重连上次选中的设备**。引导页不显示历史错误（用户还没做任何动作），此时状态徽章也固定中性「未连接」，不读 status。
+**错误状态归一（单一通道）**：错误只来自 Host 的 status 快照（`state === "error"`），设备区不自建第二份错误状态。错误呈现按所在页面分两形态：引导页/连接阶段失败 = 整卡（人话主文案按 errorCode 映射 + 技术详情次要行 + **重试** = 重新连接）；设备列表页内 `mirror-start` 失败及会话非正常结束（手机拒绝授权/手机断开）= 列表**上方横幅**（列表保留、可换设备），横幅的重试 = **重连上次选中的设备**。引导页不显示历史错误（用户还没做任何动作），此时状态徽章也固定中性「未连接」，不读 status。**错误横幅展示期间设备列表轮询暂停**（`command-failed`）：轮询会走 `ensureDaemon`，而它探测到 daemon 可达就把状态恢复成 running，会把刚展示的失败原因（手机拒绝投屏/已断开）在 ≤2s 内静默冲掉；错误由用户下一次操作（重连该设备 / 点选设备 / 返回）清除。`daemon-failed` 不暂停轮询——它需要自动重试恢复。
 
-**小米账号登录（前置条件可就地解决）**：账号状态在打开面板时查询（`mcl account` + `mcl cert-status`）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 `Login URL:` 与 `expires in Ns` 行 → 事件下发 UI → UI 在**面板内**自绘二维码并显示剩余时长；到期仍在 waiting 时该块就地变为「二维码已过期」+「重新扫码」按钮——**不自动重启**（mcl 到期自行报错退出，自动重启会与退出回调竞态）。失败按 `errorCode` 人话化（qr-expired →「二维码已过期，请重新扫码」、cancelled →「已取消登录」、generic →「登录未完成，请重试」），原始输出降级为次要行。成功给显式确认态（「登录成功」），保持到下次 startLogin 或面板关闭；随后刷新账号状态，证书缺失时提示重新扫码修复。
+**小米账号登录（前置条件可就地解决）**：账号状态在打开面板时查询（`mcl account` + `mcl cert-status`）；未登录时面板内直接扫码登录：Host spawn `mcl login` → 解析 `Login URL:` 与 `expires in Ns` 行 → 事件下发 UI → UI 在**面板内**自绘二维码并显示剩余时长；到期仍在 waiting 时该块就地变为「二维码已过期」+「重新扫码」按钮——**不自动重启**（mcl 到期自行报错退出，自动重启会与退出回调竞态）。失败按 `errorCode` 人话化（qr-expired →「二维码已过期，请重新扫码」、cancelled →「已取消登录」、generic →「登录未完成，请重试」），原始输出降级为次要行。成功给显式确认态（「登录成功」），只在本次面板打开期间观察到 `success` 事件时显示（Host 保留登录事件，面板关闭重开已是 `success` 属于上一次登录的历史，不重复展示；下次 startLogin 清除），随后刷新账号状态，证书缺失时提示重新扫码修复。
 
-**设备列表页**：点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP，设备行**不展示 ip:port**（地址由 daemon 解析，排查信息归错误详情）。同账号标记：广播 `account_hash` 与本地账号哈希一致的设备带「同一账号」标记并排前，不一致的标「其他账号」排后（**不禁用点击**，失败走错误横幅），广播缺失的不标记。列表页提供返回引导页入口（想登录/换账号不必关面板）。**发现是轮询驱动的**：列表页打开且未投屏时每 2 秒查询一次 daemon 发现快照——mDNS 是渐进发现，daemon 刚启动时首查常为空表，不轮询就必须手动刷新才能看到设备；失败静默（保留旧列表，错误由状态横幅呈现）；投屏建立即停轮询，投屏结束 effect 重跑立即补查。**没有手动刷新按钮**（轮询下冗余）。空列表即「正在搜索设备…」+ 排查清单（同一 Wi-Fi／手机互联服务已开启／手机登录同一账号）——轮询确实仍在进行，不设独立的「未发现设备」终态。
+**设备列表页**：点选设备即 `mirror-start`（传 `did:xxx`，daemon 内解析地址）——不要求手动输入 IP，设备行**不展示 ip:port**（地址由 daemon 解析，排查信息归错误详情）。同账号标记：广播 `account_hash` 与本地账号哈希一致的设备带「同一账号」标记并排前，不一致的标「其他账号」排后（**不禁用点击**，失败走错误横幅），广播缺失的不标记。列表页提供返回引导页入口（想登录/换账号不必关面板）。**发现是轮询驱动的**：列表页打开且未投屏时每 2 秒查询一次 daemon 发现快照（`command-failed` 错误横幅展示期间暂停）——mDNS 是渐进发现，daemon 刚启动时首查常为空表，不轮询就必须手动刷新才能看到设备；失败静默（保留旧列表，错误由状态横幅呈现）；投屏建立即停轮询，投屏结束 effect 重跑立即补查。**没有手动刷新按钮**（轮询下冗余）。空列表即「正在搜索设备…」+ 排查清单（同一 Wi-Fi／手机互联服务已开启／手机登录同一账号）——轮询确实仍在进行，不设独立的「未发现设备」终态。
 
 其余：
 
-- 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。
-- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。
+- 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。主动停止投屏（「停止投屏」按钮 / 断开动作）后留在**设备列表**（换设备/重连都在这里；会话中重开面板时 phase 初始化回引导页，直接停屏落引导页不符合刚用完投屏的上下文）。
+- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
 
 ## 插件形态（M4）
@@ -164,15 +167,17 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 3. YCode 集成（M3）：
    - Host 能 spawn daemon、control ping、消费 AU 流并经 RPC 到 renderer 出画面；
    - 黑屏回归：先打开面板（此时 daemon 未起）、再点「连接手机」完成投屏，画面必须出现——订阅在 daemon 未就绪时不丢失，状态刷新自动补连 watcher；
-   - 会话结束回归：投屏中在手机端断开/锁屏/断网 → daemon 清空流 meta → 面板自动退出画面回到设备列表（不再永远停在「投屏中 + 冻结画面」）；再次点选设备可重新建会话；
-   - 注入不扰动回归：投屏中连续点击/滑动时画面连续更新（每次注入不得重置解码器等下一个 IDR）；
+   - 会话结束回归：投屏中在手机端断开/锁屏/断网 → daemon 清空流 meta → 面板自动退出画面回到设备列表（不再永远停在「投屏中 + 冻结画面」）；再次点选设备可重新建会话；手机拒绝投屏授权/握手失败/断网导致会话非正常结束时，设备列表上方出现「手机未响应操作」错误横幅并展示原因，横幅重试重连上次选中的设备（不再静默无反应），横幅展示期间轮询暂停（不被 ensureDaemon 恢复静默冲掉）；
+   - daemon 崩溃回归：投屏中 daemon 意外退出 → 流投影归零（streaming=false、无 stream）、面板退出画面回设备列表并显示「手机互联服务异常」错误（可重试重新拉起 daemon），不再停留在冻结画面；
+   - 注入不扰动回归：投屏中连续点击/滑动时画面连续更新（每次注入不得重置解码器、不得 flash 黑屏或冻结；单次注入被 daemon 拒绝只记日志，不改写状态徽章）；
    - 远端浏览器（既有远控链路）看到同一画面并可注入；
    - 面板关闭不停止后端会话（解耦验证）；
    - 断流重连后画面从最新 IDR 恢复，控制不中断；
    - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；chrome「更多」菜单快捷入口可打开同一面板；
    - 打开面板只显示引导页（不 spawn daemon、不显示搜索转圈）；点「连接手机」才启动服务并搜索；设备列表随 mDNS 渐进发现**自动出现并持续刷新**（无需手动刷新，面板无刷新按钮），点选即建会话；
    - 未登录小米账号时「连接手机」按钮禁用并说明原因，点「扫码登录」后二维码在面板内渲染并显示剩余时长，手机确认后面板显示登录成功且账号状态刷新；证书缺失时账号行显示证书缺失态并引导重新扫码；
-   - 登录失败按 errorCode 人话化（二维码过期 →「二维码已过期，请重新扫码」+ 重新扫码入口），不直出 mcl 英文原文；
+   - 登录失败按 errorCode 人话化（二维码过期 →「二维码已过期，请重新扫码」+ 重新扫码入口），不直出 mcl 英文原文；登录成功后关闭面板再打开不重复显示「登录成功」；
+   - 投屏中点击「停止投屏」后停留在设备列表（可直接换设备/重连），不落回引导页；
    - 服务启动失败时设备区不出现搜索转圈，错误卡片有人话主文案、技术详情与「重试」；设备列表页内点选投屏失败时列表保留（错误为上方横幅），横幅重试重连该设备；
    - 已登录账号的设备列表中，同账号设备带「同一账号」标记排前，其他账号设备标「其他账号」排后，设备行不展示 ip:port；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。

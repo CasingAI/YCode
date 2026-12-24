@@ -7081,7 +7081,7 @@ const zhCN: Record<string, string> = {
   "phoneConnect.nav.home": "主屏",
   "phoneConnect.nav.recents": "最近任务",
   "phoneConnect.error.binaryMissing": "手机互联组件未随本机安装",
-  "phoneConnect.error.daemonFailed": "手机互联服务未能启动",
+  "phoneConnect.error.daemonFailed": "手机互联服务异常",
   "phoneConnect.error.commandFailed": "手机未响应操作",
   "webConnectionInfo.title": "连接信息",
   "webConnectionInfo.status": "连接状态",

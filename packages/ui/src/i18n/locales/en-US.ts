@@ -7442,7 +7442,7 @@ const enUS: Record<string, string> = {
   "phoneConnect.nav.home": "Home",
   "phoneConnect.nav.recents": "Recents",
   "phoneConnect.error.binaryMissing": "Phone connect components are not installed on this machine",
-  "phoneConnect.error.daemonFailed": "Phone connect service failed to start",
+  "phoneConnect.error.daemonFailed": "Phone connect service error",
   "phoneConnect.error.commandFailed": "The phone did not respond",
   "webConnectionInfo.title": "Connection info",
   "webConnectionInfo.status": "Connection status",

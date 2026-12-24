@@ -98,16 +98,14 @@ export function usePhoneConnect(): PhoneConnectView {
 
   const run = useCallback(
     async (
-      action: "ensureDaemon" | "startMirror" | "stopMirror" | "stopDaemon" | "input",
-      params?: string | PhoneConnectInputAction,
+      action: "ensureDaemon" | "startMirror" | "stopMirror" | "stopDaemon",
+      params?: string,
     ) => {
       if (!service) return;
       setPending(true);
       try {
         if (action === "startMirror") {
           await service.startMirror(params as string);
-        } else if (action === "input") {
-          await service.input(params as PhoneConnectInputAction);
         } else if (action === "stopMirror") {
           await service.stopMirror();
         } else if (action === "stopDaemon") {
@@ -150,7 +148,20 @@ export function usePhoneConnect(): PhoneConnectView {
     startMirror: useCallback((target: string) => run("startMirror", target), [run]),
     stopMirror: useCallback(() => run("stopMirror"), [run]),
     stopDaemon: useCallback(() => run("stopDaemon"), [run]),
-    input: useCallback((action: PhoneConnectInputAction) => run("input", action), [run]),
+    input: useCallback(
+      async (action: PhoneConnectInputAction) => {
+        if (!service) return;
+        // 注入是高频路径（每次 tap/swipe 一条）：不碰 pending、不拉 getStatus
+        // 快照——否则每次手势都会让按钮禁用态闪烁、整棵面板重渲染并多一次 RPC。
+        // 单次失败不属于会话事实，Host 不改状态投影；这里只记日志。
+        try {
+          await service.input(action);
+        } catch (cause: unknown) {
+          logger.warn("[phone-connect] input 失败", { error: cause });
+        }
+      },
+      [service],
+    ),
     account,
     refreshAccount,
     login,

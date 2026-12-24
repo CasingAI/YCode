@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Loader2, Smartphone, UserRound } from "lucide-react";
 import {
   TID_PHONE_CONNECT_ACCOUNT_CANCEL_LOGIN,
@@ -61,6 +61,20 @@ export function PhoneConnectGuide({
   const remainingSeconds = useRemainingSeconds(view.login.expiresAt);
   const qrExpired = loginPhase === "waiting" && remainingSeconds === 0;
   const qrDataUrl = useQrDataUrl(qrExpired ? undefined : view.login.qrUrl);
+
+  // 登录确认态只在本次面板打开期间观察到 success 时显示：login 事件由 Host
+  // 保留，面板关闭后重开（组件重新挂载）时若已是 success 属于上一次登录的
+  // 历史，不重复展示（spec：保持到下次 startLogin 或面板关闭）。
+  const [showLoginSuccess, setShowLoginSuccess] = useState(false);
+  const previousLoginPhase = useRef(loginPhase);
+  useEffect(() => {
+    if (loginPhase === "success" && previousLoginPhase.current !== "success") {
+      setShowLoginSuccess(true);
+    } else if (loginPhase !== "success") {
+      setShowLoginSuccess(false);
+    }
+    previousLoginPhase.current = loginPhase;
+  }, [loginPhase]);
 
   const onStartLogin = async () => {
     setLoginActionError(null);
@@ -208,7 +222,7 @@ export function PhoneConnectGuide({
         )
       ) : null}
 
-      {loginPhase === "success" ? (
+      {showLoginSuccess ? (
         <div className="flex items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2.5">
           <CheckCircle2 className="size-4 shrink-0 text-success" aria-hidden="true" />
           <p className="text-ui-sm text-foreground">

@@ -83,17 +83,23 @@ export function PhoneConnectDialog({
     : null;
 
   const stream = status.streaming ? status.stream : undefined;
+  const streamCodec = stream?.codec;
+  const streamWidth = stream?.width;
+  const streamHeight = stream?.height;
 
   // meta 变化 → 解码器 reconfigure + canvas 尺寸对齐流分辨率。
+  // 依赖只用 codec/width/height 原语：status 经 RPC 每次都是新对象，按 stream
+  // 引用做依赖会让每次状态刷新都重跑 effect；而不加判断地重写 canvas.width
+  // （即便值相同）会清空画布位图，表现为画面闪黑。
   useEffect(() => {
     const decoder = decoderRef.current;
     const canvas = canvasRef.current;
-    if (!stream || !decoder || !canvas) return;
-    decoder.onStreamMeta(stream.codec, stream.width, stream.height);
-    canvas.width = stream.width;
-    canvas.height = stream.height;
+    if (!streamCodec || !streamWidth || !streamHeight || !decoder || !canvas) return;
+    decoder.onStreamMeta(streamCodec, streamWidth, streamHeight);
+    if (canvas.width !== streamWidth) canvas.width = streamWidth;
+    if (canvas.height !== streamHeight) canvas.height = streamHeight;
     setDecodeError(null);
-  }, [stream?.codec, stream?.width, stream?.height, stream]);
+  }, [streamCodec, streamWidth, streamHeight]);
 
   // 面板打开才消费流：openStream 计数驱动 Host 的 watcher 连接。
   useEffect(() => {
@@ -130,15 +136,15 @@ export function PhoneConnectDialog({
   const toPhonePoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const canvas = canvasRef.current;
-      if (!canvas || !stream) return null;
+      if (!canvas || !streamWidth || !streamHeight) return null;
       const rect = canvas.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return null;
       return {
-        x: Math.round(((clientX - rect.left) / rect.width) * stream.width),
-        y: Math.round(((clientY - rect.top) / rect.height) * stream.height),
+        x: Math.round(((clientX - rect.left) / rect.width) * streamWidth),
+        y: Math.round(((clientY - rect.top) / rect.height) * streamHeight),
       };
     },
-    [stream],
+    [streamWidth, streamHeight],
   );
 
   const onPointerDown = useCallback(
@@ -227,8 +233,14 @@ export function PhoneConnectDialog({
   // 手动刷新。查询间隔远大于 mDNS 单轮周期；失败静默（错误由 Host 状态
   // 通道呈现），保留旧列表。投屏建立后停轮询（画面取代列表）；投屏结束
   // effect 重跑立即补查一次（设备可能已变化）。
+  //
+  // command-failed 错误横幅展示期间也暂停轮询：轮询会走 ensureDaemon，而
+  // ensureDaemon 探测到 daemon 可达就把状态恢复成 running，会把刚展示的
+  // 失败原因（手机拒绝投屏/已断开）静默冲掉。错误由用户下一次操作
+  //（重连该设备 / 点选设备 / 返回）清除。
+  const commandErrorShown = status.state === "error" && status.errorCode === "command-failed";
   useEffect(() => {
-    if (!open || phase !== "devices" || stream) return;
+    if (!open || phase !== "devices" || stream || commandErrorShown) return;
     let cancelled = false;
     let inFlight = false;
     const poll = async () => {
@@ -249,7 +261,7 @@ export function PhoneConnectDialog({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, phase, stream, view.listDevices]);
+  }, [open, phase, stream, commandErrorShown, view.listDevices]);
 
   const statusText =
     // 用户还没做任何动作时不读 status：上次失败残留的错误不该污染新面板
@@ -359,7 +371,13 @@ export function PhoneConnectDialog({
                 className="ml-auto"
                 data-testid={TID_PHONE_CONNECT_DISCONNECT}
                 disabled={view.pending}
-                onClick={() => void view.stopMirror()}
+                onClick={() => {
+                  // 主动停止投屏后留在设备列表（换设备/重连都在这里）；会话
+                  // 中重开面板时 phase 会被初始化回 guide，直接停屏会落到
+                  // 引导页——用户刚用完投屏，回设备列表才符合上下文。
+                  setPhase("devices");
+                  void view.stopMirror();
+                }}
               >
                 {intl.formatMessage({ id: "phoneConnect.disconnect" })}
               </Button>

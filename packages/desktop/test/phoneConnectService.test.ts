@@ -789,4 +789,223 @@ describe("createPhoneConnectRuntime 注入与流投影稳定性", () => {
       await runtime.dispose();
     }
   });
+
+  it("input 被 daemon 拒绝只抛给调用方，不改写状态投影", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    const commands: string[] = [];
+    let statusEvents = 0;
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(
+          (commandLine) => {
+            if (commandLine.includes('"status"') && !daemonUp) return undefined;
+            if (commandLine.includes('"status"')) {
+              return {
+                ok: true,
+                running: sessionActive,
+                stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+              } as ControlReply;
+            }
+            if (commandLine.includes('"mirror-start"')) {
+              sessionActive = true;
+              return { ok: true } as ControlReply;
+            }
+            if (commandLine.includes('"input"')) {
+              return { ok: false, error: "mirror session is not running" } as ControlReply;
+            }
+            return { ok: true } as ControlReply;
+          },
+          (line) => commands.push(line),
+        ),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+      },
+    });
+    try {
+      await runtime.service.startMirror("did:ab12");
+      runtime.service.onDidChangeStatus(() => {
+        statusEvents += 1;
+      });
+      commands.length = 0;
+      await assert.rejects(
+        () => runtime.service.input({ kind: "tap", x: 1, y: 2 }),
+        /mirror session is not running/,
+      );
+      assert.equal(statusEvents, 0, "单次注入被拒不得 publish 状态事件（徽章不能凭空翻成异常）");
+      const status = await runtime.service.getStatus();
+      assert.equal(status.streaming, true, "注入失败不得清掉流投影");
+      assert.equal(status.state, "running");
+      assert.equal(commands.length, 1, "失败路径不得追加 status 刷新");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("createPhoneConnectRuntime 会话结束与失败投影", () => {
+  async function waitFor(cond: () => boolean): Promise<void> {
+    for (let i = 0; i < 50 && !cond(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  function metaFrame(meta: { codec: string; width: number; height: number }): Uint8Array {
+    const payload = Buffer.from(JSON.stringify(meta), "utf8");
+    const header = Buffer.alloc(14);
+    header.writeUInt8(2, 0);
+    header.writeUInt8(0, 1);
+    header.writeBigUInt64LE(0n, 2);
+    header.writeUInt32BE(payload.length, 10);
+    return new Uint8Array(Buffer.concat([header, payload]));
+  }
+
+  it("投屏中 daemon 意外退出：清空流投影并落 daemon-failed，不留冻结画面", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    const exitListeners: ((code: number | null) => void)[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return {
+            pid: -2,
+            onExit: (listener) => exitListeners.push(listener),
+            kill: () => undefined,
+          };
+        },
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.startMirror("did:ab12");
+      assert.equal((await runtime.service.getStatus()).streaming, true);
+
+      for (const listener of exitListeners) listener(3221225477);
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "error");
+      assert.equal(status.errorCode, "daemon-failed");
+      assert.equal(status.streaming, false, "daemon 已死，会话事实归零，不得保留冻结画面");
+      assert.equal(status.stream, undefined);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("status 的 Stopped 失败事件投影为 command-failed；同 state_seq 不重复报，新失败再报", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let streamMeta = { codec: "h264", width: 1080, height: 2400 };
+    let stateValue: unknown = null;
+    let stateSeq = 0;
+    let statusEvents = 0;
+    const dataListeners: ((chunk: Uint8Array) => void)[] = [];
+    const pushMeta = (): void => {
+      dataListeners.forEach((listener) => listener(metaFrame(streamMeta)));
+    };
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"status"') && !daemonUp) return undefined;
+          if (commandLine.includes('"status"')) {
+            return {
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { ...streamMeta } : undefined,
+              state: stateValue,
+              state_seq: stateSeq,
+            } as ControlReply;
+          }
+          if (commandLine.includes('"mirror-start"')) {
+            sessionActive = true;
+            streamMeta = { codec: "h264", width: 1080, height: 2400 };
+            // 真实 daemon 在 mirror-start 清空 state 槽，旧 Stopped 不再是新会话结果。
+            stateValue = null;
+            return { ok: true } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+        openStreamSocket: () =>
+          Promise.resolve({
+            on: (event: string, listener: (chunk: Uint8Array) => void) => {
+              if (event === "data") dataListeners.push(listener);
+              return undefined;
+            },
+            destroy: () => undefined,
+          } as PhoneConnectStreamSocket),
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      assert.equal((await runtime.service.getStatus()).streaming, true);
+      runtime.service.onDidChangeStatus(() => {
+        statusEvents += 1;
+      });
+
+      // 手机端拒绝投屏/断开：daemon 清空 meta 并记录 Stopped（reason 非 "stopped"）。
+      streamMeta = { codec: "", width: 0, height: 0 };
+      stateValue = { kind: "stopped", reason: "phone denied mirror permission" };
+      stateSeq += 1;
+      let target = statusEvents + 1;
+      pushMeta();
+      await waitFor(() => statusEvents >= target);
+      const failed = await runtime.service.getStatus();
+      assert.equal(failed.state, "error", "会话非正常结束必须投影为错误，不能静默停在列表");
+      assert.equal(failed.errorCode, "command-failed");
+      assert.equal(failed.error, "phone denied mirror permission");
+      assert.equal(failed.streaming, false);
+
+      // 同一条 Stopped（state_seq 未变）再次刷新：不重复报错，回到 running 投影。
+      target = statusEvents + 1;
+      pushMeta();
+      await waitFor(() => statusEvents >= target);
+      const afterReplay = await runtime.service.getStatus();
+      assert.equal(afterReplay.state, "running");
+      assert.equal(afterReplay.streaming, false);
+
+      // 重试成功：新会话重新投影 streaming。
+      await runtime.service.startMirror("did:ab12");
+      assert.equal((await runtime.service.getStatus()).streaming, true);
+
+      // 第二次不同失败（新 state_seq）必须再报。
+      streamMeta = { codec: "", width: 0, height: 0 };
+      stateValue = { kind: "stopped", reason: "rtsp connection closed" };
+      stateSeq += 1;
+      target = statusEvents + 1;
+      pushMeta();
+      await waitFor(() => statusEvents >= target);
+      const failedAgain = await runtime.service.getStatus();
+      assert.equal(failedAgain.state, "error");
+      assert.equal(failedAgain.error, "rtsp connection closed");
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

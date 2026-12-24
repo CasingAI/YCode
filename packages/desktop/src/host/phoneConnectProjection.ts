@@ -34,3 +34,28 @@ export function projectDaemonReply(
   }
   return { streaming: false };
 }
+
+/**
+ * daemon `status` 回复里的会话异常结束事件（`state` = 最近一次会话事件，
+ * `state_seq` = 事件递增序号）。
+ *
+ * `Stopped` 且 reason 不是 `"stopped"` 表示会话非正常收尾（手机拒绝投屏授权、
+ * 握手失败、手机断开/断网）。此时 daemon `running` 仍为 true（会话槽里留着
+ * 已结束的 controller）且流 meta 已清空；不把它投影成错误的话，面板会静默
+ * 停在设备列表，用户点了设备却什么都没发生。
+ *
+ * `seq` 供 Host 去重：同一条 Stopped 事件（序号不变）只报一次错，避免每次
+ * 状态刷新或重开面板都翻出旧账。旧版 daemon 没有 `state_seq` 时为 null。
+ */
+export function sessionStopFailure(
+  reply: ControlReply,
+): { seq: number | null; reason: string } | undefined {
+  const state = reply.state;
+  if (typeof state !== "object" || state === null) return undefined;
+  const event = state as { kind?: unknown; reason?: unknown };
+  if (event.kind !== "stopped") return undefined;
+  const reason = typeof event.reason === "string" ? event.reason.trim() : "";
+  if (reason === "" || reason === "stopped") return undefined;
+  const seq = typeof reply.state_seq === "number" ? reply.state_seq : null;
+  return { seq, reason };
+}

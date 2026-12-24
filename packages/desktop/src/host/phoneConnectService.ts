@@ -9,7 +9,6 @@
  * daemon 是外部进程：端点文件 ping 通时复用现有实例（包括用户手工启动的），
  * stopDaemon 对复用实例拒绝——YCode 只管理自己 spawn 的进程。
  */
-import { connect } from "node:net";
 import { Emitter } from "@zcode/rpc";
 import {
   IPhoneConnectService,
@@ -23,26 +22,27 @@ import {
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
-  commandDaemon,
   decodeDevicesReply,
   encodeInputCommand,
-  readControlEndpoint,
-  readStreamPort,
-  removeStaleEndpoints,
-  runMclCommand,
-  spawnLoginProcess,
-  spawnMirrorServeDaemon,
   type AuStreamFrame,
-  type ControlEndpoint,
   type ControlReply,
-  type MclCommandResult,
-  type MclLoginProcess,
   type MirrorServeDaemon,
 } from "@zcode/services/node";
 import { createServiceLogger } from "@zcode/services/node";
 import { sortDevicesBySameAccount, toContractDevice } from "./phoneConnectDevices.js";
 import { createPhoneConnectLoginController } from "./phoneConnectLogin.js";
-import { projectDaemonReply } from "./phoneConnectProjection.js";
+import {
+  createNodeDaemonPorts,
+  type PhoneConnectDaemonPorts,
+  type PhoneConnectStreamSocket,
+} from "./phoneConnectPorts.js";
+import { projectDaemonReply, sessionStopFailure } from "./phoneConnectProjection.js";
+
+export {
+  createNodeDaemonPorts,
+  type PhoneConnectDaemonPorts,
+  type PhoneConnectStreamSocket,
+};
 
 const logger = createServiceLogger("phone-connect");
 
@@ -52,50 +52,6 @@ const DAEMON_READY_TIMEOUT_MS = 15_000;
 const DAEMON_READY_POLL_MS = 100;
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
-
-/** stream watcher 的最小 socket 面（node:net.Socket 天然满足，测试注入替身）。 */
-export interface PhoneConnectStreamSocket {
-  on(event: "data", listener: (chunk: Uint8Array) => void): unknown;
-  on(event: "close", listener: () => void): unknown;
-  on(event: "error", listener: (cause: Error) => void): unknown;
-  destroy(): void;
-}
-
-/**
- * daemonClient 的注入端口；生产实现走 `@zcode/services/node`，测试注入内存替身。
- */
-export interface PhoneConnectDaemonPorts {
-  readControlEndpoint(): Promise<ControlEndpoint | null>;
-  readStreamPort(): Promise<number | null>;
-  removeStaleEndpoints(): Promise<void>;
-  sendCommand(commandLine: string, timeoutMs?: number): Promise<ControlReply>;
-  spawnDaemon(binaryPath: string): MirrorServeDaemon;
-  openStreamSocket(port: number): Promise<PhoneConnectStreamSocket>;
-  /** 非交互 mcl 子命令（账号探测）；生产实现 spawn 真实进程，测试注入替身。 */
-  runMclCommand(binaryPath: string, args: string[], timeoutMs?: number): Promise<MclCommandResult>;
-  /** `mcl login` 扫码登录进程；生产实现 spawn 真实进程，测试注入替身。 */
-  spawnLogin(binaryPath: string): MclLoginProcess;
-}
-
-/** 生产端口：全部落在 daemonClient（loopback TCP / Unix socket / 子进程）。 */
-export function createNodeDaemonPorts(): PhoneConnectDaemonPorts {
-  return {
-    readControlEndpoint: () => readControlEndpoint(),
-    readStreamPort: () => readStreamPort(),
-    removeStaleEndpoints: () => removeStaleEndpoints(),
-    // commandDaemon = 读端点文件 + 一连接一命令；端点缺失时它报"daemon 未运行"。
-    sendCommand: (commandLine, timeoutMs) => commandDaemon(commandLine, timeoutMs),
-    spawnDaemon: (binaryPath) => spawnMirrorServeDaemon(binaryPath),
-    runMclCommand: (binaryPath, args, timeoutMs) => runMclCommand(binaryPath, args, timeoutMs),
-    spawnLogin: (binaryPath) => spawnLoginProcess(binaryPath),
-    openStreamSocket: (port) =>
-      new Promise((resolve, reject) => {
-        const socket = connect({ host: "127.0.0.1", port });
-        socket.once("connect", () => resolve(socket));
-        socket.once("error", reject);
-      }),
-  };
-}
 
 export interface PhoneConnectRuntimeOptions {
   /** 解析到的 `mcl` 二进制路径（main 经 ZCODE_PHONE_CONNECT_BINARY 下发）；undefined 表示未内置。 */
@@ -125,6 +81,9 @@ export function createPhoneConnectRuntime(
   let cachedUidHash: string | undefined;
   // 登录成功时 daemon 在投屏，无法立即重启：置位，stopMirror 完成后补做。
   let pendingDaemonRestart = false;
+  // 已上报过的会话异常结束事件序号（daemon status 的 state_seq）：同一条
+  // Stopped 只报一次错，重开面板/状态刷新不重复翻旧账。
+  let lastHandledStopSeq: number | null = null;
   // stream watcher：openStream 计数驱动；计数归零断开 TCP，daemon 侧不感知差异。
   let streamRefCount = 0;
   let streamSocket: PhoneConnectStreamSocket | null = null;
@@ -141,7 +100,11 @@ export function createPhoneConnectRuntime(
   };
 
   const fail = (code: PhoneConnectErrorCode, error: string): PhoneConnectStatus =>
-    publish({ ...projectBase(), state: "error", errorCode: code, error });
+    // daemon 不可达/已退出时会话事实随之归零：保留 streaming=true 会让面板把
+    // 冻结画面当活流渲染（错误卡片只出现在非投屏视图，用户看不到任何提示）。
+    code === "daemon-failed"
+      ? publish({ state: "error", streaming: false, errorCode: code, error })
+      : publish({ ...projectBase(), state: "error", errorCode: code, error });
 
   /** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
   function projectBase(): Pick<PhoneConnectStatus, "streaming" | "stream"> {
@@ -160,7 +123,32 @@ export function createPhoneConnectRuntime(
       // 状态刷新是 watcher socket 的自愈时机：面板先开、daemon 后起（连接优先
       // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
       void tryOpenStreamSocket();
-      return publish({ ...status, state: "running", ...projectDaemonReply(reply, status.stream) });
+      const projection = projectDaemonReply(reply, status.stream);
+      const stopFailure = projection.streaming ? undefined : sessionStopFailure(reply);
+      if (stopFailure) {
+        if (
+          stopFailure.seq !== null &&
+          lastHandledStopSeq !== null &&
+          stopFailure.seq < lastHandledStopSeq
+        ) {
+          // state_seq 回退 = 换了新 daemon（计数从 0 重来）：旧去重记录作废，
+          // 否则新实例的 Stopped 可能恰好撞上旧序号被当成「已报过」。
+          lastHandledStopSeq = null;
+        }
+        const alreadyReported = stopFailure.seq !== null && stopFailure.seq === lastHandledStopSeq;
+        if (!alreadyReported) {
+          if (stopFailure.seq !== null) lastHandledStopSeq = stopFailure.seq;
+          return publish({
+            state: "error",
+            streaming: false,
+            errorCode: "command-failed",
+            error: stopFailure.reason,
+          });
+        }
+      }
+      // 不 spread 旧 status：错误态里的 errorCode/error 不能被带进 running
+      // 投影（错误只在 state==="error" 时有效）。
+      return publish({ state: "running", ...projection });
     } catch (cause: unknown) {
       logger.warn("status 查询失败", {
         message: cause instanceof Error ? cause.message : String(cause),
@@ -200,6 +188,8 @@ export function createPhoneConnectRuntime(
     }
     // 陈旧端点文件会让新 daemon bind 失败或客户端连到死端口：spawn 前清一次。
     await ports.removeStaleEndpoints();
+    // 新 daemon 实例的 state_seq 从 0 重新计数：旧实例的去重记录作废。
+    lastHandledStopSeq = null;
     const handle = ports.spawnDaemon(binaryPath);
     daemon = handle;
     ownsDaemon = true;
@@ -438,8 +428,18 @@ export function createPhoneConnectRuntime(
       // daemon 必然在跑；未起时 sendCommand 自报「daemon 未运行」），也不
       // 刷新 status——注入不改变会话/流事实，而每次刷新 publish 都会推动
       // UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下
-      // 画面冻结/跳变。失败仍走 fail() 的统一错误通道。
-      await sendCommandOrFail(encodeInputCommand(action));
+      // 画面冻结/跳变。失败同样不改写状态投影：单次注入被拒不是会话事实
+      // （改了 status 会把徽章翻成「异常」，而投屏视图里看不到原因），只抛给
+      // 调用方记日志；进程/会话真的没了由 daemon 退出回调与 Stopped 事件归零流投影。
+      let reply: ControlReply;
+      try {
+        reply = await ports.sendCommand(encodeInputCommand(action), COMMAND_TIMEOUT_MS);
+      } catch (cause: unknown) {
+        throw new Error(cause instanceof Error ? cause.message : String(cause));
+      }
+      if (reply.ok !== true) {
+        throw new Error(typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令");
+      }
     },
     getAccount: async () => {
       const account = await loginController.getAccount();
