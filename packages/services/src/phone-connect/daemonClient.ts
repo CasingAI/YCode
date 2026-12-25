@@ -125,8 +125,11 @@ export async function removeStaleEndpoints(env?: NodeJS.ProcessEnv): Promise<voi
   );
 }
 
+/** 桌面 Host 固定使用的客户端 id（daemon 控制权租约归属标识）。 */
+export const PHONE_CONNECT_HOST_CLIENT = "desktop-host";
+
 /** 把一条注入动作编码为 daemon `input` 命令行；缺字段的组合当场抛错。 */
-export function encodeInputCommand(action: PhoneConnectInputAction): string {
+export function encodeInputCommand(action: PhoneConnectInputAction, client?: string): string {
   const requireInt = (key: string, value: number | undefined): number => {
     if (!Number.isInteger(value)) {
       throw new Error(`input ${action.kind} 缺少整数参数 ${key}`);
@@ -134,6 +137,7 @@ export function encodeInputCommand(action: PhoneConnectInputAction): string {
     return value as number;
   };
   const body: Record<string, unknown> = { command: "input", kind: action.kind };
+  if (client) body.client = client;
   switch (action.kind) {
     case "tap": {
       body.x = requireInt("x", action.x);
@@ -263,6 +267,8 @@ export interface DaemonDiscoveredDevice {
   port: number;
   /** 广播的账号哈希；advert 缺失时 undefined。 */
   accountHash?: string;
+  /** 设备指纹：daemon 对 did 的 SHA-256 裁剪（16 位小写 hex）；缺失时 undefined。 */
+  hash?: string;
 }
 
 /** 解析 daemon `devices` 命令回复；类型不完整的条目逐条丢弃而不是整表拒绝。 */
@@ -278,6 +284,7 @@ export function decodeDevicesReply(reply: ControlReply): DaemonDiscoveredDevice[
       ip?: unknown;
       port?: unknown;
       account_hash?: unknown;
+      hash?: unknown;
     };
     if (
       typeof record.did !== "string" ||
@@ -292,13 +299,20 @@ export function decodeDevicesReply(reply: ControlReply): DaemonDiscoveredDevice[
       typeof record.account_hash === "string" && /^[0-9A-F]{4}$/.test(record.account_hash)
         ? record.account_hash
         : undefined;
-    devices.push({
+    const hash =
+      typeof record.hash === "string" && /^[0-9a-f]{16}$/.test(record.hash)
+        ? record.hash
+        : undefined;
+    const device: DaemonDiscoveredDevice = {
       did: record.did,
       name: record.name,
       ip: record.ip,
       port: record.port,
-      accountHash,
-    });
+    };
+    // 可选字段只在有效时挂上，避免 undefined 自有属性污染调用方 deepEqual。
+    if (accountHash !== undefined) device.accountHash = accountHash;
+    if (hash !== undefined) device.hash = hash;
+    devices.push(device);
   }
   return devices;
 }

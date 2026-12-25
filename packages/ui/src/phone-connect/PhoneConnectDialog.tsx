@@ -234,11 +234,13 @@ export function PhoneConnectDialog({
   // 通道呈现），保留旧列表。投屏建立后停轮询（画面取代列表）；投屏结束
   // effect 重跑立即补查一次（设备可能已变化）。
   //
-  // command-failed 错误横幅展示期间也暂停轮询：轮询会走 ensureDaemon，而
-  // ensureDaemon 探测到 daemon 可达就把状态恢复成 running，会把刚展示的
-  // 失败原因（手机拒绝投屏/已断开）静默冲掉。错误由用户下一次操作
-  //（重连该设备 / 点选设备 / 返回）清除。
-  const commandErrorShown = status.state === "error" && status.errorCode === "command-failed";
+  // command-failed / busy 错误横幅展示期间也暂停轮询：轮询会走 ensureDaemon，
+  // 而 ensureDaemon 探测到 daemon 可达就把状态恢复成 running，会把刚展示的
+  // 失败原因（手机拒绝投屏/已断开/被其他客户端占用）静默冲掉。错误由用户
+  // 下一次操作（重连该设备 / 点选设备 / 返回）清除。
+  const commandErrorShown =
+    status.state === "error" &&
+    (status.errorCode === "command-failed" || status.errorCode === "busy");
   useEffect(() => {
     if (!open || phase !== "devices" || stream || commandErrorShown) return;
     let cancelled = false;

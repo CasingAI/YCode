@@ -8,6 +8,137 @@
 //! newest picture as a PNG. The `macOS` `VideoToolbox` counterpart is tracked in
 //! the PRD as a later milestone.
 
+/// macOS-style arrow pointer shape, normalized to the cursor box.
+/// Hotspot (arrow tip) is `(0, 0)`.
+const POINTER_POLYGON: &[(f32, f32)] = &[
+    (0.00, 0.00),
+    (0.00, 0.80),
+    (0.20, 0.62),
+    (0.34, 0.94),
+    (0.47, 0.88),
+    (0.34, 0.56),
+    (0.56, 0.56),
+];
+
+/// Cursor size for a screen height: about 1/12 of the screen height.
+#[must_use]
+pub fn pointer_size_for(height: u32) -> u32 {
+    (height / 12).max(8)
+}
+
+/// Draws the pointer arrow at `(x, y)` (hotspot = arrow tip) on a tightly
+/// packed BGRA buffer: black fill with a white outline. Pure scanline
+/// rasterization, no extra dependencies.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+pub fn draw_pointer_bgra(bgra: &mut [u8], width: u32, height: u32, x: u32, y: u32, size: u32) {
+    if width == 0 || height == 0 || size == 0 || x >= width || y >= height {
+        return;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if bgra.len() < w * h * 4 {
+        return;
+    }
+    let size_f = size as f32;
+    let outline = i32::try_from((size / 12).clamp(1, 3)).unwrap_or(1);
+    let origin_x = i32::try_from(x).unwrap_or(0);
+    let origin_y = i32::try_from(y).unwrap_or(0);
+    let points: Vec<(i32, i32)> = POINTER_POLYGON
+        .iter()
+        .map(|&(nx, ny)| {
+            (
+                origin_x + (nx * size_f).round() as i32,
+                origin_y + (ny * size_f).round() as i32,
+            )
+        })
+        .collect();
+    let min_x = points.iter().map(|p| p.0).min().unwrap_or(0) - outline;
+    let max_x = points.iter().map(|p| p.0).max().unwrap_or(0) + outline;
+    let min_y = points.iter().map(|p| p.1).min().unwrap_or(0) - outline;
+    let max_y = points.iter().map(|p| p.1).max().unwrap_or(0) + outline;
+    let x0 = min_x.max(0);
+    let y0 = min_y.max(0);
+    let x1 = max_x.min(i32::try_from(width).unwrap_or(i32::MAX) - 1);
+    let y1 = max_y.min(i32::try_from(height).unwrap_or(i32::MAX) - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let bw = (x1 - x0 + 1) as usize;
+    let bh = (y1 - y0 + 1) as usize;
+    let mut fill = vec![false; bw * bh];
+    let edge_count = points.len();
+    for row in 0..bh {
+        let sy = (y0 + row as i32) as f32 + 0.5;
+        let mut crossings: Vec<f32> = Vec::with_capacity(edge_count);
+        for index in 0..edge_count {
+            let (ax, ay) = points[index];
+            let (bx, by) = points[(index + 1) % edge_count];
+            let (ax, ay, bx, by) = (ax as f32, ay as f32, bx as f32, by as f32);
+            if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                let t = (sy - ay) / (by - ay);
+                crossings.push(ax + t * (bx - ax));
+            }
+        }
+        crossings.sort_by(f32::total_cmp);
+        for pair in crossings.chunks_exact(2) {
+            let start = (pair[0] - 0.5).ceil() as i32;
+            let end = (pair[1] - 0.5).ceil() as i32 - 1;
+            for px in start..=end {
+                if px >= x0 && px <= x1 {
+                    fill[row * bw + (px - x0) as usize] = true;
+                }
+            }
+        }
+    }
+    let mut white = vec![false; bw * bh];
+    for row in 0..bh {
+        for col in 0..bw {
+            if fill[row * bw + col] {
+                continue;
+            }
+            let mut near = false;
+            'search: for dr in -outline..=outline {
+                let rr = row as i32 + dr;
+                if rr < 0 || rr >= bh as i32 {
+                    continue;
+                }
+                for dc in -outline..=outline {
+                    let cc = col as i32 + dc;
+                    if cc < 0 || cc >= bw as i32 {
+                        continue;
+                    }
+                    if fill[rr as usize * bw + cc as usize] {
+                        near = true;
+                        break 'search;
+                    }
+                }
+            }
+            if near {
+                white[row * bw + col] = true;
+            }
+        }
+    }
+    for row in 0..bh {
+        for col in 0..bw {
+            let color = if fill[row * bw + col] {
+                [0_u8, 0, 0, 255]
+            } else if white[row * bw + col] {
+                [255_u8, 255, 255, 255]
+            } else {
+                continue;
+            };
+            let px = x0 + col as i32;
+            let py = y0 + row as i32;
+            let offset = (py as usize * w + px as usize) * 4;
+            bgra[offset..offset + 4].copy_from_slice(&color);
+        }
+    }
+}
+
 /// Windows Media Foundation software decoding for the screenshot command.
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -81,6 +212,21 @@ pub mod platform {
         height: u32,
         out: &Path,
     ) -> Result<(), String> {
+        let (png, _, _) = decode_gop_to_png_bytes(frames, is_h264, width, height, None)?;
+        std::fs::write(out, png)
+            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+    }
+
+    /// Decodes the buffered GOP to the last frame in `frames` and returns the
+    /// PNG bytes plus the decoded picture dimensions. `pointer` overlays the
+    /// arrow at that hotspot when present.
+    pub fn decode_gop_to_png_bytes(
+        frames: &[AuFrame],
+        is_h264: bool,
+        width: u32,
+        height: u32,
+        pointer: Option<(u32, u32)>,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
         let Some(last) = frames.last() else {
             return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
         };
@@ -92,9 +238,9 @@ pub mod platform {
             .map_err(|error| format!("cannot create the screenshot decoder: {error}"))?;
         let mut newest: Option<Nv12Frame> = None;
         for frame in frames {
-            // Synthetic monotonically increasing timestamps: the ring buffer
-            // does not keep the 90 kHz PTS, and the inbox decoders only use
-            // them for B-frame reordering, which the phone stream does not use.
+            // Synthetic monotonically increasing timestamps: the inbox
+            // decoders only use them for B-frame reordering, which the phone
+            // stream does not use.
             let time = i64::try_from(frame.seq)
                 .map_err(|_| "frame sequence overflow".to_owned())?
                 * 3_000;
@@ -109,7 +255,19 @@ pub mod platform {
             "the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay"
                 .to_owned()
         })?;
-        write_png(&nv12_to_bgra(&frame), frame.width, frame.height, out)
+        let mut bgra = nv12_to_bgra(&frame);
+        if let Some((x, y)) = pointer {
+            super::draw_pointer_bgra(
+                &mut bgra,
+                frame.width,
+                frame.height,
+                x,
+                y,
+                super::pointer_size_for(frame.height),
+            );
+        }
+        let png = encode_png_bytes(&bgra, frame.width, frame.height)?;
+        Ok((png, frame.width, frame.height))
     }
 
     /// Software wrapper around the inbox Media Foundation decoder MFT.
@@ -430,13 +588,18 @@ pub mod platform {
 
     /// Encodes tightly packed BGRA bytes as PNG (the `image` crate expects
     /// RGBA channel order, so red and blue swap in place).
-    fn write_png(bgra: &[u8], width: u32, height: u32, out: &Path) -> Result<(), String> {
+    fn encode_png_bytes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        use image::ImageEncoder as _;
         let mut rgba = bgra.to_vec();
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
-        image::save_buffer(out, &rgba, width, height, image::ColorType::Rgba8)
-            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+        let mut png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .map_err(|error| format!("cannot encode PNG: {error}"))?;
+        Ok(png)
     }
 
     #[cfg(test)]
@@ -454,25 +617,42 @@ pub mod platform {
             }
         }
 
-        #[test]
-        fn grey_nv12_converts_to_a_grey_opaque_bgra_frame() {
-            let frame = grey_nv12(7, 4, 100);
-            let bgra = nv12_to_bgra(&frame);
-            assert_eq!(bgra.len(), 7 * 4 * 4);
-            for pixel in bgra.as_chunks::<4>().0 {
-                // Neutral chroma keeps R = G = B; BT.709 limited maps
-                // luma 100 to roughly the same grey in every channel.
-                let [blue, green, red, alpha] = pixel;
-                assert_eq!(*alpha, 255);
-                assert_eq!(red, green);
-                assert_eq!(green, blue);
-                assert!(
-                    (i32::from(*red) - 97).abs() <= 2,
-                    "luma 100 → grey ~97, got {red}"
-                );
-            }
+    #[test]
+    fn grey_nv12_converts_to_a_grey_opaque_bgra_frame() {
+        let frame = grey_nv12(7, 4, 100);
+        let bgra = nv12_to_bgra(&frame);
+        assert_eq!(bgra.len(), 7 * 4 * 4);
+        for pixel in bgra.as_chunks::<4>().0 {
+            // Neutral chroma keeps R = G = B; BT.709 limited maps
+            // luma 100 to roughly the same grey in every channel.
+            let [blue, green, red, alpha] = pixel;
+            assert_eq!(*alpha, 255);
+            assert_eq!(red, green);
+            assert_eq!(green, blue);
+            assert!(
+                (i32::from(*red) - 97).abs() <= 2,
+                "luma 100 → grey ~97, got {red}"
+            );
         }
     }
+
+    #[test]
+    fn encode_png_bytes_round_trips_pointer_overlay() {
+        let width = 160_u32;
+        let height = 160_u32;
+        let mut bgra = vec![10_u8; width as usize * height as usize * 4];
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        super::super::draw_pointer_bgra(&mut bgra, width, height, 40, 40, 40);
+        let png = encode_png_bytes(&bgra, width, height).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (width, height));
+        assert_eq!(decoded.get_pixel(45, 50).0, [0, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(100, 100).0, [10, 10, 10, 255]);
+    }
+}
 }
 
 #[cfg(not(windows))]
@@ -492,5 +672,53 @@ pub mod platform {
         _out: &Path,
     ) -> Result<(), String> {
         Err("PNG screenshots are Windows-only for now; dump the GOP as .h264 instead".to_owned())
+    }
+
+    /// PNG bytes variant of [`decode_gop_to_png`]; Windows-only as well.
+    pub fn decode_gop_to_png_bytes(
+        _frames: &[AuFrame],
+        _is_h264: bool,
+        _width: u32,
+        _height: u32,
+        _pointer: Option<(u32, u32)>,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        Err("PNG screenshots are Windows-only for now; dump the GOP as .h264 instead".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_size_is_about_one_twelfth_of_screen_height() {
+        assert_eq!(pointer_size_for(2400), 200);
+        assert_eq!(pointer_size_for(96), 8);
+    }
+
+    #[test]
+    fn pointer_draws_black_fill_with_white_outline_and_leaves_background() {
+        let width = 160_u32;
+        let height = 160_u32;
+        let mut bgra = vec![10_u8; width as usize * height as usize * 4];
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        draw_pointer_bgra(&mut bgra, width, height, 40, 40, 40);
+        let pixel = |x: u32, y: u32| {
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            [
+                bgra[offset],
+                bgra[offset + 1],
+                bgra[offset + 2],
+                bgra[offset + 3],
+            ]
+        };
+        // 箭头内部为黑色填充。
+        assert_eq!(pixel(45, 50), [0, 0, 0, 255]);
+        // 外沿为白色描边（紧贴内部左侧）。
+        assert_eq!(pixel(38, 50), [255, 255, 255, 255]);
+        // 远离指针的画面保持不变。
+        assert_eq!(pixel(100, 100), [10, 10, 10, 255]);
     }
 }

@@ -124,18 +124,22 @@ describe("createPhoneConnectRuntime 失败语义", () => {
   });
 
   it("daemon 正常应答时 listDevices 返回设备列表（正常路径不回归）", async () => {
+    const commands: string[] = [];
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
       // 模拟外部 daemon 已在跑：status ping 通，devices 返回快照。
-      ports: createPorts((commandLine) => {
-        if (commandLine.includes('"devices"')) {
-          return {
-            ok: true,
-            devices: [{ did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000 }],
-          } as ControlReply;
-        }
-        return { ok: true } as ControlReply;
-      }),
+      ports: createPorts(
+        (commandLine) => {
+          if (commandLine.includes('"devices"')) {
+            return {
+              ok: true,
+              devices: [{ did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000 }],
+            } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        },
+        (commandLine) => commands.push(commandLine),
+      ),
     });
     try {
       const devices = await runtime.service.listDevices();
@@ -143,6 +147,12 @@ describe("createPhoneConnectRuntime 失败语义", () => {
       assert.deepEqual(devices, [
         { did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000, sameAccount: "unknown" },
       ]);
+      assert.ok(
+        commands.filter((c) => c.includes("devices")).every((c) =>
+          c.includes('"client":"desktop-host"'),
+        ),
+        "devices 命令必须携带 client=desktop-host",
+      );
       assert.equal((await runtime.service.getStatus()).state, "running");
     } finally {
       await runtime.dispose();
@@ -711,6 +721,11 @@ describe("createPhoneConnectRuntime 注入与流投影稳定性", () => {
         "注入不得附带 status 刷新与 ensureDaemon 探测",
       );
       assert.equal(commands.filter((c) => c.includes('"input"')).length, 1);
+      // 注入命令同样带桌面 Host 客户端 id（控制权租约归属）。
+      assert.ok(
+        commands.some((c) => c.includes('"input"') && c.includes('"client":"desktop-host"')),
+        "input 命令必须携带 client=desktop-host",
+      );
     } finally {
       await runtime.dispose();
     }
@@ -1004,6 +1019,66 @@ describe("createPhoneConnectRuntime 会话结束与失败投影", () => {
       const failedAgain = await runtime.service.getStatus();
       assert.equal(failedAgain.state, "error");
       assert.equal(failedAgain.error, "rtsp connection closed");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("createPhoneConnectRuntime 控制权租约", () => {
+  it("daemon 回 busy 时 startMirror 抛错并投影为 busy 错误码；命令携带桌面 Host 客户端 id", async () => {
+    const commands: string[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(
+          (commandLine) => {
+            if (commandLine.includes('"mirror-start"')) {
+              return {
+                ok: false,
+                error: "busy",
+                owner: { client: "sandbox-session", last_seen_ms: 123 },
+              } as ControlReply;
+            }
+            return { ok: true } as ControlReply;
+          },
+          (commandLine) => commands.push(commandLine),
+        ),
+        readControlEndpoint: () => Promise.resolve(null),
+      },
+    });
+    try {
+      await assert.rejects(runtime.service.startMirror("did:ab12"), /busy/);
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "error");
+      assert.equal(status.errorCode, "busy");
+      assert.ok(
+        commands.filter((c) => c.includes("mirror-start")).every((c) =>
+          c.includes('"client":"desktop-host"'),
+        ),
+        "mirror-start 必须携带 client=desktop-host",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("listDevices 遇 busy 时投影为 busy 错误码并保持流投影", async () => {
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: createPorts((commandLine) => {
+        if (commandLine.includes('"devices"')) {
+          return { ok: false, error: "busy" } as ControlReply;
+        }
+        return { ok: true } as ControlReply;
+      }),
+    });
+    try {
+      await assert.rejects(runtime.service.listDevices(), /busy/);
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "error");
+      assert.equal(status.errorCode, "busy");
+      assert.equal(status.streaming, false);
     } finally {
       await runtime.dispose();
     }

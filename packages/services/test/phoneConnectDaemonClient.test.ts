@@ -32,6 +32,31 @@ test("decodeDevicesReply：坏条目逐条丢弃，好条目保留", () => {
   ]);
 });
 
+test("decodeDevicesReply：保留设备哈希，invalid 哈希忽略", () => {
+  const reply: ControlReply = {
+    ok: true,
+    devices: [
+      {
+        did: "ab12cd34",
+        name: "Xiaomi 15",
+        ip: "192.168.1.23",
+        port: 49253,
+        hash: "0123456789abcdef",
+      },
+      {
+        did: "ef56gh78",
+        name: "Redmi K80",
+        ip: "192.168.1.24",
+        port: 49254,
+        hash: "not-a-hash",
+      },
+    ],
+  };
+  const devices = decodeDevicesReply(reply);
+  assert.equal(devices[0].hash, "0123456789abcdef");
+  assert.equal(devices[1].hash, undefined);
+});
+
 test("decodeDevicesReply：devices 缺失或非数组时返回空列表", () => {
   assert.deepEqual(decodeDevicesReply({ ok: true }), []);
   assert.deepEqual(decodeDevicesReply({ ok: true, devices: "nope" }), []);

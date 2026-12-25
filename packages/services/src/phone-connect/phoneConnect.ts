@@ -21,7 +21,9 @@ export type PhoneConnectErrorCode =
   /** daemon spawn、端点握手或 control ping 失败。 */
   | "daemon-failed"
   /** 注入/会话命令被 daemon 拒绝（如 mirror 会话未启动时注入）。 */
-  | "command-failed";
+  | "command-failed"
+  /** 手机正被其他客户端（租约 owner）控制，当前操作被拒绝。 */
+  | "busy";
 
 /** daemon 透传的流元信息；Host 不缓存第二份，随状态下发。 */
 export interface PhoneConnectStreamInfo {

@@ -61,9 +61,53 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                   |
 | `screenshot`   | `path`                                                                                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
 | `start-app`    | `package`                                                                                                                     | 按包名在手机虚拟屏启动应用                                                 |
-| `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）                                                   |
+| `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）；只返回 `[{name, package}]`（不下发 icon 字节）    |
 | `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                             |
 | `shutdown`     | —                                                                                                                             | 停止 daemon                                                                |
+
+## AI 控制协议（M2，crates/ 已实现）
+
+在既有控制协议之上为 AI/CLI 宿主新增控制权租约、基于 PTS 的「真新帧」屏障、`capture` 内联 PNG、指针叠层与设备哈希。全部命令仍是一行 JSON 进、一行 JSON 出；任意命令可额外携带可选 `client` 字符串标识调用方（缺省视为 `"default"`）。
+
+### 租约规则
+
+- 租约由 `mirror-start` 隐式获取（含 `auto_start`，client 为 `"default"`）；`mirror-start` 遇到**未过期的他人租约**时不再静默抢占，回复 `{ok:false, error:"busy", owner:{client, last_seen_ms}}`。
+- 租约 TTL 30 秒；owner 的任意命令（带同一 `client`）刷新 `last_seen`。
+- `input` / `capture` / `pointer-move` / `start-app` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
+- `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` / `recent-apps` / `request-idr` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
+- 流 watcher（`stream.json` 端口）不受租约影响；租约只约束控制面命令。
+
+### `input` 与「真新帧」屏障
+
+- `AuFrame` 透传 `VideoAccessUnit.pts_90khz` 和接收时刻 `recv_mono_ms`；daemon 会话维护最近 10 秒或 240 帧的偏移窗口 `offset_ms = recv_mono_ms - pts_90khz / 90`（`pts_90khz` 缺失的帧不进窗口），暴露 `min_offset_ms()`（最小值 = 最少排队样本；拥塞时随窗口滚动淘汰）。
+- `input` 成功回复在存在 PTS 样本时附带 `fresh_barrier_90k = (输入发送时刻 mono_ms + settle_margin_ms - min_offset_ms) * 90`；`settle_margin_ms` 默认 250ms，常量可配，待真机标定。
+- `capture {barrier_90k?, timeout_ms?=2000, pointer?}`：等待（条件变量）ring 出现 `pts_90khz >= barrier_90k` 的帧；从该帧所在 GOP 的 IDR 起解码到该帧为止，`pts < barrier` 的积压帧不作为返回画面。超时则返回当前最新帧并标 `fresh:false`。无任何缓冲帧时报错。
+- PTS 不可用（未传 `barrier_90k` 或流中无 PTS 样本）时降级：`capture` 记录当前 `newest_seq` 后主动 `request-idr`，等新 IDR 帧到达再解码，回复标 `fresh:"degraded"`；超时同样返回最新帧并标 `fresh:false`。
+- `capture` 回复内联 base64 PNG：`{ok, png_b64, width, height, pts_90k, fresh}`；`width`/`height` 为解码图像尺寸，`pts_90k` 为返回帧 PTS（无则 `null`）。
+
+### 指针与叠层
+
+- `pointer-move {x, y}`（owner 限定）：校验坐标落在当前流分辨率 `[0,width) × [0,height)` 内，存入租约的 `pointer`；回复 `{ok:true, pointer:{x,y}}`。
+- `capture {pointer:true}` 在 PNG 编码前把指针画到 RGBA 画面上：macOS 风格箭头（黑色填充 + 白色描边，大小约屏高 1/12，纯 Rust 多边形扫描线填充，不引入新依赖）。会话分辨率变化、`lease-release`、`mirror-stop`、`mirror-start` 时清除指针坐标。
+- `screenshot` 的 PNG 路径保持不叠指针；`capture` 缺省 `pointer=false`。
+
+### 设备哈希与最近应用
+
+- `devices` 回复每台设备新增 `hash`：`SHA-256(did 的 UTF-8 字节)` 前 8 字节的小写十六进制（16 个 hex 字符）；`did` 仍保留，客户端可用 `hash` 做稳定匿名标识。
+- `recent-apps` 回复去掉 icon 字节，只返回 `[{name, package}]`。
+
+### 桌面 Host 适配（`phoneConnectService.ts`）
+
+- 桌面 Host 的所有 daemon control 命令固定携带 `client: "desktop-host"`（含 `encodeInputCommand` 产出的 `input`）。
+- daemon 的 `busy` 回复投影为新的 `PhoneConnectErrorCode: "busy"`，locale 增加 `phoneConnect.error.busy` 文案；设备列表上方横幅可见（行为变更：原先 `mirror-start` 静默抢占，现在被其他客户端占用时报错并保留原因）。`busy` 错误横幅展示期间与 `command-failed` 一样暂停设备列表轮询，避免状态刷新把错误静默冲掉。
+
+### 验收场景（M2）
+
+1. 租约：不同 `client` 的 `mirror-start` 回复 `busy` 并带 `owner`；受限命令在无租约/过期/他人租约下回复 `busy`；`lease-release`/`mirror-stop` 释放；超 30s 未活动视为过期；owner 任意命令刷新活动时间。
+2. 屏障：偏移窗口超过 10s 或 240 帧淘汰旧样本，`min_offset_ms()` 取最小值；`fresh_barrier_90k` 数值符合公式；`capture` 跳过 `pts < barrier` 的积压帧；超时返回最新帧且 `fresh:false`；PTS 缺失走 `request-idr` 降级且 `fresh:"degraded"`。
+3. 指针：`pointer-move` 越界被拒；`capture {pointer:true}` 输出像素含黑填充与白描边、画面其余区域不变；分辨率变化/释放后指针清除。
+4. 设备哈希：`devices` 每项含 16 位 hex `hash` 且等于 SHA-256(did) 前缀；`recent-apps` 不含 `icon` 字段。
+5. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
 
 ## YCode 集成（M3）
 

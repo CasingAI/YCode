@@ -6,6 +6,7 @@ import { TID_PHONE_CONNECT_NAV_BACK, TID_PHONE_CONNECT_NAV_HOME } from "@zcode/s
 export function errorHeadlineId(errorCode: string | undefined): string {
   if (errorCode === "binary-missing") return "phoneConnect.error.binaryMissing";
   if (errorCode === "command-failed") return "phoneConnect.error.commandFailed";
+  if (errorCode === "busy") return "phoneConnect.error.busy";
   return "phoneConnect.error.daemonFailed";
 }
 

@@ -24,9 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use mc_discovery::browser::Browser;
 use mc_mirror::ts_demux::VideoAccessUnit;
 
@@ -38,7 +40,7 @@ use crate::native_mirror::{
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One decoded control request plus the channel its answer travels back on.
-type ControlRequest = (Result<MirrorCommand, String>, mpsc::Sender<Value>);
+type ControlRequest = (Result<MirrorRequest, String>, mpsc::Sender<Value>);
 
 /// Upper bound for the current-GOP ring. A full 1080x2400 GOP at high
 /// bitrate is a few megabytes; the headroom rides out bursty IDRs.
@@ -48,6 +50,20 @@ const RING_MAX_BYTES: usize = 12 * 1024 * 1024;
 /// `Move` events between down and up, so a 5-second swipe does not enqueue
 /// thousands of frames.
 const SWIPE_MAX_STEPS: usize = 64;
+
+/// 控制权租约 TTL：超过 30 秒无 owner 命令视为过期（其他客户端可接管）。
+const LEASE_TTL_MS: u64 = 30_000;
+/// 「真新帧」屏障的安全余量（毫秒）：输入发送时刻之后再多等一拍，覆盖手机
+/// 输入注入到画面更新的固有延迟；待真机标定。
+const SETTLE_MARGIN_MS: i64 = 250;
+/// PTS 偏移窗口时间跨度（毫秒）。
+const OFFSET_WINDOW_MS: u64 = 10_000;
+/// PTS 偏移窗口最大样本数（帧）。
+const OFFSET_WINDOW_MAX_FRAMES: usize = 240;
+/// `capture` 默认等待新帧的超时（毫秒）。
+const CAPTURE_DEFAULT_TIMEOUT_MS: u64 = 2_000;
+/// `capture` 允许的最大等待（毫秒）：不超过 control 单命令超时预算。
+const CAPTURE_MAX_TIMEOUT_MS: u64 = 15_000;
 
 /// One access unit stored by the daemon, with the metadata a stream consumer
 /// needs to hand it to a decoder.
@@ -62,6 +78,42 @@ pub struct AuFrame {
     pub keyframe: bool,
     /// Annex-B NAL byte stream.
     pub data: Vec<u8>,
+    /// Phone 90 kHz presentation timestamp, when the demuxer parsed one.
+    pub pts_90khz: Option<u64>,
+    /// Daemon monotonic receive time (milliseconds) used for offset estimation.
+    pub recv_mono_ms: u64,
+}
+
+/// Process-local monotonic clock in milliseconds.
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Offset of one received video frame in the phone-to-daemon clock domain:
+/// `recv_mono_ms - pts_ms`. Negative when the phone clock runs ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OffsetSample {
+    recv_mono_ms: u64,
+    offset_ms: i64,
+}
+
+/// Computes the fresh-frame barrier in 90 kHz PTS units from an input send
+/// time, the settle margin and the minimum observed offset.
+fn compute_fresh_barrier_90k(
+    sent_mono_ms: u64,
+    settle_margin_ms: i64,
+    min_offset_ms: i64,
+) -> u64 {
+    let sent = i64::try_from(sent_mono_ms).unwrap_or(i64::MAX);
+    let barrier_ms = sent
+        .saturating_add(settle_margin_ms)
+        .saturating_sub(min_offset_ms)
+        .max(0);
+    u64::try_from(barrier_ms)
+        .unwrap_or(0)
+        .saturating_mul(90)
 }
 
 /// Ring of the current GOP. An arriving IDR discards everything before it, so
@@ -87,7 +139,7 @@ impl AuRingBuffer {
     }
 
     /// Appends one access unit; an IDR clears everything before it.
-    pub fn push(&mut self, au: &VideoAccessUnit) {
+    pub fn push(&mut self, au: &VideoAccessUnit, recv_mono_ms: u64) {
         if au.is_keyframe {
             self.entries.clear();
             self.bytes = 0;
@@ -107,6 +159,8 @@ impl AuRingBuffer {
             is_h264: matches!(au.codec, mc_mirror::ts_demux::VideoCodec::H264),
             keyframe: au.is_keyframe,
             data: au.annex_b.clone(),
+            pts_90khz: au.pts_90khz,
+            recv_mono_ms,
         });
     }
 
@@ -199,6 +253,9 @@ pub struct StreamShared {
     ring: Mutex<AuRingBuffer>,
     cond: Condvar,
     meta: Mutex<(StreamMeta, u64)>,
+    /// 最近 10 秒 / 240 帧的「接收时刻 - PTS」偏移样本，用于真新帧屏障。
+    offsets: Mutex<VecDeque<OffsetSample>>,
+    settle_margin_ms: i64,
 }
 
 impl Default for StreamShared {
@@ -222,14 +279,65 @@ impl StreamShared {
                 },
                 0,
             )),
+            offsets: Mutex::new(VecDeque::new()),
+            settle_margin_ms: SETTLE_MARGIN_MS,
         }
+    }
+
+    /// Records one offset sample and evicts samples older than the sliding
+    /// window (10 s or 240 frames).
+    fn push_offset(&self, recv_mono_ms: u64, offset_ms: i64) {
+        let mut window = self.offsets.lock().expect("offsets mutex");
+        window.push_back(OffsetSample {
+            recv_mono_ms,
+            offset_ms,
+        });
+        while window.len() > OFFSET_WINDOW_MAX_FRAMES {
+            window.pop_front();
+        }
+        while window
+            .front()
+            .is_some_and(|sample| sample.recv_mono_ms + OFFSET_WINDOW_MS < recv_mono_ms)
+        {
+            window.pop_front();
+        }
+    }
+
+    /// Minimum `recv_mono_ms - pts_ms` over the sliding window (= the
+    /// least-queued sample); `None` until a frame with PTS has arrived.
+    #[must_use]
+    pub fn min_offset_ms(&self) -> Option<i64> {
+        self.offsets
+            .lock()
+            .expect("offsets mutex")
+            .iter()
+            .map(|sample| sample.offset_ms)
+            .min()
+    }
+
+    /// Fresh-frame barrier for an input sent at `sent_mono_ms`, when PTS
+    /// samples are available.
+    #[must_use]
+    pub fn fresh_barrier_90k(&self, sent_mono_ms: u64) -> Option<u64> {
+        let min_offset = self.min_offset_ms()?;
+        Some(compute_fresh_barrier_90k(
+            sent_mono_ms,
+            self.settle_margin_ms,
+            min_offset,
+        ))
     }
 
     /// Records one access unit and wakes every stream consumer.
     fn push_video(&self, au: &VideoAccessUnit) {
+        let recv = monotonic_ms();
+        if let Some(pts) = au.pts_90khz {
+            let pts_ms = i64::try_from(pts / 90).unwrap_or(i64::MAX);
+            let recv_ms = i64::try_from(recv).unwrap_or(i64::MAX);
+            self.push_offset(recv, recv_ms.saturating_sub(pts_ms));
+        }
         {
             let mut ring = self.ring.lock().expect("ring mutex");
-            ring.push(au);
+            ring.push(au, recv);
         }
         self.cond.notify_all();
     }
@@ -255,6 +363,7 @@ impl StreamShared {
     /// the host to re-project `streaming: false` — without this the panel stays
     /// "mirroring" with a frozen picture forever after the phone disconnects.
     fn clear_streaming(&self) {
+        self.offsets.lock().expect("offsets mutex").clear();
         let mut guard = self.meta.lock().expect("meta mutex");
         let generation = guard.1 + 1;
         *guard = (
@@ -293,6 +402,133 @@ impl StreamShared {
         let ring = self.ring.lock().expect("ring mutex");
         (ring.entries.iter().cloned().collect(), meta)
     }
+
+    /// Newest handed-out frame sequence number.
+    #[must_use]
+    pub fn newest_seq(&self) -> u64 {
+        self.ring.lock().expect("ring mutex").newest_seq()
+    }
+
+    /// Waits until a frame with `pts_90khz >= barrier_90k` arrives; returns
+    /// the GOP prefix through that frame (the first such frame is the return
+    /// target, frames with a lower PTS are only references). On timeout the
+    /// whole current GOP is returned with `fresh = false`.
+    fn wait_fresh_capture(
+        &self,
+        barrier_90k: u64,
+        timeout_ms: u64,
+    ) -> Result<CaptureFrames, String> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ring = self.ring.lock().expect("ring mutex");
+        loop {
+            let meta = self.meta.lock().expect("meta mutex").0.clone();
+            if let Some(index) = ring
+                .entries
+                .iter()
+                .rposition(|frame| frame.pts_90khz.is_some_and(|pts| pts >= barrier_90k))
+            {
+                let target_pts = ring.entries[index].pts_90khz;
+                let frames: Vec<AuFrame> = ring.entries.iter().take(index + 1).cloned().collect();
+                return Ok(CaptureFrames {
+                    frames,
+                    meta,
+                    target_pts,
+                    fresh: CaptureFreshness::Fresh,
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let Some(last) = ring.entries.back() else {
+                    return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
+                };
+                return Ok(CaptureFrames {
+                    frames: ring.entries.iter().cloned().collect(),
+                    meta,
+                    target_pts: last.pts_90khz,
+                    fresh: CaptureFreshness::Stale,
+                });
+            }
+            let (guard, _) = self
+                .cond
+                .wait_timeout(ring, deadline.saturating_duration_since(now))
+                .expect("ring condvar");
+            ring = guard;
+        }
+    }
+
+    /// Degraded capture when PTS is unavailable: waits for a keyframe whose
+    /// sequence is newer than `baseline_seq` (an IDR requested after the
+    /// input). On timeout returns the newest buffered frame with
+    /// `fresh = false`.
+    fn wait_degraded_capture(
+        &self,
+        baseline_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<CaptureFrames, String> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ring = self.ring.lock().expect("ring mutex");
+        loop {
+            let meta = self.meta.lock().expect("meta mutex").0.clone();
+            if !ring.is_empty()
+                && ring.oldest_frame_is_keyframe()
+                && ring.oldest_seq() > baseline_seq
+            {
+                let target_pts = ring.entries.back().and_then(|frame| frame.pts_90khz);
+                return Ok(CaptureFrames {
+                    frames: ring.entries.iter().cloned().collect(),
+                    meta,
+                    target_pts,
+                    fresh: CaptureFreshness::Degraded,
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let Some(last) = ring.entries.back() else {
+                    return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
+                };
+                return Ok(CaptureFrames {
+                    frames: ring.entries.iter().cloned().collect(),
+                    meta,
+                    target_pts: last.pts_90khz,
+                    fresh: CaptureFreshness::Stale,
+                });
+            }
+            let (guard, _) = self
+                .cond
+                .wait_timeout(ring, deadline.saturating_duration_since(now))
+                .expect("ring condvar");
+            ring = guard;
+        }
+    }
+}
+
+/// Freshness of a `capture` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureFreshness {
+    /// 等待到了 `pts >= barrier` 的新帧。
+    Fresh,
+    /// 超时，返回当前最新帧。
+    Stale,
+    /// PTS 不可用，经 `request-idr` 兜底等到新 IDR。
+    Degraded,
+}
+
+impl CaptureFreshness {
+    fn as_json(self) -> Value {
+        match self {
+            Self::Fresh => json!(true),
+            Self::Stale => json!(false),
+            Self::Degraded => json!("degraded"),
+        }
+    }
+}
+
+/// Buffered GOP slice chosen by `capture`.
+struct CaptureFrames {
+    frames: Vec<AuFrame>,
+    meta: StreamMeta,
+    target_pts: Option<u64>,
+    fresh: CaptureFreshness,
 }
 
 /// The listening half of the loopback stream endpoint.
@@ -439,6 +675,193 @@ fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
 }
 
 /// One control-plane request from a local client (the `YCode` host).
+///
+/// `client` identifies the caller for lease ownership; all control-plane
+/// commands may carry it and default to `"default"` when omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorRequest {
+    /// Calling client id (optional on the wire).
+    pub client: Option<String>,
+    /// Decoded command payload.
+    pub command: MirrorCommand,
+}
+
+impl MirrorRequest {
+    /// Decodes one JSON line into a request (extracts `client` first).
+    pub fn decode(line: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(line).map_err(|error| format!("invalid JSON: {error}"))?;
+        let client = match value.get("client") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(client)) => Some(client.clone()),
+            Some(_) => return Err("client must be a string".to_owned()),
+        };
+        let command = MirrorCommand::decode_value(&value)?;
+        Ok(Self { client, command })
+    }
+
+    /// Encodes the request as the one line a client writes.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut value: Value =
+            serde_json::from_str(&self.command.encode()).unwrap_or_else(|_| json!({}));
+        if let Some(client) = &self.client
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("client".to_owned(), json!(client));
+        }
+        value.to_string()
+    }
+}
+
+/// Control-plane lease owner: the only client allowed to mutate the phone
+/// while the lease is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lease {
+    client: String,
+    last_seen_mono: u64,
+    pointer: Option<(u32, u32)>,
+    pointer_resolution: Option<(u32, u32)>,
+}
+
+/// Mutable control-plane state owned by the mirror-serve main loop.
+#[derive(Debug, Default)]
+struct ControlState {
+    lease: Option<Lease>,
+}
+
+/// Normalizes an optional wire client id to the lease key.
+fn normalize_client(client: Option<&str>) -> String {
+    client
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| "default".to_owned(), str::to_owned)
+}
+
+fn busy_reply(owner: Option<(&str, u64)>) -> Value {
+    let owner = owner.map_or(Value::Null, |(client, last_seen_mono)| {
+        json!({"client": client, "last_seen_ms": last_seen_mono})
+    });
+    json!({"ok": false, "error": "busy", "owner": owner})
+}
+
+impl ControlState {
+    /// Returns the active lease, dropping it when its TTL elapsed.
+    fn active_lease(&mut self, now: u64) -> Option<&mut Lease> {
+        let expired = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| now.saturating_sub(lease.last_seen_mono) > LEASE_TTL_MS);
+        if expired {
+            self.lease = None;
+        }
+        self.lease.as_mut()
+    }
+
+    /// Acquires the lease for `mirror-start`; refuses when another client
+    /// still holds an unexpired lease. Resets the pointer for a new session.
+    fn acquire(&mut self, client: Option<&str>, now: u64) -> Result<(), Value> {
+        let id = normalize_client(client);
+        if let Some(lease) = self.active_lease(now) {
+            if lease.client != id {
+                let owner = (lease.client.clone(), lease.last_seen_mono);
+                return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+            }
+            lease.last_seen_mono = now;
+            lease.pointer = None;
+            lease.pointer_resolution = None;
+            return Ok(());
+        }
+        self.lease = Some(Lease {
+            client: id,
+            last_seen_mono: now,
+            pointer: None,
+            pointer_resolution: None,
+        });
+        Ok(())
+    }
+
+    /// Refreshes `last_seen` when the caller is the active owner.
+    fn touch_owner(&mut self, client: Option<&str>, now: u64) {
+        let id = normalize_client(client);
+        if let Some(lease) = self.active_lease(now)
+            && lease.client == id
+        {
+            lease.last_seen_mono = now;
+        }
+    }
+
+    /// Requires an active lease owned by `client`, refreshing `last_seen`.
+    fn check_owner(&mut self, client: Option<&str>, now: u64) -> Result<(), Value> {
+        let id = normalize_client(client);
+        let Some(lease) = self.active_lease(now) else {
+            return Err(busy_reply(None));
+        };
+        if lease.client != id {
+            let owner = (lease.client.clone(), lease.last_seen_mono);
+            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+        }
+        lease.last_seen_mono = now;
+        Ok(())
+    }
+
+    /// Stores the pointer in the active lease (caller already checked owner).
+    fn set_pointer(
+        &mut self,
+        client: Option<&str>,
+        now: u64,
+        x: u32,
+        y: u32,
+        resolution: (u32, u32),
+    ) -> Result<(), Value> {
+        let id = normalize_client(client);
+        let Some(lease) = self.active_lease(now) else {
+            return Err(busy_reply(None));
+        };
+        if lease.client != id {
+            let owner = (lease.client.clone(), lease.last_seen_mono);
+            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+        }
+        lease.last_seen_mono = now;
+        lease.pointer = Some((x, y));
+        lease.pointer_resolution = Some(resolution);
+        Ok(())
+    }
+
+    /// Pointer for `capture {pointer:true}`; cleared when resolution changed.
+    fn capture_pointer(&mut self, now: u64, resolution: (u32, u32)) -> Option<(u32, u32)> {
+        let lease = self.active_lease(now)?;
+        if lease.pointer_resolution != Some(resolution) {
+            lease.pointer = None;
+            lease.pointer_resolution = None;
+            return None;
+        }
+        lease
+            .pointer
+            .filter(|&(x, y)| x < resolution.0 && y < resolution.1)
+    }
+
+    /// Releases the lease for `lease-release` (owner only; no lease is a no-op).
+    fn release(&mut self, client: Option<&str>, now: u64) -> Result<(), Value> {
+        let id = normalize_client(client);
+        let Some(lease) = self.active_lease(now) else {
+            return Ok(());
+        };
+        if lease.client != id {
+            let owner = (lease.client.clone(), lease.last_seen_mono);
+            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+        }
+        self.lease = None;
+        Ok(())
+    }
+
+    /// Unconditionally clears the lease (session stop / session end).
+    fn clear(&mut self) {
+        self.lease = None;
+    }
+}
+
+/// One control-plane request from a local client (the `YCode` host).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorCommand {
     /// Report session, stream and ring state.
@@ -453,9 +876,28 @@ pub enum MirrorCommand {
     Input(InputAction),
     /// Dump the current GOP as Annex-B for screenshot probing.
     Screenshot(PathBuf),
+    /// Wait for a fresh frame after `barrier_90k` (or request an IDR when
+    /// PTS is unavailable) and return it as an inline base64 PNG.
+    Capture {
+        /// PTS barrier in 90 kHz units from a previous `input` reply.
+        barrier_90k: Option<u64>,
+        /// Maximum wait before falling back to the newest frame.
+        timeout_ms: u64,
+        /// Whether to overlay the lease's pointer on the returned PNG.
+        pointer: bool,
+    },
+    /// Store the pointer position in the active lease (owner only).
+    PointerMove {
+        /// X pixel coordinate.
+        x: u32,
+        /// Y pixel coordinate.
+        y: u32,
+    },
+    /// Release the control lease held by this client.
+    LeaseRelease,
     /// Start an app by package name on a phone virtual display.
     StartApp(String),
-    /// List the phone's recent apps (name/package/icon).
+    /// List the phone's recent apps (name/package only; icons are not sent).
     RecentApps,
     /// Ask the phone for a fresh IDR on the primary screen.
     RequestIdr,
@@ -520,10 +962,22 @@ fn discovery_snapshot(browser: &Browser, identity: mc_proto::did::DidShort) -> V
         .collect()
 }
 
+/// Stable 16-hex device fingerprint: first 8 bytes of SHA-256(did UTF-8).
+fn device_hash(did: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(did.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// JSON shape of one `devices` reply entry (kept testable in isolation).
 fn device_json(device: &DiscoveredDevice) -> Value {
     json!({
         "did": device.did,
+        "hash": device_hash(&device.did),
         "name": device.name,
         "ip": device.ip,
         "port": device.port,
@@ -691,10 +1145,16 @@ pub enum NavKey {
 
 impl MirrorCommand {
     /// Decodes one JSON line into a command.
-    #[allow(clippy::too_many_lines)]
     pub fn decode(line: &str) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(line).map_err(|error| format!("invalid JSON: {error}"))?;
+        Self::decode_value(&value)
+    }
+
+    /// Decodes an already-parsed JSON value (shared with [`MirrorRequest`],
+    /// which strips the optional `client` field first).
+    #[allow(clippy::too_many_lines)]
+    fn decode_value(value: &Value) -> Result<Self, String> {
         let name = value
             .get("command")
             .and_then(Value::as_str)
@@ -788,6 +1248,40 @@ impl MirrorCommand {
                     .ok_or_else(|| "missing out".to_owned())?;
                 Ok(Self::Screenshot(PathBuf::from(out)))
             }
+            "capture" => {
+                let barrier_90k = match value.get("barrier_90k") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => Some(
+                        raw.as_u64()
+                            .ok_or_else(|| "invalid barrier_90k".to_owned())?,
+                    ),
+                };
+                let timeout_ms = number("timeout_ms", CAPTURE_DEFAULT_TIMEOUT_MS)
+                    .min(CAPTURE_MAX_TIMEOUT_MS);
+                let pointer = value
+                    .get("pointer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(Self::Capture {
+                    barrier_90k,
+                    timeout_ms,
+                    pointer,
+                })
+            }
+            "pointer-move" => {
+                let coordinate = |key: &str| -> Result<u32, String> {
+                    value
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .and_then(|raw| u32::try_from(raw).ok())
+                        .ok_or_else(|| format!("missing or invalid {key}"))
+                };
+                Ok(Self::PointerMove {
+                    x: coordinate("x")?,
+                    y: coordinate("y")?,
+                })
+            }
+            "lease-release" => Ok(Self::LeaseRelease),
             "start-app" => {
                 let package = value
                     .get("package")
@@ -867,6 +1361,25 @@ impl MirrorCommand {
             Self::Screenshot(out) => {
                 json!({"command": "screenshot", "out": out.to_string_lossy()}).to_string()
             }
+            Self::Capture {
+                barrier_90k,
+                timeout_ms,
+                pointer,
+            } => {
+                let mut body = json!({
+                    "command": "capture",
+                    "timeout_ms": timeout_ms,
+                    "pointer": pointer,
+                });
+                if let Some(barrier) = barrier_90k {
+                    body["barrier_90k"] = json!(barrier);
+                }
+                body.to_string()
+            }
+            Self::PointerMove { x, y } => {
+                json!({"command": "pointer-move", "x": x, "y": y}).to_string()
+            }
+            Self::LeaseRelease => json!({"command": "lease-release"}).to_string(),
             Self::StartApp(package) => {
                 json!({"command": "start-app", "package": package}).to_string()
             }
@@ -879,6 +1392,18 @@ impl MirrorCommand {
 
 /// Sends one command to a running `mcl mirror-serve` and returns its JSON answer.
 pub fn control_request(path: &Path, command: &MirrorCommand) -> Result<Value, String> {
+    control_request_with_client(
+        path,
+        &MirrorRequest {
+            client: None,
+            command: command.clone(),
+        },
+    )
+}
+
+/// Sends one request (command + optional client id) to a running
+/// `mcl mirror-serve` and returns its JSON answer.
+pub fn control_request_with_client(path: &Path, request: &MirrorRequest) -> Result<Value, String> {
     let mut stream = {
         #[cfg(windows)]
         {
@@ -942,7 +1467,7 @@ pub fn control_request(path: &Path, command: &MirrorCommand) -> Result<Value, St
         .set_write_timeout(Some(CONTROL_TIMEOUT))
         .map_err(|error| error.to_string())?;
     stream
-        .write_all(command.encode().as_bytes())
+        .write_all(request.encode().as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush())
         .map_err(|error| format!("cannot send the command: {error}"))?;
@@ -1068,7 +1593,17 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     let start_session = Arc::clone(&session);
     let start_status = Arc::clone(&status);
     let start_seq = Arc::clone(&state_seq);
-    let mirror_start = move |peer: SocketAddr| -> Value {
+    let control: Arc<Mutex<ControlState>> = Arc::new(Mutex::new(ControlState::default()));
+    let start_control = Arc::clone(&control);
+    let mirror_start = move |peer: SocketAddr, client: Option<&str>| -> Value {
+        // 租约校验先于停旧会话：被其他客户端占用时不打断现有投屏。
+        if let Err(busy) = start_control
+            .lock()
+            .expect("control mutex")
+            .acquire(client, monotonic_ms())
+        {
+            return busy;
+        }
         let mut guard = start_session.lock().expect("session mutex");
         // A live session owns the phone's single mirror slot; restart from
         // scratch rather than racing two controllers against one peer.
@@ -1113,7 +1648,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
             return Err("auto_start requires a peer address".to_owned());
         };
         println!("mirror-serve: starting mirror session to {peer}");
-        mirror_start(peer);
+        let _ = mirror_start(peer, None);
     }
 
     // Background mDNS discovery backs the `devices` command and query targets
@@ -1129,19 +1664,20 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     );
 
     while !stop.load(Ordering::SeqCst) {
-        let (command, answer) = match command_rx.recv_timeout(Duration::from_millis(300)) {
+        let (request, answer) = match command_rx.recv_timeout(Duration::from_millis(300)) {
             Ok(request) => request,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let reply = match command {
-            Ok(command) => handle_command(
-                command,
+        let reply = match request {
+            Ok(request) => handle_command(
+                request,
                 &session,
                 &status,
                 &state_seq,
                 probe.as_ref(),
                 &stream_shared,
+                &control,
                 stop,
                 &mirror_start,
                 &devices,
@@ -1154,6 +1690,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     if let Some(mut controller) = session.lock().expect("session mutex").take() {
         controller.stop();
     }
+    control.lock().expect("control mutex").clear();
     discovery_stop.store(true, Ordering::SeqCst);
     accept_stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&control_path);
@@ -1163,17 +1700,25 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn handle_command(
-    command: MirrorCommand,
+    request: MirrorRequest,
     session: &Arc<Mutex<Option<MirrorController>>>,
     status: &Arc<Mutex<Option<Value>>>,
     state_seq: &Arc<AtomicU64>,
     probe: Option<&AccountProbe>,
     shared: &Arc<StreamShared>,
+    control: &Arc<Mutex<ControlState>>,
     stop: &AtomicBool,
-    mirror_start: &dyn Fn(SocketAddr) -> Value,
+    mirror_start: &dyn Fn(SocketAddr, Option<&str>) -> Value,
     devices: &Mutex<Vec<DiscoveredDevice>>,
 ) -> Value {
-    match command {
+    let now = monotonic_ms();
+    let client = request.client.as_deref();
+    // owner 的任意命令刷新租约活动时间；过期租约在这里被清掉。
+    control
+        .lock()
+        .expect("control mutex")
+        .touch_owner(client, now);
+    match request.command {
         MirrorCommand::Status => {
             let (meta, frames, bytes) = shared.stats();
             let running = session.lock().expect("session mutex").is_some();
@@ -1197,13 +1742,15 @@ fn handle_command(
             json!({"ok": true, "devices": devices})
         }
         MirrorCommand::MirrorStart(peer) => match peer {
-            MirrorPeer::Address(address) => mirror_start(address),
+            MirrorPeer::Address(address) => mirror_start(address, client),
             MirrorPeer::Query(target) => match wait_discovered_peer(&target, devices) {
-                Ok(address) => mirror_start(address),
+                Ok(address) => mirror_start(address, client),
                 Err(error) => json!({"ok": false, "error": error}),
             },
         },
         MirrorCommand::MirrorStop => {
+            // 关闭会话无条件释放租约并清指针。
+            control.lock().expect("control mutex").clear();
             let mut guard = session.lock().expect("session mutex");
             if let Some(mut controller) = guard.take() {
                 controller.stop();
@@ -1217,8 +1764,20 @@ fn handle_command(
             let Some(controller) = guard.as_ref() else {
                 return json!({"ok": false, "error": "mirror session is not running"});
             };
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
+            // barrier 基于输入发送时刻与当前偏移窗口；输入执行前的样本才算数。
+            let sent = monotonic_ms();
+            let barrier = shared.fresh_barrier_90k(sent);
             match dispatch_action(controller, &action) {
-                Ok(()) => json!({"ok": true}),
+                Ok(()) => {
+                    let mut reply = json!({"ok": true});
+                    if let Some(barrier) = barrier {
+                        reply["fresh_barrier_90k"] = json!(barrier);
+                    }
+                    reply
+                }
                 Err(error) => json!({"ok": false, "error": error}),
             }
         }
@@ -1260,11 +1819,79 @@ fn handle_command(
                 }
             }
         }
+        MirrorCommand::Capture {
+            barrier_90k,
+            timeout_ms,
+            pointer,
+        } => {
+            let guard = session.lock().expect("session mutex");
+            let Some(controller) = guard.as_ref() else {
+                return json!({"ok": false, "error": "mirror session is not running"});
+            };
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
+            let pointer_position = if pointer {
+                let (meta, _, _) = shared.stats();
+                control
+                    .lock()
+                    .expect("control mutex")
+                    .capture_pointer(now, (meta.width, meta.height))
+            } else {
+                None
+            };
+            capture_reply(
+                shared,
+                controller,
+                barrier_90k,
+                timeout_ms,
+                pointer_position,
+            )
+        }
+        MirrorCommand::PointerMove { x, y } => {
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
+            let (meta, _, _) = shared.stats();
+            let resolution = (meta.width, meta.height);
+            if resolution.0 == 0 || resolution.1 == 0 {
+                return json!({
+                    "ok": false,
+                    "error": "stream size is not known yet; try again once streaming starts"
+                });
+            }
+            if x >= resolution.0 || y >= resolution.1 {
+                return json!({
+                    "ok": false,
+                    "error": format!(
+                        "pointer ({x}, {y}) is outside the stream resolution {}x{}",
+                        resolution.0, resolution.1
+                    )
+                });
+            }
+            match control
+                .lock()
+                .expect("control mutex")
+                .set_pointer(client, now, x, y, resolution)
+            {
+                Ok(()) => json!({"ok": true, "pointer": {"x": x, "y": y}}),
+                Err(busy) => busy,
+            }
+        }
+        MirrorCommand::LeaseRelease => {
+            match control.lock().expect("control mutex").release(client, now) {
+                Ok(()) => json!({"ok": true}),
+                Err(busy) => busy,
+            }
+        }
         MirrorCommand::StartApp(package) => {
             let guard = session.lock().expect("session mutex");
             let Some(controller) = guard.as_ref() else {
                 return json!({"ok": false, "error": "mirror session is not running"});
             };
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
             let status_slot = Arc::clone(status);
             let seq_slot = Arc::clone(state_seq);
             let package_name = package.clone();
@@ -1317,7 +1944,7 @@ fn handle_command(
                     let apps: Vec<Value> = apps
                         .into_iter()
                         .map(|app: PhoneApp| {
-                            json!({"name": app.name, "package": app.package, "icon": app.icon})
+                            json!({"name": app.name, "package": app.package})
                         })
                         .collect();
                     json!({"ok": true, "apps": apps})
@@ -1337,6 +1964,49 @@ fn handle_command(
             stop.store(true, Ordering::SeqCst);
             json!({"ok": true, "shutdown": true})
         }
+    }
+}
+
+/// Waits for a fresh frame (PTS barrier, or request-IDR fallback when PTS is
+/// unavailable) and returns its PNG inline as base64.
+fn capture_reply(
+    shared: &StreamShared,
+    controller: &MirrorController,
+    barrier_90k: Option<u64>,
+    timeout_ms: u64,
+    pointer: Option<(u32, u32)>,
+) -> Value {
+    let timeout_ms = timeout_ms.clamp(50, CAPTURE_MAX_TIMEOUT_MS);
+    let capture = match barrier_90k {
+        Some(barrier) if shared.min_offset_ms().is_some() => {
+            shared.wait_fresh_capture(barrier, timeout_ms)
+        }
+        _ => {
+            let baseline = shared.newest_seq();
+            controller.request_keyframe();
+            shared.wait_degraded_capture(baseline, timeout_ms)
+        }
+    };
+    let capture = match capture {
+        Ok(capture) => capture,
+        Err(error) => return json!({"ok": false, "error": error}),
+    };
+    match crate::mirror_screenshot::platform::decode_gop_to_png_bytes(
+        &capture.frames,
+        capture.meta.codec == "h264",
+        capture.meta.width,
+        capture.meta.height,
+        pointer,
+    ) {
+        Ok((png, width, height)) => json!({
+            "ok": true,
+            "png_b64": base64::engine::general_purpose::STANDARD.encode(png),
+            "width": width,
+            "height": height,
+            "pts_90k": capture.target_pts,
+            "fresh": capture.fresh.as_json(),
+        }),
+        Err(error) => json!({"ok": false, "error": error}),
     }
 }
 
@@ -1586,9 +2256,9 @@ fn serve_control<R: Read, W: Write>(
     if reader.read_line(&mut line).is_err() {
         return;
     }
-    let command = MirrorCommand::decode(line.trim());
+    let request = MirrorRequest::decode(line.trim());
     let (answer_tx, answer_rx) = mpsc::channel();
-    if sender.send((command, answer_tx)).is_err() {
+    if sender.send((request, answer_tx)).is_err() {
         let _ = writeln!(
             writer,
             "{{\"ok\":false,\"error\":\"mirror-serve is shutting down\"}}"
@@ -1621,6 +2291,13 @@ mod tests {
         }
     }
 
+    fn au_with_pts(keyframe: bool, len: usize, pts_90khz: Option<u64>) -> VideoAccessUnit {
+        VideoAccessUnit {
+            pts_90khz,
+            ..au(keyframe, len)
+        }
+    }
+
     #[test]
     fn stopped_session_clears_the_advertised_stream_meta() {
         let shared = StreamShared::new();
@@ -1641,12 +2318,12 @@ mod tests {
     #[test]
     fn ring_starts_a_new_gop_at_every_idr() {
         let mut ring = AuRingBuffer::new(RING_MAX_BYTES);
-        ring.push(&au(true, 10));
-        ring.push(&au(false, 5));
-        ring.push(&au(false, 5));
+        ring.push(&au(true, 10), 0);
+        ring.push(&au(false, 5), 0);
+        ring.push(&au(false, 5), 0);
         assert_eq!(ring.len(), 3);
         assert_eq!(ring.bytes(), 20);
-        ring.push(&au(true, 7));
+        ring.push(&au(true, 7), 0);
         assert_eq!(ring.len(), 1);
         assert!(ring.oldest_frame_is_keyframe());
         assert_eq!(ring.bytes(), 7);
@@ -1656,7 +2333,7 @@ mod tests {
     fn ring_evicts_oldest_when_over_budget_without_an_idr() {
         let mut ring = AuRingBuffer::new(64);
         for _ in 0..10 {
-            ring.push(&au(false, 20));
+            ring.push(&au(false, 20), 0);
         }
         assert!(ring.bytes() <= 64 + 20);
         assert!(!ring.is_empty());
@@ -1667,10 +2344,10 @@ mod tests {
         // An IDR purge that removes frames the watcher already saw is not a
         // resync: the newest AU starts its own GOP and decodes standalone.
         let mut ring = AuRingBuffer::new(RING_MAX_BYTES);
-        ring.push(&au(true, 4));
-        ring.push(&au(false, 4));
+        ring.push(&au(true, 4), 0);
+        ring.push(&au(false, 4), 0);
         let last = ring.newest_seq();
-        ring.push(&au(true, 4));
+        ring.push(&au(true, 4), 0);
         let (behind, frames) = ring.collect_after(last);
         assert!(!behind);
         assert_eq!(frames.len(), 1);
@@ -1682,7 +2359,7 @@ mod tests {
         // parked at seq 1 has missed a real range.
         let mut ring = AuRingBuffer::new(40);
         for _ in 0..7 {
-            ring.push(&au(false, 10));
+            ring.push(&au(false, 10), 0);
         }
         let (behind, frames) = ring.collect_after(1);
         assert!(behind);
@@ -1702,6 +2379,18 @@ mod tests {
             MirrorCommand::Input(InputAction::Key { code: 4 }),
             MirrorCommand::Input(InputAction::Nav { which: NavKey::Back }),
             MirrorCommand::Screenshot(PathBuf::from("C:/tmp/gop.h264")),
+            MirrorCommand::Capture {
+                barrier_90k: Some(1_234_500),
+                timeout_ms: 1_500,
+                pointer: true,
+            },
+            MirrorCommand::Capture {
+                barrier_90k: None,
+                timeout_ms: CAPTURE_DEFAULT_TIMEOUT_MS,
+                pointer: false,
+            },
+            MirrorCommand::PointerMove { x: 123, y: 456 },
+            MirrorCommand::LeaseRelease,
             MirrorCommand::StartApp("com.tencent.mm".to_owned()),
             MirrorCommand::RecentApps,
             MirrorCommand::RequestIdr,
@@ -1796,6 +2485,182 @@ mod tests {
             account_hash: None,
         });
         assert_eq!(without_hash["account_hash"], Value::Null);
+    }
+
+    #[test]
+    fn devices_reply_includes_sha256_did_prefix_hash() {
+        let did = "ab12cd34";
+        let expected: String = {
+            let digest = Sha256::digest(did.as_bytes());
+            digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let reply = device_json(&DiscoveredDevice {
+            did: did.to_owned(),
+            name: "Xiaomi 15 Pro".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 7788,
+            account_hash: Some("A1B2".to_owned()),
+        });
+        assert_eq!(reply["hash"], json!(expected));
+        assert_eq!(expected.len(), 16);
+        assert_eq!(device_hash(did), expected);
+        assert_ne!(device_hash(did), device_hash("ef56gh78"));
+    }
+
+    #[test]
+    fn request_round_trips_with_client_and_new_commands() {
+        let request = MirrorRequest {
+            client: Some("desktop-host".to_owned()),
+            command: MirrorCommand::Capture {
+                barrier_90k: Some(42),
+                timeout_ms: 2_000,
+                pointer: true,
+            },
+        };
+        let decoded = MirrorRequest::decode(&request.encode()).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.client.as_deref(), Some("desktop-host"));
+
+        // client 必须为字符串；缺省时为 None。
+        assert!(MirrorRequest::decode(r#"{"command":"status","client":5}"#).is_err());
+        assert_eq!(
+            MirrorRequest::decode(r#"{"command":"lease-release"}"#).unwrap(),
+            MirrorRequest {
+                client: None,
+                command: MirrorCommand::LeaseRelease,
+            }
+        );
+    }
+
+    #[test]
+    fn control_lease_blocks_other_clients_until_release_or_ttl() {
+        let mut control = ControlState::default();
+        let no_lease = control.check_owner(Some("ai"), 100).unwrap_err();
+        assert_eq!(no_lease["error"], "busy");
+        assert!(no_lease["owner"].is_null());
+
+        control.acquire(Some("ai"), 1_000).unwrap();
+        assert!(control.check_owner(Some("ai"), 1_100).is_ok());
+        let busy = control.acquire(Some("host"), 1_200).unwrap_err();
+        assert_eq!(busy["error"], "busy");
+        assert_eq!(busy["owner"]["client"], "ai");
+        assert_eq!(busy["owner"]["last_seen_ms"], 1_100);
+        assert!(control.check_owner(Some("host"), 1_200).is_err());
+        assert!(control.release(Some("host"), 1_200).is_err());
+
+        // owner 的任意命令刷新 last_seen：跨过初始 TTL 仍有效。
+        control.touch_owner(Some("ai"), 20_000);
+        assert!(control.check_owner(Some("ai"), 40_000).is_ok());
+
+        // 超过 TTL 未活动：其他客户端可接手。
+        let takeover = 40_000 + LEASE_TTL_MS + 1;
+        control.acquire(Some("host"), takeover).unwrap();
+        assert!(control.check_owner(Some("ai"), takeover + 1).is_err());
+
+        // 释放自己的租约后不再允许受限命令。
+        let now = takeover + 2;
+        control.check_owner(Some("host"), now).unwrap();
+        assert!(control.release(Some("host"), now).is_ok());
+        assert!(control.check_owner(Some("host"), now).is_err());
+    }
+
+    #[test]
+    fn pointer_is_stored_per_lease_and_cleared_on_resolution_change() {
+        let mut control = ControlState::default();
+        control.acquire(Some("ai"), 100).unwrap();
+        assert!(
+            control
+                .set_pointer(Some("ai"), 110, 10, 20, (1080, 2400))
+                .is_ok()
+        );
+        assert_eq!(control.capture_pointer(120, (1080, 2400)), Some((10, 20)));
+        // 分辨率变化后清除指针，切回旧分辨率也不恢复。
+        assert_eq!(control.capture_pointer(130, (720, 1600)), None);
+        assert_eq!(control.capture_pointer(140, (1080, 2400)), None);
+        // 越界指针即使写入也不会被采信。
+        assert!(
+            control
+                .set_pointer(Some("ai"), 150, 2_000, 10, (1080, 2400))
+                .is_ok()
+        );
+        assert_eq!(control.capture_pointer(160, (1080, 2400)), None);
+        // 只有 owner 能设置指针。
+        assert!(control.set_pointer(Some("host"), 170, 1, 2, (1080, 2400)).is_err());
+    }
+
+    #[test]
+    fn push_video_preserves_pts_and_records_offset_sample() {
+        let shared = StreamShared::new();
+        shared.push_video(&au_with_pts(true, 4, Some(9_000)));
+        shared.push_video(&au_with_pts(false, 4, None));
+        let (frames, _) = shared.latest_gop();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].pts_90khz, Some(9_000));
+        assert_eq!(frames[1].pts_90khz, None);
+        assert!(shared.min_offset_ms().is_some());
+    }
+
+    #[test]
+    fn offset_window_evicts_by_time_and_frame_budget() {
+        let shared = StreamShared::new();
+        shared.push_offset(1_000, -500);
+        shared.push_offset(1_500, 300);
+        assert_eq!(shared.min_offset_ms(), Some(-500));
+        let expected = u64::try_from(10_000_i64 + SETTLE_MARGIN_MS - (-500)).unwrap() * 90;
+        assert_eq!(shared.fresh_barrier_90k(10_000), Some(expected));
+
+        // 超过 10s 的旧样本淘汰：min 从最早样本换成新样本。
+        shared.push_offset(12_000, 400);
+        assert_eq!(shared.min_offset_ms(), Some(400));
+
+        // 帧数预算 240：只保留最近 240 个样本（时间窗内）。
+        let shared = StreamShared::new();
+        for index in 0..300_u64 {
+            shared.push_offset(index * 10, i64::try_from(index).unwrap());
+        }
+        assert_eq!(shared.min_offset_ms(), Some(60));
+    }
+
+    #[test]
+    fn fresh_capture_waits_for_pts_barrier_and_reports_timeout() {
+        let shared = StreamShared::new();
+        assert!(shared.wait_fresh_capture(1, 5).is_err());
+
+        shared.push_video(&au_with_pts(true, 4, Some(100 * 90)));
+        shared.push_video(&au_with_pts(false, 4, Some(200 * 90)));
+        shared.push_video(&au_with_pts(false, 4, Some(300 * 90)));
+
+        let capture = shared.wait_fresh_capture(250 * 90, 100).unwrap();
+        assert_eq!(capture.fresh, CaptureFreshness::Fresh);
+        assert_eq!(capture.target_pts, Some(300 * 90));
+        assert_eq!(capture.frames.len(), 3);
+
+        let stale = shared.wait_fresh_capture(999 * 90, 20).unwrap();
+        assert_eq!(stale.fresh, CaptureFreshness::Stale);
+        assert_eq!(stale.target_pts, Some(300 * 90));
+        assert_eq!(stale.frames.len(), 3);
+    }
+
+    #[test]
+    fn degraded_capture_falls_back_to_request_idr_and_timeout() {
+        let shared = StreamShared::new();
+        shared.push_video(&au_with_pts(true, 4, None));
+        let baseline = shared.newest_seq();
+        assert_eq!(baseline, 1);
+
+        let timed_out = shared.wait_degraded_capture(baseline, 20).unwrap();
+        assert_eq!(timed_out.fresh, CaptureFreshness::Stale);
+
+        // 新 IDR 到达（seq 2 > baseline）后按 degraded 返回当前 GOP。
+        shared.push_video(&au_with_pts(true, 4, Some(9_000)));
+        let degraded = shared.wait_degraded_capture(baseline, 50).unwrap();
+        assert_eq!(degraded.fresh, CaptureFreshness::Degraded);
+        assert_eq!(degraded.frames.len(), 1);
+        assert_eq!(degraded.frames[0].seq, 2);
+        assert_eq!(degraded.target_pts, Some(9_000));
     }
 
     #[test]

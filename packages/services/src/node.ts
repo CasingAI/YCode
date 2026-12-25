@@ -331,6 +331,7 @@ export {
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
+  PHONE_CONNECT_HOST_CLIENT,
   commandDaemon,
   decodeDevicesReply,
   encodeInputCommand,

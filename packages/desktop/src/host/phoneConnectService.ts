@@ -22,6 +22,7 @@ import {
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
+  PHONE_CONNECT_HOST_CLIENT,
   decodeDevicesReply,
   encodeInputCommand,
   type AuStreamFrame,
@@ -52,6 +53,16 @@ const DAEMON_READY_TIMEOUT_MS = 15_000;
 const DAEMON_READY_POLL_MS = 100;
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
+
+/** 所有发往 daemon 的控制命令都带固定客户端 id（控制权租约归属桌面 Host）。 */
+function hostCommand(command: string, fields: Record<string, unknown> = {}): string {
+  return JSON.stringify({ command, client: PHONE_CONNECT_HOST_CLIENT, ...fields });
+}
+
+/** daemon 拒绝命令时的错误码投影：租约被占（busy）独立成码，其余为命令失败。 */
+function replyErrorCode(reply: ControlReply): PhoneConnectErrorCode {
+  return reply.error === "busy" ? "busy" : "command-failed";
+}
 
 export interface PhoneConnectRuntimeOptions {
   /** 解析到的 `mcl` 二进制路径（main 经 ZCODE_PHONE_CONNECT_BINARY 下发）；undefined 表示未内置。 */
@@ -116,7 +127,7 @@ export function createPhoneConnectRuntime(
   /** 用 daemon `status` 回复刷新会话事实；daemon 不可达时保留原投影（进程轴由调用方负责）。 */
   async function refreshFromDaemon(): Promise<PhoneConnectStatus> {
     try {
-      const reply = await ports.sendCommand(JSON.stringify({ command: "status" }));
+      const reply = await ports.sendCommand(hostCommand("status"));
       if (reply.ok !== true) {
         return status;
       }
@@ -162,7 +173,7 @@ export function createPhoneConnectRuntime(
     const deadline = Date.now() + DAEMON_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       try {
-        const reply = await ports.sendCommand(JSON.stringify({ command: "status" }), 2_000);
+        const reply = await ports.sendCommand(hostCommand("status"), 2_000);
         if (reply.ok === true) return true;
       } catch {
         // 端点文件可能还没写出来；按轮询间隔继续等。
@@ -174,7 +185,7 @@ export function createPhoneConnectRuntime(
 
   const pingControl = async (): Promise<boolean> => {
     try {
-      const reply = await ports.sendCommand(JSON.stringify({ command: "status" }), 2_000);
+      const reply = await ports.sendCommand(hostCommand("status"), 2_000);
       return reply.ok === true;
     } catch {
       return false;
@@ -246,7 +257,7 @@ export function createPhoneConnectRuntime(
     }
     if (reply.ok !== true) {
       const detail = typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令";
-      fail("command-failed", detail);
+      fail(replyErrorCode(reply), detail);
       throw new Error(detail);
     }
   };
@@ -284,7 +295,7 @@ export function createPhoneConnectRuntime(
     }
     pendingDaemonRestart = false;
     try {
-      await ports.sendCommand(JSON.stringify({ command: "shutdown" }));
+      await ports.sendCommand(hostCommand("shutdown"));
     } catch {
       // daemon 可能已死：进程清理在下面兜底。
     }
@@ -375,13 +386,10 @@ export function createPhoneConnectRuntime(
       if (ensured.state !== "running") {
         throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
       }
-      const reply = await ports.sendCommand(
-        JSON.stringify({ command: "devices" }),
-        COMMAND_TIMEOUT_MS,
-      );
+      const reply = await ports.sendCommand(hostCommand("devices"), COMMAND_TIMEOUT_MS);
       if (reply.ok !== true) {
         const detail = typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令";
-        fail("command-failed", detail);
+        fail(replyErrorCode(reply), detail);
         throw new Error(detail);
       }
       // sameAccount 比对 + 同账号优先排序（稳定：同组内保持发现顺序）。
@@ -391,12 +399,12 @@ export function createPhoneConnectRuntime(
     },
     async startMirror(target: string) {
       // target 透传给 daemon：did:/name: 由 daemon 在发现快照里解析，ip:port 直连。
-      await runCommand(JSON.stringify({ command: "mirror-start", peer: target }));
+      await runCommand(hostCommand("mirror-start", { peer: target }));
       // 会话协商需要几百毫秒到数秒；立即刷新一次，后续 meta 事件继续推进 streaming。
       return status;
     },
     async stopMirror() {
-      await runCommand(JSON.stringify({ command: "mirror-stop" }));
+      await runCommand(hostCommand("mirror-stop"));
       // 会话已关：补做登录成功时被投屏保护推迟的 daemon 重启（旧身份不可复用）。
       if (pendingDaemonRestart) {
         pendingDaemonRestart = false;
@@ -412,7 +420,7 @@ export function createPhoneConnectRuntime(
       }
       if (status.state === "running") {
         try {
-          await ports.sendCommand(JSON.stringify({ command: "shutdown" }));
+          await ports.sendCommand(hostCommand("shutdown"));
         } catch {
           // shutdown 可能因 daemon 已死而失败：进程清理在下面兜底。
         }
@@ -433,7 +441,10 @@ export function createPhoneConnectRuntime(
       // 调用方记日志；进程/会话真的没了由 daemon 退出回调与 Stopped 事件归零流投影。
       let reply: ControlReply;
       try {
-        reply = await ports.sendCommand(encodeInputCommand(action), COMMAND_TIMEOUT_MS);
+        reply = await ports.sendCommand(
+          encodeInputCommand(action, PHONE_CONNECT_HOST_CLIENT),
+          COMMAND_TIMEOUT_MS,
+        );
       } catch (cause: unknown) {
         throw new Error(cause instanceof Error ? cause.message : String(cause));
       }
@@ -475,7 +486,7 @@ export function createPhoneConnectRuntime(
       loginController.dispose();
       if (ownsDaemon && daemon) {
         try {
-          await ports.sendCommand(JSON.stringify({ command: "shutdown" }));
+          await ports.sendCommand(hostCommand("shutdown"));
         } catch {
           daemon.kill();
         }

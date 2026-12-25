@@ -7091,6 +7091,7 @@ const zhCN: Record<string, string> = {
   "phoneConnect.error.binaryMissing": "手机互联组件未随本机安装",
   "phoneConnect.error.daemonFailed": "手机互联服务异常",
   "phoneConnect.error.commandFailed": "手机未响应操作",
+  "phoneConnect.error.busy": "手机正在被其他客户端控制，请稍后再试",
   "webConnectionInfo.title": "连接信息",
   "webConnectionInfo.status": "连接状态",
   "webConnectionInfo.status.connecting": "正在连接",

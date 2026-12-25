@@ -7452,6 +7452,7 @@ const enUS: Record<string, string> = {
   "phoneConnect.error.binaryMissing": "Phone connect components are not installed on this machine",
   "phoneConnect.error.daemonFailed": "Phone connect service error",
   "phoneConnect.error.commandFailed": "The phone did not respond",
+  "phoneConnect.error.busy": "The phone is being controlled by another client",
   "webConnectionInfo.title": "Connection info",
   "webConnectionInfo.status": "Connection status",
   "webConnectionInfo.status.connecting": "Connecting",
