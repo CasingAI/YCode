@@ -129,7 +129,7 @@ export const OFFICIAL_PLUGIN_STAGING_LIST = [
     requiredSeedPaths: [".zcode-plugin/plugin.json"],
   },
   {
-    // 小米手机互联：纯内容型插件（skill 正文 + doctor/操作脚本），无 runtime。
+    // 小米手机互联：纯内容型插件（skill 正文 + doctor 脚本），无 runtime。
     // requiredSeedPaths 与 official-plugin-definitions.ts 的 phone-connect 声明保持一致。
     packageName: "@zcode/phone-connect-plugin",
     relativePath: "apps/zcode-cli/packages/phone-connect-plugin",
@@ -139,7 +139,6 @@ export const OFFICIAL_PLUGIN_STAGING_LIST = [
     requiredSeedPaths: [
       "skills/control-phone/SKILL.md",
       "skills/control-phone/scripts/doctor.mjs",
-      "skills/control-phone/scripts/phone-connect.mjs",
     ],
   },
 ];

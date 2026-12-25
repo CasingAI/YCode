@@ -7,10 +7,11 @@
 //  3. a mirror session is attached (streaming or at least connected)
 
 import { access, readFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
-import { status } from "./phone-connect.mjs";
+const CONTROL_TIMEOUT_MS = 15_000;
 
 function endpointPath() {
   if (platform() === "win32") {
@@ -18,6 +19,47 @@ function endpointPath() {
     return join(appData, "mcl", "mirror-serve", "control.json");
   }
   return join(homedir(), ".config", "mcl", "mirror-serve", "control.sock");
+}
+
+async function sendStatus(command) {
+  const path = endpointPath();
+  const isWindows = platform() === "win32";
+  const endpoint = isWindows ? JSON.parse(await readFile(path, "utf8")) : undefined;
+  return new Promise((resolve, reject) => {
+    const client = isWindows
+      ? connect({ host: "127.0.0.1", port: endpoint.port })
+      : connect(path);
+    let settled = false;
+    let buffer = "";
+    const finish = (error, reply) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      client.destroy();
+      if (error) reject(error);
+      else resolve(reply);
+    };
+    const timeout = setTimeout(() => {
+      finish(new Error(`mirror-serve did not answer within ${CONTROL_TIMEOUT_MS}ms`));
+    }, CONTROL_TIMEOUT_MS);
+    client.on("error", (error) => {
+      finish(new Error(`cannot reach mirror-serve (${path}): ${error.message}`));
+    });
+    client.on("connect", () => {
+      const token = isWindows && endpoint ? `${endpoint.token}\n` : "";
+      client.write(`${token}${JSON.stringify(command)}\n`);
+    });
+    client.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      try {
+        finish(null, JSON.parse(buffer.slice(0, newline)));
+      } catch (error) {
+        finish(new Error(`mirror-serve sent invalid JSON: ${error.message}`));
+      }
+    });
+  });
 }
 
 async function main() {
@@ -30,11 +72,8 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  if (platform() === "win32") {
-    await readFile(path, "utf8"); // token sanity: JSON parse happens in sendCommand
-  }
   try {
-    const reply = await status();
+    const reply = await sendStatus({ command: "status" });
     if (reply.ok !== true) {
       console.log(`[phone-connect] status 失败：${reply.error ?? "unknown error"}`);
       process.exitCode = 1;

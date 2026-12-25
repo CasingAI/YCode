@@ -108,6 +108,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 3. 指针：`pointer-move` 越界被拒；`capture {pointer:true}` 输出像素含黑填充与白描边、画面其余区域不变；分辨率变化/释放后指针清除。
 4. 设备哈希：`devices` 每项含 16 位 hex `hash` 且等于 SHA-256(did) 前缀；`recent-apps` 不含 `icon` 字段。
 5. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
+6. 真机验证（PTS 实际存在性、`settle_margin_ms` 标定、弱网积压注入、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
 
 ## YCode 集成（M3）
 
@@ -195,7 +196,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - **注册链路（两处缺一不可，漏任一处插件商店都看不到该插件）**：
   1. `apps/zcode-cli/packages/bootstrap/src/app/official-plugin-definitions.ts`：官方插件定义（listing + requiredSeedPaths + rootCandidates）——Agent 首启 seed 与商店列表的数据源；
   2. `packages/desktop/scripts/stage-official-plugins.mjs` 的 `OFFICIAL_PLUGIN_STAGING_LIST`：桌面打包/开发暂存清单——把插件包拷进 `bundled-agents/<platform>/glm/packages/`。
-- 本插件为纯内容型（manifest + skill 正文 + scripts，无 runtime 构建产物），对齐 `plugin-creator` / `sandbox` 模式，`defaultEnabled: true`。
+- 本插件为纯内容型（manifest + skill 正文 + doctor 脚本，无 runtime 构建产物），对齐 `plugin-creator` / `sandbox` 模式，`defaultEnabled: true`。`control-phone` skill 只通过 JSVM 的 `devices()` / `Phone` 操作手机，不再携带独立客户端脚本；`doctor.mjs` 保留为独立诊断命令。
 - doctor 检查项：内置产物（`mcl`）存在与版本、`mirror-serve` 端点文件可读、control ping 通、小米账号证书包存在（`recent-apps`/通知同步需要）。
 - daemon 源码仓库化（已落地）：mi-connect-lite Rust workspace 整体搬入本仓库 `crates/`（10 个 crate；上游 GUI `apps/`、`mc-ffi`、CI、docs 不搬）。上游为 CakeAL/mi-connect-lite（MIT，基线 711aa3e），mirror-serve 扩展（AU 流出口、control 命令、devices 自动发现）为本仓库新增，托管登记见 `third-party/copied-components.json`。**commit 即版本，无版本钉**：daemon 与 YCode 侧协议改动（mcl 命令 ↔ `decodeDevicesReply` 等）在同一提交内原子完成；上游不再同步。
 - 产物分发：`pnpm prepare:phone-connect` 在仓库内 `cargo build --release -p mc-daemon`（增量幂等，重跑即刷新）拷入 `bundled-tools/<platform>/phone-connect/`，VERSION 记录 commit 供诊断；`phone-connect-release-plan.mjs` 三方对账（prepare/dev 自检/打包）。electron-builder 按产物存在性条件映射 extraResources（`resources/tools/phone-connect`）并在 afterPack 断言；dev 自检（ensure-local-runtime-assets）标 optional——无 cargo 的机器不阻断 dev（警告 + rustup 指引），运行时报 `binary-missing` 并可 `ZCODE_PHONE_CONNECT_BINARY` 显式路径兜底；运行时解析优先随包产物（`resolveBundledPhoneConnectBinaryPath`）。打包机（内部 CI）需安装 Rust 工具链；macOS 产物需 chmod +x 与 ad-hoc codesign（prepare 脚本已处理）。

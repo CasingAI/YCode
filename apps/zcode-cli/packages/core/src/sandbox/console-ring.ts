@@ -17,7 +17,7 @@ export class SandboxConsoleRing {
   private readonly lines: SandboxConsoleLine[] = [];
   private nextSeq = 1;
 
-  /** console 方法调用的收集入口（多参数按空格拼接，格式对齐 node-repl 的 emit）。 */
+  /** console 方法调用的收集入口（多参数按空格拼接）。 */
   push(method: string, text: string): SandboxConsoleLine {
     const line: SandboxConsoleLine = {
       seq: this.nextSeq++,

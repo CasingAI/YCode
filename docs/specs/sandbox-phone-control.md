@@ -137,3 +137,13 @@ sequenceDiagram
 8. **图片交付**：动作返回的 `image` 直接传给 `emitImage(image)`，eval 结果携带对应 PNG 图片块。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
 10. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
+
+## 真机验收清单（待真机安排）
+
+以下项目依赖真实 HyperOS 手机与真机投屏链路，安排真机后逐项验收：
+
+1. **PTS 实际存在性**：连续执行 `movePointer` 与 `clickPointer`，确认 `input` 回复带数值 `fresh_barrier_90k`，且 `capture` 返回 `fresh: true`；若稳定落到 `fresh: "degraded"`，检查手机编码流是否确实携带 PTS、daemon 偏移窗口是否有样本，不要以 `degraded` 视为通过。
+2. **`settle_margin_ms` 标定**：录制连续点击的 `input` 发送时刻、`fresh_barrier_90k`、`capture` 返回帧 `pts_90k` 与等待耗时分布；按「屏障后首帧」分布调整 daemon 默认 `settle_margin_ms`（当前 250ms），确认正常网络下既不吃进输入前旧帧，也不让固定延迟明显拖慢画面。
+3. **弱网积压注入**：用限速/延迟链路与大 GOP 场景在输入到达前制造多帧积压，确认 `capture { barrier_90k }` 跳过 `pts < barrier` 的旧帧、返回屏障后的新帧，不出现「点完看到旧画面」；静屏无新帧时超时返回 `fresh: false`，不得标成 `true`。
+4. **租约抢占与释放**：桌面手机互联面板与 JSVM 同时操作同一台手机，后到方收到 `busy` 并显示当前 owner（`desktop-host` 或 `sandbox-<sessionId>`）；持有方超过 10 秒仍保持租约，停止/实例销毁/reset/会话关闭后另一方立即可获取；超过 30 秒无活动后租约按 TTL 过期可重新获取。
+5. **指针与分辨率切换**：真机横竖屏或投屏分辨率切换后，旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；确认 `image` 直接传入 `emitImage` 后模型能看到带指针叠层的画面。

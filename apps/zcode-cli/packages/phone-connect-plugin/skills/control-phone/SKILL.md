@@ -1,59 +1,81 @@
 ---
 name: control-phone
 title: Phone control
-description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, or driving a mobile app through its real UI. This skill drives the phone through the phone-connect plugin (mcl mirror-serve control protocol)."
+description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, or driving a mobile app through its real UI. This skill drives the phone from JSVM through the `devices()` and `Phone` APIs backed by the desktop phone-connect daemon."
 ---
 
 # Phone control (phone-connect)
 
-Use this skill for Xiaomi phone tasks: capturing the phone screen, injecting taps/swipes/text/keys, opening apps, and listing recent apps. The phone must be signed into the same Xiaomi account as this machine and reachable over the network.
+Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, and listing recent apps. The phone must be signed into the same Xiaomi account as this machine and reachable over the network.
 
 ## Before you start
 
-1. The phone side needs Xiaomi 互联/跨屏协作 enabled and the phone awake; the desktop side needs the `mcl mirror-serve` daemon (bundled with Y Code desktop).
-2. Run the doctor once per session before the first control attempt:
+1. The phone side needs Xiaomi 互联/跨屏协作 enabled and the phone awake.
+2. The desktop side needs the Phone Connect panel opened at least once so its `mcl mirror-serve` daemon is running and has discovered the phone. `JSVM` does not start the daemon.
+3. In `JSVM`, confirm discovery:
 
 ```js
-const root = process.env.ZCODE_PLUGIN_ROOT;
-const { pathToFileURL } = await import("node:url");
-const { join } = await import("node:path");
-await import(pathToFileURL(join(root, "skills", "control-phone", "scripts", "doctor.mjs")).href);
+const list = await devices();
+return list; // [{ hash, name }]
 ```
 
-If the doctor reports the daemon is missing, say so and stop; do not try to install system tools or spawn the daemon from arbitrary paths.
+If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE`, ask the user to open the desktop Phone Connect panel and connect the phone. Do not start the daemon or look for paths yourself.
 
-## Bootstrap every JavaScript call
+## Basic flow
 
-State does not persist between `mcp__node_repl__js` calls. Re-import the client at the start of each call:
+`devices()` and `Phone` are available in the `JSVM` live instance; no import or bootstrap snippet is needed. State kept on globals persists across `JSVM` calls in the same live instance.
 
 ```js
-const root = process.env.ZCODE_PLUGIN_ROOT;
-const { pathToFileURL } = await import("node:url");
-const { join } = await import("node:path");
-const phone = await import(
-  pathToFileURL(join(root, "skills", "control-phone", "scripts", "phone-connect.mjs")).href
-);
+const list = await devices();
+const phone = await new Phone(list[0].hash);
+
+const { image, position } = await phone.movePointer(x, y);
+emitImage(image);
+
+const result = await phone.clickPointer(position);
+emitImage(result.image);
+return result.fresh;
 ```
 
-## Capabilities
+Call `await phone.stop()` when finished. Without it, control is released when the `JSVM` instance is destroyed, reset, or the session closes. To continue over several `JSVM` calls, keep the `Phone` instance on a global; after `stop()` create a new `Phone` instead of reusing the closed one.
+
+## API
 
 | Call | Purpose |
 | --- | --- |
-| `phone.status()` | daemon + session + stream facts (codec, width/height, buffered frames) |
-| `phone.mirrorStart("ip:port")` / `phone.mirrorStop()` | open/close the mirror session |
-| `phone.screenshot(path)` | decode the newest frame to PNG at `path` (use `.h264` to dump the raw GOP for ffplay debugging) |
-| `phone.tap(x, y)` / `phone.swipe(x1, y1, x2, y2, ms)` / `phone.longPress(x, y, ms)` | inject touch; coordinates are **phone pixel coordinates** (use `status().stream.width/height` to scale from a normalized position) |
-| `phone.typeText("文本")` / `phone.pressKey(code)` / `phone.nav("back"\|"home"\|"menu")` | inject text / Android keycode / navigation |
-| `phone.startApp("com.example.app")` | launch an app on the phone's virtual display |
-| `phone.recentApps()` | list recent apps (needs the Xiaomi account certificate) |
-| `phone.requestIdr()` | force a fresh keyframe after stalls |
+| `await devices()` | List discovered phones as `{ hash, name }` (no `did`) |
+| `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
+| `await phone.movePointer(x, y)` | Validate phone pixel coordinates, move the pointer, return `{ image, position }` |
+| `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |
+| `await phone.longPressPointer(position, ms?)` | Long-press at the handle; optional duration in milliseconds |
+| `await phone.swipe(fromPosition, toPosition, ms?)` | Swipe between two handles on the same device and resolution |
+| `await phone.typeText("文本")` | Inject non-empty text; returns `{ image, fresh }` |
+| `await phone.pressKey(key)` | Inject a supported key; returns `{ image, fresh }` |
+| `await phone.nav("home"\|"back"\|"recents")` | Navigate; returns `{ image, fresh }` |
+| `await phone.startApp("com.example.app")` | Launch an app on the phone display; returns `{ image, fresh }` |
+| `await phone.recentApps()` | List recent apps as `{ name, package }` |
+| `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
+| `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
 
-Every call returns the daemon's JSON reply (`ok: true` or `{ok:false, error}`). Check `ok` before proceeding; on failure report the daemon's error text verbatim.
+### Images and freshness
+
+- `image` is `{ bytes: Uint8Array, mimeType: "image/png", width, height }`. Pass it straight to `emitImage(image)`.
+- `fresh` is `true` when the frame is at or after the input barrier, `false` when waiting timed out and the newest frame was returned, and `"degraded"` when the daemon requested a fresh IDR because no PTS barrier was available.
+- If `fresh` is `false` for a just-performed action, capture again or repeat the action rather than assuming the old frame shows the result.
+
+### Pointer handles
+
+- Coordinates cannot be tapped directly. Call `movePointer(x, y)` first to get `position` (an opaque 32-hex string), then pass it to `clickPointer`, `longPressPointer`, or `swipe`.
+- A handle expires after 60 seconds and is bound to the session, device, and resolution.
+- Resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`). Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
+- `swipe` requires two handles from the same device and resolution.
+- `pressKey` supports `enter`, `backspace`, `delete`, `dpad-up`, `dpad-down`, `dpad-left`, `dpad-right`, `dpad-center`.
 
 ## Operating rules
 
-- Take a screenshot first (`phone.screenshot`) to see the current state before tapping; re-screenshot after each action to verify the effect instead of assuming.
-- The mirror session is exclusive: one phone stream at a time. If another viewer owns it, surface the daemon's error instead of retrying in a loop.
-- Hiding the phone panel in the UI does not stop the backend session, and vice versa; do not stop the session just because a panel closed.
-- This plugin injects inputs and reads the screen only. It has no OCR/element-tree layer yet (planned for phase 2), so locate UI elements visually from screenshots.
-- Never use CDP, DevTools, or UI automation to drive YCode itself while working with the phone; phone control traffic goes exclusively through this client.
+- Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
+- Coordinates are phone pixels. Use the returned image's `width` and `height` to scale from a normalized position.
+- The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
+- Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
+- This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.
+- Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

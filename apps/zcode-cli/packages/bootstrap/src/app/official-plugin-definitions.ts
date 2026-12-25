@@ -323,7 +323,6 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     requiredSeedPaths: [
       "skills/control-phone/SKILL.md",
       "skills/control-phone/scripts/doctor.mjs",
-      "skills/control-phone/scripts/phone-connect.mjs",
     ],
     rootCandidates: [
       "packages/phone-connect-plugin",

@@ -46,6 +46,7 @@ test("JSVM 工具说明统一 code 入口并保持权限边界", () => {
   assert.doesNotMatch(description, /filePath|mutually exclusive/i);
   assert.match(description, /Global fetch talks to servers/);
   assert.match(description, /never asks/);
+  assert.match(description, /`emitImage\(image\)`/);
   assert.doesNotMatch(description, /No network/i);
 });
 

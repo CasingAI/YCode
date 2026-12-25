@@ -257,7 +257,7 @@ export class SandboxWorkerRuntime {
   }
 
   private installGlobals(vm: QuickJS): void {
-    // console：收集到主线程环形缓冲（五方法同形，文本拼接对齐 node-repl 的 emit）。
+    // console：收集到主线程环形缓冲（五个方法同形，多参数按空格拼接）。
     {
       using consoleObj = vm.newObject();
       for (const method of CONSOLE_METHODS) {

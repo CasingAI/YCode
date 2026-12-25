@@ -357,7 +357,7 @@ export class SandboxInstanceTable implements SandboxPort {
     this.background.failSession(sessionId);
   }
 
-  /** 全部实例释放（runtime close / 进程退出走这里；与 disposeNodeReplSession 同级）。 */
+  /** 全部实例释放（runtime close / 进程退出走这里）。 */
   disposeAll(): void {
     for (const sessionId of this.entries.keys()) this.dispose(sessionId);
   }
