@@ -27,6 +27,7 @@ import {
 import { assertSandboxFetchUrl } from "./fetch-egress.js";
 import type { SandboxFetchHostLookup } from "./fetch-host-context.js";
 import type { SandboxImageHostLookup } from "./image-host-context.js";
+import type { SandboxPhoneHost } from "./phone-host-context.js";
 import {
   fromHttpClientOrUnknown,
   SANDBOX_FETCH_REDIRECT,
@@ -36,6 +37,7 @@ import {
 import { fromPortOrUnknown, SANDBOX_FS_NO_HOST, SandboxFsError } from "./fs-errors.js";
 import type { SandboxFsCallContext, SandboxFsHostLookup } from "./fs-host-context.js";
 import {
+  hostArgArray,
   hostArgBytesOrString,
   hostArgEncoding,
   hostArgFlag,
@@ -64,6 +66,7 @@ export interface SandboxHostLookups {
   fetch?: SandboxFetchHostLookup;
   sqlite?: SandboxSqliteHostLookup;
   image?: SandboxImageHostLookup;
+  phone?: () => SandboxPhoneHost | undefined;
 }
 
 export type SandboxHostCallOutcome =
@@ -122,6 +125,14 @@ export class SandboxHostDispatcher {
         return runSqliteTables(this.lookups, args, signal);
       case "image.emit":
         return runImageEmit(this.lookups.image, args, signal);
+      case "phone.devices":
+        return runPhoneDevices(this.lookups.phone);
+      case "phone.open":
+        return runPhoneOpen(this.lookups.phone, args);
+      case "phone.action":
+        return runPhoneAction(this.lookups.phone, args);
+      case "phone.stop":
+        return runPhoneStop(this.lookups.phone, args);
       default:
         return runFsOperation(this.lookups.fs, op, args, signal, sync);
     }
@@ -132,7 +143,52 @@ function normalizeHostError(op: SandboxHostOperation, error: unknown): SandboxHo
   if (op === "fetch") return sandboxHostErrorInfo(fromHttpClientOrUnknown(error));
   if (op.startsWith("sqlite.")) return sandboxHostErrorInfo(fromSqlitePortOrUnknown(error));
   if (op === "image.emit") return sandboxHostErrorInfo(error);
+  if (op.startsWith("phone.")) return sandboxHostErrorInfo(error);
   return sandboxHostErrorInfo(fromPortOrUnknown(error));
+}
+
+function requirePhoneHost(lookup: (() => SandboxPhoneHost | undefined) | undefined): SandboxPhoneHost {
+  const host = lookup?.();
+  if (!host) {
+    throw new SandboxHostError("SANDBOX_PHONE_NO_HOST", "Sandbox phone host is not configured");
+  }
+  return host;
+}
+
+async function runPhoneDevices(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  return host.devices();
+}
+
+async function runPhoneOpen(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+  args: HostArg[],
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  return host.open(hostArgString(args[0], "hash"));
+}
+
+async function runPhoneAction(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+  args: HostArg[],
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  const token = hostArgString(args[0], "token");
+  const method = hostArgString(args[1], "method");
+  const actionArgs = hostArgArray(args[2]) ?? [];
+  return host.action(token, method, [...actionArgs]);
+}
+
+async function runPhoneStop(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+  args: HostArg[],
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  const token = args[0] && args[0].kind === "string" ? args[0].value : undefined;
+  await host.stop(token);
+  return undefined;
 }
 
 // 图片通道：guest 已做形态与上限校验；这里复验并用 ImageProcessorPort 规范化

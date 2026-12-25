@@ -22,6 +22,10 @@ import type {
 } from "@zcode/contracts";
 import type { SandboxFsHostPaths } from "./fs-host-context.js";
 import type { SandboxSqliteHostPaths } from "./sqlite-host-context.js";
+import {
+  createSandboxPhoneHost,
+  type SandboxPhoneHost,
+} from "./phone-host-context.js";
 import { buildSandboxInstanceHosts } from "./table-host-contexts.js";
 import { SandboxBackgroundEvalManager } from "./background-eval-manager.js";
 import type { SandboxBackgroundEvalSnapshot, SandboxBackgroundTables } from "./background-evals.js";
@@ -59,6 +63,8 @@ export interface SandboxTableDeps {
   workerFactory?: SandboxWorkerFactory;
   /** 图片规范化端口（emitImage 通道）；缺席时图片走 dropped 降级。 */
   imageProcessorPort?: ImageProcessorPort;
+  /** 按 sessionId 解析手机控制宿主；席位缺席时按会话创建默认宿主。 */
+  resolvePhoneHost?: (sessionId: SessionId) => SandboxPhoneHost | undefined;
 }
 
 interface TableEntry {
@@ -128,6 +134,7 @@ export class SandboxInstanceTable implements SandboxPort {
     this.deps.wasmPath = deps.wasmPath;
     this.deps.workerFactory = deps.workerFactory;
     this.deps.imageProcessorPort = deps.imageProcessorPort;
+    this.deps.resolvePhoneHost = deps.resolvePhoneHost;
   }
 
   async eval(
@@ -482,24 +489,35 @@ export class SandboxInstanceTable implements SandboxPort {
     });
     const generation = (this.generations.get(sessionId) ?? 0) + 1;
     this.generations.set(sessionId, generation);
-    const instance = await SandboxInstance.create(snapshot, fsHost, fetchHost, sqliteHost, {
-      generation,
-      sessionId,
-      ...(this.deps.workerUrl === undefined ? {} : { workerUrl: this.deps.workerUrl }),
-      ...(this.deps.wasmPath === undefined ? {} : { wasmPath: this.deps.wasmPath }),
-      ...(this.deps.workerFactory === undefined ? {} : { workerFactory: this.deps.workerFactory }),
-      ...(this.deps.imageProcessorPort === undefined
-        ? {}
-        : { imageProcessorPort: this.deps.imageProcessorPort }),
-      // Worker 每次成功变更 LocalStorage 都会按序回传；主线程镜像更新后经
-      // 现有异步端口 + 串行保存队列落盘。陈旧 generation 的实例已不在表里，
-      // saveEntrySnapshot 的身份校验会丢弃其快照。
-      onLocalStorageChange: () => {
-        const entry = this.entries.get(sessionId);
-        if (!entry || entry.instance !== instance) return;
-        void this.saveEntrySnapshot(sessionId, entry);
-      },
-    });
+    const phoneHost = this.deps.resolvePhoneHost
+      ? this.deps.resolvePhoneHost(sessionId)
+      : createSandboxPhoneHost({ sessionId });
+    let instance: SandboxInstance;
+    try {
+      instance = await SandboxInstance.create(snapshot, fsHost, fetchHost, sqliteHost, {
+        generation,
+        sessionId,
+        ...(phoneHost === undefined ? {} : { phoneHost }),
+        ...(this.deps.workerUrl === undefined ? {} : { workerUrl: this.deps.workerUrl }),
+        ...(this.deps.wasmPath === undefined ? {} : { wasmPath: this.deps.wasmPath }),
+        ...(this.deps.workerFactory === undefined ? {} : { workerFactory: this.deps.workerFactory }),
+        ...(this.deps.imageProcessorPort === undefined
+          ? {}
+          : { imageProcessorPort: this.deps.imageProcessorPort }),
+        // Worker 每次成功变更 LocalStorage 都会按序回传；主线程镜像更新后经
+        // 现有异步端口 + 串行保存队列落盘。陈旧 generation 的实例已不在表里，
+        // saveEntrySnapshot 的身份校验会丢弃其快照。
+        onLocalStorageChange: () => {
+          const entry = this.entries.get(sessionId);
+          if (!entry || entry.instance !== instance) return;
+          void this.saveEntrySnapshot(sessionId, entry);
+        },
+      });
+    } catch (error) {
+      // 创建失败不把已建好的手机宿主留成孤儿（尤其已拿到租约的可能）。
+      phoneHost?.dispose();
+      throw error;
+    }
     return instance;
   }
 }

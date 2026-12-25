@@ -34,6 +34,7 @@ import { SandboxHostDispatcher, type SandboxHostCallOutcome } from "./host-dispa
 import { SANDBOX_FS_STALE_GENERATION } from "./fs-errors.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "./local-storage.js";
 import type { SandboxInstanceSqliteHost, SandboxSqliteHostLookup } from "./sqlite-host-context.js";
+import type { SandboxPhoneHost } from "./phone-host-context.js";
 import { resolveSandboxSyncHostCall } from "./sync-bridge.js";
 import { resolveSandboxWorkerAssets } from "./worker-assets.js";
 import {
@@ -82,6 +83,8 @@ export interface SandboxInstanceWorkerOptions {
   onLocalStorageChange?: () => void;
   /** 图片规范化端口（emitImage 通道）；缺席时图片按 dropped 丢弃并写 console error。 */
   imageProcessorPort?: ImageProcessorPort;
+  /** 手机控制宿主（Phone / devices）；实例销毁时释放租约与句柄。 */
+  phoneHost?: SandboxPhoneHost;
 }
 
 interface PendingEval {
@@ -93,6 +96,7 @@ const noFsLookup: SandboxFsHostLookup = () => undefined;
 const noFetchLookup: SandboxFetchHostLookup = () => undefined;
 const noSqliteLookup: SandboxSqliteHostLookup = () => undefined;
 const noImageLookup: SandboxImageHostLookup = () => undefined;
+const noPhoneLookup = () => undefined;
 
 interface ImageBuffer {
   images: SandboxImage[];
@@ -108,6 +112,7 @@ export class SandboxInstance {
   private readonly worker: SandboxWorkerPort;
   private readonly dispatcher: SandboxHostDispatcher;
   private readonly fsLookup: SandboxFsHostLookup;
+  private readonly phoneHost: SandboxPhoneHost | undefined;
   private readonly onLocalStorageChange?: () => void;
   private readonly pending = new Map<number, PendingEval>();
   /** 按 eval 收集的图片与丢图计数；eval 结算时取走并清槽。 */
@@ -142,6 +147,7 @@ export class SandboxInstance {
     this.localStorage = new SandboxLocalStorage(localStorageSnapshot);
     this.onLocalStorageChange = options.onLocalStorageChange;
     this.fsLookup = fsLookup;
+    this.phoneHost = options.phoneHost;
     this.dispatcher = new SandboxHostDispatcher({
       fs: fsLookup,
       fetch: fetchLookup,
@@ -154,6 +160,7 @@ export class SandboxInstance {
                 sessionId: identity.sessionId as SessionId,
                 imageProcessorPort: options.imageProcessorPort,
               }),
+      phone: options.phoneHost === undefined ? noPhoneLookup : () => options.phoneHost,
     });
     this.ready = new Promise<void>((resolve, reject) => {
       this.readyResolve = resolve;
@@ -239,6 +246,7 @@ export class SandboxInstance {
     if (this.disposed) return;
     this.disposed = true;
     this.dispatcher.dispose();
+    this.phoneHost?.dispose();
     this.imageBuffers.clear();
     this.imagePending.clear();
     this.deferredEvalResults.clear();

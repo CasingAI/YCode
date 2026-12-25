@@ -111,6 +111,10 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ## YCode 集成（M3）
 
+### JSVM 手机控制（`apps/zcode-cli/packages/core`）
+
+`JSVM` 活实例通过每会话 `SandboxPhoneHost` 复用 daemon 的 AI 控制协议：固定 `client = sandbox-<sessionId>`、租约心跳、指针句柄（TTL 60s、分辨率绑定）与 `input → barrier → capture` 编排；guest 暴露 `devices()` 与 `Phone`。guest API、宿主状态与验收见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)。
+
 ### 服务契约（`packages/services/src/phone-connect/`）
 
 `IPhoneConnectService`（channel `phone-connect`，经 `createServiceDescriptor` 注册，与 mobile-remote-control 同款窗口级服务）：

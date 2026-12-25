@@ -16,6 +16,7 @@ import type {
 import type { SandboxFsHostPaths } from "./fs-host-context.js";
 import type { SandboxSqliteHostPaths } from "./sqlite-host-context.js";
 import { SandboxInstanceTable } from "./instance-table.js";
+import type { SandboxPhoneHost } from "./phone-host-context.js";
 
 const table = new SandboxInstanceTable();
 const fsHostResolvers = new Map<SessionId, () => SandboxFsHostPaths | undefined>();
@@ -49,6 +50,7 @@ export function configureSandboxTableDeps(deps: {
   sqliteReadPort?: SqliteReadPort;
   resolveSqliteHost?: () => SandboxSqliteHostPaths | undefined;
   imageProcessorPort?: ImageProcessorPort;
+  resolvePhoneHost?: (sessionId: SessionId) => SandboxPhoneHost | undefined;
 }): void {
   if (deps.sessionId !== undefined) {
     if (deps.resolveFsHost) fsHostResolvers.set(deps.sessionId, deps.resolveFsHost);
@@ -67,6 +69,7 @@ export function configureSandboxTableDeps(deps: {
     sqliteReadPort: tableSqliteReadPort,
     resolveSqliteHost: lookupSqliteHost,
     imageProcessorPort: deps.imageProcessorPort,
+    resolvePhoneHost: deps.resolvePhoneHost,
   });
 }
 

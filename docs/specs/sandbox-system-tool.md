@@ -55,6 +55,11 @@ display 载荷（一个 kind，contracts/shared 两侧 strict schema 逐字段�
 - 图片走模型内容通道（图片块 + 文本块），不占结果文本的 30_000 字节预算；聊天工具卡与历史记录第一期不展示缩略图。
 - 后台 eval 的图片随 `TaskOutput` 读取交付；eval 失败/销毁时丢弃未交付图片。
 
+### 手机控制（devices / Phone）
+
+- eval 内可用 `devices()` 列出已发现手机、用 `await new Phone(hash)` 获取控制权，并通过指针句柄点击/滑动/输入与 `capture` 画面；返回的 `image` 可直接喂给 `emitImage(image)`。
+- guest API、指针句柄 TTL/分辨率失效、租约心跳与自动释放、动作编排见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)。
+
 ### 代码从哪来
 
 - 每次调用必须提供内联 JavaScript 源码 `code`；不再提供独立文件路径执行入口。需要执行脚本文件时，调用方应通过 `code` 提供源码，或使用 JSVM 当前明确开放的运行时能力；本沙盒不提供子进程/shell 执行。

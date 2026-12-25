@@ -1,0 +1,791 @@
+// ============================================================
+// Sandbox 手机控制测试：daemon control 客户端、宿主租约/句柄/编排、
+// guest API（devices / Phone）与 emitImage 交付
+// （见 docs/specs/sandbox-phone-control.md）
+// ============================================================
+
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { ImageProcessorPort, SessionId } from "@zcode/contracts";
+import { SandboxInstance } from "../src/sandbox/instance.js";
+import { SandboxInstanceTable } from "../src/sandbox/instance-table.js";
+import { createSandboxPhoneHost } from "../src/sandbox/phone-host-context.js";
+import {
+  PhoneDaemonClientError,
+  readPhoneControlEndpoint,
+  sendPhoneCommand,
+  type PhoneControlReply,
+} from "../src/sandbox/phone-daemon-client.js";
+
+function freshSession(prefix: string): SessionId {
+  return `${prefix}_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}` as SessionId;
+}
+
+function b64(bytes: number[]): string {
+  return Buffer.from(bytes).toString("base64");
+}
+
+function fakeImageProcessor(): ImageProcessorPort {
+  return {
+    resizeToFit: async (request) => ({
+      data: request.data,
+      mediaType: request.mediaType,
+      resized: false,
+    }),
+    prepareForModel: async (request) => ({
+      data: request.data,
+      mediaType: request.mediaType,
+      resized: false,
+      compressed: false,
+      originalSizeBytes: request.data.byteLength,
+      strategy: "original" as const,
+      transformedSizeBytes: request.data.byteLength,
+    }),
+  };
+}
+
+interface FakePhoneDaemonOptions {
+  busyOwner?: string;
+  pngBytes?: number[];
+  width?: number;
+  height?: number;
+}
+
+function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
+  const commands: Array<Record<string, unknown>> = [];
+  const inputs: Array<Record<string, unknown>> = [];
+  const devices = [
+    {
+      did: "ab12cd34",
+      hash: "0123456789abcdef",
+      name: "Xiaomi 15",
+      ip: "192.168.1.2",
+      port: 1234,
+      account_hash: "A1B2",
+    },
+  ];
+  let owner: string | undefined;
+  let pointer: { x: number; y: number } | undefined;
+  let width = options.width ?? 360;
+  let height = options.height ?? 640;
+  const pngBytes = options.pngBytes ?? [1, 2, 3];
+
+  const busyReply = (client: string | undefined): PhoneControlReply | undefined => {
+    if (!owner && options.busyOwner) {
+      return { ok: false, error: "busy", owner: { client: options.busyOwner, last_seen_ms: 1 } };
+    }
+    if (owner && owner !== client) {
+      return { ok: false, error: "busy", owner: { client: owner, last_seen_ms: 1 } };
+    }
+    return undefined;
+  };
+
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    commands.push({ ...command });
+    const client = typeof command.client === "string" ? command.client : undefined;
+    switch (command.command) {
+      case "devices":
+        return { ok: true, devices };
+      case "mirror-start": {
+        if (!owner && options.busyOwner) {
+          return { ok: false, error: "busy", owner: { client: options.busyOwner, last_seen_ms: 1 } };
+        }
+        if (owner && owner !== client) {
+          return { ok: false, error: "busy", owner: { client: owner, last_seen_ms: 1 } };
+        }
+        owner = client;
+        pointer = undefined;
+        return { ok: true };
+      }
+      case "status":
+        return {
+          ok: true,
+          running: true,
+          stream: { codec: "h264", width, height, frames: 1, bytes: 1 },
+          state: null,
+          state_seq: 0,
+        };
+      case "lease-release": {
+        if (owner && owner !== client) return busyReply(client) as PhoneControlReply;
+        owner = undefined;
+        pointer = undefined;
+        return { ok: true };
+      }
+      case "pointer-move": {
+        const busy = busyReply(client);
+        if (busy) return busy;
+        const x = command.x as number;
+        const y = command.y as number;
+        if (x < 0 || y < 0 || x >= width || y >= height) {
+          return { ok: false, error: "pointer is outside the stream resolution" };
+        }
+        pointer = { x, y };
+        return { ok: true, pointer: { x, y } };
+      }
+      case "input": {
+        const busy = busyReply(client);
+        if (busy) return busy;
+        inputs.push({ ...command });
+        return { ok: true, fresh_barrier_90k: 900_000 };
+      }
+      case "capture": {
+        const busy = busyReply(client);
+        if (busy) return busy;
+        return {
+          ok: true,
+          png_b64: b64(pngBytes),
+          width,
+          height,
+          pts_90k: 1,
+          fresh: command.barrier_90k !== undefined ? true : "degraded",
+        };
+      }
+      case "start-app": {
+        const busy = busyReply(client);
+        if (busy) return busy;
+        return { ok: true, package: command.package };
+      }
+      case "recent-apps": {
+        const busy = busyReply(client);
+        if (busy) return busy;
+        return {
+          ok: true,
+          apps: [{ name: "设置", package: "com.android.settings", icon: "ignored" }],
+        };
+      }
+      default:
+        return { ok: false, error: `unknown command ${String(command.command)}` };
+    }
+  };
+
+  return {
+    commands,
+    inputs,
+    sendCommand,
+    setResolution(nextWidth: number, nextHeight: number) {
+      width = nextWidth;
+      height = nextHeight;
+    },
+    get pointer() {
+      return pointer;
+    },
+    get owner() {
+      return owner;
+    },
+  };
+}
+
+function createListeningServer(connection: (socket: Socket) => void): Promise<{
+  server: Server;
+  port: number;
+}> {
+  return new Promise((resolve) => {
+    const server = createServer(connection);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      resolve({ server, port: typeof address === "object" && address ? address.port : 0 });
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+test("phone-daemon-client：发现端点并完成一行 JSON 命令往返；缺失端点给出明确提示", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-daemon-"));
+  const env: NodeJS.ProcessEnv = { ...process.env, APPDATA: root, HOME: root };
+  let receivedLines: string[] = [];
+  let server: Server | undefined;
+  try {
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    if (process.platform === "win32") {
+      const { server: tcpServer, port } = await createListeningServer((socket) => {
+        let buffer = "";
+        socket.setEncoding("utf8");
+        socket.on("data", (chunk: string) => {
+          buffer += chunk;
+          const lines = buffer.split("\n");
+          if (lines.length >= 3) {
+            receivedLines = [lines[0] ?? "", lines[1] ?? ""];
+            socket.write(`${JSON.stringify({ ok: true, echoes: JSON.parse(lines[1] ?? "{}") })}\n`);
+          }
+        });
+      });
+      server = tcpServer;
+      await writeFile(join(mirrorDir, "control.json"), JSON.stringify({ port, token: "secret" }));
+      const endpoint = await readPhoneControlEndpoint(env);
+      assert.deepEqual(endpoint, { tcp: { port, token: "secret" } });
+      const reply = await sendPhoneCommand({ command: "devices", client: "sandbox-test" }, { env });
+      assert.equal(reply.ok, true);
+      assert.deepEqual(reply.echoes, { command: "devices", client: "sandbox-test" });
+      assert.deepEqual(receivedLines, ["secret", JSON.stringify({ command: "devices", client: "sandbox-test" })]);
+    } else {
+      const socketPath = join(mirrorDir, "control.sock");
+      let received = "";
+      const { server: unixServer } = await new Promise<{ server: Server }>((resolve) => {
+        const s = createServer((socket) => {
+          socket.setEncoding("utf8");
+          socket.on("data", (chunk: string) => {
+            received += chunk;
+            if (received.includes("\n")) {
+              socket.write(`${JSON.stringify({ ok: true, echo: JSON.parse(received.trim()) })}\n`);
+            }
+          });
+        });
+        s.listen(socketPath, () => resolve({ server: s }));
+      });
+      server = unixServer;
+      const reply = await sendPhoneCommand({ command: "devices", client: "sandbox-test" }, { env });
+      assert.equal(reply.ok, true);
+      assert.deepEqual(reply.echo, { command: "devices", client: "sandbox-test" });
+    }
+
+    // 端点缺失：Windows 无 control.json / Unix 无监听 socket，都归一为明确不可用错误。
+    const missingRoot = await mkdtemp(join(tmpdir(), "ycode-phone-missing-"));
+    try {
+      const missingEnv: NodeJS.ProcessEnv = { ...process.env, APPDATA: missingRoot, HOME: missingRoot };
+      await assert.rejects(
+        sendPhoneCommand({ command: "devices" }, { env: missingEnv }),
+        (error: unknown) => {
+          assert.ok(error instanceof PhoneDaemonClientError);
+          assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+          assert.match(error.message, /桌面端/);
+          return true;
+        },
+      );
+    } finally {
+      await rm(missingRoot, { recursive: true, force: true });
+    }
+  } finally {
+    if (server) await closeServer(server);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("SandboxPhoneHost：open 获取租约、busy 拒绝、心跳刷新、stop 释放并清空句柄", async () => {
+  const daemon = createFakePhoneDaemon();
+  let nowMs = 1_000;
+  const sessionA = freshSession("sess_phone_host_a");
+  const sessionB = freshSession("sess_phone_host_b");
+  const hostA = createSandboxPhoneHost({
+    sessionId: sessionA,
+    sendCommand: daemon.sendCommand,
+    now: () => nowMs,
+    heartbeatIntervalMs: 20,
+  });
+  const hostB = createSandboxPhoneHost({
+    sessionId: sessionB,
+    sendCommand: daemon.sendCommand,
+    now: () => nowMs,
+  });
+  try {
+    const list = await hostA.devices();
+    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    const opened = await hostA.open("0123456789abcdef");
+    assert.match(opened.token, /^[0-9a-f]{32}$/);
+    assert.equal(daemon.owner, `sandbox-${sessionA}`);
+    const start = daemon.commands.find((command) => command.command === "mirror-start");
+    assert.equal(start?.peer, "did:ab12cd34");
+    assert.equal(start?.client, `sandbox-${sessionA}`);
+
+    // 另一会话拿同一台手机：daemon busy → 明确归属错误，不产生本地租约。
+    await assert.rejects(hostB.open("0123456789abcdef"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: string }).code, "PHONE_BUSY");
+      assert.match(error.message, /其他客户端/);
+      return true;
+    });
+    await assert.rejects(hostB.open("ffffffffffffffff"), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_DEVICE_NOT_FOUND");
+      return true;
+    });
+
+    // 心跳：持有期间每 10s（此处注入 20ms）发带 client 的 status。
+    const before = daemon.commands.filter(
+      (command) => command.command === "status" && command.client === `sandbox-${sessionA}`,
+    ).length;
+    await new Promise((resolve) => setTimeout(resolve, 95));
+    const after = daemon.commands.filter(
+      (command) => command.command === "status" && command.client === `sandbox-${sessionA}`,
+    ).length;
+    assert.ok(after >= before + 2, `expected heartbeat status calls, got ${after - before}`);
+
+    const moved = await hostA.action(opened.token, "movePointer", [100, 200]);
+    const position = moved.position as string;
+    await hostA.stop(opened.token);
+    assert.equal(daemon.owner, undefined);
+    const release = daemon.commands.filter((command) => command.command === "lease-release");
+    assert.equal(release.at(-1)?.client, `sandbox-${sessionA}`);
+    await assert.rejects(hostA.action(opened.token, "clickPointer", [position]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    const statusAfterStop = daemon.commands.filter((command) => command.command === "status").length;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "status").length,
+      statusAfterStop,
+    );
+
+    // 释放后另一会话可以拿到同一台手机。
+    const openedB = await hostB.open("0123456789abcdef");
+    assert.equal(daemon.owner, `sandbox-${sessionB}`);
+    await hostB.stop(openedB.token);
+  } finally {
+    hostA.dispose();
+    hostB.dispose();
+  }
+});
+
+test("SandboxPhoneHost：指针两步、动作编排顺序、白名单与句柄 TTL/分辨率失效", async () => {
+  const daemon = createFakePhoneDaemon();
+  let nowMs = 5_000;
+  const sessionId = freshSession("sess_phone_actions");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+    now: () => nowMs,
+    pointerTtlMs: 60_000,
+    resolutionTimeoutMs: 100,
+    resolutionPollMs: 1,
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const moved = await host.action(token, "movePointer", [100, 200]);
+    const position = moved.position as string;
+    assert.match(position, /^[0-9a-f]{32}$/);
+    assert.deepEqual(moved.image, { png_b64: b64([1, 2, 3]), width: 360, height: 640 });
+    const moveTail = daemon.commands.slice(-2);
+    assert.deepEqual(
+      moveTail.map((command) => command.command),
+      ["pointer-move", "capture"],
+    );
+    assert.equal(moveTail[1]?.pointer, true);
+    assert.equal(moveTail[1]?.barrier_90k, undefined);
+
+    // clickPointer：status → input(tap) → capture(barrier, pointer:true)。
+    const beforeClick = daemon.commands.length;
+    const clicked = await host.action(token, "clickPointer", [position]);
+    const clickCommands = daemon.commands.slice(beforeClick);
+    assert.deepEqual(
+      clickCommands.map((command) => command.command),
+      ["status", "input", "capture"],
+    );
+    assert.deepEqual(
+      {
+        kind: clickCommands[1]?.kind,
+        x: clickCommands[1]?.x,
+        y: clickCommands[1]?.y,
+        client: clickCommands[1]?.client,
+      },
+      { kind: "tap", x: 100, y: 200, client: `sandbox-${sessionId}` },
+    );
+    assert.equal(clickCommands[2]?.barrier_90k, 900_000);
+    assert.equal(clickCommands[2]?.pointer, true);
+    assert.equal(clicked.fresh, true);
+
+    // longPressPointer 透传 ms；typeText / pressKey / nav 走 input+屏障。
+    await host.action(token, "longPressPointer", [position, 750]);
+    assert.deepEqual(
+      {
+        kind: daemon.inputs.at(-1)?.kind,
+        x: daemon.inputs.at(-1)?.x,
+        y: daemon.inputs.at(-1)?.y,
+        ms: daemon.inputs.at(-1)?.ms,
+      },
+      { kind: "long-press", x: 100, y: 200, ms: 750 },
+    );
+    await host.action(token, "typeText", ["hello"]);
+    assert.deepEqual(
+      { kind: daemon.inputs.at(-1)?.kind, text: daemon.inputs.at(-1)?.text },
+      { kind: "text", text: "hello" },
+    );
+    await host.action(token, "pressKey", ["enter"]);
+    assert.deepEqual(
+      { kind: daemon.inputs.at(-1)?.kind, code: daemon.inputs.at(-1)?.code },
+      { kind: "key", code: 66 },
+    );
+    await assert.rejects(host.action(token, "pressKey", ["volume-up"]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+      assert.match((error as Error).message, /不支持的按键/);
+      return true;
+    });
+    await host.action(token, "nav", ["recents"]);
+    assert.deepEqual(
+      { kind: daemon.inputs.at(-1)?.kind, which: daemon.inputs.at(-1)?.which },
+      { kind: "nav", which: "menu" },
+    );
+
+    // swipe：两个句柄必须有效，命令顺序 input(swipe) → pointer-move(to) → capture(barrier)。
+    const movedTo = await host.action(token, "movePointer", [300, 500]);
+    const toPosition = movedTo.position as string;
+    const beforeSwipe = daemon.commands.length;
+    await host.action(token, "swipe", [position, toPosition, 450]);
+    const swipeCommands = daemon.commands.slice(beforeSwipe);
+    const swipeInput = swipeCommands.find((command) => command.command === "input");
+    assert.deepEqual(
+      {
+        kind: swipeInput?.kind,
+        x1: swipeInput?.x1,
+        y1: swipeInput?.y1,
+        x2: swipeInput?.x2,
+        y2: swipeInput?.y2,
+        ms: swipeInput?.ms,
+      },
+      { kind: "swipe", x1: 100, y1: 200, x2: 300, y2: 500, ms: 450 },
+    );
+    const swipeOrder = swipeCommands
+      .map((command) => command.command)
+      .filter((command) => command === "input" || command === "pointer-move" || command === "capture");
+    assert.deepEqual(swipeOrder, ["input", "pointer-move", "capture"]);
+    assert.deepEqual(daemon.pointer, { x: 300, y: 500 });
+
+    // startApp / screenshot 无屏障 capture（daemon 降级路径 fresh:"degraded"）。
+    const beforeApp = daemon.commands.length;
+    const started = await host.action(token, "startApp", ["com.android.settings"]);
+    assert.deepEqual(
+      daemon.commands.slice(beforeApp).map((command) => command.command),
+      ["status", "start-app", "capture"],
+    );
+    assert.equal(daemon.commands.at(-1)?.barrier_90k, undefined);
+    assert.equal(started.fresh, "degraded");
+    const shot = await host.action(token, "screenshot", []);
+    assert.equal(shot.fresh, "degraded");
+    assert.deepEqual(await host.action(token, "recentApps", []), {
+      apps: [{ name: "设置", package: "com.android.settings" }],
+    });
+
+    // TTL 过期：句柄超过 60s 后拒绝，且不发 input。
+    nowMs += 60_001;
+    const inputsBeforeExpired = daemon.inputs.length;
+    await assert.rejects(host.action(token, "clickPointer", [position]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_INVALID_HANDLE");
+      assert.match((error as Error).message, /过期/);
+      return true;
+    });
+    assert.equal(daemon.inputs.length, inputsBeforeExpired);
+
+    // 重建句柄后改分辨率：旧句柄全部失效并报分辨率变化错误。
+    const rebuilt = await host.action(token, "movePointer", [10, 20]);
+    const rebuiltPosition = rebuilt.position as string;
+    daemon.setResolution(720, 1280);
+    await assert.rejects(host.action(token, "clickPointer", [rebuiltPosition]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_RESOLUTION_CHANGED");
+      assert.match((error as Error).message, /分辨率/);
+      return true;
+    });
+    assert.equal(daemon.inputs.length, inputsBeforeExpired);
+    // 句柄已被清空：同一新分辨率下再试旧句柄报无效，而不是再次报分辨率变化。
+    await assert.rejects(host.action(token, "clickPointer", [rebuiltPosition]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_INVALID_HANDLE");
+      return true;
+    });
+    // 新分辨率下重建句柄后可继续操作；恢复旧分辨率同样触发失效。
+    const afterChange = await host.action(token, "movePointer", [30, 40]);
+    assert.match(afterChange.position as string, /^[0-9a-f]{32}$/);
+    daemon.setResolution(360, 640);
+    await assert.rejects(
+      host.action(token, "clickPointer", [afterChange.position as string]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_RESOLUTION_CHANGED");
+        return true;
+      },
+    );
+
+    // dispose：同步清理并异步释放租约。
+    host.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(daemon.owner, undefined);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "lease-release").at(-1)?.client,
+      `sandbox-${sessionId}`,
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：busy 外部占用与等待分辨率超时错误明确", async () => {
+  const busyDaemon = createFakePhoneDaemon({ busyOwner: "desktop-host" });
+  const busyHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_busy"),
+    sendCommand: busyDaemon.sendCommand,
+  });
+  try {
+    await assert.rejects(busyHost.open("0123456789abcdef"), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_BUSY");
+      assert.match((error as Error).message, /desktop-host/);
+      assert.match((error as Error).message, /桌面端手机互联面板/);
+      return true;
+    });
+    assert.equal(busyDaemon.owner, undefined);
+  } finally {
+    busyHost.dispose();
+  }
+
+  const zeroDaemon = createFakePhoneDaemon({ width: 0, height: 0 });
+  const zeroHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_zero"),
+    sendCommand: zeroDaemon.sendCommand,
+    resolutionTimeoutMs: 20,
+    resolutionPollMs: 5,
+  });
+  try {
+    const { token } = await zeroHost.open("0123456789abcdef");
+    await assert.rejects(zeroHost.action(token, "movePointer", [1, 2]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_STREAM_NOT_READY");
+      assert.match((error as Error).message, /等待手机投屏就绪超时/);
+      return true;
+    });
+  } finally {
+    zeroHost.dispose();
+  }
+});
+
+test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直接交付 emitImage", async () => {
+  const daemon = createFakePhoneDaemon({ pngBytes: [1, 2, 3] });
+  const sessionId = freshSession("sess_phone_guest");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+    imageProcessorPort: fakeImageProcessor(),
+  });
+  try {
+    const outcome = await instance.eval(`
+      const list = await devices();
+      const phone = await new Phone(list[0].hash);
+      const isPhone = phone instanceof Phone;
+      const moved = await phone.movePointer(10, 20);
+      const clicked = await phone.clickPointer(moved.position);
+      emitImage(clicked.image);
+      const typed = await phone.typeText("hi");
+      const keyed = await phone.pressKey("dpad-center");
+      const badly = await phone.pressKey("volume-up").then(
+        () => "resolved",
+        (error) => error.name + ":" + error.message,
+      );
+      const apps = await phone.recentApps();
+      const shot = await phone.screenshot();
+      await phone.stop();
+      return JSON.stringify({
+        list,
+        isPhone,
+        position: moved.position,
+        movedKeys: Object.keys(moved),
+        clickedFresh: clicked.fresh,
+        clickedImage: [
+          clicked.image.mimeType,
+          clicked.image.width,
+          clicked.image.height,
+          clicked.image.bytes instanceof Uint8Array,
+          clicked.image.bytes.length,
+        ],
+        typedFresh: typed.fresh,
+        keyedFresh: keyed.fresh,
+        badly,
+        apps,
+        shotFresh: shot.fresh,
+      });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    const payload = JSON.parse(outcome.result.returnText ?? "{}") as Record<string, unknown>;
+    assert.deepEqual(payload.list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    assert.equal(payload.isPhone, true);
+    assert.match(String(payload.position), /^[0-9a-f]{32}$/);
+    assert.deepEqual(payload.movedKeys, ["image", "position"]);
+    assert.equal(payload.clickedFresh, true);
+    assert.deepEqual(payload.clickedImage, ["image/png", 360, 640, true, 3]);
+    assert.equal(payload.typedFresh, true);
+    assert.equal(payload.keyedFresh, true);
+    assert.match(String(payload.badly), /^TypeError:Unsupported key/);
+    assert.deepEqual(payload.apps, [{ name: "设置", package: "com.android.settings" }]);
+    assert.equal(payload.shotFresh, "degraded");
+    assert.deepEqual(outcome.result.images, [{ base64: b64([1, 2, 3]), mimeType: "image/png" }]);
+
+    // 真实宿主侧的编排顺序：movePointer capture 后，click/type/key 都是 input → 带 barrier 的 capture。
+    const commandNames = daemon.commands
+      .filter((command) => command.command === "input" || command.command === "capture")
+      .map((command) => command.command);
+    assert.deepEqual(commandNames, [
+      "capture",
+      "input",
+      "capture",
+      "input",
+      "capture",
+      "input",
+      "capture",
+      "capture",
+    ]);
+    const capturesWithBarrier = daemon.commands
+      .filter((command) => command.command === "capture" && command.barrier_90k !== undefined)
+      .length;
+    assert.ok(capturesWithBarrier >= 3);
+    // guest pressKey 越界在进入宿主前就被拒。
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "input").length,
+      3,
+    );
+    // stop 释放租约（guest stop 走 phone.stop → host lease-release）。
+    assert.equal(daemon.owner, undefined);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "lease-release").length,
+      1,
+    );
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});
+
+test("实例表：实例销毁 / reset 自动释放租约；resolvePhoneHost 缺席时调用报明确错误", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_table");
+  let nowMs = 1_000;
+  const hosts: Array<ReturnType<typeof createSandboxPhoneHost>> = [];
+  const table = new SandboxInstanceTable({
+    resolvePhoneHost: () => {
+      const host = createSandboxPhoneHost({
+        sessionId,
+        sendCommand: daemon.sendCommand,
+        now: () => nowMs,
+      });
+      hosts.push(host);
+      return host;
+    },
+  });
+  try {
+    const opened = await table.eval({
+      sessionId,
+      code: 'globalThis.phone = await new Phone("0123456789abcdef"); return "opened";',
+    });
+    assert.equal(opened.result.kind, "completed");
+    assert.equal(daemon.owner, `sandbox-${sessionId}`);
+
+    // reset 销毁旧实例 → host.dispose 异步发 lease-release。
+    await table.reset(sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(daemon.owner, undefined);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "lease-release").length,
+      1,
+    );
+
+    // 新实例再次获取租约，会话关闭 dispose(sessionId) 同样自动释放。
+    const second = await table.eval({
+      sessionId,
+      code: 'await new Phone("0123456789abcdef"); return "second";',
+    });
+    assert.equal(second.result.kind, "completed");
+    assert.equal(daemon.owner, `sandbox-${sessionId}`);
+    table.dispose(sessionId);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(daemon.owner, undefined);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "lease-release").length,
+      2,
+    );
+  } finally {
+    table.disposeAll();
+    for (const host of hosts) host.dispose();
+  }
+
+  const sessionNoHost = freshSession("sess_phone_no_host");
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId: sessionNoHost,
+  });
+  try {
+    const outcome = await instance.eval(`
+      return devices().then(
+        () => "resolved",
+        (error) => error.code + "|" + error.message,
+      );
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind === "completed") {
+      assert.match(outcome.result.returnText ?? "", /^SANDBOX_PHONE_NO_HOST\|/);
+    }
+    assert.equal(nowMs, 1_000);
+  } finally {
+    instance.dispose();
+  }
+});
+
+test("JSVM guest：new Phone 设备不存在 / busy 拒绝，设备哈希与参数形态校验", async () => {
+  const daemon = createFakePhoneDaemon();
+  const busyDaemon = createFakePhoneDaemon({ busyOwner: "desktop-host" });
+  const sessionId = freshSession("sess_phone_guest_reject");
+  const busySession = freshSession("sess_phone_guest_busy");
+  const host = createSandboxPhoneHost({ sessionId, sendCommand: daemon.sendCommand });
+  const busyHost = createSandboxPhoneHost({
+    sessionId: busySession,
+    sendCommand: busyDaemon.sendCommand,
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+  });
+  const busyInstance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId: busySession,
+    phoneHost: busyHost,
+  });
+  try {
+    const missing = await instance.eval(`
+      try {
+        await new Phone("ffffffffffffffff");
+        return "resolved";
+      } catch (error) {
+        return error.code + "|" + error.message;
+      }
+    `);
+    assert.equal(missing.result.kind, "completed");
+    if (missing.result.kind === "completed") {
+      assert.match(missing.result.returnText ?? "", /^PHONE_DEVICE_NOT_FOUND\|未找到手机/);
+    }
+
+    const syntax = await instance.eval(`
+      const errors = [];
+      try { new Phone("bad-hash"); } catch (error) { errors.push(error.name); }
+      const phone = await new Phone("0123456789abcdef");
+      try {
+        const bad = await phone.movePointer(-1, 2);
+        errors.push("moved:" + bad.position);
+      } catch (error) { errors.push(error.name); }
+      await phone.stop();
+      return errors.join(",");
+    `);
+    assert.equal(syntax.result.kind, "completed");
+    if (syntax.result.kind === "completed") {
+      assert.equal(syntax.result.returnText, "TypeError,TypeError");
+    }
+    assert.equal(daemon.owner, undefined);
+
+    const busy = await busyInstance.eval(`
+      try {
+        await new Phone("0123456789abcdef");
+        return "resolved";
+      } catch (error) {
+        return error.code + "|" + error.message;
+      }
+    `);
+    assert.equal(busy.result.kind, "completed");
+    if (busy.result.kind === "completed") {
+      assert.match(busy.result.returnText ?? "", /^PHONE_BUSY\|.*desktop-host/);
+    }
+  } finally {
+    instance.dispose();
+    busyInstance.dispose();
+    host.dispose();
+    busyHost.dispose();
+  }
+});

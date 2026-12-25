@@ -70,7 +70,11 @@ export type SandboxHostOperation =
   | "fetch"
   | "sqlite.query"
   | "sqlite.tables"
-  | "image.emit";
+  | "image.emit"
+  | "phone.devices"
+  | "phone.open"
+  | "phone.action"
+  | "phone.stop";
 
 /** 同步桥信号：Worker 侧等待，主线程写完后 notify。 */
 export interface SandboxSyncHostCallSignal {

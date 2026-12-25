@@ -1,0 +1,671 @@
+// ============================================================
+// JSVM 手机控制主线程宿主（每会话一份）
+// ============================================================
+// 职责：固定 client = sandbox-<sessionId>，向 daemon 获取/释放控制权租约、
+// 租约心跳、把 pointer 坐标托管为不透明句柄（TTL + 分辨率绑定），并把
+// guest 动作编排成 daemon 命令序列（input → 真新帧屏障 capture）。
+// 租约/指针坐标/分辨率的唯一权威仍是 daemon；本文件不持有投屏流。
+
+import { randomBytes } from "node:crypto";
+import type { SessionId } from "@zcode/contracts";
+import { SandboxHostError, sandboxHostErrorInfo } from "./host-args.js";
+import type { PhoneControlReply } from "./phone-daemon-client.js";
+import { sendPhoneCommand } from "./phone-daemon-client.js";
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
+const DEFAULT_POINTER_TTL_MS = 60_000;
+const DEFAULT_RESOLUTION_TIMEOUT_MS = 5_000;
+const DEFAULT_RESOLUTION_POLL_MS = 100;
+const POINTER_TOKEN_HEX_BYTES = 16;
+
+const KEY_CODES: Record<string, number> = {
+  enter: 66,
+  backspace: 67,
+  delete: 112,
+  "dpad-up": 19,
+  "dpad-down": 20,
+  "dpad-left": 21,
+  "dpad-right": 22,
+  "dpad-center": 23,
+};
+
+const NAV_MAP: Record<string, string> = {
+  home: "home",
+  back: "back",
+  recents: "menu",
+};
+
+export type SandboxPhoneFreshness = boolean | "degraded";
+
+export interface SandboxPhoneImage {
+  png_b64: string;
+  width: number;
+  height: number;
+}
+
+export interface SandboxPhoneActionImageResult {
+  image: SandboxPhoneImage;
+  fresh: SandboxPhoneFreshness;
+}
+
+export interface SandboxPhoneMoveResult {
+  image: SandboxPhoneImage;
+  position: string;
+}
+
+export interface SandboxPhoneHost {
+  devices(): Promise<Array<{ hash: string; name: string }>>;
+  open(hash: string): Promise<{ token: string; hash: string; name: string }>;
+  action(token: string, method: string, args: unknown[]): Promise<Record<string, unknown>>;
+  stop(token?: string): Promise<void>;
+  dispose(): void;
+}
+
+export type PhoneDaemonCommandSender = (
+  command: Record<string, unknown>,
+) => Promise<PhoneControlReply>;
+
+export interface CreateSandboxPhoneHostOptions {
+  sessionId: SessionId;
+  /** 测试注入：替换 daemon 控制面调用（命令已带 client）。 */
+  sendCommand?: PhoneDaemonCommandSender;
+  now?: () => number;
+  heartbeatIntervalMs?: number;
+  pointerTtlMs?: number;
+  resolutionTimeoutMs?: number;
+  resolutionPollMs?: number;
+}
+
+interface DeviceInfo {
+  hash: string;
+  did: string;
+  name: string;
+}
+
+interface Resolution {
+  width: number;
+  height: number;
+}
+
+interface ActiveLease {
+  token: string;
+  hash: string;
+  name: string;
+}
+
+interface PointerHandle {
+  deviceHash: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  expiresAt: number;
+}
+
+export function createSandboxPhoneHost(
+  options: CreateSandboxPhoneHostOptions,
+): SandboxPhoneHost {
+  const client = `sandbox-${String(options.sessionId)}`;
+  const sendRaw: PhoneDaemonCommandSender =
+    options.sendCommand ?? ((command) => sendPhoneCommand(command));
+  const now = options.now ?? Date.now;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const pointerTtlMs = options.pointerTtlMs ?? DEFAULT_POINTER_TTL_MS;
+  const resolutionTimeoutMs = options.resolutionTimeoutMs ?? DEFAULT_RESOLUTION_TIMEOUT_MS;
+  const resolutionPollMs = options.resolutionPollMs ?? DEFAULT_RESOLUTION_POLL_MS;
+
+  let disposed = false;
+  let lease: ActiveLease | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let lastResolution: Resolution | undefined;
+  const handles = new Map<string, PointerHandle>();
+
+  function hostError(code: string, message: string): SandboxHostError {
+    return new SandboxHostError(code, message);
+  }
+
+  function ensureUsable(): void {
+    if (disposed) {
+      throw hostError("PHONE_HOST_DISPOSED", "手机控制宿主已销毁，请重新运行 JSVM 后重试。");
+    }
+  }
+
+  async function send(command: Record<string, unknown>): Promise<PhoneControlReply> {
+    try {
+      return await sendRaw({ ...command, client });
+    } catch (error) {
+      if (error instanceof SandboxHostError) throw error;
+      const info = sandboxHostErrorInfo(error);
+      if (info.code === "PHONE_DAEMON_UNAVAILABLE" || info.code === "PHONE_DAEMON_PROTOCOL") {
+        throw new SandboxHostError(info.code, info.message, info.name);
+      }
+      throw hostError("PHONE_DAEMON_UNAVAILABLE", `手机互联通信失败：${info.message}`);
+    }
+  }
+
+  function busyOwnerLabel(reply: PhoneControlReply): string {
+    const owner = asRecord(reply.owner);
+    const ownerClient = typeof owner?.client === "string" ? owner.client : undefined;
+    return ownerClient && ownerClient.length > 0 ? ownerClient : "其他客户端";
+  }
+
+  function replyError(reply: PhoneControlReply, command: string): SandboxHostError {
+    if (reply.error === "busy") {
+      const owner = asRecord(reply.owner);
+      const ownerClient = typeof owner?.client === "string" ? owner.client : undefined;
+      if (ownerClient && ownerClient !== client) {
+        return hostError(
+          "PHONE_BUSY",
+          `手机正被其他客户端控制（${busyOwnerLabel(reply)}），请先在桌面端手机互联面板释放控制权或稍后再试。`,
+        );
+      }
+      return hostError(
+        "PHONE_NO_LEASE",
+        "手机控制权已失效（可能已过期或被释放），请重新创建 Phone 实例获取控制权。",
+      );
+    }
+    const detail =
+      typeof reply.error === "string"
+        ? reply.error
+        : typeof reply.message === "string"
+          ? reply.message
+          : "unknown error";
+    if (command === "mirror-start" && /device not found/i.test(detail)) {
+      return deviceNotFoundError();
+    }
+    return hostError("PHONE_COMMAND_FAILED", `手机互联命令 ${command} 失败：${detail}`);
+  }
+
+  function deviceNotFoundError(): SandboxHostError {
+    return hostError("PHONE_DEVICE_NOT_FOUND", "未找到手机（设备哈希不存在或不在局域网发现列表中）。");
+  }
+
+  function resolutionChangedError(): SandboxHostError {
+    return hostError(
+      "PHONE_RESOLUTION_CHANGED",
+      "手机画面分辨率已变化，旧指针句柄全部失效，请重新调用 movePointer(x, y)。",
+    );
+  }
+
+  function invalidHandleError(): SandboxHostError {
+    return hostError(
+      "PHONE_INVALID_HANDLE",
+      "指针句柄无效或已过期，请先调用 movePointer(x, y) 重新获取。",
+    );
+  }
+
+  function invalidArgumentError(message: string): SandboxHostError {
+    return hostError("PHONE_INVALID_ARGUMENT", message);
+  }
+
+  function clearHeartbeat(): void {
+    if (heartbeat !== undefined) {
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+    }
+  }
+
+  function startHeartbeat(): void {
+    clearHeartbeat();
+    heartbeat = setInterval(() => {
+      if (disposed || !lease) return;
+      void send({ command: "status" }).catch(() => undefined);
+    }, heartbeatIntervalMs);
+    heartbeat.unref?.();
+  }
+
+  function noteResolution(width: number, height: number): boolean {
+    const changed =
+      lastResolution !== undefined &&
+      (lastResolution.width !== width || lastResolution.height !== height);
+    if (changed) handles.clear();
+    lastResolution = { width, height };
+    return changed;
+  }
+
+  async function queryResolution(): Promise<{ width: number; height: number; changed: boolean }> {
+    const deadline = now() + resolutionTimeoutMs;
+    let changed = false;
+    for (;;) {
+      const reply = await send({ command: "status" });
+      if (!reply.ok) throw replyError(reply, "status");
+      const stream = asRecord(reply.stream);
+      const width = positiveInteger(stream?.width);
+      const height = positiveInteger(stream?.height);
+      if (width !== undefined && height !== undefined) {
+        changed = noteResolution(width, height) || changed;
+        return { width, height, changed };
+      }
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        throw hostError(
+          "PHONE_STREAM_NOT_READY",
+          "等待手机投屏就绪超时，请确认手机仍保持投屏连接。",
+        );
+      }
+      await delay(Math.min(resolutionPollMs, remaining));
+    }
+  }
+
+  async function queryDevices(): Promise<DeviceInfo[]> {
+    const reply = await send({ command: "devices" });
+    if (!reply.ok) throw replyError(reply, "devices");
+    const raw = Array.isArray(reply.devices) ? reply.devices : [];
+    const devices: DeviceInfo[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (!record) continue;
+      const hash = record.hash;
+      const did = record.did;
+      const name = record.name;
+      if (typeof hash !== "string" || !/^[0-9a-f]{16}$/.test(hash)) continue;
+      if (typeof did !== "string" || did.length === 0) continue;
+      devices.push({
+        hash,
+        did,
+        name: typeof name === "string" ? name : "",
+      });
+    }
+    return devices;
+  }
+
+  async function releaseLeaseBestEffort(): Promise<void> {
+    const hadLease = lease !== undefined;
+    lease = undefined;
+    clearHeartbeat();
+    handles.clear();
+    lastResolution = undefined;
+    if (!hadLease) return;
+    try {
+      await send({ command: "lease-release" });
+    } catch {
+      // 旧租约释放失败由 daemon 的 TTL 收口，不阻断新租约获取。
+    }
+  }
+
+  function requireLease(token: unknown): ActiveLease {
+    if (!lease || lease.token !== token) {
+      throw hostError(
+        "PHONE_NO_LEASE",
+        "手机控制权已释放或尚未获取，请重新创建 Phone 实例获取控制权。",
+      );
+    }
+    return lease;
+  }
+
+  function requireString(value: unknown, label: string): string {
+    if (typeof value !== "string") {
+      throw invalidArgumentError(`${label} 必须是字符串。`);
+    }
+    return value;
+  }
+
+  function requireNonEmptyString(value: unknown, label: string): string {
+    const text = requireString(value, label);
+    if (text.length === 0) throw invalidArgumentError(`${label} 不能为空。`);
+    return text;
+  }
+
+  function requireNonNegativeInt(value: unknown, label: string): number {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      throw invalidArgumentError(`${label} 必须是非负整数。`);
+    }
+    return value;
+  }
+
+  function optionalDurationMs(value: unknown): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    return requireNonNegativeInt(value, "ms");
+  }
+
+  function requirePositionToken(value: unknown): string {
+    if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
+      throw invalidHandleError();
+    }
+    return value;
+  }
+
+  function resolvePointer(value: unknown, activeLease: ActiveLease): PointerHandle {
+    const key = requirePositionToken(value);
+    const handle = handles.get(key);
+    if (!handle) throw invalidHandleError();
+    if (handle.deviceHash !== activeLease.hash) {
+      handles.delete(key);
+      throw invalidHandleError();
+    }
+    if (now() >= handle.expiresAt) {
+      handles.delete(key);
+      throw hostError(
+        "PHONE_INVALID_HANDLE",
+        "指针句柄已过期（TTL 60 秒），请重新调用 movePointer(x, y)。",
+      );
+    }
+    if (
+      lastResolution !== undefined &&
+      (lastResolution.width !== handle.width || lastResolution.height !== handle.height)
+    ) {
+      handles.clear();
+      throw resolutionChangedError();
+    }
+    return handle;
+  }
+
+  function readCaptureImage(reply: PhoneControlReply): SandboxPhoneImage {
+    const png = reply.png_b64;
+    const width = positiveInteger(reply.width);
+    const height = positiveInteger(reply.height);
+    if (typeof png !== "string" || png.length === 0 || width === undefined || height === undefined) {
+      throw hostError("PHONE_COMMAND_FAILED", "手机互联 capture 回复缺少有效画面数据。");
+    }
+    return { png_b64: png, width, height };
+  }
+
+  function normalizeFreshness(value: unknown): SandboxPhoneFreshness {
+    if (value === true) return true;
+    if (value === "degraded") return "degraded";
+    return false;
+  }
+
+  async function capture(
+    expected: Resolution | undefined,
+    extra: Record<string, unknown> = {},
+  ): Promise<SandboxPhoneActionImageResult> {
+    const reply = await send({ command: "capture", pointer: true, ...extra });
+    if (!reply.ok) throw replyError(reply, "capture");
+    const image = readCaptureImage(reply);
+    const changed = noteResolution(image.width, image.height);
+    if (expected && changed) throw resolutionChangedError();
+    return { image, fresh: normalizeFreshness(reply.fresh) };
+  }
+
+  async function sendInput(body: Record<string, unknown>): Promise<number | undefined> {
+    const reply = await send({ command: "input", ...body });
+    if (!reply.ok) throw replyError(reply, "input");
+    return typeof reply.fresh_barrier_90k === "number" ? reply.fresh_barrier_90k : undefined;
+  }
+
+  async function captureAfterInput(
+    barrier: number | undefined,
+    resolution: Resolution,
+  ): Promise<SandboxPhoneActionImageResult> {
+    return capture(resolution, barrier === undefined ? {} : { barrier_90k: barrier });
+  }
+
+  async function inputAndCapture(
+    body: Record<string, unknown>,
+    resolution: Resolution,
+  ): Promise<SandboxPhoneActionImageResult> {
+    const barrier = await sendInput(body);
+    return captureAfterInput(barrier, resolution);
+  }
+
+  async function open(hash: unknown): Promise<{ token: string; hash: string; name: string }> {
+    ensureUsable();
+    if (typeof hash !== "string" || hash.length === 0) throw deviceNotFoundError();
+    const devices = await queryDevices();
+    const device = devices.find((item) => item.hash === hash);
+    if (!device) throw deviceNotFoundError();
+    await releaseLeaseBestEffort();
+    const reply = await send({ command: "mirror-start", peer: `did:${device.did}` });
+    if (!reply.ok) {
+      if (reply.error === "busy") {
+        throw hostError(
+          "PHONE_BUSY",
+          `手机正被其他客户端控制（${busyOwnerLabel(reply)}），请先在桌面端手机互联面板释放控制权或稍后再试。`,
+        );
+      }
+      throw replyError(reply, "mirror-start");
+    }
+    const token = randomBytes(POINTER_TOKEN_HEX_BYTES).toString("hex");
+    lease = { token, hash: device.hash, name: device.name };
+    startHeartbeat();
+    return { token, hash: device.hash, name: device.name };
+  }
+
+  async function movePointer(
+    token: unknown,
+    args: unknown[],
+  ): Promise<Record<string, unknown>> {
+    ensureUsable();
+    const active = requireLease(token);
+    // movePointer 是句柄重建入口：分辨率变化时先清掉旧句柄，再按新分辨率重建。
+    const resolution = await queryResolution();
+    const x = requireNonNegativeInt(args[0], "x");
+    const y = requireNonNegativeInt(args[1], "y");
+    if (x >= resolution.width || y >= resolution.height) {
+      throw invalidArgumentError(
+        `指针坐标 (${x}, ${y}) 超出手机画面范围 ${resolution.width}x${resolution.height}。`,
+      );
+    }
+    const moved = await send({ command: "pointer-move", x, y });
+    if (!moved.ok) throw replyError(moved, "pointer-move");
+    const captured = await capture({ width: resolution.width, height: resolution.height });
+    const position = randomBytes(POINTER_TOKEN_HEX_BYTES).toString("hex");
+    handles.set(position, {
+      deviceHash: active.hash,
+      width: captured.image.width,
+      height: captured.image.height,
+      x,
+      y,
+      expiresAt: now() + pointerTtlMs,
+    });
+    return { image: captured.image, position };
+  }
+
+  async function pointerActionResolution(
+    token: unknown,
+    positions: unknown[],
+  ): Promise<{ active: ActiveLease; resolution: Resolution; pointers: PointerHandle[] }> {
+    ensureUsable();
+    const active = requireLease(token);
+    for (const position of positions) requirePositionToken(position);
+    const resolution = await queryResolution();
+    if (resolution.changed) throw resolutionChangedError();
+    const pointers = positions.map((position) => resolvePointer(position, active));
+    return { active, resolution, pointers };
+  }
+
+  async function clickPointer(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    const { resolution, pointers } = await pointerActionResolution(token, [args[0]]);
+    const pointer = pointers[0] as PointerHandle;
+    const result = await inputAndCapture(
+      { kind: "tap", x: pointer.x, y: pointer.y },
+      resolution,
+    );
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function longPressPointer(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    const { resolution, pointers } = await pointerActionResolution(token, [args[0]]);
+    const pointer = pointers[0] as PointerHandle;
+    const ms = optionalDurationMs(args[1]);
+    const result = await inputAndCapture(
+      {
+        kind: "long-press",
+        x: pointer.x,
+        y: pointer.y,
+        ...(ms === undefined ? {} : { ms }),
+      },
+      resolution,
+    );
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function swipe(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    const { resolution, pointers } = await pointerActionResolution(token, [args[0], args[1]]);
+    const from = pointers[0] as PointerHandle;
+    const to = pointers[1] as PointerHandle;
+    if (from.width !== to.width || from.height !== to.height) {
+      handles.clear();
+      throw resolutionChangedError();
+    }
+    const ms = optionalDurationMs(args[2]);
+    const barrier = await sendInput({
+      kind: "swipe",
+      x1: from.x,
+      y1: from.y,
+      x2: to.x,
+      y2: to.y,
+      ...(ms === undefined ? {} : { ms }),
+    });
+    const moved = await send({ command: "pointer-move", x: to.x, y: to.y });
+    if (!moved.ok) throw replyError(moved, "pointer-move");
+    const result = await captureAfterInput(barrier, resolution);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function typeText(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const text = requireNonEmptyString(args[0], "text");
+    const resolution = await queryResolution();
+    const result = await inputAndCapture({ kind: "text", text }, resolution);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function pressKey(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const key = requireString(args[0], "key");
+    const code = KEY_CODES[key];
+    if (code === undefined) {
+      throw invalidArgumentError(
+        `不支持的按键：${key}。支持 enter、backspace、delete、dpad-up、dpad-down、dpad-left、dpad-right、dpad-center。`,
+      );
+    }
+    const resolution = await queryResolution();
+    const result = await inputAndCapture({ kind: "key", code }, resolution);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function nav(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const which = requireString(args[0], "which");
+    const mapped = NAV_MAP[which];
+    if (mapped === undefined) {
+      throw invalidArgumentError(`不支持的导航键：${which}。支持 home、back、recents。`);
+    }
+    const resolution = await queryResolution();
+    const result = await inputAndCapture({ kind: "nav", which: mapped }, resolution);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function startApp(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const pkg = requireNonEmptyString(args[0], "package");
+    const resolution = await queryResolution();
+    const reply = await send({ command: "start-app", package: pkg });
+    if (!reply.ok) throw replyError(reply, "start-app");
+    // start-app 无输入时刻屏障：不带 barrier 的 capture 由 daemon 走 request-idr 降级等待。
+    const result = await capture(resolution);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function recentApps(token: unknown): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const reply = await send({ command: "recent-apps" });
+    if (!reply.ok) throw replyError(reply, "recent-apps");
+    const raw = Array.isArray(reply.apps) ? reply.apps : [];
+    const apps: Array<{ name: string; package: string }> = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (!record) continue;
+      if (typeof record.name !== "string" || typeof record.package !== "string") continue;
+      apps.push({ name: record.name, package: record.package });
+    }
+    return { apps };
+  }
+
+  async function screenshot(token: unknown): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    // 先查 status 刷新分辨率并清理失效句柄；截图本身无屏障，不因分辨率变化拒绝。
+    await queryResolution();
+    const result = await capture(undefined);
+    return { image: result.image, fresh: result.fresh };
+  }
+
+  async function action(
+    token: unknown,
+    method: unknown,
+    args: unknown[],
+  ): Promise<Record<string, unknown>> {
+    if (typeof method !== "string") {
+      throw invalidArgumentError("手机动作名必须是字符串。");
+    }
+    const safeArgs = Array.isArray(args) ? args : [];
+    switch (method) {
+      case "movePointer":
+        return movePointer(token, safeArgs);
+      case "clickPointer":
+        return clickPointer(token, safeArgs);
+      case "longPressPointer":
+        return longPressPointer(token, safeArgs);
+      case "swipe":
+        return swipe(token, safeArgs);
+      case "typeText":
+        return typeText(token, safeArgs);
+      case "pressKey":
+        return pressKey(token, safeArgs);
+      case "nav":
+        return nav(token, safeArgs);
+      case "startApp":
+        return startApp(token, safeArgs);
+      case "recentApps":
+        return recentApps(token);
+      case "screenshot":
+        return screenshot(token);
+      default:
+        throw invalidArgumentError(`不支持的手机动作：${method}。`);
+    }
+  }
+
+  async function stop(token?: unknown): Promise<void> {
+    if (!lease) return;
+    if (token !== undefined && token !== lease.token) return;
+    await releaseLeaseBestEffort();
+  }
+
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    const hadLease = lease !== undefined;
+    lease = undefined;
+    clearHeartbeat();
+    handles.clear();
+    lastResolution = undefined;
+    if (hadLease) {
+      void send({ command: "lease-release" }).catch(() => undefined);
+    }
+  }
+
+  return {
+    devices: async () => {
+      ensureUsable();
+      return (await queryDevices()).map((device) => ({ hash: device.hash, name: device.name }));
+    },
+    open: async (hash: string) => open(hash),
+    action: async (token: string, method: string, args: unknown[]) => action(token, method, args),
+    stop: async (token?: string) => stop(token),
+    dispose,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.max(0, ms));
+  });
+}

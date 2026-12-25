@@ -13,6 +13,7 @@ import type {
   SandboxSqliteHostPaths,
   SandboxInstanceSqliteHost,
 } from "./sqlite-host-context.js";
+import type { SandboxPhoneHost } from "./phone-host-context.js";
 
 export function resolveSandboxFsHostContext(input: {
   sessionId: SessionId;
@@ -63,6 +64,8 @@ export interface SandboxTableHostDeps {
   resolveFsHost?: (sessionId: SessionId) => SandboxFsHostPaths | undefined;
   resolveFetchHost?: (sessionId: SessionId) => HttpClientPort | undefined;
   resolveSqliteHost?: (sessionId: SessionId) => SandboxSqliteHostPaths | undefined;
+  /** 手机控制宿主（每会话一份）；缺席时由实例表创建默认宿主。 */
+  resolvePhoneHost?: (sessionId: SessionId) => SandboxPhoneHost | undefined;
 }
 
 /** 三路宿主装配成 SandboxInstance.create 的位置参数；instance-table 只做委托。 */

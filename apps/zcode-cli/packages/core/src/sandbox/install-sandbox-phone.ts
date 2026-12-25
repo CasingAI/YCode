@@ -1,0 +1,267 @@
+// 往 Worker 内活实例安装手机控制 guest API：devices() 与 Phone。
+// guest 负责入参形态/键名白名单、JSON 往返与 PNG base64→字节解码；
+// 租约、句柄、动作编排与 daemon 通信全在主线程 phone host。
+
+import type { QuickJS } from "quickjs-wasi";
+import { hostAsyncFunction } from "./fs-host-bridge.js";
+import { SandboxHostError } from "./host-args.js";
+import type { SandboxHostCaller } from "./worker-protocol.js";
+
+export function installSandboxPhone(vm: QuickJS, host: SandboxHostCaller): void {
+  using devicesFn = hostAsyncFunction(vm, "__sandboxPhoneDevices", async () => {
+    const result = await host.call("phone.devices", []);
+    return vm.newString(JSON.stringify(result));
+  });
+  vm.setProp(vm.global, "__sandboxPhoneDevices", devicesFn);
+
+  using openFn = hostAsyncFunction(vm, "__sandboxPhoneOpen", async (args) => {
+    const hash = args[0];
+    if (!hash || hash.kind !== "string") {
+      throw new SandboxHostError("EINVAL", "Phone requires a device hash from devices()");
+    }
+    const result = await host.call("phone.open", [hash]);
+    return vm.newString(JSON.stringify(result));
+  });
+  vm.setProp(vm.global, "__sandboxPhoneOpen", openFn);
+
+  using actionFn = hostAsyncFunction(vm, "__sandboxPhoneAction", async (args) => {
+    const token = args[0];
+    const method = args[1];
+    const argsJson = args[2];
+    if (!token || token.kind !== "string") {
+      throw new SandboxHostError("EINVAL", "Phone control token is required");
+    }
+    if (!method || method.kind !== "string") {
+      throw new SandboxHostError("EINVAL", "Phone action name is required");
+    }
+    let parsed: unknown = [];
+    if (argsJson?.kind === "string") {
+      try {
+        parsed = JSON.parse(argsJson.value);
+      } catch {
+        throw new SandboxHostError("EINVAL", "Phone action arguments are not valid JSON");
+      }
+    }
+    if (!Array.isArray(parsed)) {
+      throw new SandboxHostError("EINVAL", "Phone action arguments must be an array");
+    }
+    const result = await host.call("phone.action", [
+      token,
+      method,
+      { kind: "array", value: parsed },
+    ]);
+    return vm.newString(JSON.stringify(result));
+  });
+  vm.setProp(vm.global, "__sandboxPhoneAction", actionFn);
+
+  using stopFn = hostAsyncFunction(vm, "__sandboxPhoneStop", async (args) => {
+    const token = args[0];
+    if (!token || token.kind !== "string") {
+      throw new SandboxHostError("EINVAL", "Phone control token is required");
+    }
+    await host.call("phone.stop", [token]);
+    return vm.undefined;
+  });
+  vm.setProp(vm.global, "__sandboxPhoneStop", stopFn);
+
+  vm.evalCode(PHONE_GUEST_BOOTSTRAP).dispose();
+}
+
+// guest 侧：devices()、Phone（构造器返回 thenable，成功 await 后删除 then）
+// 以及 PNG base64 解码；image 形状对齐 emitImage 可直接消费的入参。
+const PHONE_GUEST_BOOTSTRAP = `
+(function () {
+  var B64_LOOKUP = new Int16Array(128);
+  for (var i = 0; i < 128; i++) B64_LOOKUP[i] = -1;
+  var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (var j = 0; j < alphabet.length; j++) B64_LOOKUP[alphabet.charCodeAt(j)] = j;
+  function b64Code(code) {
+    var value = code < 128 ? B64_LOOKUP[code] : -1;
+    if (value < 0) throw new Error("phone image contains invalid base64 data");
+    return value;
+  }
+  function decodeBase64(text) {
+    var input = String(text);
+    if (input.length % 4 !== 0) throw new Error("phone image base64 length is invalid");
+    var padding = input.slice(-2) === "==" ? 2 : input.slice(-1) === "=" ? 1 : 0;
+    var outLength = (input.length / 4) * 3 - padding;
+    var out = new Uint8Array(outLength);
+    var pos = 0;
+    for (var offset = 0; offset < input.length; offset += 4) {
+      var c0 = b64Code(input.charCodeAt(offset));
+      var c1 = b64Code(input.charCodeAt(offset + 1));
+      var at2 = input.charCodeAt(offset + 2);
+      var at3 = input.charCodeAt(offset + 3);
+      var c2 = at2 === 61 ? 0 : b64Code(at2);
+      var c3 = at3 === 61 ? 0 : b64Code(at3);
+      var triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+      if (pos < outLength) out[pos++] = (triple >> 16) & 255;
+      if (pos < outLength) out[pos++] = (triple >> 8) & 255;
+      if (pos < outLength) out[pos++] = triple & 255;
+    }
+    return out;
+  }
+  function makeImage(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.png_b64 !== "string") {
+      throw new Error("phone host returned no image");
+    }
+    return {
+      bytes: decodeBase64(raw.png_b64),
+      mimeType: "image/png",
+      width: raw.width,
+      height: raw.height,
+    };
+  }
+  function makeImageResult(raw) {
+    return {
+      image: makeImage(raw && raw.image),
+      fresh: raw ? raw.fresh : false,
+    };
+  }
+  function requirePosition(value) {
+    if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
+      throw new TypeError("position must be a string returned by movePointer()");
+    }
+    return value;
+  }
+  function requireNonNegativeInt(value, name) {
+    if (typeof value !== "number" || !isFinite(value) || Math.floor(value) !== value || value < 0) {
+      throw new TypeError(name + " must be a non-negative integer");
+    }
+    return value;
+  }
+  function requireNonEmptyString(value, name) {
+    if (typeof value !== "string" || value.length === 0) {
+      throw new TypeError(name + " must be a non-empty string");
+    }
+    return value;
+  }
+  function requireString(value, name) {
+    if (typeof value !== "string") throw new TypeError(name + " must be a string");
+    return value;
+  }
+  var KEY_CODES = {
+    "enter": 66,
+    "backspace": 67,
+    "delete": 112,
+    "dpad-up": 19,
+    "dpad-down": 20,
+    "dpad-left": 21,
+    "dpad-right": 22,
+    "dpad-center": 23
+  };
+  var NAV_MAP = { "home": "home", "back": "back", "recents": "menu" };
+  function durationArgs(position, ms) {
+    var args = [requirePosition(position)];
+    if (ms !== undefined && ms !== null) args.push(requireNonNegativeInt(ms, "ms"));
+    return args;
+  }
+  function devices() {
+    return __sandboxPhoneDevices().then(function (raw) {
+      return JSON.parse(raw);
+    });
+  }
+  function Phone(hash) {
+    if (!(this instanceof Phone)) throw new TypeError("Phone must be called with new");
+    if (typeof hash !== "string" || !/^[0-9a-f]{16}$/.test(hash)) {
+      throw new TypeError("Phone requires a device hash returned by devices()");
+    }
+    var self = this;
+    this._token = null;
+    this._closed = false;
+    var ready = __sandboxPhoneOpen(hash).then(function (raw) {
+      var result = JSON.parse(raw);
+      self._token = result.token;
+      // 构造器是 thenable：成功时先移除 then，避免 await 把 phone 当 thenable 继续展开。
+      delete self.then;
+      return result;
+    });
+    this._ready = ready;
+    this.then = function (onFulfilled, onRejected) {
+      return ready.then(function () {
+        return typeof onFulfilled === "function" ? onFulfilled(self) : self;
+      }, onRejected);
+    };
+  }
+  Phone.prototype._call = function (method, buildArgs) {
+    var self = this;
+    return this._ready.then(function () {
+      if (self._closed) throw new Error("Phone control has been released");
+      var args = typeof buildArgs === "function" ? buildArgs() : buildArgs;
+      return __sandboxPhoneAction(self._token, method, JSON.stringify(args || [])).then(function (raw) {
+        return JSON.parse(raw);
+      });
+    });
+  };
+  Phone.prototype.movePointer = function (x, y) {
+    return this._call("movePointer", function () {
+      return [requireNonNegativeInt(x, "x"), requireNonNegativeInt(y, "y")];
+    }).then(function (raw) {
+      return { image: makeImage(raw.image), position: raw.position };
+    });
+  };
+  Phone.prototype.clickPointer = function (position) {
+    return this._call("clickPointer", function () {
+      return [requirePosition(position)];
+    }).then(makeImageResult);
+  };
+  Phone.prototype.longPressPointer = function (position, ms) {
+    return this._call("longPressPointer", function () {
+      return durationArgs(position, ms);
+    }).then(makeImageResult);
+  };
+  Phone.prototype.swipe = function (fromPosition, toPosition, ms) {
+    return this._call("swipe", function () {
+      var args = durationArgs(fromPosition, ms);
+      args.splice(1, 0, requirePosition(toPosition));
+      return args;
+    }).then(makeImageResult);
+  };
+  Phone.prototype.typeText = function (text) {
+    return this._call("typeText", function () {
+      return [requireNonEmptyString(text, "text")];
+    }).then(makeImageResult);
+  };
+  Phone.prototype.pressKey = function (key) {
+    return this._call("pressKey", function () {
+      var name = requireString(key, "key");
+      if (!Object.prototype.hasOwnProperty.call(KEY_CODES, name)) {
+        throw new TypeError("Unsupported key: " + name);
+      }
+      return [name];
+    }).then(makeImageResult);
+  };
+  Phone.prototype.nav = function (which) {
+    return this._call("nav", function () {
+      var name = requireString(which, "which");
+      if (!Object.prototype.hasOwnProperty.call(NAV_MAP, name)) {
+        throw new TypeError("Unsupported nav target: " + name);
+      }
+      return [name];
+    }).then(makeImageResult);
+  };
+  Phone.prototype.startApp = function (pkg) {
+    return this._call("startApp", function () {
+      return [requireNonEmptyString(pkg, "package")];
+    }).then(makeImageResult);
+  };
+  Phone.prototype.recentApps = function () {
+    return this._call("recentApps", []).then(function (raw) {
+      return Array.isArray(raw.apps) ? raw.apps : [];
+    });
+  };
+  Phone.prototype.screenshot = function () {
+    return this._call("screenshot", []).then(makeImageResult);
+  };
+  Phone.prototype.stop = function () {
+    var self = this;
+    return this._ready.then(function () {
+      if (self._closed) return undefined;
+      self._closed = true;
+      return __sandboxPhoneStop(self._token);
+    });
+  };
+  globalThis.devices = devices;
+  globalThis.Phone = Phone;
+})();
+`;
