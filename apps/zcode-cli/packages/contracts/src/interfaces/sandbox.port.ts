@@ -25,6 +25,12 @@ export interface SandboxConsoleLine {
   text: string;
 }
 
+/** 沙盒单张交付给模型的图片（已规范化，base64 编码）。 */
+export interface SandboxImage {
+  base64: string;
+  mimeType: string;
+}
+
 /** eval 一次调用的结构化结果。三种形态互斥。 */
 export type SandboxEvalResult =
   | {
@@ -34,6 +40,10 @@ export type SandboxEvalResult =
       /** 该次调用开始 → 交回时刻之间新产生的 console 行（含残留定时器的交错输出）。 */
       consoleLines: SandboxConsoleLine[];
       consoleTruncated: boolean;
+      /** 本次调用经 emitImage 交付的图片（按调用顺序；仅成功结果携带）。 */
+      images?: SandboxImage[];
+      /** 规范化失败/宿主缺席被丢弃的图片张数。 */
+      imagesDropped?: number;
     }
   | {
       kind: "failed";

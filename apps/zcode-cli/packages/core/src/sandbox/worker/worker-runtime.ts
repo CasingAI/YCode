@@ -11,6 +11,10 @@ import { QuickJS as QuickJSFactory } from "quickjs-wasi";
 import { SANDBOX_HEAP_LIMIT_BYTES } from "../constants.js";
 import { installSandboxFetch } from "../install-sandbox-fetch.js";
 import { installSandboxFs } from "../install-sandbox-fs.js";
+import {
+  installSandboxImage,
+  type SandboxImageEmitController,
+} from "../install-sandbox-image.js";
 import { installSandboxProcess, setSandboxProcessCwd } from "../install-sandbox-process.js";
 import { installSandboxSqlite } from "../install-sandbox-sqlite.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "../local-storage.js";
@@ -46,6 +50,7 @@ export class SandboxWorkerRuntime {
   private readonly timers = new Map<number, PendingTimer>();
   private nextTimerId = 1;
   private readonly storage: SandboxLocalStorage;
+  private imageEmit: SandboxImageEmitController | undefined;
 
   constructor(
     private readonly identity: SandboxWorkerIdentity,
@@ -99,10 +104,22 @@ export class SandboxWorkerRuntime {
       }
     }
     const source = rewriteSandboxImports(code);
+    // 每次 eval 的 emitImage 在启动同步窗口绑定到本 eval id（闭包随 wrapper
+    // 参数传入 guest），await/定时器续体仍归属原 eval，交错调用不串图。
+    const emitArg = "globalThis.__sandboxMakeEmit(__sandboxEmitBind())";
     if (mode === "model") {
-      return this.toResultMessage(requestId, await this.runWrapped(`;(async () => { ${source} })()`));
+      return this.toResultMessage(
+        requestId,
+        await this.runWrapped(
+          requestId,
+          `;(async (emitImage) => { ${source} })(${emitArg})`,
+        ),
+      );
     }
-    const expression = await this.runWrapped(`;(async () => { return (\n${source}\n) })()`);
+    const expression = await this.runWrapped(
+      requestId,
+      `;(async (emitImage) => { return (\n${source}\n) })(${emitArg})`,
+    );
     if (expression.kind === "settled") {
       return this.toResultMessage(requestId, expression);
     }
@@ -114,7 +131,10 @@ export class SandboxWorkerRuntime {
         error: normalizeSandboxError(expression.error),
       });
     }
-    const statement = await this.runWrapped(`;(async () => { ${source} })()`);
+    const statement = await this.runWrapped(
+      requestId,
+      `;(async (emitImage) => { ${source} })(${emitArg})`,
+    );
     return this.toResultMessage(requestId, statement);
   }
 
@@ -176,6 +196,7 @@ export class SandboxWorkerRuntime {
    * 分开交回，由调用方决定是否回退另一种模式。
    */
   private async runWrapped(
+    requestId: number,
     wrapped: string,
   ): Promise<EvalSettlement> {
     const vm = this.vm;
@@ -188,10 +209,14 @@ export class SandboxWorkerRuntime {
       };
     }
     let settlement: JSValueHandle;
+    // 绑定窗口只覆盖 evalCode 的同步启动：wrapper 的参数表达式在此刻执行。
+    this.imageEmit?.armBind(requestId);
     try {
       settlement = vm.evalCode(wrapped, "<sandbox>");
     } catch (error) {
       return { kind: "parseError", error };
+    } finally {
+      this.imageEmit?.disarmBind();
     }
     try {
       // resolvePromise 对 pending promise 只是挂 then，必须靠宿主侧泵
@@ -226,6 +251,7 @@ export class SandboxWorkerRuntime {
       } catch {
         // dispose 幂等：VM 已坏时释放失败不掩盖本次结果。
       }
+      this.imageEmit?.releaseEval(requestId);
     }
   }
 
@@ -367,6 +393,9 @@ export class SandboxWorkerRuntime {
     installSandboxFetch(vm, this.host);
     installSandboxSqlite(vm, this.host);
     installSandboxProcess(vm);
+    this.imageEmit = installSandboxImage(vm, this.host, (text) =>
+      this.events.console("error", text),
+    );
   }
 
   private fireTimer(entry: PendingTimer, repeat = false): void {

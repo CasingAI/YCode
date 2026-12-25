@@ -16,10 +16,20 @@
 
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
-import type { SandboxConsoleLine, SandboxEvalResult, SessionId } from "@zcode/contracts";
+import type {
+  ImageProcessorPort,
+  SandboxConsoleLine,
+  SandboxEvalResult,
+  SandboxImage,
+  SessionId,
+} from "@zcode/contracts";
 import { SandboxConsoleRing } from "./console-ring.js";
 import type { SandboxFetchHostLookup, SandboxInstanceFetchHost } from "./fetch-host-context.js";
 import type { SandboxFsHostLookup, SandboxInstanceFsHost } from "./fs-host-context.js";
+import {
+  resolveSandboxImageHostContext,
+  type SandboxImageHostLookup,
+} from "./image-host-context.js";
 import { SandboxHostDispatcher, type SandboxHostCallOutcome } from "./host-dispatch.js";
 import { SANDBOX_FS_STALE_GENERATION } from "./fs-errors.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "./local-storage.js";
@@ -70,6 +80,8 @@ export interface SandboxInstanceWorkerOptions {
   workerFactory?: SandboxWorkerFactory;
   /** LocalStorage 镜像每次有序变更后回调（实例表用于落盘）。 */
   onLocalStorageChange?: () => void;
+  /** 图片规范化端口（emitImage 通道）；缺席时图片按 dropped 丢弃并写 console error。 */
+  imageProcessorPort?: ImageProcessorPort;
 }
 
 interface PendingEval {
@@ -80,6 +92,12 @@ interface PendingEval {
 const noFsLookup: SandboxFsHostLookup = () => undefined;
 const noFetchLookup: SandboxFetchHostLookup = () => undefined;
 const noSqliteLookup: SandboxSqliteHostLookup = () => undefined;
+const noImageLookup: SandboxImageHostLookup = () => undefined;
+
+interface ImageBuffer {
+  images: SandboxImage[];
+  dropped: number;
+}
 
 export class SandboxInstance {
   readonly consoleRing = new SandboxConsoleRing();
@@ -92,6 +110,14 @@ export class SandboxInstance {
   private readonly fsLookup: SandboxFsHostLookup;
   private readonly onLocalStorageChange?: () => void;
   private readonly pending = new Map<number, PendingEval>();
+  /** 按 eval 收集的图片与丢图计数；eval 结算时取走并清槽。 */
+  private readonly imageBuffers = new Map<number, ImageBuffer>();
+  /** 按 eval 的在飞 image.emit 宿主调用计数（eval-result 等它归零再结算）。 */
+  private readonly imagePending = new Map<number, number>();
+  private readonly deferredEvalResults = new Map<
+    number,
+    Extract<SandboxWorkerOutboundMessage, { type: "eval-result" }>
+  >();
   private nextRequestId = 1;
   private disposed = false;
   private workerDead = false;
@@ -120,6 +146,14 @@ export class SandboxInstance {
       fs: fsLookup,
       fetch: fetchLookup,
       sqlite: sqliteLookup,
+      image:
+        options.imageProcessorPort === undefined
+          ? noImageLookup
+          : () =>
+              resolveSandboxImageHostContext({
+                sessionId: identity.sessionId as SessionId,
+                imageProcessorPort: options.imageProcessorPort,
+              }),
     });
     this.ready = new Promise<void>((resolve, reject) => {
       this.readyResolve = resolve;
@@ -205,6 +239,9 @@ export class SandboxInstance {
     if (this.disposed) return;
     this.disposed = true;
     this.dispatcher.dispose();
+    this.imageBuffers.clear();
+    this.imagePending.clear();
+    this.deferredEvalResults.clear();
     this.settleAllPending({
       kind: "failed",
       error: { code: "sandbox_disposed", message: "沙盒实例已销毁" },
@@ -358,17 +395,35 @@ export class SandboxInstance {
   private settleEval(
     message: Extract<SandboxWorkerOutboundMessage, { type: "eval-result" }>,
   ): void {
+    if (!this.pending.has(message.requestId)) return;
+    // 图片在 Worker 内 fire-and-forget 发出，规范化可能晚于 eval-result 到达；
+    // 该 eval 仍有在飞 image.emit 时先挂起，待收集器归零再结算（不丢、不串）。
+    if ((this.imagePending.get(message.requestId) ?? 0) > 0) {
+      this.deferredEvalResults.set(message.requestId, message);
+      return;
+    }
+    this.settleEvalNow(message);
+  }
+
+  private settleEvalNow(
+    message: Extract<SandboxWorkerOutboundMessage, { type: "eval-result" }>,
+  ): void {
     const pending = this.pending.get(message.requestId);
     if (!pending) return;
     this.pending.delete(message.requestId);
     if (typeof message.heapBytes === "number") this.heapMirror = message.heapBytes;
     const window = this.consoleRing.evalWindow({ fromSeq: pending.fromSeq });
+    const buffer = this.imageBuffers.get(message.requestId);
+    this.imageBuffers.delete(message.requestId);
     if (message.ok) {
+      const images = buffer?.images ?? [];
       pending.resolve({
         alive: message.alive,
         result: {
           kind: "completed",
           ...(message.returnText === undefined ? {} : { returnText: message.returnText }),
+          ...(images.length > 0 ? { images } : {}),
+          ...(buffer && buffer.dropped > 0 ? { imagesDropped: buffer.dropped } : {}),
           ...window,
         },
       });
@@ -389,8 +444,13 @@ export class SandboxInstance {
   ): void {
     const requestId = message.requestId;
     const sync = message.sync;
+    const imageEvalRequestId = message.op === "image.emit" ? message.evalRequestId : undefined;
+    if (imageEvalRequestId !== undefined) this.beginImageCall(imageEvalRequestId);
     void this.dispatcher.call(requestId, message.op, message.args, Boolean(sync)).then(
       (outcome) => {
+        if (imageEvalRequestId !== undefined) {
+          this.finishImageCall(imageEvalRequestId, outcome);
+        }
         if (sync) {
           // 同步桥直接写 SAB 并唤醒 Worker；即使实例已销毁也要结算。
           resolveSandboxSyncHostCall(sync, toSyncHostCallResult(message.op, outcome));
@@ -412,12 +472,53 @@ export class SandboxInstance {
           error instanceof Error
             ? { code: "EIO", message: error.message, name: error.name || "Error" }
             : { code: "EIO", message: String(error), name: "Error" };
+        if (imageEvalRequestId !== undefined) {
+          this.finishImageCall(imageEvalRequestId, { ok: false, error: info });
+        }
         if (sync) {
           resolveSandboxSyncHostCall(sync, { ok: false, error: info });
           return;
         }
       },
     );
+  }
+
+  private beginImageCall(evalRequestId: number): void {
+    this.imagePending.set(evalRequestId, (this.imagePending.get(evalRequestId) ?? 0) + 1);
+  }
+
+  private finishImageCall(evalRequestId: number, outcome: SandboxHostCallOutcome): void {
+    const remaining = (this.imagePending.get(evalRequestId) ?? 1) - 1;
+    if (remaining > 0) this.imagePending.set(evalRequestId, remaining);
+    else this.imagePending.delete(evalRequestId);
+    const evalOpen = this.pending.has(evalRequestId);
+    if (outcome.ok) {
+      if (evalOpen) {
+        this.imageBufferFor(evalRequestId).images.push(outcome.value as SandboxImage);
+      } else {
+        this.consoleRing.push("error", "emitImage dropped: the owning evaluation already finished");
+      }
+    } else {
+      const message = outcome.error.message || outcome.error.code;
+      if (evalOpen) this.imageBufferFor(evalRequestId).dropped += 1;
+      this.consoleRing.push("error", `emitImage dropped: ${message}`);
+    }
+    const deferred = this.deferredEvalResults.get(evalRequestId);
+    if (deferred && remaining === 0) {
+      this.deferredEvalResults.delete(evalRequestId);
+      this.settleEvalNow(deferred);
+    } else if (!evalOpen && remaining === 0) {
+      this.imageBuffers.delete(evalRequestId);
+    }
+  }
+
+  private imageBufferFor(evalRequestId: number): ImageBuffer {
+    let buffer = this.imageBuffers.get(evalRequestId);
+    if (!buffer) {
+      buffer = { images: [], dropped: 0 };
+      this.imageBuffers.set(evalRequestId, buffer);
+    }
+    return buffer;
   }
 
   private applyLocalStorageChange(change: {
@@ -450,6 +551,9 @@ export class SandboxInstance {
   private settleAllPending(result: SandboxEvalResult): void {
     const pending = [...this.pending.values()];
     this.pending.clear();
+    this.imageBuffers.clear();
+    this.imagePending.clear();
+    this.deferredEvalResults.clear();
     for (const entry of pending) entry.resolve({ alive: false, result });
   }
 

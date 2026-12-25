@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { toToolJsonSchema } from "./json-schema.js";
+import { SandboxImageSchema } from "./sandbox.js";
 
 export const TASK_OUTPUT_TOOL_NAME = "TaskOutput";
 export const TASK_OUTPUT_ALIASES = [
@@ -58,6 +59,8 @@ export const TaskOutputTaskSchema = z
     prompt: z.string().optional(),
     result: z.string().optional(),
     outputFile: z.string().optional(),
+    /** 沙盒后台任务经 emitImage 交付的图片（其它任务无此字段）。 */
+    images: z.array(SandboxImageSchema).optional(),
   })
   .strict();
 

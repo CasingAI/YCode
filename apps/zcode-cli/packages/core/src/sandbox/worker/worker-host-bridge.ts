@@ -13,17 +13,13 @@ import {
   SANDBOX_SYNC_HOST_CALL_TIMEOUT_MS,
 } from "../sync-bridge.js";
 import type {
+  SandboxHostCallOptions,
   SandboxHostOperation,
   SandboxHostResultMessage,
   SandboxHostAbortMessage,
   SandboxWorkerHostCallMessage,
   SandboxWorkerIdentity,
 } from "../worker-protocol.js";
-
-export interface SandboxHostCallOptions {
-  /** guest AbortController 的内部 id；abort 时由 Worker 取消对应在飞请求。 */
-  signalId?: number;
-}
 
 interface PendingHostCall {
   resolve: (value: unknown) => void;
@@ -78,6 +74,9 @@ export class SandboxWorkerHostBridge {
           requestId,
           op,
           args,
+          ...(options.evalRequestId === undefined
+            ? {}
+            : { evalRequestId: options.evalRequestId }),
         });
       } catch (error) {
         this.reject(requestId, sandboxHostErrorInfo(error));

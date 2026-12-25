@@ -165,6 +165,7 @@ function createRuntimeToolExecutor(
     }),
     resolveFetchHost: () => deps.httpClientPort,
     sqliteReadPort: deps.sqliteReadPort,
+    imageProcessorPort: deps.imageProcessorPort,
   });
   return createToolExecutor({
     agentTelemetry: runtime.agentTelemetry.port,

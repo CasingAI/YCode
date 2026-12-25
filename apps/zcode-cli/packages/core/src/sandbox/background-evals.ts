@@ -5,7 +5,7 @@
 // 存在），JS 在活实例里继续跑；停止从不打断 JS。状态更新、落盘、waiter 唤醒仍
 // 由调用方（实例表）提供回调，本文件只管快照表的纯操作，不持有实例。
 
-import type { SessionId } from "@zcode/contracts";
+import type { SandboxImage, SessionId } from "@zcode/contracts";
 
 /** 沙盒后台执行的实例表侧状态（TaskOutput 投影与 waiter 的事实源）。 */
 export interface SandboxBackgroundEvalSnapshot {
@@ -19,6 +19,10 @@ export interface SandboxBackgroundEvalSnapshot {
   returnText?: string;
   error?: { code: string; message: string };
   consoleTruncated?: boolean;
+  /** 该次调用经 emitImage 交付的图片（按调用顺序；仅 completed 携带）。 */
+  images?: SandboxImage[];
+  /** 规范化失败/宿主缺席被丢弃的图片张数。 */
+  imagesDropped?: number;
   /** 新建实例后的第一次调用为 true（调用方据此包一次新实例提示，只写一次）。 */
   isFirstResultOnNewInstance?: boolean;
 }
@@ -70,7 +74,13 @@ export function settleSandboxBackgroundEval(
   tables: SandboxBackgroundTables,
   taskId: string,
   result:
-    | { kind: "completed"; returnText?: string; consoleTruncated?: boolean }
+    | {
+        kind: "completed";
+        returnText?: string;
+        consoleTruncated?: boolean;
+        images?: SandboxImage[];
+        imagesDropped?: number;
+      }
     | { kind: "failed"; error: { code: string; message: string } }
     | { kind: "other" },
 ): SandboxBackgroundEvalSnapshot | undefined {
@@ -83,6 +93,12 @@ export function settleSandboxBackgroundEval(
       completedAt: new Date(),
       ...(result.returnText !== undefined ? { returnText: result.returnText } : {}),
       ...(result.consoleTruncated ? { consoleTruncated: true } : {}),
+      ...(result.images !== undefined && result.images.length > 0
+        ? { images: result.images }
+        : {}),
+      ...(result.imagesDropped !== undefined && result.imagesDropped > 0
+        ? { imagesDropped: result.imagesDropped }
+        : {}),
     };
     tables.backgroundEvals.set(taskId, settled);
     return settled;

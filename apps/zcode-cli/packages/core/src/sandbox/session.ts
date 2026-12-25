@@ -1,13 +1,18 @@
 // ============================================================
 // Sandbox 会话面：进程级实例表的唯一入口
 // ============================================================
-// 与 node-repl 的模块级 sessions Map 同构：key = sessionId，子代理
-// 自己的 sessionId 自然隔离。deps（sandboxStorageRoot + fileSystemPort）
-// 由 runtime-tools 在 executor 装配时注入（阶段2接线），缺席时实例仍可跑
-// 内存态，只跳过磁盘落盘/灌回。FS 宿主按 sessionId 登记，父会话与子代理
-// 互不覆盖。
+// 模块级实例表：key = sessionId，子代理自己的 sessionId 自然隔离。
+// deps（sandboxStorageRoot + fileSystemPort + 端口）由 runtime-tools 在
+// executor 装配时注入，缺席时实例仍可跑内存态，只跳过磁盘落盘/灌回。
+// FS 宿主按 sessionId 登记，父会话与子代理互不覆盖。
 
-import type { FileSystemPort, HttpClientPort, SessionId, SqliteReadPort } from "@zcode/contracts";
+import type {
+  FileSystemPort,
+  HttpClientPort,
+  ImageProcessorPort,
+  SessionId,
+  SqliteReadPort,
+} from "@zcode/contracts";
 import type { SandboxFsHostPaths } from "./fs-host-context.js";
 import type { SandboxSqliteHostPaths } from "./sqlite-host-context.js";
 import { SandboxInstanceTable } from "./instance-table.js";
@@ -43,6 +48,7 @@ export function configureSandboxTableDeps(deps: {
   resolveFetchHost?: () => HttpClientPort | undefined;
   sqliteReadPort?: SqliteReadPort;
   resolveSqliteHost?: () => SandboxSqliteHostPaths | undefined;
+  imageProcessorPort?: ImageProcessorPort;
 }): void {
   if (deps.sessionId !== undefined) {
     if (deps.resolveFsHost) fsHostResolvers.set(deps.sessionId, deps.resolveFsHost);
@@ -60,10 +66,11 @@ export function configureSandboxTableDeps(deps: {
     resolveFetchHost: lookupFetchHost,
     sqliteReadPort: tableSqliteReadPort,
     resolveSqliteHost: lookupSqliteHost,
+    imageProcessorPort: deps.imageProcessorPort,
   });
 }
 
-/** 测试与 session 关闭时释放（与 disposeNodeReplSession 同级）。 */
+/** 测试与 session 关闭时释放。 */
 export function disposeSandboxSession(sessionId: SessionId): void {
   fsHostResolvers.delete(sessionId);
   fetchHostResolvers.delete(sessionId);

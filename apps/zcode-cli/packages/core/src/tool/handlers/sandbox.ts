@@ -17,6 +17,7 @@ import {
   SandboxOutputJsonSchema,
   SandboxOutputSchema,
   createCoreError,
+  type ModelMessageContent,
   type SandboxOutput,
   type ToolPermissionSpec,
 } from "@zcode/contracts";
@@ -92,6 +93,12 @@ const sandboxHandler: ToolHandler = async (input, context) => {
     console: outcome.result.consoleLines.map((line) => line.text).join("\n"),
     ...(outcome.result.consoleTruncated ? { consoleTruncated: true } : {}),
     ...(outcome.isFirstResultOnNewInstance ? { isNewInstance: true } : {}),
+    ...(outcome.result.images !== undefined && outcome.result.images.length > 0
+      ? { images: outcome.result.images }
+      : {}),
+    ...(outcome.result.imagesDropped !== undefined && outcome.result.imagesDropped > 0
+      ? { imagesDropped: outcome.result.imagesDropped }
+      : {}),
   };
   return output;
 };
@@ -170,6 +177,12 @@ async function raceSandboxForeground(
       result: {
         kind: "completed",
         ...(snapshot.returnText !== undefined ? { returnText: snapshot.returnText } : {}),
+        ...(snapshot.images !== undefined && snapshot.images.length > 0
+          ? { images: snapshot.images }
+          : {}),
+        ...(snapshot.imagesDropped !== undefined && snapshot.imagesDropped > 0
+          ? { imagesDropped: snapshot.imagesDropped }
+          : {}),
         ...window,
       },
       instanceAlive: table.hasLiveInstance(request.sessionId),
@@ -249,7 +262,7 @@ export const sandboxToolEntry: ToolEntry = {
   },
 };
 
-function formatSandboxModelContent(output: unknown): string {
+function formatSandboxModelContent(output: unknown): ModelMessageContent {
   const result = SandboxOutputSchema.parse(output);
   // 后台态：给出 ID、说明仍在跑、结果以 TaskOutput 按 ID 读取（带可选 console 子串过滤）。
   // 对齐 Bash backgrounded 文案的“三件套”，措辞与 Bash 可区分（沙盒无输出文件路径）。
@@ -265,6 +278,26 @@ function formatSandboxModelContent(output: unknown): string {
   }
   if (result.returnText !== undefined) blocks.push(`<return>\n${result.returnText}\n</return>`);
   if (result.console.trim().length > 0) blocks.push(`<console>\n${result.console}\n</console>`);
-  if (blocks.length === 0) return "Sandbox 调用成功，无返回值、无 console 输出。";
-  return blocks.join("\n\n");
+  if (result.imagesDropped !== undefined) {
+    blocks.push(`[emitImage] ${result.imagesDropped} image(s) could not be delivered.`);
+  }
+  const text =
+    blocks.length === 0 ? "Sandbox 调用成功，无返回值、无 console 输出。" : blocks.join("\n\n");
+  const images = result.images ?? [];
+  if (images.length === 0) return text;
+  // 图片块在前、文本块在后；图片不占文本 30_000 字节预算。
+  return [
+    ...images.map((image) => ({
+      type: "image" as const,
+      mediaType: image.mimeType,
+      dataUrl: `data:${image.mimeType};base64,${image.base64}`,
+      source: {
+        id: "sandbox-emit-image",
+        kind: "inline" as const,
+        mimeType: image.mimeType,
+        placeholder: "Sandbox image",
+      },
+    })),
+    { type: "text" as const, text },
+  ];
 }

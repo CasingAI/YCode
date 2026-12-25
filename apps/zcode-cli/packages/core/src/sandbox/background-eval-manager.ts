@@ -111,6 +111,12 @@ export class SandboxBackgroundEvalManager {
           ? { returnText: outcome.result.returnText }
           : {}),
         ...(outcome.result.consoleTruncated ? { consoleTruncated: true } : {}),
+        ...(outcome.result.images !== undefined && outcome.result.images.length > 0
+          ? { images: outcome.result.images }
+          : {}),
+        ...(outcome.result.imagesDropped !== undefined && outcome.result.imagesDropped > 0
+          ? { imagesDropped: outcome.result.imagesDropped }
+          : {}),
       });
     } else if (outcome.result.kind === "failed") {
       settleSandboxBackgroundEval(this.tables, taskId, {

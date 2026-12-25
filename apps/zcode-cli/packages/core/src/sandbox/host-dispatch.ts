@@ -6,15 +6,27 @@
 // 创建时烤死。主线程从不执行 guest JS、不直接 node:fs；端口不可用、
 // 只读档、超限、取消都归一成可序列化错误，按 requestId 恰好回一次。
 
-import type { HttpClientMethod, HttpClientResponse } from "@zcode/contracts";
+import {
+  READ_IMAGE_MAX_BASE64_BYTES,
+  READ_IMAGE_MAX_DIMENSION,
+  READ_IMAGE_TARGET_BYTES,
+  READ_IMAGE_TOKEN_TO_BASE64_CHAR_RATIO,
+  READ_MAX_OUTPUT_TOKENS,
+  type HttpClientMethod,
+  type HttpClientResponse,
+  type SandboxImage,
+} from "@zcode/contracts";
 import { resolveWorkspacePath } from "../tool/path-policy.js";
 import {
   SANDBOX_FS_READ_MAX_BYTES,
   SANDBOX_HEAP_LIMIT_BYTES,
+  SANDBOX_IMAGE_ALLOWED_MIME_TYPES,
+  SANDBOX_IMAGE_MAX_INPUT_BYTES,
   SANDBOX_SQLITE_QUERY_TIMEOUT_MS,
 } from "./constants.js";
 import { assertSandboxFetchUrl } from "./fetch-egress.js";
 import type { SandboxFetchHostLookup } from "./fetch-host-context.js";
+import type { SandboxImageHostLookup } from "./image-host-context.js";
 import {
   fromHttpClientOrUnknown,
   SANDBOX_FETCH_REDIRECT,
@@ -29,6 +41,7 @@ import {
   hostArgFlag,
   hostArgString,
   isUtf8Encoding,
+  SandboxHostError,
   sandboxHostErrorInfo,
   toBytes,
   type HostArg,
@@ -50,6 +63,7 @@ export interface SandboxHostLookups {
   fs?: SandboxFsHostLookup;
   fetch?: SandboxFetchHostLookup;
   sqlite?: SandboxSqliteHostLookup;
+  image?: SandboxImageHostLookup;
 }
 
 export type SandboxHostCallOutcome =
@@ -106,6 +120,8 @@ export class SandboxHostDispatcher {
         return runSqliteQuery(this.lookups, args, signal);
       case "sqlite.tables":
         return runSqliteTables(this.lookups, args, signal);
+      case "image.emit":
+        return runImageEmit(this.lookups.image, args, signal);
       default:
         return runFsOperation(this.lookups.fs, op, args, signal, sync);
     }
@@ -115,7 +131,63 @@ export class SandboxHostDispatcher {
 function normalizeHostError(op: SandboxHostOperation, error: unknown): SandboxHostErrorInfo {
   if (op === "fetch") return sandboxHostErrorInfo(fromHttpClientOrUnknown(error));
   if (op.startsWith("sqlite.")) return sandboxHostErrorInfo(fromSqlitePortOrUnknown(error));
+  if (op === "image.emit") return sandboxHostErrorInfo(error);
   return sandboxHostErrorInfo(fromPortOrUnknown(error));
+}
+
+// 图片通道：guest 已做形态与上限校验；这里复验并用 ImageProcessorPort 规范化
+// （复用 Read 图片的常量体系），返回可直接进模型内容块的 base64 与 mimeType。
+async function runImageEmit(
+  lookup: SandboxImageHostLookup | undefined,
+  args: HostArg[],
+  signal: AbortSignal,
+): Promise<SandboxImage> {
+  const ctx = lookup?.();
+  if (!ctx) {
+    throw new SandboxHostError(
+      "SANDBOX_IMAGE_NO_HOST",
+      "Sandbox image host is not configured",
+    );
+  }
+  const [bytesArg, base64Arg, mimeArg] = args;
+  const allowed = new Set<string>(SANDBOX_IMAGE_ALLOWED_MIME_TYPES);
+  if (mimeArg?.kind !== "string" || !allowed.has(mimeArg.value)) {
+    throw new SandboxHostError("EINVAL", "emitImage supports image/png, image/jpeg, image/webp");
+  }
+  const mimeType = mimeArg.value;
+  let data: Uint8Array;
+  if (bytesArg?.kind === "bytes") {
+    data = bytesArg.value;
+  } else if (base64Arg?.kind === "string" && base64Arg.value.length > 0) {
+    data = new Uint8Array(Buffer.from(base64Arg.value, "base64"));
+  } else {
+    throw new SandboxHostError("EINVAL", "emitImage requires image bytes or base64 data");
+  }
+  if (data.byteLength === 0) {
+    throw new SandboxHostError("EINVAL", "emitImage image data is empty");
+  }
+  if (data.byteLength > SANDBOX_IMAGE_MAX_INPUT_BYTES) {
+    throw new SandboxHostError(
+      "E2BIG",
+      `emitImage image exceeds ${SANDBOX_IMAGE_MAX_INPUT_BYTES} bytes`,
+    );
+  }
+  const prepared = await ctx.imageProcessorPort.prepareForModel(
+    {
+      data,
+      maxBase64Bytes: READ_IMAGE_MAX_BASE64_BYTES,
+      maxDimension: READ_IMAGE_MAX_DIMENSION,
+      maxRawBytes: READ_IMAGE_TARGET_BYTES,
+      maxTokens: READ_MAX_OUTPUT_TOKENS,
+      mediaType: mimeType,
+      tokenToBase64CharRatio: READ_IMAGE_TOKEN_TO_BASE64_CHAR_RATIO,
+    },
+    { signal },
+  );
+  return {
+    base64: Buffer.from(prepared.data).toString("base64"),
+    mimeType: allowed.has(prepared.mediaType) ? prepared.mediaType : mimeType,
+  };
 }
 
 // -----------------------------------------------

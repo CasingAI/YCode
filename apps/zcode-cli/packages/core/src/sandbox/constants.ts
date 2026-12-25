@@ -16,6 +16,12 @@ export const SANDBOX_SQLITE_MAX_RESULT_BYTES = 4 * 1024 * 1024;
 export const SANDBOX_CONSOLE_RING_MAX_LINES = 2_000;
 /** 单条 console 行文本上限（字节）；超了就地截断。 */
 export const SANDBOX_CONSOLE_LINE_MAX_BYTES = 8 * 1024;
+/** 单次 eval 经 emitImage 交付图片的张数上限；超出时 guest 侧同步抛错。 */
+export const SANDBOX_IMAGE_MAX_COUNT = 4;
+/** emitImage 单张原始输入字节上限（8 MB）；超出时 guest 侧同步抛错。 */
+export const SANDBOX_IMAGE_MAX_INPUT_BYTES = 8 * 1024 * 1024;
+/** emitImage 允许的图片媒体类型。 */
+export const SANDBOX_IMAGE_ALLOWED_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
 
 /** LocalStorage 落盘文件名（每会话目录下一文件）。 */
 export const SANDBOX_LOCAL_STORAGE_FILE_NAME = "local-storage.json";

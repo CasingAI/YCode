@@ -6,7 +6,7 @@
 
 第一版岗位是纯计算面。文件系统、网络等宿主能力由我们接到沙盒里，不来自引擎本身；接上之后仍不向用户询问。工作区写跟会话档位绑定（Ask / Plan 只读，Agent 可写；只读档写文件直接失败）。出站 `fetch` 三档都放行，不弹审批。
 
-现有特权 `js`（node_repl，给 Browser / Computer Use 当宿主）第一版不改分工说明，稳定后再拆。
+现有内置浏览器与电脑操作工具的宿主面第一版不改分工说明，稳定后再拆。
 
 ## 实现状态（本规格的落地边界）
 
@@ -48,6 +48,12 @@ display 载荷（一个 kind，contracts/shared 两侧 strict schema 逐字段�
 折叠行的说明文本渲染器从 `toolCall.input.description` 读（与 Bash 卡同惯例），不进载荷——模型通道零改动，载荷只做状态区分。display 缺席时折叠行退回同一输入侧字段，行为不变。
 
 新增 kind 必须同回合改齐：contracts 载荷 schema、contracts union、shared 镜像 schema、shared 双 union、bootstrap 白名单——任何一侧 strict 缺成员，整块 display 被剥、卡退化成 kindLabel 一行（fail-closed，不报错）。
+
+### 图片返回（emitImage）
+
+- eval 内可调用 `emitImage(image)` 把图片交给模型看；入参形态、张数/字节上限、按 eval 归属、失败降级与模型内容块顺序见 [`sandbox-image-emit.md`](./sandbox-image-emit.md)。
+- 图片走模型内容通道（图片块 + 文本块），不占结果文本的 30_000 字节预算；聊天工具卡与历史记录第一期不展示缩略图。
+- 后台 eval 的图片随 `TaskOutput` 读取交付；eval 失败/销毁时丢弃未交付图片。
 
 ### 代码从哪来
 
@@ -526,7 +532,7 @@ sequenceDiagram
 ## 明确不做
 
 - 不弹审批；不按路径询问。
-- 不把 QuickJS 接到现有 `js` / node_repl 上，也不改那套工具的模型说明。
+- 不把 QuickJS 接到现有其他内置工具的宿主上，也不改那套工具的模型说明。
 - 不做完整 Node 模块加载、npm、`Buffer`、完整 Node 同步 FS、子进程或 shell 执行；不透传宿主 `node:fs`。同步 FS 只做「同步 FS 白名单」，范围之外明确拒绝。
 - 不做 Stream、Watch、FileHandle、目录句柄等需要跨调用持有资源的 FS API；根回调仅薄适配现有 FileSystemPort 已支持的异步操作。
 - 不做 SQLite 写操作（INSERT / UPDATE / DELETE / DDL / ATTACH）；不做长活连接句柄；不做结果截断（超限即失败）。

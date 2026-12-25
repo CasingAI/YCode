@@ -11,6 +11,7 @@
 import type {
   FileSystemPort,
   HttpClientPort,
+  ImageProcessorPort,
   SandboxEvalOptions,
   SandboxEvalRequest,
   SandboxEvalResult,
@@ -56,6 +57,8 @@ export interface SandboxTableDeps {
   wasmPath?: string;
   /** 自定义 Worker 工厂（测试注入）；生产用 node:worker_threads。 */
   workerFactory?: SandboxWorkerFactory;
+  /** 图片规范化端口（emitImage 通道）；缺席时图片走 dropped 降级。 */
+  imageProcessorPort?: ImageProcessorPort;
 }
 
 interface TableEntry {
@@ -124,6 +127,7 @@ export class SandboxInstanceTable implements SandboxPort {
     this.deps.workerUrl = deps.workerUrl;
     this.deps.wasmPath = deps.wasmPath;
     this.deps.workerFactory = deps.workerFactory;
+    this.deps.imageProcessorPort = deps.imageProcessorPort;
   }
 
   async eval(
@@ -484,6 +488,9 @@ export class SandboxInstanceTable implements SandboxPort {
       ...(this.deps.workerUrl === undefined ? {} : { workerUrl: this.deps.workerUrl }),
       ...(this.deps.wasmPath === undefined ? {} : { wasmPath: this.deps.wasmPath }),
       ...(this.deps.workerFactory === undefined ? {} : { workerFactory: this.deps.workerFactory }),
+      ...(this.deps.imageProcessorPort === undefined
+        ? {}
+        : { imageProcessorPort: this.deps.imageProcessorPort }),
       // Worker 每次成功变更 LocalStorage 都会按序回传；主线程镜像更新后经
       // 现有异步端口 + 串行保存队列落盘。陈旧 generation 的实例已不在表里，
       // saveEntrySnapshot 的身份校验会丢弃其快照。

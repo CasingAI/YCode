@@ -10,6 +10,7 @@ import {
   TaskOutputInputJsonSchema,
   createCoreError,
   type MessageWithParts,
+  type ModelMessageContent,
   type SubagentIdentityResolution,
   type TaskOutputInput,
   type TaskOutputResult,
@@ -332,7 +333,7 @@ function getTaskOutputInputFailure(
   return undefined;
 }
 
-function formatTaskOutputModelContent(output: unknown): string {
+function formatTaskOutputModelContent(output: unknown): ModelMessageContent {
   const parsed = TaskOutputResultSchema.parse(output);
   const blocks = [`<retrieval_status>${parsed.retrieval_status}</retrieval_status>`];
   if (parsed.waited_ms !== undefined) {
@@ -365,7 +366,24 @@ function formatTaskOutputModelContent(output: unknown): string {
       blocks.push(`<error>${task.error}</error>`);
     }
   }
-  return blocks.join("\n\n");
+  const text = blocks.join("\n\n");
+  const images = task?.images ?? [];
+  if (images.length === 0) return text;
+  // 与沙盒前台一致：图片块在前、文本块在后；文本预算只量文本部分。
+  return [
+    ...images.map((image) => ({
+      type: "image" as const,
+      mediaType: image.mimeType,
+      dataUrl: `data:${image.mimeType};base64,${image.base64}`,
+      source: {
+        id: "sandbox-emit-image",
+        kind: "inline" as const,
+        mimeType: image.mimeType,
+        placeholder: "Sandbox image",
+      },
+    })),
+    { type: "text" as const, text },
+  ];
 }
 
 function truncateTaskOutput(

@@ -151,6 +151,17 @@ function projectSandboxTask(
     snapshot.isFirstResultOnNewInstance === true && snapshot.status === "completed"
       ? (fullOutput.length > 0 ? `${newInstanceNotice}\n\n${fullOutput}` : newInstanceNotice)
       : fullOutput;
+  // 图片丢弃提示与前台一致：console error 已有记录，模型文本里再给一句可读提示。
+  const imageNotice =
+    snapshot.status === "completed" && (snapshot.imagesDropped ?? 0) > 0
+      ? `[emitImage] ${snapshot.imagesDropped} image(s) could not be delivered.`
+      : "";
+  const outputText =
+    imageNotice.length === 0
+      ? withNotice
+      : withNotice.length > 0
+        ? `${withNotice}\n\n${imageNotice}`
+        : imageNotice;
   const failedError =
     snapshot.error !== undefined
       ? (snapshot.isFirstResultOnNewInstance === true
@@ -162,9 +173,10 @@ function projectSandboxTask(
     task_type: task.type,
     status: snapshot.status,
     description: task.description,
-    output: withNotice,
+    output: outputText,
     ...(snapshot.returnText !== undefined ? { result: snapshot.returnText } : {}),
     ...(failedError !== undefined ? { error: failedError } : {}),
+    ...(snapshot.images !== undefined ? { images: snapshot.images } : {}),
   };
 }
 

@@ -29,12 +29,19 @@ export interface SandboxWorkerInitData extends SandboxWorkerIdentity {
   localStorageSnapshot?: Record<string, string>;
 }
 
+export interface SandboxHostCallOptions {
+  /** guest AbortController 的内部 id；abort 时由 Worker 取消对应在飞请求。 */
+  signalId?: number;
+  /** 归属的 eval 请求 id（图片通道按 eval 收集）；无归属的调用可缺席。 */
+  evalRequestId?: number;
+}
+
 /** guest 安装器依赖的最小宿主调用面（Worker 内由 bridge 实现）。 */
 export interface SandboxHostCaller {
   call(
     op: SandboxHostOperation,
     args: HostArg[],
-    options?: { signalId?: number },
+    options?: SandboxHostCallOptions,
   ): Promise<unknown>;
   /**
    * 同步宿主调用：Worker 发送 host-call 后阻塞在 SAB 上，主线程执行端口
@@ -62,7 +69,8 @@ export type SandboxHostOperation =
   | "fs.realpath"
   | "fetch"
   | "sqlite.query"
-  | "sqlite.tables";
+  | "sqlite.tables"
+  | "image.emit";
 
 /** 同步桥信号：Worker 侧等待，主线程写完后 notify。 */
 export interface SandboxSyncHostCallSignal {
@@ -168,6 +176,8 @@ export interface SandboxWorkerHostCallMessage extends SandboxWorkerIdentity {
   args: HostArg[];
   /** 同步调用携带等待信号；异步调用恒缺席。 */
   sync?: SandboxSyncHostCallSignal;
+  /** 归属的 eval 请求 id（图片通道按 eval 收集）；无归属调用缺席。 */
+  evalRequestId?: number;
 }
 
 export interface SandboxWorkerHostAbortMessage extends SandboxWorkerIdentity {
@@ -225,6 +235,7 @@ export function isSandboxWorkerOutboundMessage(
         typeof message.requestId === "number" &&
         typeof message.op === "string" &&
         Array.isArray(message.args) &&
+        (message.evalRequestId === undefined || typeof message.evalRequestId === "number") &&
         (message.sync === undefined ||
           (isRecord(message.sync) && message.sync.buffer instanceof SharedArrayBuffer))
       );

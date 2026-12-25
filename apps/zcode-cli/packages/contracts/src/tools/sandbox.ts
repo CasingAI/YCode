@@ -30,6 +30,12 @@ const SandboxTimeoutSchema = z
   .optional()
   .describe(`Optional timeout in milliseconds (max ${SANDBOX_MAX_TIMEOUT_MS}). Defaults to ${SANDBOX_DEFAULT_TIMEOUT_MS}.`);
 
+/** 交付给模型的单张沙盒图片（与 SandboxImage 端口类型逐字段一致）。 */
+export const SandboxImageSchema = z.object({
+  base64: z.string(),
+  mimeType: z.string(),
+});
+
 export const SandboxInputSchema = z
   .object({
     description: SandboxDescriptionSchema,
@@ -68,6 +74,10 @@ export const SandboxOutputSchema = z
     backgroundTaskId: z.string().optional(),
     /** 新实例提示（新建实例后的第一次调用为 true，工具返回里包一段提示，只写一次）。 */
     isNewInstance: z.boolean().optional(),
+    /** 本次调用经 emitImage 交付的图片（按调用顺序；仅成功结果携带）。 */
+    images: z.array(SandboxImageSchema).optional(),
+    /** 规范化失败/宿主缺席被丢弃的图片张数。 */
+    imagesDropped: z.number().int().min(1).optional(),
   })
   .strict();
 
