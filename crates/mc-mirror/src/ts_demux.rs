@@ -168,8 +168,23 @@ pub struct TsDemuxer {
     video_codec: Option<VideoCodec>,
     video_continuity: Option<u8>,
     video_gap: bool,
+    rtp_sequence: Option<u16>,
     pes_buf: Vec<u8>,
+    video_pes_start: VideoPesStartState,
+    video_au: Vec<u8>,
+    video_au_pts: Option<u64>,
+    video_au_has_vcl: bool,
+    // 丢包后丢弃 delta，直到完整关键帧 AU 恢复，避免残缺 GOP 进入 ring。
+    video_resync_until_keyframe: bool,
     audio: Option<AudioTrack>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum VideoPesStartState {
+    #[default]
+    Unchecked,
+    Append,
+    Ignore,
 }
 
 impl TsDemuxer {
@@ -204,14 +219,7 @@ impl TsDemuxer {
             let mut packet = [0_u8; TS_PACKET_SIZE];
             packet.copy_from_slice(&remaining[..TS_PACKET_SIZE]);
             consumed += TS_PACKET_SIZE;
-            if let Some(au) = self.handle_ts_packet(&packet, &mut out) {
-                out.push(MediaAccessUnit::Video(au));
-            }
-            if pes_total_length(&self.pes_buf).is_some_and(|length| self.pes_buf.len() >= length)
-                && let Some(au) = self.flush_pes()
-            {
-                out.push(MediaAccessUnit::Video(au));
-            }
+            self.handle_ts_packet(&packet, &mut out);
         }
         self.buffer.drain(..consumed);
         out
@@ -219,7 +227,39 @@ impl TsDemuxer {
 
     /// Parses an RTP packet or raw TS bytes and returns both video and audio units.
     pub fn push_media_packet(&mut self, packet: &[u8]) -> Vec<MediaAccessUnit> {
-        self.push_media_bytes(parse_rtp_packet(packet).map_or(packet, |rtp| rtp.payload))
+        let Some(rtp) = parse_rtp_packet(packet) else {
+            return self.push_media_bytes(packet);
+        };
+        if let Some(previous) = self.rtp_sequence {
+            // 16-bit 回绕按有符号差值处理：65535 -> 0 差值为 1，仍连续。
+            let delta = rtp.sequence.wrapping_sub(previous).cast_signed();
+            if delta == 0 {
+                return Vec::new();
+            }
+            if delta < 0 {
+                if delta >= -32 {
+                    // 本地重排窗口内的迟到包：丢弃但不算丢包。
+                    return Vec::new();
+                }
+                // 序号大幅回退（发送端重启/重置）按传输不连续处理。
+                self.mark_video_loss();
+            } else if delta > 1 {
+                self.mark_video_loss();
+            }
+        }
+        self.rtp_sequence = Some(rtp.sequence);
+        self.push_media_bytes(rtp.payload)
+    }
+
+    fn mark_video_loss(&mut self) {
+        self.pes_buf.clear();
+        self.video_pes_start = VideoPesStartState::Unchecked;
+        self.video_au.clear();
+        self.video_au_pts = None;
+        self.video_au_has_vcl = false;
+        self.video_continuity = None;
+        self.video_resync_until_keyframe = true;
+        self.video_gap = true;
     }
 
     pub(crate) fn take_video_gap(&mut self) -> bool {
@@ -229,16 +269,22 @@ impl TsDemuxer {
     /// Flushes any trailing buffered PES frame (for example, at stream EOF).
     #[must_use]
     pub fn flush(&mut self) -> Option<VideoAccessUnit> {
-        self.flush_pes()
+        let mut out = Vec::new();
+        if !self.pes_buf.is_empty() {
+            self.finish_active_video_pes(&mut out, false);
+        }
+        if let Some(au) = self.take_current_video_au() {
+            out.push(MediaAccessUnit::Video(au));
+        }
+        out.into_iter().find_map(|unit| match unit {
+            MediaAccessUnit::Video(video) => Some(video),
+            MediaAccessUnit::Audio(_) => None,
+        })
     }
 
-    fn handle_ts_packet(
-        &mut self,
-        pkt: &[u8],
-        out: &mut Vec<MediaAccessUnit>,
-    ) -> Option<VideoAccessUnit> {
+    fn handle_ts_packet(&mut self, pkt: &[u8], out: &mut Vec<MediaAccessUnit>) {
         if pkt.len() != TS_PACKET_SIZE || pkt[0] != TS_SYNC_BYTE {
-            return None;
+            return;
         }
         let pusi = (pkt[1] & 0x40) != 0;
         let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
@@ -246,11 +292,16 @@ impl TsDemuxer {
 
         let mut offset = 4_usize;
         if afc == 2 || afc == 3 {
-            let adap_len = usize::from(*pkt.get(offset)?);
-            offset = offset.checked_add(1 + adap_len)?;
+            let Some(adap_len) = pkt.get(offset).copied() else {
+                return;
+            };
+            let Some(next) = offset.checked_add(1 + usize::from(adap_len)) else {
+                return;
+            };
+            offset = next;
         }
         if afc == 0 || afc == 2 || offset >= pkt.len() {
-            return None;
+            return;
         }
         let payload = &pkt[offset..];
 
@@ -258,19 +309,19 @@ impl TsDemuxer {
             if pusi {
                 self.parse_pat(payload);
             }
-            return None;
+            return;
         }
         if Some(pid) == self.pmt_pid {
             if pusi {
                 self.parse_pmt(payload);
             }
-            return None;
+            return;
         }
         if let Some(audio) = &mut self.audio
             && audio.pid == pid
         {
             audio.receive(payload, pusi, pkt[3] & 0x0f, out);
-            return None;
+            return;
         }
 
         // Fallback detection if video starts before PAT/PMT is seen: look for PES video stream 0xE0..0xEF.
@@ -285,31 +336,188 @@ impl TsDemuxer {
 
         if Some(pid) == self.video_pid {
             let counter = pkt[3] & 0x0f;
-            if let Some(previous) = self.video_continuity.replace(counter) {
+            if let Some(previous) = self.video_continuity {
                 if counter == previous {
-                    return None;
+                    return;
                 }
                 if counter != (previous + 1) & 0x0f {
-                    // Unbounded video PES has no length check to reject a missing fragment.
-                    self.pes_buf.clear();
-                    self.video_gap = true;
+                    // 4-bit continuity 无法识别 16*k 个 TS 包丢失；RTP 序号另行兜底。
+                    self.mark_video_loss();
                 }
             }
-            let emitted = if pusi && !self.pes_buf.is_empty() {
-                self.flush_pes()
-            } else {
-                None
-            };
+            self.video_continuity = Some(counter);
             if pusi {
+                if !self.pes_buf.is_empty() {
+                    self.finish_active_video_pes(out, false);
+                }
                 self.pes_buf.clear();
+                self.video_pes_start = VideoPesStartState::Unchecked;
             }
             // Ignore continuations when the PES ended earlier or its start was lost.
             if pusi || !self.pes_buf.is_empty() {
                 self.pes_buf.extend_from_slice(payload);
+                if self.video_pes_start == VideoPesStartState::Unchecked {
+                    self.inspect_active_video_pes(out, false);
+                }
+                self.finish_bounded_video_pes(out);
             }
-            return emitted;
         }
-        None
+    }
+
+    fn finish_bounded_video_pes(&mut self, out: &mut Vec<MediaAccessUnit>) {
+        if self.pes_buf.is_empty() {
+            return;
+        }
+        let Some(length) = pes_total_length(&self.pes_buf) else {
+            return;
+        };
+        if self.pes_buf.len() >= length {
+            self.finish_active_video_pes(out, true);
+        }
+    }
+
+    fn inspect_active_video_pes(
+        &mut self,
+        out: &mut Vec<MediaAccessUnit>,
+        force_complete: bool,
+    ) -> bool {
+        if self.video_pes_start != VideoPesStartState::Unchecked {
+            return true;
+        }
+        if self.pes_buf.len() < 9 {
+            return false;
+        }
+        if self.pes_buf[..3] != [0, 0, 1] || !(0xe0..=0xef).contains(&self.pes_buf[3]) {
+            self.video_pes_start = VideoPesStartState::Ignore;
+            return true;
+        }
+        let payload_start = 9 + usize::from(self.pes_buf[8]);
+        if self.pes_buf.len() <= payload_start {
+            if !force_complete {
+                return false;
+            }
+            self.video_pes_start = VideoPesStartState::Ignore;
+            return true;
+        }
+        let decision = {
+            let prefix = &self.pes_buf[payload_start..];
+            let codec = self.video_codec.unwrap_or_else(|| {
+                if self.video_au.is_empty() {
+                    infer_codec_from_annex_b(prefix)
+                } else {
+                    infer_codec_from_annex_b(&self.video_au)
+                }
+            });
+            classify_video_pes_start(
+                prefix,
+                codec,
+                !self.video_au.is_empty(),
+                self.video_au_has_vcl,
+            )
+        };
+        match decision {
+            VideoPesStart::Wait if !force_complete => false,
+            VideoPesStart::Wait => {
+                // 极小/畸形 PES 无法判定起始码：已有 AU 则按续段，否则丢弃。
+                self.video_pes_start = if self.video_au.is_empty() {
+                    VideoPesStartState::Ignore
+                } else {
+                    VideoPesStartState::Append
+                };
+                true
+            }
+            VideoPesStart::Ignore => {
+                self.video_pes_start = VideoPesStartState::Ignore;
+                true
+            }
+            VideoPesStart::Append => {
+                self.video_pes_start = VideoPesStartState::Append;
+                true
+            }
+            VideoPesStart::EmitAndStart => {
+                self.publish_current_video_au(out);
+                self.video_pes_start = VideoPesStartState::Append;
+                true
+            }
+        }
+    }
+
+    fn finish_active_video_pes(
+        &mut self,
+        out: &mut Vec<MediaAccessUnit>,
+        bounded_early: bool,
+    ) {
+        if self.pes_buf.is_empty() {
+            self.video_pes_start = VideoPesStartState::Unchecked;
+            return;
+        }
+        self.inspect_active_video_pes(out, true);
+        let ignore = self.video_pes_start == VideoPesStartState::Ignore;
+        self.video_pes_start = VideoPesStartState::Unchecked;
+        let mut pes = std::mem::take(&mut self.pes_buf);
+        let declared = pes_total_length(&pes);
+        if let Some(length) = declared {
+            if pes.len() < length {
+                return;
+            }
+            pes.truncate(length);
+        }
+        if ignore {
+            return;
+        }
+        let Some((payload_start, pts)) = video_pes_payload_info(&pes) else {
+            return;
+        };
+        let payload = &pes[payload_start..];
+        let codec = self
+            .video_codec
+            .unwrap_or_else(|| infer_codec_from_annex_b(payload));
+        let has_vcl = payload_contains_vcl(payload, codec);
+        let starts_picture = payload_contains_picture_start(payload, codec);
+        if self.video_au.is_empty() || self.video_au_pts.is_none() {
+            self.video_au_pts = pts;
+        }
+        self.video_au.extend_from_slice(payload);
+        self.video_au_has_vcl |= has_vcl;
+        // 有界 PES 按上游低延迟语义在收齐时输出完整 AU；续段（无新图起点）先聚合。
+        if bounded_early
+            && declared.is_some()
+            && self.video_au_has_vcl
+            && starts_picture
+        {
+            self.publish_current_video_au(out);
+        }
+    }
+
+    fn take_current_video_au(&mut self) -> Option<VideoAccessUnit> {
+        let annex_b = std::mem::take(&mut self.video_au);
+        let pts_90khz = self.video_au_pts.take();
+        self.video_au_has_vcl = false;
+        if annex_b.is_empty() {
+            return None;
+        }
+        let codec = self
+            .video_codec
+            .unwrap_or_else(|| infer_codec_from_annex_b(&annex_b));
+        let is_keyframe = contains_keyframe(codec, &annex_b);
+        if self.video_resync_until_keyframe {
+            if !is_keyframe {
+                return None;
+            }
+            self.video_resync_until_keyframe = false;
+        }
+        Some(VideoAccessUnit {
+            codec,
+            pts_90khz,
+            is_keyframe,
+            annex_b,
+        })
+    }
+
+    fn publish_current_video_au(&mut self, out: &mut Vec<MediaAccessUnit>) {
+        if let Some(au) = self.take_current_video_au() {
+            out.push(MediaAccessUnit::Video(au));
+        }
     }
 
     fn parse_pat(&mut self, payload: &[u8]) {
@@ -385,30 +593,216 @@ impl TsDemuxer {
             });
         }
     }
+}
 
-    fn flush_pes(&mut self) -> Option<VideoAccessUnit> {
-        let mut pes = std::mem::take(&mut self.pes_buf);
-        if let Some(length) = pes_total_length(&pes) {
-            if pes.len() < length {
-                return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartCodePrefix {
+    Present(usize),
+    Absent,
+    NeedMore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoPesStart {
+    Ignore,
+    Append,
+    EmitAndStart,
+    Wait,
+}
+
+fn start_code_prefix(data: &[u8]) -> StartCodePrefix {
+    let mut zeros = 0_usize;
+    for (idx, &byte) in data.iter().enumerate() {
+        if byte == 0 {
+            zeros += 1;
+            if zeros > 4 {
+                return StartCodePrefix::Absent;
             }
-            pes.truncate(length);
+            continue;
         }
-        let (payload, pts_90khz) = pes_payload(&pes, |id| (0xe0..=0xef).contains(&id))?;
-        let prefix_len = pes.len() - payload.len();
-        pes.drain(..prefix_len);
-        let annex_b = pes;
-        let codec = self
-            .video_codec
-            .unwrap_or_else(|| infer_codec_from_annex_b(&annex_b));
-        let is_keyframe = contains_keyframe(codec, &annex_b);
-        Some(VideoAccessUnit {
-            codec,
-            pts_90khz,
-            is_keyframe,
-            annex_b,
-        })
+        if byte == 1 && zeros >= 2 {
+            return StartCodePrefix::Present(idx + 1);
+        }
+        return StartCodePrefix::Absent;
     }
+    if zeros <= 4 {
+        StartCodePrefix::NeedMore
+    } else {
+        StartCodePrefix::Absent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NalBoundary {
+    PictureStart,
+    SliceContinuation,
+    NonPicture,
+    NeedMore,
+}
+
+fn nal_boundary(nal: &[u8], codec: VideoCodec) -> NalBoundary {
+    let Some(&header) = nal.first() else {
+        return NalBoundary::NeedMore;
+    };
+    match codec {
+        VideoCodec::H264 => {
+            let nal_type = header & 0x1f;
+            if matches!(nal_type, 7..=9) {
+                return NalBoundary::PictureStart;
+            }
+            if (1..=5).contains(&nal_type) {
+                let Some(&first_byte) = nal.get(1) else {
+                    return NalBoundary::NeedMore;
+                };
+                // ue(v) 第一位为 1 即 first_mb_in_slice == 0。
+                return if (first_byte & 0x80) != 0 {
+                    NalBoundary::PictureStart
+                } else {
+                    NalBoundary::SliceContinuation
+                };
+            }
+            NalBoundary::NonPicture
+        }
+        VideoCodec::Hevc => {
+            if nal.len() < 2 {
+                return NalBoundary::NeedMore;
+            }
+            let nal_type = (header >> 1) & 0x3f;
+            if matches!(nal_type, 32..=35) {
+                return NalBoundary::PictureStart;
+            }
+            if nal_type <= 31 {
+                let Some(&first_byte) = nal.get(2) else {
+                    return NalBoundary::NeedMore;
+                };
+                // first_slice_segment_in_pic_flag 位于 NAL header 后第一位。
+                return if (first_byte & 0x80) != 0 {
+                    NalBoundary::PictureStart
+                } else {
+                    NalBoundary::SliceContinuation
+                };
+            }
+            NalBoundary::NonPicture
+        }
+    }
+}
+
+fn classify_video_pes_start(
+    prefix: &[u8],
+    codec: VideoCodec,
+    current_nonempty: bool,
+    current_has_vcl: bool,
+) -> VideoPesStart {
+    match scan_video_payload(prefix, codec) {
+        VideoPayloadScan::MidNal => {
+            if current_nonempty {
+                VideoPesStart::Append
+            } else {
+                VideoPesStart::Ignore
+            }
+        }
+        VideoPayloadScan::NeedMore | VideoPayloadScan::NonPicture => VideoPesStart::Wait,
+        VideoPayloadScan::SliceContinuation => {
+            if !current_nonempty || !current_has_vcl {
+                // 图不能从非首 slice 开始；丢到新图起点，避免把残缺 IDR 当关键帧。
+                VideoPesStart::Ignore
+            } else {
+                VideoPesStart::Append
+            }
+        }
+        VideoPayloadScan::PictureStart => {
+            if current_nonempty && current_has_vcl {
+                VideoPesStart::EmitAndStart
+            } else {
+                VideoPesStart::Append
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoPayloadScan {
+    PictureStart,
+    SliceContinuation,
+    NonPicture,
+    NeedMore,
+    MidNal,
+}
+
+fn scan_video_payload(data: &[u8], codec: VideoCodec) -> VideoPayloadScan {
+    let mut offset = 0_usize;
+    loop {
+        let start = match start_code_prefix(&data[offset..]) {
+            StartCodePrefix::Present(len) => offset + len,
+            StartCodePrefix::Absent => {
+                return if offset == 0 {
+                    VideoPayloadScan::MidNal
+                } else {
+                    VideoPayloadScan::NonPicture
+                };
+            }
+            StartCodePrefix::NeedMore => return VideoPayloadScan::NeedMore,
+        };
+        match nal_boundary(&data[start..], codec) {
+            NalBoundary::PictureStart => return VideoPayloadScan::PictureStart,
+            NalBoundary::SliceContinuation => return VideoPayloadScan::SliceContinuation,
+            NalBoundary::NeedMore => return VideoPayloadScan::NeedMore,
+            NalBoundary::NonPicture => {
+                // 前缀 SEI 等非图 NAL 不决定图边界，继续找后续有效 NAL。
+                let Some(next) = find_start_code(&data[start + 1..]) else {
+                    return VideoPayloadScan::NonPicture;
+                };
+                offset = start + 1 + next;
+            }
+        }
+    }
+}
+
+fn find_start_code(data: &[u8]) -> Option<usize> {
+    data.windows(3)
+        .position(|window| window == [0, 0, 1])
+}
+
+fn payload_contains_picture_start(data: &[u8], codec: VideoCodec) -> bool {
+    split_annex_b_nalus(data).into_iter().any(|nalu| {
+        let Some(&header) = nalu.first() else {
+            return false;
+        };
+        let is_vcl = match codec {
+            VideoCodec::H264 => (1..=5).contains(&(header & 0x1f)),
+            VideoCodec::Hevc => ((header >> 1) & 0x3f) <= 31,
+        };
+        is_vcl && nal_boundary(nalu, codec) == NalBoundary::PictureStart
+    })
+}
+
+fn payload_contains_vcl(data: &[u8], codec: VideoCodec) -> bool {
+    split_annex_b_nalus(data).into_iter().any(|nalu| {
+        let Some(&header) = nalu.first() else {
+            return false;
+        };
+        match codec {
+            VideoCodec::H264 => (1..=5).contains(&(header & 0x1f)),
+            VideoCodec::Hevc => ((header >> 1) & 0x3f) <= 31,
+        }
+    })
+}
+
+fn video_pes_payload_info(pes: &[u8]) -> Option<(usize, Option<u64>)> {
+    if pes.len() < 9 || pes[..3] != [0, 0, 1] || !(0xe0..=0xef).contains(&pes[3]) {
+        return None;
+    }
+    let header_data_len = usize::from(pes[8]);
+    let payload_start = 9 + header_data_len;
+    if payload_start >= pes.len() {
+        return None;
+    }
+    let pts = if matches!(pes[7] >> 6, 2 | 3) && header_data_len >= 5 {
+        parse_pts(&pes[9..14])
+    } else {
+        None
+    };
+    Some((payload_start, pts))
 }
 
 fn pes_payload(pes: &[u8], valid_id: impl FnOnce(u8) -> bool) -> Option<(&[u8], Option<u64>)> {
@@ -501,10 +895,11 @@ fn contains_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
         let Some(&b0) = nalu.first() else {
             return false;
         };
-        match codec {
+        let is_keyframe_nal = match codec {
             VideoCodec::H264 => b0 & 0x1f == 5,
             VideoCodec::Hevc => matches!((b0 >> 1) & 0x3f, 16..=21),
-        }
+        };
+        is_keyframe_nal && nal_boundary(nalu, codec) == NalBoundary::PictureStart
     })
 }
 
@@ -573,6 +968,113 @@ mod tests {
             0, // CRC placeholder
         ];
         ts_packet(pmt_pid, true, &sec)
+    }
+
+    fn packetize_ts_payload(payload: &[u8], pusi: bool, cc: &mut u8) -> [u8; TS_PACKET_SIZE] {
+        let mut pkt = [0xff_u8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = u8::from(pusi) << 6 | 0x01;
+        pkt[2] = 0x01;
+        if payload.len() == 184 {
+            pkt[3] = 0x10 | (*cc & 0x0f);
+            pkt[4..].copy_from_slice(payload);
+        } else {
+            debug_assert!(!payload.is_empty() && payload.len() < 184);
+            pkt[3] = 0x30 | (*cc & 0x0f);
+            let adapt_len = 183 - payload.len();
+            pkt[4] = u8::try_from(adapt_len).unwrap();
+            if adapt_len >= 1 {
+                pkt[5] = 0; // adaptation flags
+                pkt[6..5 + adapt_len].fill(0xff);
+            }
+            let start = 5 + adapt_len;
+            pkt[start..start + payload.len()].copy_from_slice(payload);
+        }
+        *cc = (*cc + 1) & 0x0f;
+        pkt
+    }
+
+    fn packetize_video_pes(pes: &[u8], cc: &mut u8) -> Vec<[u8; TS_PACKET_SIZE]> {
+        pes.chunks(184)
+            .enumerate()
+            .map(|(index, chunk)| packetize_ts_payload(chunk, index == 0, cc))
+            .collect()
+    }
+
+    fn rtp_packet(sequence: u16, ts_payload: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(12 + ts_payload.len());
+        pkt.extend_from_slice(&[0x80, 33]);
+        pkt.extend_from_slice(&sequence.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        pkt.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        pkt.extend_from_slice(ts_payload);
+        pkt
+    }
+
+    fn hevc_idr_annex_b(size: usize) -> Vec<u8> {
+        let mut data = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, // SPS
+            0, 0, 0, 1, 0x44, 0x01, 0xc0, // PPS
+            0, 0, 0, 1, 0x26, 0x01, 0x80, // IDR_W_RADL, first slice
+        ];
+        assert!(data.len() <= size);
+        data.resize(size, 0xaa);
+        data
+    }
+
+    fn hevc_delta_annex_b(size: usize) -> Vec<u8> {
+        let mut data = vec![0, 0, 0, 1, 0x02, 0x01, 0x80]; // TRAIL_R, first slice
+        assert!(data.len() <= size);
+        data.resize(size, 0xbb);
+        data
+    }
+
+    fn unbounded_video_pes(annex_b: &[u8], with_pts: bool) -> Vec<u8> {
+        let mut pes = vec![
+            0,
+            0,
+            1,
+            0xe0,
+            0,
+            0,
+            0x80,
+            if with_pts { 0x80 } else { 0 },
+            if with_pts { 5 } else { 0 },
+        ];
+        if with_pts {
+            pes.extend_from_slice(&[0x21, 0x00, 0x05, 0xbf, 0x21]);
+        }
+        pes.extend_from_slice(annex_b);
+        pes
+    }
+
+    fn bounded_video_pes(annex_b: &[u8], with_pts: bool) -> Vec<u8> {
+        let header_extra = if with_pts { 8 } else { 3 };
+        let length = u16::try_from(header_extra + annex_b.len()).unwrap();
+        let mut pes = vec![
+            0,
+            0,
+            1,
+            0xe0,
+            length.to_be_bytes()[0],
+            length.to_be_bytes()[1],
+            0x80,
+            if with_pts { 0x80 } else { 0 },
+            if with_pts { 5 } else { 0 },
+        ];
+        if with_pts {
+            pes.extend_from_slice(&[0x21, 0x00, 0x05, 0xbf, 0x21]);
+        }
+        pes.extend_from_slice(annex_b);
+        pes
+    }
+
+    fn feed_ts_packets(demux: &mut TsDemuxer, packets: &[[u8; TS_PACKET_SIZE]]) -> Vec<MediaAccessUnit> {
+        packets
+            .iter()
+            .flat_map(|packet| demux.push_media_packet(packet))
+            .collect()
     }
 
     #[test]
@@ -686,6 +1188,47 @@ mod tests {
     }
 
     #[test]
+    fn bounded_pes_with_leading_sei_still_emits_immediately() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+
+        let mut first = vec![
+            0, 0, 0, 1, 0x4e, 0x01, 0x05, 0x80, // prefix SEI
+        ];
+        first.extend_from_slice(&hevc_idr_annex_b(260));
+        let mut second = vec![0, 0, 0, 1, 0x4e, 0x01, 0x05, 0x80];
+        second.extend_from_slice(&hevc_delta_annex_b(260));
+        let mut cc = 0_u8;
+        let packets1 = packetize_video_pes(&bounded_video_pes(&first, true), &mut cc);
+        let packets2 = packetize_video_pes(&bounded_video_pes(&second, false), &mut cc);
+        assert!(packets1.len() > 1);
+
+        let mut out = Vec::new();
+        for packet in &packets1 {
+            out.extend(demux.push_media_packet(packet));
+        }
+        let [MediaAccessUnit::Video(video)] = out.as_slice() else {
+            panic!("expected bounded SEI-prefixed IDR to emit when complete");
+        };
+        assert!(video.is_keyframe);
+        assert_eq!(video.annex_b, first);
+
+        out.clear();
+        for packet in &packets2 {
+            out.extend(demux.push_media_packet(packet));
+        }
+        let [MediaAccessUnit::Video(video)] = out.as_slice() else {
+            panic!("expected bounded SEI-prefixed delta to emit when complete");
+        };
+        assert!(!video.is_keyframe);
+        assert_eq!(video.annex_b, second);
+        assert!(demux.flush().is_none());
+    }
+
+    #[test]
     fn demuxes_aac_and_pcm_from_the_pmt_audio_pid() {
         let pat = build_pat(0x1000);
         for (stream_type, stream_id, payload, codec, samples) in [
@@ -742,5 +1285,182 @@ mod tests {
             infer_codec_from_annex_b(&[0, 0, 0, 1, 0x42, 0x01, 0x01]),
             VideoCodec::Hevc
         );
+    }
+
+    #[test]
+    fn reassembles_a_large_hevc_idr_split_across_unbounded_pes_packets() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+
+        let annex = hevc_idr_annex_b(400);
+        // Split inside the IDR NAL: the second PES starts mid-NAL without a start code.
+        let pes1 = unbounded_video_pes(&annex[..150], true);
+        let pes2 = unbounded_video_pes(&annex[150..], false);
+        let pes3 = unbounded_video_pes(&hevc_delta_annex_b(40), false);
+        let mut cc = 0_u8;
+        let packets1 = packetize_video_pes(&pes1, &mut cc);
+        let packets2 = packetize_video_pes(&pes2, &mut cc);
+        let packets3 = packetize_video_pes(&pes3, &mut cc);
+
+        let units = feed_ts_packets(&mut demux, &packets1);
+        assert_eq!(units, [], "first PES fragment must not be emitted alone");
+
+        let units = feed_ts_packets(&mut demux, &packets2);
+        assert_eq!(units, [], "continuation PES must join the same AU");
+
+        let units = feed_ts_packets(&mut demux, &packets3);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected the complete IDR AU at the next PES boundary");
+        };
+        assert_eq!(video.codec, VideoCodec::Hevc);
+        assert!(video.is_keyframe);
+        assert_eq!(video.pts_90khz, Some(90_000));
+        assert_eq!(video.annex_b, annex);
+
+        let tail = demux.flush().expect("trailing delta frame");
+        assert!(!tail.is_keyframe);
+        assert_eq!(tail.annex_b, hevc_delta_annex_b(40));
+    }
+
+    #[test]
+    fn keeps_later_slice_pes_nals_in_the_same_picture() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+
+        let first = hevc_idr_annex_b(120);
+        let mut second_slice = vec![0, 0, 0, 1, 0x26, 0x01, 0x00];
+        second_slice.resize(50, 0xcc); // first_slice_segment_in_pic_flag = 0
+        let pes2 = unbounded_video_pes(&second_slice, false);
+        let pes3 = unbounded_video_pes(&hevc_delta_annex_b(32), false);
+        let mut cc = 0_u8;
+        let packets1 = packetize_video_pes(&unbounded_video_pes(&first, true), &mut cc);
+        let packets2 = packetize_video_pes(&pes2, &mut cc);
+        let packets3 = packetize_video_pes(&pes3, &mut cc);
+
+        assert_eq!(feed_ts_packets(&mut demux, &packets1), []);
+        assert_eq!(feed_ts_packets(&mut demux, &packets2), []);
+        let units = feed_ts_packets(&mut demux, &packets3);
+        let [MediaAccessUnit::Video(video)] = units.as_slice() else {
+            panic!("expected one picture with both slices");
+        };
+        let mut expected = first;
+        expected.extend_from_slice(&second_slice);
+        assert_eq!(video.annex_b, expected);
+        assert!(video.is_keyframe);
+        assert_eq!(video.pts_90khz, Some(90_000));
+    }
+
+    #[test]
+    fn orphan_later_keyframe_slice_is_not_emitted_as_a_keyframe() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+
+        let mut orphan_slice = vec![0, 0, 0, 1, 0x26, 0x01, 0x00];
+        orphan_slice.resize(40, 0xdd); // first_slice_segment_in_pic_flag = 0
+        let mut cc = 0_u8;
+        let packets = packetize_video_pes(&unbounded_video_pes(&orphan_slice, true), &mut cc);
+        assert_eq!(feed_ts_packets(&mut demux, &packets), []);
+        assert!(demux.flush().is_none());
+    }
+
+    #[test]
+    fn rtp_sequence_gap_drops_truncated_idr_and_waits_for_a_keyframe() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+
+        let annex = hevc_idr_annex_b(400);
+        let pes1 = unbounded_video_pes(&annex[..150], true);
+        let pes2 = unbounded_video_pes(&annex[150..], false);
+        let delta = bounded_video_pes(&hevc_delta_annex_b(40), false);
+        let keyframe = bounded_video_pes(&hevc_idr_annex_b(120), true);
+        let delta_after = bounded_video_pes(&hevc_delta_annex_b(44), false);
+        let mut cc = 0_u8;
+        let packets1 = packetize_video_pes(&pes1, &mut cc);
+        // Simulate 16 lost TS/RTP packets between PES1 and PES2. The 4-bit TS
+        // continuity counter still lines up (16 wraps back to 0), so only the
+        // RTP sequence gap can catch this loss.
+        assert_eq!(packets1.len(), 1);
+        let packets2 = packetize_video_pes(&pes2, &mut cc);
+        let packets_delta = packetize_video_pes(&delta, &mut cc);
+        let packets_keyframe = packetize_video_pes(&keyframe, &mut cc);
+        let packets_delta_after = packetize_video_pes(&delta_after, &mut cc);
+
+        let mut out = Vec::new();
+        for packet in &packets1 {
+            out.extend(demux.push_media_packet(&rtp_packet(100, packet)));
+        }
+        assert_eq!(out, []);
+        assert!(!demux.take_video_gap());
+
+        let mut seq = 117_u16; // gap of 16 from 100 after PES1's seq=100
+        for packet in &packets2 {
+            out.extend(demux.push_media_packet(&rtp_packet(seq, packet)));
+            seq = seq.wrapping_add(1);
+        }
+        // Old behavior flushed PES1 as a truncated IDR at PES2's PUSI; now the
+        // gap clears the in-flight AU before any truncated frame is emitted.
+        assert_eq!(out, []);
+        assert!(demux.take_video_gap());
+        assert!(!demux.take_video_gap());
+
+        for packet in &packets_delta {
+            out.extend(demux.push_media_packet(&rtp_packet(seq, packet)));
+            seq = seq.wrapping_add(1);
+        }
+        assert_eq!(out, [], "delta must be dropped until the next keyframe");
+
+        for packet in &packets_keyframe {
+            out.extend(demux.push_media_packet(&rtp_packet(seq, packet)));
+            seq = seq.wrapping_add(1);
+        }
+        let [MediaAccessUnit::Video(video)] = out.as_slice() else {
+            panic!("expected the recovery keyframe");
+        };
+        assert!(video.is_keyframe);
+        assert_eq!(video.pts_90khz, Some(90_000));
+        assert_eq!(video.annex_b, hevc_idr_annex_b(120));
+
+        out.clear();
+        for packet in &packets_delta_after {
+            out.extend(demux.push_media_packet(&rtp_packet(seq, packet)));
+        }
+        let [MediaAccessUnit::Video(video)] = out.as_slice() else {
+            panic!("delta after recovery keyframe must flow again");
+        };
+        assert!(!video.is_keyframe);
+        assert_eq!(video.annex_b, hevc_delta_annex_b(44));
+    }
+
+    #[test]
+    fn rtp_sequence_wraps_and_ignores_duplicate_packets() {
+        let mut demux = TsDemuxer::new();
+        let pat = build_pat(0x1000);
+        let pmt = build_pmt(0x1000, STREAM_TYPE_HEVC, 0x0101);
+        assert_eq!(demux.push_media_packet(&pat), []);
+        assert_eq!(demux.push_media_packet(&pmt), []);
+        let mut cc = 0_u8;
+        let delta1 = bounded_video_pes(&hevc_delta_annex_b(32), false);
+        let delta2 = bounded_video_pes(&hevc_delta_annex_b(36), false);
+        let packets1 = packetize_video_pes(&delta1, &mut cc);
+        let packets2 = packetize_video_pes(&delta2, &mut cc);
+
+        let first = demux.push_media_packet(&rtp_packet(65_535, &packets1[0]));
+        assert_eq!(first.len(), 1);
+        assert_eq!(demux.push_media_packet(&rtp_packet(65_535, &packets1[0])), []);
+        let second = demux.push_media_packet(&rtp_packet(0, &packets2[0]));
+        assert_eq!(second.len(), 1);
+        assert!(!demux.take_video_gap());
     }
 }

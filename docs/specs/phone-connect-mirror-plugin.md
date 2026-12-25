@@ -168,6 +168,16 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
 - daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「daemon 源码仓库化 / 产物分发」。
 
+### 投屏码流完整性（RTP / TS / PES）
+
+`mc-mirror` 的 `TsDemuxer` 负责在把视频 AU 交给 daemon ring 之前消除分片与传输异常；坏帧不得进入 UI 解码器：
+
+- 视频 AU 以 Annex-B NAL / slice 边界聚合，而不是直接把单个 PES 当作 AU：HEVC 以 `first_slice_segment_in_pic_flag == 1`（以及 AUD/VPS/SPS/PPS 在已有 VCL 之后）区分新图，H.264 以 `first_mb_in_slice == 0`（以及 AUD/SPS/PPS 在已有 VCL 之后）区分新图；无起始码的续段 PES 与后续 slice NAL 追加到当前 AU，参数集在尚无 VCL 时并入下一张图。大帧（如 >65535 字节的 HEVC IDR）拆成多个无长度 PES 时必须等到下一个 AU 边界或 `flush()` 才输出完整 AU，绝不把首个分片当作截断关键帧输出。
+- 有界 PES（`PES_packet_length != 0`）若自身包含新图起点且已收齐声明长度，保持到达最后一个 TS 包即输出的低延迟行为（即使前面带有 SEI 等非图 NAL）；它若不从新图起点开始则按续段处理。
+- 跟踪 RTP 16-bit sequence（含 65535→0 回绕）与 MPEG-TS 4-bit continuity counter。重复或窗口内的迟到/乱序 RTP 包忽略；前向序号跳变（覆盖 16 的整数倍 TS 丢包导致的 continuity 盲区）或大幅回退视为丢包。continuity 不连续同样视为丢包。
+- 丢包立即丢弃在途 PES 缓冲与正在聚合的 AU，置 `video_gap`（触发 `wfd_rtsp` 既有的 500ms 节流 `request-idr`），并进入等待关键帧状态：在收到完整关键帧 AU 之前丢弃所有 delta AU，避免残缺 GOP 进入 `AuRingBuffer` / watcher。第一条恢复的关键帧完整输出后回到正常转发。
+- 验收场景：多 PES 拼接的大 HEVC IDR 在下一个 AU 边界前不输出，恢复后完整输出且使用首 PES 的 PTS；RTP 序号跳变（含 16 个 TS 包丢失）时不输出截断 IDR、delta 被丢弃、下一完整关键帧恢复；RTP 序号回绕连续接受；带前缀 SEI 的有界 PES 仍在收齐时立即输出；现有有界 PES 即时输出、音频与 PAT/PMT 用例保持通过。
+
 ### 消费链路接入点
 
 1. `packages/shared/src/channels.ts`：`ServiceChannels.PhoneConnect`。

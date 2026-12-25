@@ -331,7 +331,7 @@ pub fn run_wfd_client_with_refresh(
                 && demux.take_video_gap();
             if lost_video {
                 last_gap_request = Some(Instant::now());
-                eprintln!("<- WFD video continuity gap, requesting IDR");
+                eprintln!("<- WFD video transport gap, requesting IDR");
             }
             if manual || lost_video {
                 let _ =
