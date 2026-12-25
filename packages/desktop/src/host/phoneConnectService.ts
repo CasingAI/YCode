@@ -13,31 +13,39 @@ import { Emitter } from "@zcode/rpc";
 import {
   IPhoneConnectService,
   type PhoneConnectErrorCode,
-  type PhoneConnectInputAction,
   type PhoneConnectStatus,
-  type PhoneConnectStreamInfo,
   type PhoneConnectVideoChunk,
 } from "@zcode/services";
 import {
-  AU_KIND_META,
-  AU_KIND_VIDEO,
-  AuStreamAssembler,
-  PHONE_CONNECT_HOST_CLIENT,
-  decodeDevicesReply,
-  encodeInputCommand,
-  type AuStreamFrame,
+  createServiceLogger,
   type ControlReply,
   type MirrorServeDaemon,
 } from "@zcode/services/node";
-import { createServiceLogger } from "@zcode/services/node";
-import { sortDevicesBySameAccount, toContractDevice } from "./phoneConnectDevices.js";
 import { createPhoneConnectLoginController } from "./phoneConnectLogin.js";
 import {
   createNodeDaemonPorts,
   type PhoneConnectDaemonPorts,
   type PhoneConnectStreamSocket,
 } from "./phoneConnectPorts.js";
-import { projectDaemonReply, sessionStopFailure } from "./phoneConnectProjection.js";
+import {
+  projectStatusBase,
+  projectStreamMetaStatus,
+} from "./phoneConnectProjection.js";
+import {
+  createPhoneConnectStream,
+  type PhoneConnectStreamController,
+} from "./phoneConnectStream.js";
+import {
+  createPhoneConnectServiceMethods,
+  hostCommand,
+  replyErrorCode,
+} from "./phoneConnectServiceMethods.js";
+import { refreshPhoneConnectStatus } from "./phoneConnectStatusRefresh.js";
+import {
+  pingPhoneConnectDaemon,
+  waitForPhoneConnectDaemon,
+} from "./phoneConnectDaemonProbe.js";
+import { disposePhoneConnectRuntime } from "./phoneConnectDispose.js";
 
 export {
   createNodeDaemonPorts,
@@ -47,21 +55,33 @@ export {
 
 const logger = createServiceLogger("phone-connect");
 
-/** daemon 就绪等待：stream.json 出现且 status ping 通的上限。 */
-const DAEMON_READY_TIMEOUT_MS = 15_000;
-/** 轮询间隔。 */
-const DAEMON_READY_POLL_MS = 100;
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
+/** 租约心跳：daemon 存续期间每 10 秒刷新一次 `last_seen`（TTL 30s）。 */
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
+/** watcher 意外断开后的重连退避：初始值与上限。 */
+const DEFAULT_STREAM_RECONNECT_INITIAL_MS = 500;
+const DEFAULT_STREAM_RECONNECT_MAX_MS = 5_000;
 
-/** 所有发往 daemon 的控制命令都带固定客户端 id（控制权租约归属桌面 Host）。 */
-function hostCommand(command: string, fields: Record<string, unknown> = {}): string {
-  return JSON.stringify({ command, client: PHONE_CONNECT_HOST_CLIENT, ...fields });
+/** 进程内 spawn 串行锁：多个窗口同时 ensureDaemon 时不各自删端点/起 daemon。 */
+let spawnQueue: Promise<void> = Promise.resolve();
+
+async function runWithSpawnLock<T>(task: () => Promise<T>): Promise<T> {
+  const previous = spawnQueue;
+  let release!: () => void;
+  spawnQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
 }
 
-/** daemon 拒绝命令时的错误码投影：租约被占（busy）独立成码，其余为命令失败。 */
-function replyErrorCode(reply: ControlReply): PhoneConnectErrorCode {
-  return reply.error === "busy" ? "busy" : "command-failed";
+function unrefTimer(timer: ReturnType<typeof setInterval>): void {
+  (timer as { unref?: () => void }).unref?.();
 }
 
 export interface PhoneConnectRuntimeOptions {
@@ -69,6 +89,12 @@ export interface PhoneConnectRuntimeOptions {
   resolveBinaryPath: () => string | undefined;
   /** daemonClient 端口；默认 Node 实现，测试注入替身。 */
   ports?: PhoneConnectDaemonPorts;
+  /** 租约心跳间隔；默认 10s，测试可注入更短值。 */
+  heartbeatIntervalMs?: number;
+  /** watcher 断线重连初始退避；默认 500ms，测试可注入更短值。 */
+  streamReconnectInitialMs?: number;
+  /** watcher 断线重连退避上限；默认 5s。 */
+  streamReconnectMaxMs?: number;
 }
 
 export interface PhoneConnectRuntime {
@@ -81,12 +107,26 @@ export function createPhoneConnectRuntime(
   options: PhoneConnectRuntimeOptions,
 ): PhoneConnectRuntime {
   const ports = options.ports ?? createNodeDaemonPorts();
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const streamReconnectInitialMs =
+    options.streamReconnectInitialMs ?? DEFAULT_STREAM_RECONNECT_INITIAL_MS;
+  const streamReconnectMaxMs =
+    options.streamReconnectMaxMs ?? DEFAULT_STREAM_RECONNECT_MAX_MS;
   // daemon 进程轴是本实例唯一的可变状态；会话事实每次从 daemon status 重新投影。
   let daemon: MirrorServeDaemon | null = null;
   let ownsDaemon = false;
   let exitListener: ((code: number | null) => void) | undefined;
   let ensureInFlight: Promise<PhoneConnectStatus> | null = null;
   let status: PhoneConnectStatus = { state: "stopped", streaming: false };
+  let disposed = false;
+  // daemon 是否可达（自己 spawn 或复用的外部实例）：心跳/重连的启用条件。
+  let daemonRunning = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatInFlight = false;
+  // 状态刷新 epoch：命令/停止/daemon 退出/meta 同步都会推进，旧 status 回复不得覆盖。
+  let stateEpoch = 0;
+  let refreshIssued = 0;
+  let refreshApplied = 0;
   // 本地账号哈希（getAccount 时缓存）：listDevices 用它把设备的广播哈希
   // 比对成 sameAccount。未查询过账号时为 undefined（全部 unknown）。
   let cachedUidHash: string | undefined;
@@ -95,14 +135,14 @@ export function createPhoneConnectRuntime(
   // 已上报过的会话异常结束事件序号（daemon status 的 state_seq）：同一条
   // Stopped 只报一次错，重开面板/状态刷新不重复翻旧账。
   let lastHandledStopSeq: number | null = null;
-  // stream watcher：openStream 计数驱动；计数归零断开 TCP，daemon 侧不感知差异。
-  let streamRefCount = 0;
-  let streamSocket: PhoneConnectStreamSocket | null = null;
-  let streamAssembler = new AuStreamAssembler();
-  // openStreamSocket 建立中的标志：状态刷新补连与 openStream 并发时防重复连接。
-  let openingStream = false;
+  // stream watcher：由独立控制器管理订阅计数、重连、meta 闸门与 socket 生命周期。
+  let stream!: PhoneConnectStreamController;
   const onDidChangeStatus = new Emitter<PhoneConnectStatus>();
   const onVideo = new Emitter<PhoneConnectVideoChunk>();
+
+  const bumpStateEpoch = (): void => {
+    stateEpoch += 1;
+  };
 
   const publish = (next: PhoneConnectStatus): PhoneConnectStatus => {
     status = next;
@@ -110,132 +150,179 @@ export function createPhoneConnectRuntime(
     return next;
   };
 
-  const fail = (code: PhoneConnectErrorCode, error: string): PhoneConnectStatus =>
+  function stopHeartbeat(): void {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  async function sendHeartbeat(): Promise<void> {
+    if (disposed || !daemonRunning || heartbeatInFlight) return;
+    heartbeatInFlight = true;
+    try {
+      // 心跳只刷新 daemon 侧 last_seen；不 publish、不改写状态投影。
+      await ports.sendCommand(hostCommand("status"), COMMAND_TIMEOUT_MS);
+    } catch {
+      // daemon 死亡由 child exit 回调或下一次命令暴露；心跳失败保持静默。
+    } finally {
+      heartbeatInFlight = false;
+    }
+  }
+
+  function startHeartbeat(): void {
+    if (heartbeatTimer !== null || disposed || !daemonRunning || heartbeatIntervalMs <= 0) return;
+    const timer = setInterval(() => {
+      void sendHeartbeat();
+    }, heartbeatIntervalMs);
+    unrefTimer(timer);
+    heartbeatTimer = timer;
+  }
+
+  function setDaemonRunning(available: boolean): void {
+    daemonRunning = available;
+    if (available) {
+      startHeartbeat();
+    } else {
+      stopHeartbeat();
+      stream?.clearReconnect();
+    }
+  }
+
+  const fail = (code: PhoneConnectErrorCode, error: string): PhoneConnectStatus => {
+    bumpStateEpoch();
     // daemon 不可达/已退出时会话事实随之归零：保留 streaming=true 会让面板把
     // 冻结画面当活流渲染（错误卡片只出现在非投屏视图，用户看不到任何提示）。
-    code === "daemon-failed"
-      ? publish({ state: "error", streaming: false, errorCode: code, error })
-      : publish({ ...projectBase(), state: "error", errorCode: code, error });
-
-  /** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
-  function projectBase(): Pick<PhoneConnectStatus, "streaming" | "stream"> {
-    return status.streaming && status.stream
-      ? { streaming: true, stream: status.stream }
-      : { streaming: false };
-  }
+    if (code === "daemon-failed") {
+      setDaemonRunning(false);
+      void stream?.closeSocket();
+      return publish({ state: "error", streaming: false, errorCode: code, error });
+    }
+    return publish({ ...projectStatusBase(status), state: "error", errorCode: code, error });
+  };
 
   /** 用 daemon `status` 回复刷新会话事实；daemon 不可达时保留原投影（进程轴由调用方负责）。 */
-  async function refreshFromDaemon(): Promise<PhoneConnectStatus> {
-    try {
-      const reply = await ports.sendCommand(hostCommand("status"));
-      if (reply.ok !== true) {
-        return status;
+  const refreshFromDaemon = (): Promise<PhoneConnectStatus> =>
+    refreshPhoneConnectStatus({
+      ports,
+      isDisposed: () => disposed,
+      getEpoch: () => stateEpoch,
+      nextRequestSeq: () => ++refreshIssued,
+      shouldDiscard: (requestSeq) => requestSeq < refreshApplied,
+      markApplied: (requestSeq) => {
+        refreshApplied = requestSeq;
+      },
+      isDaemonRunning: () => daemonRunning,
+      setDaemonRunning,
+      retryStream: () => stream.retry(),
+      getStatus: () => status,
+      getLastStopSeq: () => lastHandledStopSeq,
+      setLastStopSeq: (seq) => {
+        lastHandledStopSeq = seq;
+      },
+      publish,
+    });
+
+  // 会话事实（stream meta）与 watcher 控制器：meta 同步投影并推进 epoch，
+  // 再异步 refresh 校准 controlOwner/locked 等字段。
+  stream = createPhoneConnectStream({
+    ports,
+    isDaemonRunning: () => daemonRunning,
+    isDisposed: () => disposed,
+    onMeta(meta, flushQueued) {
+      bumpStateEpoch();
+      if (meta === null) {
+        publish({ state: "running", streaming: false });
+        void refreshFromDaemon();
+        return;
       }
-      // 状态刷新是 watcher socket 的自愈时机：面板先开、daemon 后起（连接优先
-      // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
-      void tryOpenStreamSocket();
-      const projection = projectDaemonReply(reply, status.stream);
-      const stopFailure = projection.streaming ? undefined : sessionStopFailure(reply);
-      if (stopFailure) {
-        if (
-          stopFailure.seq !== null &&
-          lastHandledStopSeq !== null &&
-          stopFailure.seq < lastHandledStopSeq
-        ) {
-          // state_seq 回退 = 换了新 daemon（计数从 0 重来）：旧去重记录作废，
-          // 否则新实例的 Stopped 可能恰好撞上旧序号被当成「已报过」。
-          lastHandledStopSeq = null;
+      const previous = status.stream;
+      const streamInfo =
+        previous !== undefined &&
+        previous.codec === meta.codec &&
+        previous.width === meta.width &&
+        previous.height === meta.height
+          ? previous
+          : meta;
+      publish(projectStreamMetaStatus(status, streamInfo));
+      flushQueued();
+      logger.info("stream meta 更新", { ...meta });
+      void refreshFromDaemon();
+    },
+    onVideo: (chunk) => onVideo.fire(chunk),
+    reconnectInitialMs: streamReconnectInitialMs,
+    reconnectMaxMs: streamReconnectMaxMs,
+  });
+
+  const spawnDaemon = (): Promise<PhoneConnectStatus> =>
+    runWithSpawnLock(async () => {
+      if (disposed) return status;
+      // 等锁期间其他窗口可能已经起好 daemon：锁内二次 ping，复用而不是再 spawn 一个。
+      if (await pingPhoneConnectDaemon(ports)) {
+        if (disposed) return status;
+        logger.info("复用已运行的 mirror-serve daemon（spawn 串行锁内探测）");
+        setDaemonRunning(true);
+        bumpStateEpoch();
+        return publish({ ...projectStatusBase(status), state: "running" });
+      }
+      if (disposed) return status;
+      const binaryPath = options.resolveBinaryPath();
+      if (!binaryPath) {
+        return fail("binary-missing", "未找到 mcl 二进制（ZCODE_PHONE_CONNECT_BINARY）");
+      }
+      bumpStateEpoch();
+      // 陈旧端点文件会让新 daemon bind 失败或客户端连到死端口：spawn 前清一次。
+      await ports.removeStaleEndpoints();
+      if (disposed) return status;
+      // 新 daemon 实例的 state_seq 从 0 重新计数：旧实例的去重记录作废。
+      lastHandledStopSeq = null;
+      const handle = ports.spawnDaemon(binaryPath);
+      daemon = handle;
+      ownsDaemon = true;
+      exitListener = (code) => {
+        // 意外退出只影响进程轴；这是 daemon 事件回调，不是 stopDaemon 的正常路径。
+        if (daemon === handle) {
+          daemon = null;
+          ownsDaemon = false;
+          fail("daemon-failed", `mirror-serve daemon 意外退出（code=${code ?? "unknown"}）`);
         }
-        const alreadyReported = stopFailure.seq !== null && stopFailure.seq === lastHandledStopSeq;
-        if (!alreadyReported) {
-          if (stopFailure.seq !== null) lastHandledStopSeq = stopFailure.seq;
-          return publish({
-            state: "error",
-            streaming: false,
-            errorCode: "command-failed",
-            error: stopFailure.reason,
-          });
-        }
+      };
+      handle.onExit(exitListener);
+      logger.info("mirror-serve daemon 已 spawn", { pid: handle.pid });
+      const ready = await waitForPhoneConnectDaemon(ports, () => disposed);
+      if (disposed) return status;
+      if (ready) {
+        setDaemonRunning(true);
+        bumpStateEpoch();
+        return publish({ ...projectStatusBase(status), state: "running" });
       }
-      // 不 spread 旧 status：错误态里的 errorCode/error 不能被带进 running
-      // 投影（错误只在 state==="error" 时有效）。
-      return publish({ state: "running", ...projection });
-    } catch (cause: unknown) {
-      logger.warn("status 查询失败", {
-        message: cause instanceof Error ? cause.message : String(cause),
-      });
-      return status;
-    }
-  }
-
-  /** 等待 daemon 就绪：stream 端点文件出现且 status ping 通。 */
-  async function waitDaemonReady(): Promise<boolean> {
-    const deadline = Date.now() + DAEMON_READY_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      try {
-        const reply = await ports.sendCommand(hostCommand("status"), 2_000);
-        if (reply.ok === true) return true;
-      } catch {
-        // 端点文件可能还没写出来；按轮询间隔继续等。
-      }
-      await new Promise((resolve) => setTimeout(resolve, DAEMON_READY_POLL_MS));
-    }
-    return false;
-  }
-
-  const pingControl = async (): Promise<boolean> => {
-    try {
-      const reply = await ports.sendCommand(hostCommand("status"), 2_000);
-      return reply.ok === true;
-    } catch {
-      return false;
-    }
-  };
-
-  const spawnDaemon = async (): Promise<PhoneConnectStatus> => {
-    const binaryPath = options.resolveBinaryPath();
-    if (!binaryPath) {
-      return fail("binary-missing", "未找到 mcl 二进制（ZCODE_PHONE_CONNECT_BINARY）");
-    }
-    // 陈旧端点文件会让新 daemon bind 失败或客户端连到死端口：spawn 前清一次。
-    await ports.removeStaleEndpoints();
-    // 新 daemon 实例的 state_seq 从 0 重新计数：旧实例的去重记录作废。
-    lastHandledStopSeq = null;
-    const handle = ports.spawnDaemon(binaryPath);
-    daemon = handle;
-    ownsDaemon = true;
-    exitListener = (code) => {
-      // 意外退出只影响进程轴；这是 daemon 事件回调，不是 stopDaemon 的正常路径。
-      if (daemon === handle) {
-        daemon = null;
-        ownsDaemon = false;
-        void closeStreamSocket();
-        fail("daemon-failed", `mirror-serve daemon 意外退出（code=${code ?? "unknown"}）`);
-      }
-    };
-    handle.onExit(exitListener);
-    logger.info("mirror-serve daemon 已 spawn", { pid: handle.pid });
-    if (await waitDaemonReady()) {
-      return publish({ ...projectBase(), state: "running" });
-    }
-    return fail("daemon-failed", "mirror-serve daemon 启动超时（端点未就绪）");
-  };
+      return fail("daemon-failed", "mirror-serve daemon 启动超时（端点未就绪）");
+    });
 
   const ensureDaemon = async (): Promise<PhoneConnectStatus> => {
     // 幂等：并发调用共用同一次握手，不产生两个 daemon。
     if (ensureInFlight) return ensureInFlight;
     ensureInFlight = (async () => {
-      if (status.state === "running" && (await pingControl())) {
+      if (disposed) return status;
+      if (status.state === "running" && (await pingPhoneConnectDaemon(ports))) {
+        if (disposed) return status;
         // 已就绪且事实未变：不重复 publish（设备列表轮询每 2 秒会走到这里，
         // 无谓广播只会让 UI 反复重渲染）。
+        setDaemonRunning(true);
         return status;
       }
-      if (await pingControl()) {
+      if (disposed) return status;
+      if (await pingPhoneConnectDaemon(ports)) {
+        if (disposed) return status;
         // 复用现有实例（含用户手工启动的 daemon）：不接管，只标记 running。
         logger.info("复用已运行的 mirror-serve daemon");
-        return publish({ ...projectBase(), state: "running" });
+        setDaemonRunning(true);
+        bumpStateEpoch();
+        return publish({ ...projectStatusBase(status), state: "running" });
       }
-      await closeStreamSocket();
+      if (disposed) return status;
+      await stream.closeSocket();
+      if (disposed) return status;
       return spawnDaemon();
     })();
     try {
@@ -271,16 +358,11 @@ export function createPhoneConnectRuntime(
     if (ensured.state !== "running") {
       throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
     }
+    // 命令会改变 daemon 状态：先推进 epoch，让此前的 status 刷新回复失效。
+    bumpStateEpoch();
     await sendCommandOrFail(commandLine);
     await refreshFromDaemon();
   };
-
-  function closeStreamSocket(): Promise<void> {
-    streamSocket?.destroy();
-    streamSocket = null;
-    streamAssembler.reset();
-    return Promise.resolve();
-  }
 
   /**
    * 登录成功后停掉自己 spawn 的 daemon：daemon 启动时读取小米账号/证书材料，
@@ -294,6 +376,8 @@ export function createPhoneConnectRuntime(
       return;
     }
     pendingDaemonRestart = false;
+    bumpStateEpoch();
+    setDaemonRunning(false);
     try {
       await ports.sendCommand(hostCommand("shutdown"));
     } catch {
@@ -302,7 +386,7 @@ export function createPhoneConnectRuntime(
     daemon?.kill();
     daemon = null;
     ownsDaemon = false;
-    await closeStreamSocket();
+    await stream.closeSocket();
     publish({ state: "stopped", streaming: false });
   };
 
@@ -315,94 +399,21 @@ export function createPhoneConnectRuntime(
     },
   });
 
-  const openStreamSocket = async (): Promise<void> => {
-    const port = await ports.readStreamPort();
-    if (port === null) {
-      throw new Error("stream 端点不存在（daemon 未就绪）");
-    }
-    const socket = await ports.openStreamSocket(port);
-    const assembler = new AuStreamAssembler();
-    streamAssembler = assembler;
-    socket.on("data", (chunk) => {
-      assembler.push(chunk, (frame: AuStreamFrame) => {
-        if (frame.kind === AU_KIND_META) {
-          // meta 变化（分辨率/编码）经状态事件下发给前端，前端据此 reconfigure 解码器。
-          try {
-            const meta = JSON.parse(
-              new TextDecoder().decode(frame.payload),
-            ) as PhoneConnectStreamInfo;
-            void refreshFromDaemon();
-            logger.info("stream meta 更新", { ...meta });
-          } catch {
-            // meta 损坏不致命：下次 meta 或 status 查询会覆盖。
-          }
-          return;
-        }
-        if (frame.kind === AU_KIND_VIDEO) {
-          // tuple payload：Uint8Array 必须是数组元素才走零拷贝序列化（见契约注释）。
-          onVideo.fire([frame.seq, (frame.flags & 0b1) !== 0, frame.payload]);
-        }
-      });
-    });
-    socket.on("close", () => {
-      if (streamSocket === socket) {
-        streamSocket = null;
-      }
-    });
-    socket.on("error", (cause) => {
-      logger.warn("stream watcher 连接错误", { message: cause.message });
-    });
-    streamSocket = socket;
-  };
-
-  /**
-   * 订阅意愿驱动的 socket 建立：幂等、防并发，失败不抛——面板先开、daemon 后起
-   * 是连接优先面板的标准时序，此时 stream 端点还不存在；订阅计数保留，
-   * daemon 就绪后的每次状态刷新（refreshFromDaemon）都会重试补连。
-   */
-  const tryOpenStreamSocket = (): Promise<void> => {
-    if (streamRefCount === 0 || streamSocket !== null || openingStream) {
-      return Promise.resolve();
-    }
-    openingStream = true;
-    return openStreamSocket()
-      .catch((cause: unknown) => {
-        logger.warn("stream watcher 暂不可连（待 daemon 就绪后补连）", {
-          message: cause instanceof Error ? cause.message : String(cause),
-        });
-      })
-      .finally(() => {
-        openingStream = false;
-      });
-  };
+  const methods = createPhoneConnectServiceMethods({
+    ports,
+    getStatus: () => status,
+    ensureDaemon,
+    runCommand,
+    refreshFromDaemon,
+    fail,
+    bumpStateEpoch,
+    isDisposed: () => disposed,
+    getCachedUidHash: () => cachedUidHash,
+    stream,
+  });
 
   const service: IPhoneConnectService = {
-    getStatus: () => Promise.resolve(status),
-    ensureDaemon,
-    async listDevices() {
-      const ensured = await ensureDaemon();
-      // 同 runCommand：daemon 未就绪时抛真实根因，不让 sendCommand 的
-      // "端点文件不存在"掩盖 binary-missing / 启动超时。
-      if (ensured.state !== "running") {
-        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
-      }
-      const reply = await ports.sendCommand(hostCommand("devices"), COMMAND_TIMEOUT_MS);
-      if (reply.ok !== true) {
-        const detail = typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令";
-        fail(replyErrorCode(reply), detail);
-        throw new Error(detail);
-      }
-      // sameAccount 比对 + 同账号优先排序（稳定：同组内保持发现顺序）。
-      return sortDevicesBySameAccount(
-        decodeDevicesReply(reply).map((device) => toContractDevice(device, cachedUidHash)),
-      );
-    },
-    async startMirror(target: string) {
-      // target 透传给 daemon：did:/name: 由 daemon 在发现快照里解析，ip:port 直连。
-      await runCommand(hostCommand("mirror-start", { peer: target }));
-      // 会话协商需要几百毫秒到数秒；立即刷新一次，后续 meta 事件继续推进 streaming。
-      return status;
-    },
+    ...methods,
     async stopMirror() {
       await runCommand(hostCommand("mirror-stop"));
       // 会话已关：补做登录成功时被投屏保护推迟的 daemon 重启（旧身份不可复用）。
@@ -418,6 +429,9 @@ export function createPhoneConnectRuntime(
         fail("command-failed", detail);
         throw new Error(detail);
       }
+      if (disposed) return status;
+      bumpStateEpoch();
+      setDaemonRunning(false);
       if (status.state === "running") {
         try {
           await ports.sendCommand(hostCommand("shutdown"));
@@ -428,29 +442,8 @@ export function createPhoneConnectRuntime(
       daemon?.kill();
       daemon = null;
       ownsDaemon = false;
-      await closeStreamSocket();
+      await stream.closeSocket();
       return publish({ state: "stopped", streaming: false });
-    },
-    async input(action: PhoneConnectInputAction) {
-      // 注入是高频操作（每次 tap/swipe 一条命令）：不 ensureDaemon（投屏中
-      // daemon 必然在跑；未起时 sendCommand 自报「daemon 未运行」），也不
-      // 刷新 status——注入不改变会话/流事实，而每次刷新 publish 都会推动
-      // UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下
-      // 画面冻结/跳变。失败同样不改写状态投影：单次注入被拒不是会话事实
-      // （改了 status 会把徽章翻成「异常」，而投屏视图里看不到原因），只抛给
-      // 调用方记日志；进程/会话真的没了由 daemon 退出回调与 Stopped 事件归零流投影。
-      let reply: ControlReply;
-      try {
-        reply = await ports.sendCommand(
-          encodeInputCommand(action, PHONE_CONNECT_HOST_CLIENT),
-          COMMAND_TIMEOUT_MS,
-        );
-      } catch (cause: unknown) {
-        throw new Error(cause instanceof Error ? cause.message : String(cause));
-      }
-      if (reply.ok !== true) {
-        throw new Error(typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令");
-      }
     },
     getAccount: async () => {
       const account = await loginController.getAccount();
@@ -460,18 +453,6 @@ export function createPhoneConnectRuntime(
     },
     startLogin: () => loginController.startLogin(),
     cancelLogin: () => loginController.cancelLogin(),
-    async openStream() {
-      streamRefCount += 1;
-      // 失败不抛也不回滚计数：订阅意愿已表达，daemon 就绪后由状态刷新补连
-      // （原先失败即抛会让「面板先开、daemon 后起」的时序永久黑屏且无提示）。
-      await tryOpenStreamSocket();
-    },
-    async closeStream() {
-      streamRefCount = Math.max(0, streamRefCount - 1);
-      if (streamRefCount === 0) {
-        await closeStreamSocket();
-      }
-    },
     onVideo: onVideo.event,
     onDidChangeStatus: onDidChangeStatus.event,
     onDidChangeLogin: loginController.onDidChangeLogin,
@@ -480,19 +461,28 @@ export function createPhoneConnectRuntime(
   return {
     service,
     async dispose() {
-      await closeStreamSocket();
-      onVideo.dispose();
-      onDidChangeStatus.dispose();
-      loginController.dispose();
-      if (ownsDaemon && daemon) {
-        try {
-          await ports.sendCommand(hostCommand("shutdown"));
-        } catch {
-          daemon.kill();
-        }
-        daemon = null;
-        ownsDaemon = false;
-      }
+      if (disposed) return;
+      disposed = true;
+      bumpStateEpoch();
+      const daemonReachable = daemonRunning;
+      await disposePhoneConnectRuntime({
+        ports,
+        ownsDaemon,
+        daemon,
+        daemonReachable,
+        previousStream: status.stream,
+        setDaemonRunning,
+        closeStream: () => stream.closeSocket(),
+        disposeListeners: () => {
+          onVideo.dispose();
+          onDidChangeStatus.dispose();
+          loginController.dispose();
+        },
+        clearDaemon: () => {
+          daemon = null;
+          ownsDaemon = false;
+        },
+      });
     },
   };
 }

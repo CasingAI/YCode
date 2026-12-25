@@ -130,6 +130,13 @@ const PHONE_GUEST_BOOTSTRAP = `
     }
     return value;
   }
+  function requireDurationMs(value) {
+    var ms = requireNonNegativeInt(value, "ms");
+    if (ms > 2000) {
+      throw new TypeError("ms must be between 0 and 2000 milliseconds");
+    }
+    return ms;
+  }
   function requireNonEmptyString(value, name) {
     if (typeof value !== "string" || value.length === 0) {
       throw new TypeError(name + " must be a non-empty string");
@@ -153,7 +160,7 @@ const PHONE_GUEST_BOOTSTRAP = `
   var NAV_MAP = { "home": "home", "back": "back", "recents": "menu" };
   function durationArgs(position, ms) {
     var args = [requirePosition(position)];
-    if (ms !== undefined && ms !== null) args.push(requireNonNegativeInt(ms, "ms"));
+    if (ms !== undefined && ms !== null) args.push(requireDurationMs(ms));
     return args;
   }
   function devices() {

@@ -8,6 +8,7 @@ import {
   TID_PHONE_CONNECT_NAV_BACK,
   TID_PHONE_CONNECT_NAV_HOME,
   TID_PHONE_CONNECT_NAV_RECENTS,
+  TID_PHONE_CONNECT_RELEASE,
   TID_PHONE_CONNECT_RETRY,
   TID_PHONE_CONNECT_RETRY_DEVICE,
   TID_PHONE_CONNECT_SCREEN,
@@ -25,7 +26,6 @@ import {
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
-import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
 import {
@@ -33,10 +33,11 @@ import {
   errorHeadlineId,
   streamingStatusText,
 } from "@/phone-connect/PhoneConnectPanelParts.js";
+import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
+import { usePhoneCanvasInput } from "@/phone-connect/usePhoneCanvasInput.js";
 
-/** tap 与 swipe 的判定阈值：位移（canvas 显示像素）与按压时长。 */
-const SWIPE_DISTANCE_PX = 10;
-const LONG_PRESS_MS = 500;
+/** 桌面窗口的固定租约客户端标识（与 Host 的 PHONE_CONNECT_HOST_CLIENT 一致）。 */
+const DESKTOP_HOST_CLIENT = "desktop-host";
 /** 设备发现轮询间隔：mDNS 单轮发现通常 1–3 秒内出结果。 */
 const DEVICE_POLL_MS = 2000;
 
@@ -67,17 +68,6 @@ export function PhoneConnectDialog({
   const { intl } = useZCodeIntl();
   const service = useOptionalServices()?.phoneConnectService;
   const { status } = view;
-  const [decodeError, setDecodeError] = useState<string | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const decoderRef = useRef<PhoneScreenDecoder | null>(null);
-  // pointer 序列的中间态走 ref：注入判定不需要重渲染。
-  const pointerRef = useRef<{
-    id: number;
-    startX: number;
-    startY: number;
-    startAt: number;
-  } | null>(null);
-
   const errorMessage = status.error
     ? intl.formatMessage({ id: errorHeadlineId(status.errorCode) })
     : null;
@@ -86,111 +76,31 @@ export function PhoneConnectDialog({
   const streamCodec = stream?.codec;
   const streamWidth = stream?.width;
   const streamHeight = stream?.height;
+  // 旧版 daemon 不返回 control 字段（undefined）时保持兼容不限制；null 表示
+  // 新版 daemon 当前无活跃租约，本窗口同样没有控制权。
+  const inputLockedByOwner =
+    status.controlOwner !== undefined && status.controlOwner !== DESKTOP_HOST_CLIENT;
 
-  // meta 变化 → 解码器 reconfigure + canvas 尺寸对齐流分辨率。
-  // 依赖只用 codec/width/height 原语：status 经 RPC 每次都是新对象，按 stream
-  // 引用做依赖会让每次状态刷新都重跑 effect；而不加判断地重写 canvas.width
-  // （即便值相同）会清空画布位图，表现为画面闪黑。
-  useEffect(() => {
-    const decoder = decoderRef.current;
-    const canvas = canvasRef.current;
-    if (!streamCodec || !streamWidth || !streamHeight || !decoder || !canvas) return;
-    decoder.onStreamMeta(streamCodec, streamWidth, streamHeight);
-    if (canvas.width !== streamWidth) canvas.width = streamWidth;
-    if (canvas.height !== streamHeight) canvas.height = streamHeight;
-    setDecodeError(null);
-  }, [streamCodec, streamWidth, streamHeight]);
+  const { canvasRef, hasFrame, decodeError } = usePhoneStreamDecoder({
+    open,
+    service,
+    codec: streamCodec,
+    width: streamWidth,
+    height: streamHeight,
+  });
+  const { onPointerDown, onPointerUp, onPointerCancel } = usePhoneCanvasInput({
+    canvasRef,
+    width: streamWidth,
+    height: streamHeight,
+    locked: inputLockedByOwner,
+    input: view.input,
+  });
 
-  // 面板打开才消费流：openStream 计数驱动 Host 的 watcher 连接。
-  useEffect(() => {
-    if (!open || !service) return;
-    const decoder = new PhoneScreenDecoder({
-      onFrame: (frame) => {
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const context = canvas.getContext("2d");
-        if (context) {
-          context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        }
-      },
-      onError: (message) => {
-        setDecodeError(message);
-      },
-    });
-    decoderRef.current = decoder;
-    const subscription = service.onVideo(([seq, keyframe, data]) => {
-      decoder.decode(seq, keyframe, data);
-    });
-    void service.openStream().catch((cause: unknown) => {
-      setDecodeError(cause instanceof Error ? cause.message : String(cause));
-    });
-    return () => {
-      subscription.dispose();
-      decoder.dispose();
-      decoderRef.current = null;
-      void service.closeStream();
-    };
-  }, [open, service]);
-
-  /** canvas 显示坐标 → 手机像素坐标。 */
-  const toPhonePoint = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number } | null => {
-      const canvas = canvasRef.current;
-      if (!canvas || !streamWidth || !streamHeight) return null;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return null;
-      return {
-        x: Math.round(((clientX - rect.left) / rect.width) * streamWidth),
-        y: Math.round(((clientY - rect.top) / rect.height) * streamHeight),
-      };
-    },
-    [streamWidth, streamHeight],
-  );
-
-  const onPointerDown = useCallback(
-    (event: React.PointerEvent<HTMLCanvasElement>) => {
-      event.preventDefault();
-      canvasRef.current?.setPointerCapture(event.pointerId);
-      const point = toPhonePoint(event.clientX, event.clientY);
-      if (point) {
-        pointerRef.current = {
-          id: event.pointerId,
-          startX: point.x,
-          startY: point.y,
-          startAt: Date.now(),
-        };
-      }
-    },
-    [toPhonePoint],
-  );
-
-  const onPointerUp = useCallback(
-    (event: React.PointerEvent<HTMLCanvasElement>) => {
-      const gesture = pointerRef.current;
-      pointerRef.current = null;
-      if (!gesture || gesture.id !== event.pointerId) return;
-      const point = toPhonePoint(event.clientX, event.clientY);
-      if (!point) return;
-      const distance = Math.hypot(point.x - gesture.startX, point.y - gesture.startY);
-      const elapsed = Date.now() - gesture.startAt;
-      // 手指序列映射：位移大 → swipe；按住超过阈值 → long-press；否则 tap。
-      if (distance >= SWIPE_DISTANCE_PX) {
-        void view.input({
-          kind: "swipe",
-          x1: gesture.startX,
-          y1: gesture.startY,
-          x2: point.x,
-          y2: point.y,
-          ms: Math.max(80, Math.min(elapsed, 800)),
-        });
-      } else if (elapsed >= LONG_PRESS_MS) {
-        void view.input({ kind: "long-press", x: point.x, y: point.y });
-      } else {
-        void view.input({ kind: "tap", x: point.x, y: point.y });
-      }
-    },
-    [toPhonePoint, view],
-  );
+  const inputErrorText = view.inputError
+    ? view.inputError.includes("busy")
+      ? intl.formatMessage({ id: "phoneConnect.error.busy" })
+      : intl.formatMessage({ id: "phoneConnect.inputError" }, { detail: view.inputError })
+    : null;
 
   // 设备列表数据归面板自管；**错误不在这里落第二份**——Host 会把失败写入
   // status（state=error），错误卡片按 status 渲染，保证全面板单一错误通道。
@@ -325,12 +235,24 @@ export function PhoneConnectDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {stream && decodeError ? (
-          <div
-            role="alert"
-            className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-ui-sm break-words text-foreground"
-          >
-            {decodeError}
+        {stream && (inputErrorText || decodeError) ? (
+          <div className="flex flex-col gap-2">
+            {inputErrorText ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-ui-sm break-words text-foreground"
+              >
+                {inputErrorText}
+              </div>
+            ) : null}
+            {decodeError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-ui-sm break-words text-foreground"
+              >
+                {decodeError}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -338,39 +260,75 @@ export function PhoneConnectDialog({
           <>
             {/* 画面以流分辨率渲染（canvas.width = 流宽），显示尺寸由容器约束。
                 touch-action 关掉浏览器手势，pointer 序列完整交给注入判定。 */}
-            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-border bg-black/80 p-2">
+            <div className="relative flex min-h-0 flex-1 items-center justify-center rounded-xl border border-border bg-black/80 p-2">
               <canvas
                 ref={canvasRef}
                 data-testid={TID_PHONE_CONNECT_SCREEN}
-                className="max-h-[60dvh] max-w-full touch-none select-none"
+                className={cn(
+                  "max-h-[60dvh] max-w-full touch-none select-none",
+                  inputLockedByOwner && "cursor-not-allowed",
+                )}
                 onPointerDown={onPointerDown}
                 onPointerUp={onPointerUp}
-                onPointerCancel={() => {
-                  pointerRef.current = null;
-                }}
+                onPointerCancel={onPointerCancel}
               />
+              {status.locked ? (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/60 text-ui-sm font-medium text-white">
+                  {intl.formatMessage({ id: "phoneConnect.status.locked" })}
+                </div>
+              ) : !hasFrame ? (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/60 text-ui-sm text-white/90">
+                  {intl.formatMessage({ id: "phoneConnect.waitingFrame" })}
+                </div>
+              ) : null}
             </div>
-            <div className="flex items-center gap-1.5">
+            {inputLockedByOwner ? (
+              <p
+                role="status"
+                className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs break-words text-foreground-subtle"
+              >
+                {status.controlOwner === null || status.controlOwner === undefined || status.controlOwner === ""
+                  ? intl.formatMessage({ id: "phoneConnect.controlNotHeld" })
+                  : intl.formatMessage(
+                      { id: "phoneConnect.controlNotOwned" },
+                      { owner: status.controlOwner },
+                    )}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-1.5">
               <NavButton
                 testId={TID_PHONE_CONNECT_NAV_BACK}
                 label={intl.formatMessage({ id: "phoneConnect.nav.back" })}
                 view={view}
+                disabled={inputLockedByOwner}
               />
               <NavButton
                 testId={TID_PHONE_CONNECT_NAV_HOME}
                 label={intl.formatMessage({ id: "phoneConnect.nav.home" })}
                 view={view}
+                disabled={inputLockedByOwner}
               />
               <NavButton
                 testId={TID_PHONE_CONNECT_NAV_RECENTS}
                 label={intl.formatMessage({ id: "phoneConnect.nav.recents" })}
                 view={view}
+                disabled={inputLockedByOwner}
               />
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="ml-auto"
+                data-testid={TID_PHONE_CONNECT_RELEASE}
+                disabled={view.pending || inputLockedByOwner}
+                onClick={() => void view.releaseControl()}
+              >
+                {intl.formatMessage({ id: "phoneConnect.releaseControl" })}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
                 data-testid={TID_PHONE_CONNECT_DISCONNECT}
                 disabled={view.pending}
                 onClick={() => {

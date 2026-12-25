@@ -73,16 +73,19 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 - 租约由 `mirror-start` 隐式获取（含 `auto_start`，client 为 `"default"`）；`mirror-start` 遇到**未过期的他人租约**时不再静默抢占，回复 `{ok:false, error:"busy", owner:{client, last_seen_ms}}`。
 - 租约 TTL 30 秒；owner 的任意命令（带同一 `client`）刷新 `last_seen`。
-- `input` / `capture` / `pointer-move` / `start-app` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
-- `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` / `recent-apps` / `request-idr` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
+- `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
+- `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
+- 会话结束（`Stopped` 回调）、`mirror-stop`、`mirror-start` 均无条件清除租约、指针、流 meta 与 GOP ring（含偏移窗口）：上一会话的帧不会泄漏到新会话或新 watcher。
+- `status` 回复新增 `control`（`null` 或 `{client,last_seen_ms}`）与 `locked`（最近一次 `TrustStatus` 投影的锁屏布尔值，会在会话重启时重置为 false）。Host 投影 `controlOwner` 区分三种状态：缺省 = 旧版 daemon 未返回字段（UI 兼容不做 owner 限制）；`null` = 新版 daemon 当前无活跃租约（本窗口没有控制权）；字符串 = 当前 owner。
 - 流 watcher（`stream.json` 端口）不受租约影响；租约只约束控制面命令。
 
 ### `input` 与「真新帧」屏障
 
 - `AuFrame` 透传 `VideoAccessUnit.pts_90khz` 和接收时刻 `recv_mono_ms`；daemon 会话维护最近 10 秒或 240 帧的偏移窗口 `offset_ms = recv_mono_ms - pts_90khz / 90`（`pts_90khz` 缺失的帧不进窗口），暴露 `min_offset_ms()`（最小值 = 最少排队样本；拥塞时随窗口滚动淘汰）。
-- `input` 成功回复在存在 PTS 样本时附带 `fresh_barrier_90k = (输入发送时刻 mono_ms + settle_margin_ms - min_offset_ms) * 90`；`settle_margin_ms` 默认 250ms，常量可配，待真机标定。
-- `capture {barrier_90k?, timeout_ms?=2000, pointer?}`：等待（条件变量）ring 出现 `pts_90khz >= barrier_90k` 的帧；从该帧所在 GOP 的 IDR 起解码到该帧为止，`pts < barrier` 的积压帧不作为返回画面。超时则返回当前最新帧并标 `fresh:false`。无任何缓冲帧时报错。
-- PTS 不可用（未传 `barrier_90k` 或流中无 PTS 样本）时降级：`capture` 记录当前 `newest_seq` 后主动 `request-idr`，等新 IDR 帧到达再解码，回复标 `fresh:"degraded"`；超时同样返回最新帧并标 `fresh:false`。
+- `input` 成功回复在存在 PTS 样本时附带 `fresh_barrier_90k = (输入完成时刻 mono_ms + settle_margin_ms - min_offset_ms) * 90`；屏障在 daemon 同步执行完手势/输入注入（含长按与滑动耗时）之后计算，确保等待的是手势结束后的画面。`settle_margin_ms` 默认 250ms，常量可配，待真机标定。
+- `input` 的 `ms` 必须落在 `0..=2000`（0 或省略用默认 300/600）；越界在解码层拒绝，避免同步 sleep 阻塞 control 主循环。tap/swipe/long-press 坐标必须落在当前流分辨率内（分辨率未就绪时不校验）。
+- `capture {barrier_90k?, timeout_ms?=2000, pointer?}`：等待（条件变量）ring 出现 `pts_90khz >= barrier_90k` 的帧；取 ring 中最新的达标帧，从当前 GOP 的 IDR 起解码到该帧为止，`pts < barrier` 的积压帧不作为返回画面。若 ring 头部因超限逐出已不是关键帧（无（或仅剩）可解码 GOP），继续等下一个 IDR 重建 GOP，不返回无法解码的 delta 头。超时则返回当前最新帧并标 `fresh:false`；无任何缓冲帧或仅剩无关键帧的 GOP 时报错。
+- PTS 不可用（未传 `barrier_90k` 或流中无 PTS 样本）时降级：`capture` 记录当前 `newest_seq` 后主动 `request-idr`，等新 IDR 帧到达再解码，回复标 `fresh:"degraded"`；超时同样返回当前可解码 GOP 的最新帧并标 `fresh:false`，GOP 头部无关键帧时报错。
 - `capture` 回复内联 base64 PNG：`{ok, png_b64, width, height, pts_90k, fresh}`；`width`/`height` 为解码图像尺寸，`pts_90k` 为返回帧 PTS（无则 `null`）。
 
 ### 指针与叠层
@@ -99,7 +102,10 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 ### 桌面 Host 适配（`phoneConnectService.ts`）
 
 - 桌面 Host 的所有 daemon control 命令固定携带 `client: "desktop-host"`（含 `encodeInputCommand` 产出的 `input`）。
+- 桌面 Host 在 daemon 存续期间每 10 秒发送 `status` 心跳（带 client）刷新租约 `last_seen`，静置超过 30 秒不会丢控制权；心跳不 publish 状态事件，避免冲掉错误横幅或触发解码器重配。
+- 桌面 Host 暴露 `releaseControl()`：只发送 `lease-release`（不断开投屏流），供面板「释放控制权」按钮把控制权让给 JSVM/其他客户端。
 - daemon 的 `busy` 回复投影为新的 `PhoneConnectErrorCode: "busy"`，locale 增加 `phoneConnect.error.busy` 文案；设备列表上方横幅可见（行为变更：原先 `mirror-start` 静默抢占，现在被其他客户端占用时报错并保留原因）。`busy` 错误横幅展示期间与 `command-failed` 一样暂停设备列表轮询，避免状态刷新把错误静默冲掉。
+- watcher 连接后先收到当前 meta 快照（首个连接即使 generation 为 0 也先发 meta），再收到从当前 GOP 头（keyframe）开始的 AU；behind 重同步若 ring 头部已被逐出到非 keyframe，则跳过至下一个 IDR。meta 变化发送的是加锁时读到的快照 generation，发送期间再次变化会触发下一轮重发。
 
 ### 验收场景（M2）
 
@@ -127,7 +133,9 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `listDevices()`                        | 转发 `devices` 命令，返回自动发现列表（空表 = 尚未发现，UI 给排查清单）；Host 用本地账号哈希比对每台设备的广播 `account_hash`，标注 `sameAccount: "yes"\|"no"\|"unknown"`（未登录或广播缺失 → unknown）                                                                                                                          |
 | `startMirror(target)` / `stopMirror()` | 转发 mirror-start（`did:xxx` / `name:xxx` / `ip:port`，daemon 内解析）/ mirror-stop，返回刷新后的 status                                                                                                                                                                                                                        |
 | `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
-| `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）。**高频路径**：不 `ensureDaemon`（投屏中 daemon 必然在跑）、成功后**不刷新 status**——注入不改变会话/流事实，而每次刷新会 publish 新状态并推动 UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下画面冻结/跳变。失败也只抛给调用方（UI 记日志）：单次注入被拒不是会话事实，改写 status 会把徽章翻成「异常」而投屏视图看不到原因；进程/会话真的没了由 daemon 退出回调与 `Stopped` 事件归零流投影 |
+| `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）。**高频路径**：不 `ensureDaemon`（投屏中 daemon 必然在跑）、成功后**不刷新 status**——注入不改变会话/流事实，而每次刷新会 publish 新状态并推动 UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下画面冻结/跳变。失败不改写持久状态投影，只抛给调用方（UI 用临时错误横幅呈现原因，下一次成功输入或错误解除时清除）；进程/会话真的没了由 daemon 退出回调与 `Stopped` 事件归零流投影 |
+| `releaseControl()`                     | 只发 `lease-release`（带 desktop-host），释放控制权但不断开投屏流；之后 `status.controlOwner` 变化，面板禁用输入直到重新连接/获取控制权 |
+| `requestIdr()`                         | 转发 `request-idr`（带 desktop-host）；解码器重同步/重开面板时请求新 IDR。失败不抛错也不改写状态（如当前 owner 不是桌面端时静默忽略） |
 | `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）。UI 只表达订阅意愿：`openStream()` 失败**不抛错、不回滚计数**（面板先开、daemon 后起是连接优先面板的标准时序）；watcher TCP 的实际建立由 Host 状态驱动——每次 daemon `status` 刷新时若计数 >0 且无 socket 则自动补连，失败留待下次刷新重试。否则「打开面板时 daemon 未起 → 订阅失败被丢弃 → mirror-start 后无人重连」会让画面永久黑屏而状态徽章照常显示「投屏中」  |
 | `getAccount()`                         | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态 |
 | `startLogin()` / `cancelLogin()`       | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                 |
@@ -146,13 +154,16 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
                      mcl mirror-serve（daemon，会话唯一所有者）
 ```
 
-- Host 不轮询 daemon：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。
-- watcher socket 与 daemon 时序解耦（订阅意愿归 UI，连接建立归 Host 状态刷新）：`openStream()` 只登记意愿并尝试连接一次，失败保留计数；`refreshFromDaemon` 在 daemon 健康（status ok）时补连。socket 断开（daemon 退出/重启换端口）清空 socket 引用，由下一次状态刷新恢复。
+- Host 不轮询 daemon 会话状态：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。唯一的周期请求是 10 秒租约心跳 `status`（不 publish）。
+- watcher socket 与 daemon 时序解耦（订阅意愿归 UI，连接建立归 Host）：`openStream()` 登记意愿并尝试连接，失败保留计数；`refreshFromDaemon` 在 daemon 健康（status ok）时补连；socket 意外断开（`streamSocket === socket` 判定）清空引用并按退避定时自动重连（重新读取 stream 端口）。`openStreamSocket` 在 `await` 之后重检订阅计数，快速 closeStream 不会残留 socket；旧 socket 的 data 回调按 `streamSocket === socket` 丢弃。
+- 首帧顺序屏障：watcher 每个新连接关闭视频闸门，收到的 video 帧先入有界队列；收到 meta 帧后 Host 先同步 publish 含 stream meta 的 `running` 状态（值未变复用 stream 引用），再打开闸门按序 flush 队列，随后再异步 `refreshFromDaemon()` 校准。空 meta 清空队列并投影 `streaming:false`。保证 UI 在收到任何 AU 前已拿到 codec/分辨率；重开面板或重连后也不会丢掉首个 IDR。
+- 状态刷新 epoch：`refreshFromDaemon` 捕获调用时的命令 epoch 与刷新序号；命令失败/停止/daemon 退出会推进 epoch，旧回复不得覆盖更新的状态；较早的并发刷新在更晚的刷新已发出时被丢弃。
+- 多窗口生命周期：spawn 通过进程内串行锁并二次 ping，避免两个窗口同时删除端点/各起一个 daemon；窗口 `dispose()` 在 daemon 仍在投屏或控制权属于其他 client 时不关闭 daemon，只发 `lease-release` 并留待其他窗口/JSVM 继续使用。
 - 会话结束的投影归零（daemon → Host → UI 单链路）：手机端断开/锁屏/网络断时 daemon 的 `Stopped` 事件**清空流 meta**（codec 空 / 尺寸 0），watcher 立即收到空 meta 帧 → Host `refreshFromDaemon` → `streaming=false` → 面板退出画面回设备列表。不清 session（回调在 controller 线程内，不能自锁 drop），`running` 保持 true 但 Host 投影由 codec 决定；再次 `mirror-start` 时 daemon take 旧 controller 换新。
 - 会话非正常结束投影为错误而不是静默归零：`Stopped` 的 `reason` 不是 `"stopped"`（手机拒绝投屏授权、握手失败、手机断开/断网）时，Host `sessionStopFailure` 投影为 `state:"error", errorCode:"command-failed", streaming:false`——设备列表上方横幅显示原因并可重连该设备，不再静默无反应。同一条 `Stopped` 由 `state_seq` 去重（`lastHandledStopSeq`：同一 seq 只报一次，后续状态刷新恢复 running 投影）；`state_seq` 回退（换了新 daemon、计数从 0 重来）或 `spawnDaemon` 时重置去重记录，避免新实例的序号撞号被当成已报过。
 - 进程轴失败归零流投影：`daemon-failed`（daemon 崩溃/不可达）发布 `streaming:false` 且不带 `stream`——保留 streaming=true 会让面板把冻结画面当活流渲染（错误卡片只在非投屏视图，用户看不到提示）；其余错误（`command-failed`/`binary-missing`）保留 `MirrorController` 事实（streaming 由 daemon 投影决定）。
 - 状态刷新投影不继承旧错误的 `errorCode/error`（只保留 `state/streaming/stream/errorCode/error` 的有效组合：错误字段只在 `state === "error"` 时存在）。
-- 流参数投影引用稳定：`projectDaemonReply` 在 codec/width/height 值未变时复用旧 `stream` 对象引用——`refreshFromDaemon` 每次 publish 新状态对象，UI 解码器 effect 按引用判断 reconfigure，无谓换引用会让每次状态刷新都重置解码器、丢掉后续 delta 帧直到下一个 IDR。UI 侧 `PhoneScreenDecoder.onStreamMeta` 同样值相同幂等跳过（纵深防御）。
+- 流参数投影引用稳定：`projectDaemonReply` 在 codec/width/height 值未变时复用旧 `stream` 对象引用——`refreshFromDaemon` 每次 publish 新状态对象，UI 解码器 effect 按值（codec/width/height 原语）判断 reconfigure，无谓换引用不会重置解码器，丢掉后续 delta 帧直到下一个 IDR。UI 侧 `PhoneScreenDecoder.onStreamMeta` 同样值相同幂等跳过（纵深防御）。`PhoneConnectStatus` 额外透传 `controlOwner?`（daemon `control.client`）与 `locked?`（daemon `locked`）。
 - 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。补连后同样从 IDR 冷启动，无需 Host 侧重放。
 - 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
 - daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「daemon 源码仓库化 / 产物分发」。
@@ -187,8 +198,8 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 其余：
 
 - 面板是 Dialog（与远控弹窗同模式），关闭面板只 `closeStream()`，**不** `stopMirror()`——面板显隐与后端会话解耦。主动停止投屏（「停止投屏」按钮 / 断开动作）后留在**设备列表**（换设备/重连都在这里；会话中重开面板时 phase 初始化回引导页，直接停屏落引导页不符合刚用完投屏的上下文）。
-- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射；pointer 序列判 tap / swipe（位移超阈值）/ long-press（按压超时长）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。
-- 导航键（Home/Back/Recents）走 `input(kind:"nav")`。
+- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射并 clamp 到 `[0,width-1]×[0,height-1]`；pointer 序列判 tap / swipe（按 canvas 显示像素位移超 10px）/ long-press（按压超 500ms）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。解码器创建 effect 在 meta effect 之前，并在创建时应用当前 stream meta，重开面板不会漏配。解码器 WebCodecs codec string 取覆盖 1440×3200 的高 level（H.264 `avc1.640034`，HEVC `hev1.1.6.L150.B0`）；异步解码错误回调重置解码器状态、等下一个 IDR，并调用 `requestIdr()` 触发新关键帧。首帧渲染前显示「等待画面…」占位；`status.locked` 为 true 时显示「手机已锁屏」覆盖提示。
+- 导航键（Home/Back/Recents）走 `input(kind:"nav")`；投屏工具条增加「释放控制权」按钮（`TID_PHONE_CONNECT_RELEASE`）。`controlOwner` 既不是 `desktop-host` 也不是缺省（他人持有或 `null` 无租约）时输入与释放按钮禁用并显示原因：他人持有显示「控制权属于 {owner}」，无租约显示「当前窗口没有控制权，请重新连接以获取」；输入失败在投屏区顶部显示临时错误横幅。
 
 ## 插件形态（M4）
 

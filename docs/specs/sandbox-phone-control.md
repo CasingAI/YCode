@@ -22,8 +22,8 @@
 - 实例方法（全部返回 Promise）：
   - `movePointer(x, y)` → `{ image, position }`。`position` 是不透明字符串句柄（32 位小写 hex），不暴露坐标；`image` 是带指针叠层的当前画面。
   - `clickPointer(position)` → `{ image, fresh }`。
-  - `longPressPointer(position, ms?)` → `{ image, fresh }`；`ms` 缺省由 daemon 决定。
-  - `swipe(fromPosition, toPosition, ms?)` → `{ image, fresh }`；两个句柄必须来自同一手机且有效。
+  - `longPressPointer(position, ms?)` → `{ image, fresh }`；`ms` 缺省由 daemon 决定，显式传入时必须为 `0..=2000` 的整数（0 等同缺省）。
+  - `swipe(fromPosition, toPosition, ms?)` → `{ image, fresh }`；两个句柄必须来自同一手机且有效；`ms` 约束同上。
   - `typeText(text)` → `{ image, fresh }`；`text` 必须是非空字符串。
   - `pressKey(key)` → `{ image, fresh }`；白名单：`enter`、`backspace`、`delete`、`dpad-up`、`dpad-down`、`dpad-left`、`dpad-right`、`dpad-center`；越界键名抛错。
   - `nav(which)` → `{ image, fresh }`；白名单：`home`、`back`、`recents`（`recents` 映射 daemon 的 `menu` 导航）。
@@ -47,7 +47,7 @@
 
 ### 动作编排与真新帧
 
-- 需要真新帧的动作统一走「注入输入 → 用 `input` 回复的 `fresh_barrier_90k` → `capture { barrier_90k, pointer: true }`（默认 `timeout_ms=2000`）」，并把 `capture` 的 `fresh` 原样交回：
+- 需要真新帧的动作统一走「注入输入 → 用 `input` 回复的 `fresh_barrier_90k` → `capture { barrier_90k, pointer: true }`（默认 `timeout_ms=2000`）」，并把 `capture` 的 `fresh` 原样交回。屏障在 daemon 完成输入注入**之后**按发送时刻计算，因此长按/滑动的屏障覆盖整个手势结束后的新画面：
   - `clickPointer`：`input { kind: "tap", x, y }`；
   - `longPressPointer`：`input { kind: "long-press", x, y, ms? }`；
   - `swipe`：`input { kind: "swipe", x1, y1, x2, y2, ms? }`，随后 `pointer-move` 到终点；
@@ -62,12 +62,12 @@
 ### 控制权租约与生命周期
 
 - `SandboxPhoneHost` 每个 `JSVM` 会话一份（随实例创建/销毁），`client = sandbox-<sessionId>`：
-  - `open(hash)`：先用 `devices` 校验哈希存在并解析 `did`/`name`；再发 `mirror-start { peer: "did:<did>" }` 获取租约（同一会话已有租约时先释放旧租约并清空句柄/心跳）。daemon 回复 `busy` 时向上抛控制权被占用的明确错误。
-  - 心跳：持有控制权期间每 10 秒发送 `status`（带 `client`，顺带刷新 daemon 的 `last_seen`）；定时器 `unref`，不阻止进程退出。心跳失败不打断会话（下次动作仍由 daemon 裁定）。
+  - `open(hash)`：先用 `devices` 校验哈希存在并解析 `did`/`name`；再发 `mirror-start { peer: "did:<did>" }` 获取租约（同一会话已有租约时先释放旧租约并清空句柄/心跳）。daemon 回复 `busy` 时向上抛控制权被占用的明确错误。`open` 的每个 `await` 之后都检查宿主/尝试是否已失效：若期间发生 `dispose()` 或新的 `open`，立即发一次 `lease-release` 清理可能已获取的租约，不得再写入本地租约或启动心跳；`dispose()` 场景报错「手机控制宿主已销毁…」，被新 `open` 取代时报错「手机控制连接已被新的 Phone 实例取代…」（均为 `PHONE_HOST_DISPOSED`）。旧尝试的清理完成后才执行新尝试的 `mirror-start`。
+  - 心跳：持有控制权期间每 10 秒发送 `status`（带 `client`，顺带刷新 daemon 的 `last_seen`）；定时器 `unref`，不阻止进程退出。心跳失败不打断会话（下次动作仍由 daemon 裁定）。若 `status` 回复携带 `control` 且当前 owner 已不是本 client（会话 Stopped、租约过期或被释放），心跳停止并清空本地租约与句柄。
   - `action(token, method, args)`：校验 `token` 匹配当前租约；不匹配或已释放时报错「控制权已释放」。动作全部带 `client` 发送。
   - `stop(token)`：匹配当前租约（或已释放）时发送 `lease-release`（带 `client`），清心跳与句柄；幂等，不断开投屏流。
   - `dispose()`：同步清理定时器/句柄/租约状态，并在存在活动租约时异步发出一次 `lease-release`（不等待网络回复）。
-- 释放时机：`stop()`、实例 `dispose()`（实例销毁、reset、堆硬顶、坏 VM、会话关闭 `disposeSandboxSession`）。宿主不替 daemon 判断租约过期；租约 TTL 与 busy 判定仍以 daemon 为准。
+- 释放时机：`stop()`、实例 `dispose()`（实例销毁、reset、堆硬顶、坏 VM、会话关闭 `disposeSandboxSession`）。宿主不替 daemon 判断租约过期；租约 TTL 与 busy 判定仍以 daemon 为准。daemon 会话结束（`Stopped`）时由 daemon 清除租约，宿主心跳观察到后同步收口。
 - 分辨率查询：通过 `status` 读取 `stream.width` / `stream.height`；为 0（流尚未协商好）时每 100ms 重试，默认 5 秒超时，超时抛「等待手机投屏就绪超时」。`open` 成功后不阻塞等待分辨率，首次需要分辨率的动作再解析。
 
 ### 宿主编排接口与 Worker 操作
@@ -130,10 +130,13 @@ sequenceDiagram
 1. **设备列表**：`devices()` 返回 `[{hash, name}]`，不含 `did`；daemon 未运行时抛错并提示先在桌面端启动手机互联。
 2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；成功后停止。
 3. **指针两步**：`const { image, position } = await phone.movePointer(x, y)` 得到的 `position` 是 32 位 hex；`await phone.clickPointer(position)` 的 daemon 命令顺序为 `status → input(tap) → capture(barrier_90k, pointer:true)`，`capture` 带 `input` 回复的屏障。
+3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
+3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。
+3c. **会话结束收口**：daemon 因手机断开/锁屏发 `Stopped` 后租约被清除；宿主心跳收到 `status.control` 不再属于本 client 时清空本地租约与句柄，后续动作报「控制权已释放」。
 4. **句柄校验**：未知/伪造句柄、过期（超过 60s）、其他手机的句柄、分辨率变化后的旧句柄均被拒绝且不发出 `input`；分辨率变化时清空全部句柄。
 5. **滑动**：`swipe(from, to)` 校验两个句柄同设备同分辨率，发送 `input(swipe)`、`pointer-move(to)` 后以屏障采集。
 6. **其余动作**：`typeText`/`pressKey`/`nav` 走 `input` + 屏障 `capture`；`pressKey` 越界键名被拒；`startApp` 先 `start-app` 再无屏障 `capture`；`recentApps` 返回 `[{name, package}]`；`screenshot` 直接 `capture`。
-7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
+7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`recent-apps`/`request-idr` 与其余受限命令一样由 daemon 校验 owner；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
 8. **图片交付**：动作返回的 `image` 直接传给 `emitImage(image)`，eval 结果携带对应 PNG 图片块。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
 10. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。

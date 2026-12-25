@@ -110,6 +110,15 @@ export interface PhoneConnectStatus {
   streaming: boolean;
   /** 流元信息；仅在 streaming 时提供。 */
   stream?: PhoneConnectStreamInfo;
+  /**
+   * 当前控制权租约持有者的 client id（daemon `status.control` 投影）。
+   *
+   * 缺省表示旧版 daemon 未返回该字段（兼容旧版，不做 owner 限制）；`null`
+   * 表示新版 daemon 当前没有活跃租约（本窗口没有控制权）。
+   */
+  controlOwner?: string | null;
+  /** 手机是否处于锁屏（最近一次 `TrustStatus` 投影；旧版 daemon 缺省）。 */
+  locked?: boolean;
   errorCode?: PhoneConnectErrorCode;
   error?: string;
 }
@@ -153,7 +162,7 @@ export interface PhoneConnectInputAction {
   y1?: number;
   x2?: number;
   y2?: number;
-  /** swipe/long-press 的时长（毫秒）；缺省由 daemon 决定（300/600）。 */
+  /** swipe/long-press 的时长（毫秒）；缺省或 0 由 daemon 决定（300/600），显式值上限 2000。 */
   ms?: number;
   text?: string;
   /** Android keycode（down + up）。 */
@@ -225,6 +234,13 @@ export interface IPhoneConnectService {
   cancelLogin(): Promise<void>;
   /** 注入一次触控/文本/按键；mirror 会话未启动时 daemon 报 command-failed。 */
   input(action: PhoneConnectInputAction): Promise<void>;
+  /**
+   * 只发送 `lease-release`（带 desktop-host），释放控制权但不断开投屏流。
+   * 失败抛错；成功后刷新状态，`controlOwner` 随之下发。
+   */
+  releaseControl(): Promise<void>;
+  /** 转发 `request-idr`（带 desktop-host）；失败静默忽略，不改写状态。 */
+  requestIdr(): Promise<void>;
   /**
    * 打开 AU 流转发（幂等计数）。
    *

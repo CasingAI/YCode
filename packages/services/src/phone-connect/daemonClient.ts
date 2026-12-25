@@ -127,6 +127,8 @@ export async function removeStaleEndpoints(env?: NodeJS.ProcessEnv): Promise<voi
 
 /** 桌面 Host 固定使用的客户端 id（daemon 控制权租约归属标识）。 */
 export const PHONE_CONNECT_HOST_CLIENT = "desktop-host";
+/** `input` 手势时长（ms）上限，与 daemon `INPUT_MAX_DURATION_MS` 保持一致。 */
+export const PHONE_CONNECT_INPUT_MAX_DURATION_MS = 2_000;
 
 /** 把一条注入动作编码为 daemon `input` 命令行；缺字段的组合当场抛错。 */
 export function encodeInputCommand(action: PhoneConnectInputAction, client?: string): string {
@@ -135,6 +137,19 @@ export function encodeInputCommand(action: PhoneConnectInputAction, client?: str
       throw new Error(`input ${action.kind} 缺少整数参数 ${key}`);
     }
     return value as number;
+  };
+  const requireDuration = (): number | undefined => {
+    if (action.ms === undefined) return undefined;
+    if (
+      !Number.isInteger(action.ms) ||
+      action.ms < 0 ||
+      action.ms > PHONE_CONNECT_INPUT_MAX_DURATION_MS
+    ) {
+      throw new Error(
+        `input ${action.kind} ms 必须是 0..=${PHONE_CONNECT_INPUT_MAX_DURATION_MS} 的整数`,
+      );
+    }
+    return action.ms;
   };
   const body: Record<string, unknown> = { command: "input", kind: action.kind };
   if (client) body.client = client;
@@ -149,13 +164,15 @@ export function encodeInputCommand(action: PhoneConnectInputAction, client?: str
       body.y1 = requireInt("y1", action.y1);
       body.x2 = requireInt("x2", action.x2);
       body.y2 = requireInt("y2", action.y2);
-      if (action.ms !== undefined) body.ms = action.ms;
+      const ms = requireDuration();
+      if (ms !== undefined) body.ms = ms;
       break;
     }
     case "long-press": {
       body.x = requireInt("x", action.x);
       body.y = requireInt("y", action.y);
-      if (action.ms !== undefined) body.ms = action.ms;
+      const ms = requireDuration();
+      if (ms !== undefined) body.ms = ms;
       break;
     }
     case "text": {

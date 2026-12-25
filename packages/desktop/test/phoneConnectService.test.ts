@@ -9,6 +9,7 @@ import type {
 } from "@zcode/services/node";
 import { createPhoneConnectRuntime } from "../src/host/phoneConnectService.js";
 import type { PhoneConnectDaemonPorts } from "../src/host/phoneConnectService.js";
+import { projectDaemonReply } from "../src/host/phoneConnectProjection.js";
 
 /**
  * 纯离线替身：默认模拟"端点文件不存在、没有 daemon 在跑"，任何用例都不碰真实
@@ -74,6 +75,71 @@ function createFakeLoginProcess() {
       for (const listener of exits) listener(code);
     },
     isKilled: () => killed,
+  };
+}
+
+function metaFrame(meta: { codec: string; width: number; height: number }): Uint8Array {
+  const payload = Buffer.from(JSON.stringify(meta), "utf8");
+  const header = Buffer.alloc(14);
+  header.writeUInt8(2, 0);
+  header.writeUInt8(0, 1);
+  header.writeBigUInt64LE(0n, 2);
+  header.writeUInt32BE(payload.length, 10);
+  return new Uint8Array(Buffer.concat([header, payload]));
+}
+
+function videoFrame(seq: number, keyframe: boolean, payload: Uint8Array): Uint8Array {
+  const header = Buffer.alloc(14);
+  header.writeUInt8(1, 0);
+  header.writeUInt8(keyframe ? 1 : 0, 1);
+  header.writeBigUInt64LE(BigInt(seq), 2);
+  header.writeUInt32BE(payload.length, 10);
+  return new Uint8Array(Buffer.concat([header, payload]));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(cond: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond() && Date.now() < deadline) {
+    await delay(5);
+  }
+}
+
+interface ControllableSocket {
+  socket: PhoneConnectStreamSocket;
+  emitData(chunk: Uint8Array): void;
+  emitClose(): void;
+  destroyed(): boolean;
+}
+
+function createControllableSocket(): ControllableSocket {
+  const dataListeners: ((chunk: Uint8Array) => void)[] = [];
+  const closeListeners: (() => void)[] = [];
+  let isDestroyed = false;
+  const socket: PhoneConnectStreamSocket = {
+    on: (event: string, listener: (arg: never) => void) => {
+      if (event === "data") dataListeners.push(listener as (chunk: Uint8Array) => void);
+      if (event === "close") closeListeners.push(listener as () => void);
+      return undefined;
+    },
+    destroy: () => {
+      if (isDestroyed) return;
+      isDestroyed = true;
+      for (const listener of closeListeners) listener();
+    },
+  };
+  return {
+    socket,
+    emitData: (chunk) => {
+      for (const listener of dataListeners) listener(chunk);
+    },
+    emitClose: () => {
+      for (const listener of closeListeners) listener();
+    },
+    destroyed: () => isDestroyed,
   };
 }
 
@@ -589,17 +655,17 @@ describe("createPhoneConnectRuntime stream watcher 自愈", () => {
       await waitForConnects(() => socketConnects, 1);
       assert.equal(socketConnects, 1, "daemon 就绪后的状态刷新必须补连 watcher");
 
-      // 补连 socket 收到一帧视频 AU → assembler → onVideo 转发（keyframe）。
+      // 补连 socket 收到视频 AU：首帧闸门在 meta 到达前先扣住，meta 后按序放行。
       const payload = new Uint8Array([1, 2, 3, 4]);
-      const header = Buffer.alloc(14);
-      header.writeUInt8(1, 0); // kind = AU_KIND_VIDEO
-      header.writeUInt8(1, 1); // flags bit0 = keyframe
-      header.writeBigUInt64LE(0n, 2); // seq
-      header.writeUInt32BE(payload.length, 10);
       for (const listener of dataListeners) {
-        listener(new Uint8Array(Buffer.concat([header, payload])));
+        listener(videoFrame(0, true, payload));
       }
-      assert.equal(videos.length, 1, "补连后视频帧必须转发到 onVideo");
+      assert.equal(videos.length, 0, "meta 到达前的视频帧必须被首帧闸门扣住");
+      for (const listener of dataListeners) {
+        listener(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      }
+      await waitUntil(() => videos.length === 1);
+      assert.equal(videos.length, 1, "meta 同步后补连后的视频帧必须按序转发到 onVideo");
       assert.deepEqual(videos[0], [0, true, payload]);
     } finally {
       await runtime.dispose();
@@ -1082,5 +1148,532 @@ describe("createPhoneConnectRuntime 控制权租约", () => {
     } finally {
       await runtime.dispose();
     }
+  });
+});
+
+describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
+  function createStreamingPorts(options: {
+    socketFactory?: () => ControllableSocket;
+    sendCommand?: (line: string) => Promise<ControlReply>;
+    onCommand?: (line: string) => void;
+  }) {
+    let daemonUp = false;
+    let sessionActive = false;
+    const sockets: ControllableSocket[] = [];
+    const base = createPorts(undefined, options.onCommand);
+    const ports: PhoneConnectDaemonPorts = {
+      ...base,
+      sendCommand:
+        options.sendCommand ??
+        ((line) => {
+          if (!daemonUp) {
+            return Promise.reject(new Error("mirror-serve daemon 未运行（端点文件不存在）"));
+          }
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: sessionActive,
+              stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
+            } as ControlReply);
+          }
+          if (line.includes('"mirror-start"')) {
+            sessionActive = true;
+            return Promise.resolve({ ok: true } as ControlReply);
+          }
+          if (line.includes('"mirror-stop"')) {
+            sessionActive = false;
+            return Promise.resolve({ ok: true } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        }),
+      readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+      spawnDaemon: () => {
+        daemonUp = true;
+        return { pid: -2, onExit: () => undefined, kill: () => undefined };
+      },
+      openStreamSocket: () => {
+        const controllable = (options.socketFactory ?? createControllableSocket)();
+        sockets.push(controllable);
+        return Promise.resolve(controllable.socket);
+      },
+    };
+    return {
+      ports,
+      sockets,
+      setDaemonUp: (value: boolean) => {
+        daemonUp = value;
+      },
+      isDaemonUp: () => daemonUp,
+    };
+  }
+
+  it("首帧闸门：meta 前积压有界视频，空 meta 清队列，非空 meta 同步投影并 flush", async () => {
+    const shared = createStreamingPorts({});
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: shared.ports,
+    });
+    try {
+      const videos: Array<[number, boolean, Uint8Array]> = [];
+      runtime.service.onVideo((chunk) => videos.push(chunk));
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      await waitUntil(() => shared.sockets.length === 1);
+      const socket = shared.sockets[0]!;
+
+      socket.emitData(videoFrame(0, true, new Uint8Array([1])));
+      socket.emitData(metaFrame({ codec: "", width: 0, height: 0 }));
+      assert.equal(videos.length, 0, "空 meta 必须清空已排队视频");
+      assert.equal((await runtime.service.getStatus()).streaming, false);
+
+      for (let seq = 0; seq < 245; seq += 1) {
+        socket.emitData(videoFrame(seq, seq === 0, new Uint8Array([seq % 256])));
+      }
+      assert.equal(videos.length, 0, "闸门关闭时不得转发视频");
+      socket.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      assert.equal(videos.length, 240, "待放行队列上限 240 帧，溢出丢最旧");
+      assert.equal(videos[0]?.[0], 5);
+      assert.equal(videos.at(-1)?.[0], 244);
+      const status = await runtime.service.getStatus();
+      assert.equal(status.streaming, true);
+      assert.deepEqual(status.stream, { codec: "h264", width: 1080, height: 2400 });
+
+      socket.emitData(videoFrame(245, false, new Uint8Array([9])));
+      assert.equal(videos.length, 241);
+      assert.equal(videos.at(-1)?.[0], 245);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("watcher 断开后按退避重连，旧 socket 数据被忽略", async () => {
+    const shared = createStreamingPorts({});
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: shared.ports,
+      streamReconnectInitialMs: 5,
+      streamReconnectMaxMs: 20,
+    });
+    try {
+      const videos: Array<[number, boolean, Uint8Array]> = [];
+      runtime.service.onVideo((chunk) => videos.push(chunk));
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      await waitUntil(() => shared.sockets.length === 1);
+      const first = shared.sockets[0]!;
+      first.emitClose();
+      await waitUntil(() => shared.sockets.length === 2);
+      assert.equal(shared.sockets.length, 2, "socket 断开后必须自动重连");
+      first.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      first.emitData(videoFrame(1, true, new Uint8Array([1])));
+      assert.equal(videos.length, 0, "关闭后的旧 socket 数据不得再转发");
+
+      const second = shared.sockets[1]!;
+      second.emitData(videoFrame(7, true, new Uint8Array([7])));
+      assert.equal(videos.length, 0);
+      second.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      assert.equal(videos.length, 1);
+      assert.equal(videos[0]?.[0], 7);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("openStreamSocket await 期间 closeStream 不会残留 socket", async () => {
+    let opened = false;
+    let releaseSocket!: (socket: PhoneConnectStreamSocket) => void;
+    const pending = new Promise<PhoneConnectStreamSocket>((resolve) => {
+      releaseSocket = resolve;
+    });
+    const base = createPorts((line) =>
+      line.includes('"status"')
+        ? ({ ok: true, running: false } as ControlReply)
+        : ({ ok: true } as ControlReply),
+    );
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        readStreamPort: () => Promise.resolve(7777),
+        openStreamSocket: () => {
+          opened = true;
+          return pending;
+        },
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      const openPromise = runtime.service.openStream();
+      await waitUntil(() => opened);
+      const closePromise = runtime.service.closeStream();
+      const lateSocket = createControllableSocket();
+      releaseSocket(lateSocket.socket);
+      await Promise.all([openPromise, closePromise]);
+      assert.equal(lateSocket.destroyed(), true, "await 返回的迟到 socket 必须销毁");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("旧 status 刷新回复不得覆盖更新的命令状态", async () => {
+    let daemonUp = false;
+    let sessionActive = false;
+    let deferNextStatus = false;
+    let releaseDeferred!: (reply: ControlReply) => void;
+    const sockets: ControllableSocket[] = [];
+    const base = createPorts();
+    const sendCommand = (line: string): Promise<ControlReply> => {
+      if (line.includes('"status"')) {
+        if (!daemonUp) {
+          return Promise.reject(new Error("mirror-serve daemon 未运行（端点文件不存在）"));
+        }
+        if (deferNextStatus) {
+          deferNextStatus = false;
+          return new Promise<ControlReply>((resolve) => {
+            releaseDeferred = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          running: true,
+          stream: sessionActive
+            ? { codec: "h264", width: 1080, height: 2400 }
+            : undefined,
+        } as ControlReply);
+      }
+      if (line.includes('"mirror-start"')) {
+        sessionActive = true;
+        return Promise.resolve({ ok: true } as ControlReply);
+      }
+      if (line.includes('"mirror-stop"')) {
+        sessionActive = false;
+        return Promise.resolve({ ok: true } as ControlReply);
+      }
+      return Promise.resolve({ ok: true } as ControlReply);
+    };
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        sendCommand,
+        readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+        spawnDaemon: () => {
+          daemonUp = true;
+          return { pid: -2, onExit: () => undefined, kill: () => undefined };
+        },
+        openStreamSocket: () => {
+          const socket = createControllableSocket();
+          sockets.push(socket);
+          return Promise.resolve(socket.socket);
+        },
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      await waitUntil(() => sockets.length === 1);
+      deferNextStatus = true;
+      sockets[0]!.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      await runtime.service.stopMirror();
+      assert.equal((await runtime.service.getStatus()).streaming, false);
+
+      releaseDeferred({
+        ok: true,
+        running: true,
+        stream: { codec: "h264", width: 1080, height: 2400 },
+      });
+      await delay(20);
+      assert.equal(
+        (await runtime.service.getStatus()).streaming,
+        false,
+        "旧 epoch 的 status 回复必须被丢弃",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("心跳周期发送 status 刷新租约但不 publish 状态事件", async () => {
+    const commands: string[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      heartbeatIntervalMs: 10,
+      ports: createPorts(
+        (line) =>
+          line.includes('"status"')
+            ? ({ ok: true, running: false } as ControlReply)
+            : ({ ok: true } as ControlReply),
+        (line) => commands.push(line),
+      ),
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      commands.length = 0;
+      let statusEvents = 0;
+      runtime.service.onDidChangeStatus(() => {
+        statusEvents += 1;
+      });
+      await delay(60);
+      const heartbeats = commands.filter((line) => line.includes('"status"'));
+      assert.ok(heartbeats.length >= 2, `expected heartbeat status calls, got ${heartbeats.length}`);
+      assert.ok(
+        heartbeats.every((line) => line.includes('"client":"desktop-host"')),
+        "心跳 status 必须携带 client=desktop-host",
+      );
+      assert.equal(statusEvents, 0, "心跳不得 publish 状态事件");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("releaseControl 释放租约并刷新 owner；requestIdr 转发命令", async () => {
+    let ownerClient: string | undefined = "desktop-host";
+    const commands: string[] = [];
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          commands.push(line);
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: true,
+              stream: { codec: "h264", width: 1080, height: 2400 },
+              control: ownerClient ? { client: ownerClient, last_seen_ms: 1 } : null,
+              locked: ownerClient !== undefined,
+            } as ControlReply);
+          }
+          if (line.includes('"lease-release"')) {
+            ownerClient = undefined;
+            return Promise.resolve({ ok: true } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await runtime.service.startMirror("did:ab12");
+      let status = await runtime.service.getStatus();
+      assert.equal(status.controlOwner, "desktop-host");
+      assert.equal(status.locked, true);
+
+      commands.length = 0;
+      await runtime.service.releaseControl();
+      assert.ok(
+        commands.some(
+          (line) => line.includes('"lease-release"') && line.includes('"client":"desktop-host"'),
+        ),
+        "releaseControl 必须发送带 desktop-host 的 lease-release",
+      );
+      status = await runtime.service.getStatus();
+      assert.equal(status.controlOwner, null);
+      assert.equal(status.locked, false);
+
+      commands.length = 0;
+      await runtime.service.requestIdr();
+      assert.ok(
+        commands.some(
+          (line) => line.includes('"request-idr"') && line.includes('"client":"desktop-host"'),
+        ),
+        "requestIdr 必须转发 request-idr 命令",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("input busy 文案区分控制权归属且不改投影", async () => {
+    let busyOwner: string | undefined = "sandbox-sess";
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: true,
+              stream: { codec: "h264", width: 1080, height: 2400 },
+            } as ControlReply);
+          }
+          if (line.includes('"input"')) {
+            return Promise.resolve({
+              ok: false,
+              error: "busy",
+              owner: busyOwner ? { client: busyOwner, last_seen_ms: 1 } : undefined,
+            } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await runtime.service.startMirror("did:ab12");
+      await assert.rejects(
+        runtime.service.input({ kind: "tap", x: 1, y: 2 }),
+        /控制权属于 sandbox-sess（busy）/,
+      );
+      busyOwner = undefined;
+      await assert.rejects(
+        runtime.service.input({ kind: "tap", x: 1, y: 2 }),
+        /控制权不在本窗口（busy）/,
+      );
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "running");
+      assert.equal(status.streaming, true);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("多窗口并发 ensureDaemon 只 spawn 一个 daemon", async () => {
+    let daemonUp = false;
+    let spawnCount = 0;
+    const createSharedPorts = (): PhoneConnectDaemonPorts => ({
+      ...createPorts((line) => {
+        if (line.includes('"status"')) {
+          return daemonUp ? ({ ok: true, running: false } as ControlReply) : undefined;
+        }
+        return { ok: true } as ControlReply;
+      }),
+      readStreamPort: () => Promise.resolve(daemonUp ? 7777 : null),
+      spawnDaemon: () => {
+        spawnCount += 1;
+        daemonUp = true;
+        return { pid: -2, onExit: () => undefined, kill: () => undefined };
+      },
+    });
+    const left = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: createSharedPorts(),
+    });
+    const right = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: createSharedPorts(),
+    });
+    try {
+      const [leftStatus, rightStatus] = await Promise.all([
+        left.service.ensureDaemon(),
+        right.service.ensureDaemon(),
+      ]);
+      assert.equal(spawnCount, 1, "两个窗口并发 ensureDaemon 不得各起一个 daemon");
+      assert.equal(leftStatus.state, "running");
+      assert.equal(rightStatus.state, "running");
+    } finally {
+      await left.dispose();
+      await right.dispose();
+    }
+  });
+
+  it("dispose 在仍投屏或控制权属于其他 client 时保留 daemon 只让出租约", async () => {
+    const runCase = async (statusReply: ControlReply) => {
+      let spawned = false;
+      let shutdownCount = 0;
+      let killed = false;
+      const commands: string[] = [];
+      const runtime = createPhoneConnectRuntime({
+        resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+        ports: {
+          ...createPorts(
+            (line) => {
+              if (line.includes('"status"')) {
+                return spawned ? ({ ok: true, ...statusReply } as ControlReply) : undefined;
+              }
+              if (line.includes('"shutdown"')) {
+                shutdownCount += 1;
+                return { ok: true } as ControlReply;
+              }
+              return { ok: true } as ControlReply;
+            },
+            (line) => commands.push(line),
+          ),
+          spawnDaemon: () => {
+            spawned = true;
+            return {
+              pid: -2,
+              onExit: () => undefined,
+              kill: () => {
+                killed = true;
+              },
+            };
+          },
+        },
+      });
+      await runtime.service.ensureDaemon();
+      await runtime.dispose();
+      return {
+        shutdownCount,
+        killed,
+        leaseReleases: commands.filter((line) => line.includes('"lease-release"')).length,
+      };
+    };
+
+    const streaming = await runCase({
+      running: true,
+      stream: { codec: "h264", width: 1080, height: 2400 },
+    });
+    assert.equal(streaming.shutdownCount, 0);
+    assert.equal(streaming.killed, false);
+    assert.equal(streaming.leaseReleases, 1);
+
+    const otherOwner = await runCase({
+      running: true,
+      stream: undefined,
+      control: { client: "sandbox-other", last_seen_ms: 1 },
+    });
+    assert.equal(otherOwner.shutdownCount, 0);
+    assert.equal(otherOwner.killed, false);
+    assert.equal(otherOwner.leaseReleases, 1);
+
+    const idle = await runCase({ running: true, stream: undefined, control: null });
+    assert.equal(idle.shutdownCount, 1);
+    assert.equal(idle.killed, false);
+    assert.equal(idle.leaseReleases, 0);
+  });
+
+  it("projectDaemonReply 投影 controlOwner/locked，缺省不产生字段", () => {
+    const without = projectDaemonReply({
+      ok: true,
+      running: true,
+      stream: { codec: "h264", width: 10, height: 20 },
+    });
+    assert.equal(without.streaming, true);
+    assert.equal("controlOwner" in without, false);
+    assert.equal("locked" in without, false);
+
+    const withFields = projectDaemonReply({
+      ok: true,
+      running: true,
+      stream: { codec: "h264", width: 10, height: 20 },
+      control: { client: "sandbox-a", last_seen_ms: 5 },
+      locked: true,
+    });
+    assert.equal(withFields.controlOwner, "sandbox-a");
+    assert.equal(withFields.locked, true);
+
+    const previous = { codec: "h264", width: 10, height: 20 };
+    const reused = projectDaemonReply(
+      { ok: true, running: true, stream: { ...previous } },
+      previous,
+    );
+    assert.equal(reused.stream, previous);
+
+    const stopped = projectDaemonReply({
+      ok: true,
+      running: true,
+      stream: { codec: "", width: 0, height: 0 },
+      control: null,
+      locked: false,
+    });
+    assert.equal(stopped.streaming, false);
+    assert.equal(stopped.locked, false);
+    assert.equal(stopped.controlOwner, null);
+    assert.equal("controlOwner" in stopped, true);
   });
 });

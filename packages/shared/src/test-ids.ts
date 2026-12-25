@@ -884,6 +884,7 @@ export const TID_PHONE_CONNECT_SCREEN = "phone-connect-screen";
 export const TID_PHONE_CONNECT_NAV_HOME = "phone-connect-nav-home";
 export const TID_PHONE_CONNECT_NAV_BACK = "phone-connect-nav-back";
 export const TID_PHONE_CONNECT_NAV_RECENTS = "phone-connect-nav-recents";
+export const TID_PHONE_CONNECT_RELEASE = "phone-connect-release";
 
 /** 网页版顶部标题栏（isDesktop=false 的 shell 顶部 48px 带子） */
 export const TID_WEB_TOP_BAR = "web-top-bar";

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeDevicesReply } from "../src/phone-connect/daemonClient.js";
+import {
+  decodeDevicesReply,
+  encodeInputCommand,
+  PHONE_CONNECT_INPUT_MAX_DURATION_MS,
+} from "../src/phone-connect/daemonClient.js";
 import type { ControlReply } from "../src/phone-connect/daemonClient.js";
 
 // `devices` 回复解析：daemon 侧逐条输出 mDNS 发现快照，坏条目只丢自己不丢整表。
@@ -60,4 +64,30 @@ test("decodeDevicesReply：保留设备哈希，invalid 哈希忽略", () => {
 test("decodeDevicesReply：devices 缺失或非数组时返回空列表", () => {
   assert.deepEqual(decodeDevicesReply({ ok: true }), []);
   assert.deepEqual(decodeDevicesReply({ ok: true, devices: "nope" }), []);
+});
+
+test("encodeInputCommand：ms 只在 0..=2000 整数范围内编码，缺省省略", () => {
+  assert.equal(PHONE_CONNECT_INPUT_MAX_DURATION_MS, 2_000);
+  assert.deepEqual(
+    JSON.parse(encodeInputCommand({ kind: "swipe", x1: 0, y1: 0, x2: 100, y2: 200 }, "client")),
+    { command: "input", kind: "swipe", client: "client", x1: 0, y1: 0, x2: 100, y2: 200 },
+  );
+  assert.deepEqual(
+    JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 0 })),
+    { command: "input", kind: "long-press", x: 1, y: 2, ms: 0 },
+  );
+  assert.deepEqual(
+    JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 2_000 })),
+    { command: "input", kind: "long-press", x: 1, y: 2, ms: 2_000 },
+  );
+  for (const invalid of [2_001, -1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: invalid }),
+      /0\.\.=2000/,
+    );
+    assert.throws(
+      () => encodeInputCommand({ kind: "swipe", x1: 0, y1: 0, x2: 1, y2: 1, ms: invalid }),
+      /0\.\.=2000/,
+    );
+  }
 });

@@ -17,6 +17,7 @@ const DEFAULT_POINTER_TTL_MS = 60_000;
 const DEFAULT_RESOLUTION_TIMEOUT_MS = 5_000;
 const DEFAULT_RESOLUTION_POLL_MS = 100;
 const POINTER_TOKEN_HEX_BYTES = 16;
+const PHONE_INPUT_MAX_DURATION_MS = 2_000;
 
 const KEY_CODES: Record<string, number> = {
   enter: 66,
@@ -119,6 +120,10 @@ export function createSandboxPhoneHost(
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let lastResolution: Resolution | undefined;
   const handles = new Map<string, PointerHandle>();
+  // open 串行化：新 open 立即推进 attempt 让旧的失效，但等旧 open 完成清理后
+  // 再操作 daemon，避免两个 mirror-start/lease-release 交错释放新租约。
+  let openAttempt = 0;
+  let openTail: Promise<void> = Promise.resolve();
 
   function hostError(code: string, message: string): SandboxHostError {
     return new SandboxHostError(code, message);
@@ -205,11 +210,30 @@ export function createSandboxPhoneHost(
     }
   }
 
+  function clearLocalLease(): void {
+    lease = undefined;
+    clearHeartbeat();
+    handles.clear();
+    lastResolution = undefined;
+  }
+
   function startHeartbeat(): void {
     clearHeartbeat();
     heartbeat = setInterval(() => {
       if (disposed || !lease) return;
-      void send({ command: "status" }).catch(() => undefined);
+      void send({ command: "status" })
+        .then((reply) => {
+          if (!reply.ok || disposed || !lease) return;
+          // 旧 daemon 没有 control 字段，不据此清租约；新 daemon 的 control
+          // 为 null 或 owner 已换人才表示本会话租约已失效（Stopped/过期/被释放）。
+          if (reply.control === undefined) return;
+          const control = asRecord(reply.control);
+          const ownerClient =
+            typeof control?.client === "string" ? control.client : undefined;
+          if (ownerClient === client) return;
+          clearLocalLease();
+        })
+        .catch(() => undefined);
     }, heartbeatIntervalMs);
     heartbeat.unref?.();
   }
@@ -271,10 +295,7 @@ export function createSandboxPhoneHost(
 
   async function releaseLeaseBestEffort(): Promise<void> {
     const hadLease = lease !== undefined;
-    lease = undefined;
-    clearHeartbeat();
-    handles.clear();
-    lastResolution = undefined;
+    clearLocalLease();
     if (!hadLease) return;
     try {
       await send({ command: "lease-release" });
@@ -315,7 +336,13 @@ export function createSandboxPhoneHost(
 
   function optionalDurationMs(value: unknown): number | undefined {
     if (value === undefined || value === null) return undefined;
-    return requireNonNegativeInt(value, "ms");
+    const ms = requireNonNegativeInt(value, "ms");
+    if (ms > PHONE_INPUT_MAX_DURATION_MS) {
+      throw invalidArgumentError(
+        `ms 必须在 0 到 ${PHONE_INPUT_MAX_DURATION_MS} 之间（当前 ${ms}）。`,
+      );
+    }
+    return ms;
   }
 
   function requirePositionToken(value: unknown): string {
@@ -399,14 +426,43 @@ export function createSandboxPhoneHost(
     return captureAfterInput(barrier, resolution);
   }
 
-  async function open(hash: unknown): Promise<{ token: string; hash: string; name: string }> {
-    ensureUsable();
-    if (typeof hash !== "string" || hash.length === 0) throw deviceNotFoundError();
+  function attemptInvalidated(attempt: number): boolean {
+    return disposed || attempt !== openAttempt;
+  }
+
+  function attemptInvalidatedError(): SandboxHostError {
+    return disposed
+      ? hostError("PHONE_HOST_DISPOSED", "手机控制宿主已销毁，请重新运行 JSVM 后重试。")
+      : hostError("PHONE_HOST_DISPOSED", "手机控制连接已被新的 Phone 实例取代，请重试。");
+  }
+
+  async function performOpen(
+    hash: string,
+    attempt: number,
+  ): Promise<{ token: string; hash: string; name: string }> {
+    const assertAttempt = (): void => {
+      if (attemptInvalidated(attempt)) throw attemptInvalidatedError();
+    };
+    assertAttempt();
     const devices = await queryDevices();
+    assertAttempt();
     const device = devices.find((item) => item.hash === hash);
     if (!device) throw deviceNotFoundError();
     await releaseLeaseBestEffort();
+    assertAttempt();
     const reply = await send({ command: "mirror-start", peer: `did:${device.did}` });
+    if (attemptInvalidated(attempt)) {
+      if (reply.ok) {
+        // 本 attempt 的 mirror-start 可能已取得租约：先清本地状态并立即释放。
+        clearLocalLease();
+        try {
+          await send({ command: "lease-release" });
+        } catch {
+          // 释放失败由 daemon 的 TTL 收口。
+        }
+      }
+      throw attemptInvalidatedError();
+    }
     if (!reply.ok) {
       if (reply.error === "busy") {
         throw hostError(
@@ -420,6 +476,23 @@ export function createSandboxPhoneHost(
     lease = { token, hash: device.hash, name: device.name };
     startHeartbeat();
     return { token, hash: device.hash, name: device.name };
+  }
+
+  async function open(hash: unknown): Promise<{ token: string; hash: string; name: string }> {
+    ensureUsable();
+    if (typeof hash !== "string" || hash.length === 0) throw deviceNotFoundError();
+    const attempt = ++openAttempt;
+    const previous = openTail;
+    let releaseTail!: () => void;
+    openTail = new Promise<void>((resolve) => {
+      releaseTail = resolve;
+    });
+    await previous;
+    try {
+      return await performOpen(hash, attempt);
+    } finally {
+      releaseTail();
+    }
   }
 
   async function movePointer(
@@ -632,11 +705,9 @@ export function createSandboxPhoneHost(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    openAttempt += 1;
     const hadLease = lease !== undefined;
-    lease = undefined;
-    clearHeartbeat();
-    handles.clear();
-    lastResolution = undefined;
+    clearLocalLease();
     if (hadLease) {
       void send({ command: "lease-release" }).catch(() => undefined);
     }

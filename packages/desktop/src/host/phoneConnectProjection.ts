@@ -8,10 +8,57 @@
 import type { PhoneConnectStatus, PhoneConnectStreamInfo } from "@zcode/services";
 import type { ControlReply } from "@zcode/services/node";
 
+/**
+ * 从 daemon `status` 回复的 `control` 字段解析当前租约 owner。
+ * 缺省（旧版 daemon 无该字段）返回 undefined；显式 null 表示没有活跃租约。
+ */
+export function controlOwnerFromReply(reply: ControlReply): string | null | undefined {
+  if (reply.control === undefined) return undefined;
+  const control = reply.control;
+  if (control === null) return null;
+  if (typeof control !== "object") return undefined;
+  const client = (control as { client?: unknown }).client;
+  if (typeof client !== "string") return null;
+  const trimmed = client.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+/** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
+export function projectStatusBase(
+  status: PhoneConnectStatus,
+): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> {
+  const base: Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> =
+    status.streaming && status.stream
+      ? { streaming: true, stream: status.stream }
+      : { streaming: false };
+  if (status.controlOwner !== undefined) base.controlOwner = status.controlOwner;
+  if (status.locked !== undefined) base.locked = status.locked;
+  return base;
+}
+
+/** watcher meta 同步投影：值未变的 stream 复用旧引用，保留 controlOwner/locked。 */
+export function projectStreamMetaStatus(
+  status: PhoneConnectStatus,
+  meta: PhoneConnectStreamInfo,
+): PhoneConnectStatus {
+  const previous = status.stream;
+  const stream =
+    previous !== undefined &&
+    previous.codec === meta.codec &&
+    previous.width === meta.width &&
+    previous.height === meta.height
+      ? previous
+      : meta;
+  const next: PhoneConnectStatus = { state: "running", streaming: true, stream };
+  if (status.controlOwner !== undefined) next.controlOwner = status.controlOwner;
+  if (status.locked !== undefined) next.locked = status.locked;
+  return next;
+}
+
 export function projectDaemonReply(
   reply: ControlReply,
   previous?: PhoneConnectStreamInfo,
-): Pick<PhoneConnectStatus, "streaming" | "stream"> {
+): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> {
   const running = reply.running === true;
   const stream = reply.stream;
   const meta =
@@ -21,18 +68,25 @@ export function projectDaemonReply(
   const codec = typeof meta?.codec === "string" ? meta.codec : "";
   const width = typeof meta?.width === "number" ? meta.width : 0;
   const height = typeof meta?.height === "number" ? meta.height : 0;
-  if (running && codec !== "" && width > 0 && height > 0) {
-    // 值未变时复用旧对象引用：refreshFromDaemon 每次都 publish 新状态对象，
-    // 下游（UI 解码器 effect）按 stream 引用判断「流参数变了才 reconfigure」，
-    // 无谓换引用会让每次状态刷新都重置解码器、丢掉后续 delta 帧。
-    const unchanged =
-      previous !== undefined &&
-      previous.codec === codec &&
-      previous.width === width &&
-      previous.height === height;
-    return { streaming: true, stream: unchanged ? previous : { codec, width, height } };
-  }
-  return { streaming: false };
+  const projected: Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> =
+    running && codec !== "" && width > 0 && height > 0
+      ? {
+          streaming: true,
+          stream:
+            // 值未变时复用旧对象引用：refreshFromDaemon 每次都 publish 新状态对象，
+            // 下游按 stream 的身份/值做渲染或重建判断，无谓换引用会造成抖动。
+            previous !== undefined &&
+            previous.codec === codec &&
+            previous.width === width &&
+            previous.height === height
+              ? previous
+              : { codec, width, height },
+        }
+      : { streaming: false };
+  const controlOwner = controlOwnerFromReply(reply);
+  if (controlOwner !== undefined) projected.controlOwner = controlOwner;
+  if (typeof reply.locked === "boolean") projected.locked = reply.locked;
+  return projected;
 }
 
 /**

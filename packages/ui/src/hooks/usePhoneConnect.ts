@@ -37,6 +37,12 @@ export interface PhoneConnectView {
   stopDaemon: () => Promise<void>;
   /** 注入一次触控/文本/按键。 */
   input: (action: PhoneConnectInputAction) => Promise<void>;
+  /** 一次输入或释放控制权失败的临时错误；成功或数秒后自动清除。 */
+  inputError: string | null;
+  /** 释放本窗口持有的控制权租约（不停止投屏）。 */
+  releaseControl: () => Promise<void>;
+  /** 请求 daemon 下发一个 IDR（解码器异步错误后重同步）。 */
+  requestIdr: () => Promise<void>;
   /**
    * 本地小米账号状态；null = 尚未查询（只在面板打开时查，避免入口挂载即 spawn 进程）。
    */
@@ -65,10 +71,42 @@ export function usePhoneConnect(): PhoneConnectView {
   const [pending, setPending] = useState(false);
   const [account, setAccount] = useState<PhoneConnectAccount | null>(null);
   const [login, setLogin] = useState<PhoneConnectLoginState>(INITIAL_LOGIN);
+  const [inputError, setInputError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const inputErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearInputError = useCallback(() => {
+    if (inputErrorTimerRef.current !== null) {
+      clearTimeout(inputErrorTimerRef.current);
+      inputErrorTimerRef.current = null;
+    }
+    if (mountedRef.current) setInputError(null);
+  }, []);
+
+  const showInputError = useCallback((cause: unknown) => {
+    if (!mountedRef.current) return;
+    const message = cause instanceof Error ? cause.message : String(cause);
+    setInputError(message);
+    if (inputErrorTimerRef.current !== null) clearTimeout(inputErrorTimerRef.current);
+    inputErrorTimerRef.current = setTimeout(() => {
+      inputErrorTimerRef.current = null;
+      if (mountedRef.current) setInputError(null);
+    }, 4000);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (inputErrorTimerRef.current !== null) {
+        clearTimeout(inputErrorTimerRef.current);
+        inputErrorTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
+    clearInputError();
     if (!service) {
       setStatus(INITIAL_STATUS);
       setAccount(null);
@@ -94,7 +132,7 @@ export function usePhoneConnect(): PhoneConnectView {
       subscription.dispose();
       loginSubscription.dispose();
     };
-  }, [service]);
+  }, [service, clearInputError]);
 
   const run = useCallback(
     async (
@@ -153,15 +191,41 @@ export function usePhoneConnect(): PhoneConnectView {
         if (!service) return;
         // 注入是高频路径（每次 tap/swipe 一条）：不碰 pending、不拉 getStatus
         // 快照——否则每次手势都会让按钮禁用态闪烁、整棵面板重渲染并多一次 RPC。
-        // 单次失败不属于会话事实，Host 不改状态投影；这里只记日志。
+        // 失败只作为临时错误横幅反馈，不改会话状态投影。
         try {
           await service.input(action);
+          clearInputError();
         } catch (cause: unknown) {
           logger.warn("[phone-connect] input 失败", { error: cause });
+          showInputError(cause);
         }
       },
-      [service],
+      [service, clearInputError, showInputError],
     ),
+    inputError,
+    releaseControl: useCallback(async () => {
+      if (!service) return;
+      setPending(true);
+      try {
+        await service.releaseControl();
+        clearInputError();
+        if (mountedRef.current) setStatus(await service.getStatus());
+      } catch (cause: unknown) {
+        logger.warn("[phone-connect] 释放控制权失败", { error: cause });
+        showInputError(cause);
+      } finally {
+        if (mountedRef.current) setPending(false);
+      }
+    }, [service, clearInputError, showInputError]),
+    requestIdr: useCallback(async () => {
+      if (!service) return;
+      try {
+        await service.requestIdr();
+      } catch (cause: unknown) {
+        // 解码重同步是兜底动作：失败不影响会话，只记日志避免未处理的 rejection。
+        logger.warn("[phone-connect] 请求 IDR 失败", { error: cause });
+      }
+    }, [service]),
     account,
     refreshAccount,
     login,

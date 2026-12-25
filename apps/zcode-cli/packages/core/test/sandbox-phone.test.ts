@@ -108,6 +108,8 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
           stream: { codec: "h264", width, height, frames: 1, bytes: 1 },
           state: null,
           state_seq: 0,
+          control: owner ? { client: owner, last_seen_ms: 1 } : null,
+          locked: owner !== undefined,
         };
       case "lease-release": {
         if (owner && owner !== client) return busyReply(client) as PhoneControlReply;
@@ -170,6 +172,10 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
       width = nextWidth;
       height = nextHeight;
     },
+    setOwner(nextOwner: string | undefined) {
+      owner = nextOwner;
+      if (!nextOwner) pointer = undefined;
+    },
     get pointer() {
       return pointer;
     },
@@ -194,6 +200,17 @@ function createListeningServer(connection: (socket: Socket) => void): Promise<{
 
 function closeServer(server: Server): Promise<void> {
   return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(cond: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond() && Date.now() < deadline) {
+    await delay(5);
+  }
 }
 
 test("phone-daemon-client：发现端点并完成一行 JSON 命令往返；缺失端点给出明确提示", async () => {
@@ -787,5 +804,231 @@ test("JSVM guest：new Phone 设备不存在 / busy 拒绝，设备哈希与参�
     busyInstance.dispose();
     host.dispose();
     busyHost.dispose();
+  }
+});
+
+test("SandboxPhoneHost：open 等待 mirror-start 期间 dispose 会释放已获租约且不启动心跳", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_open_dispose");
+  let enteredResolve!: () => void;
+  let releaseResolve!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    releaseResolve = resolve;
+  });
+  let firstStart = true;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    heartbeatIntervalMs: 15,
+    sendCommand: async (command) => {
+      if (command.command === "mirror-start" && firstStart) {
+        firstStart = false;
+        enteredResolve();
+        await gate;
+      }
+      return daemon.sendCommand(command);
+    },
+  });
+  try {
+    const opening = host.open("0123456789abcdef");
+    await entered;
+    host.dispose();
+    releaseResolve();
+    await assert.rejects(opening, (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      assert.match((error as Error).message, /宿主已销毁/);
+      return true;
+    });
+    await waitFor(
+      () =>
+        daemon.owner === undefined &&
+        daemon.commands.some((command) => command.command === "lease-release"),
+    );
+    assert.equal(daemon.owner, undefined, "已取消的 open 必须在 daemon 侧释放刚拿到的租约");
+    assert.equal(
+      daemon.commands.filter(
+        (command) =>
+          command.command === "lease-release" && command.client === `sandbox-${sessionId}`,
+      ).length,
+      1,
+    );
+    const statusCount = daemon.commands.filter((command) => command.command === "status").length;
+    await delay(60);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "status").length,
+      statusCount,
+      "被销毁的 open 不得启动心跳",
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：新的 open 取代等待中的旧 open，旧尝试释放租约后新尝试成功", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_open_supersede");
+  let enteredResolve!: () => void;
+  let releaseResolve!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    releaseResolve = resolve;
+  });
+  let startCalls = 0;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    heartbeatIntervalMs: 20,
+    sendCommand: async (command) => {
+      if (command.command === "mirror-start" && startCalls++ === 0) {
+        enteredResolve();
+        await gate;
+      }
+      return daemon.sendCommand(command);
+    },
+  });
+  try {
+    const first = host.open("0123456789abcdef");
+    await entered;
+    const second = host.open("0123456789abcdef");
+    releaseResolve();
+    await assert.rejects(first, (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      assert.match((error as Error).message, /新的 Phone 实例取代/);
+      return true;
+    });
+    const { token } = await second;
+    assert.equal(daemon.owner, `sandbox-${sessionId}`);
+    const names = daemon.commands.map((command) => command.command);
+    const startIndexes = names.flatMap((name, index) =>
+      name === "mirror-start" ? [index] : [],
+    );
+    const releaseIndexes = names.flatMap((name, index) =>
+      name === "lease-release" ? [index] : [],
+    );
+    assert.equal(startIndexes.length, 2);
+    assert.equal(releaseIndexes.length, 1);
+    assert.ok(
+      releaseIndexes[0]! > startIndexes[0]! && releaseIndexes[0]! < startIndexes[1]!,
+      "旧尝试的 lease-release 必须先于新尝试的 mirror-start",
+    );
+    await host.stop(token);
+    assert.equal(daemon.owner, undefined);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：心跳发现 daemon 控制权丢失后停止心跳并清空本地租约", async () => {
+  for (const nextOwner of [undefined, "desktop-host"]) {
+    const daemon = createFakePhoneDaemon();
+    const sessionId = freshSession("sess_phone_lease_lost");
+    const client = `sandbox-${sessionId}`;
+    const host = createSandboxPhoneHost({
+      sessionId,
+      sendCommand: daemon.sendCommand,
+      heartbeatIntervalMs: 15,
+    });
+    try {
+      const { token } = await host.open("0123456789abcdef");
+      const statusCount = () =>
+        daemon.commands.filter(
+          (command) => command.command === "status" && command.client === client,
+        ).length;
+      const before = statusCount();
+      daemon.setOwner(nextOwner);
+      await waitFor(() => statusCount() >= before + 1);
+      await delay(10);
+      const afterDetection = statusCount();
+      await delay(60);
+      assert.equal(statusCount(), afterDetection, "租约丢失后必须停止心跳");
+      await assert.rejects(host.action(token, "screenshot", []), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+        return true;
+      });
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+test("JSVM guest 与宿主：手势时长 ms 上限 2000 校验", async () => {
+  const hostDaemon = createFakePhoneDaemon();
+  const hostSession = freshSession("sess_phone_ms_host");
+  const host = createSandboxPhoneHost({
+    sessionId: hostSession,
+    sendCommand: hostDaemon.sendCommand,
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const moved = await host.action(token, "movePointer", [10, 20]);
+    const position = moved.position as string;
+    const before = hostDaemon.inputs.length;
+    await assert.rejects(
+      host.action(token, "longPressPointer", [position, 2_001]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        assert.match((error as Error).message, /0 到 2000/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      host.action(token, "swipe", [position, position, 2_001]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        assert.match((error as Error).message, /0 到 2000/);
+        return true;
+      },
+    );
+    assert.equal(hostDaemon.inputs.length, before, "越界 ms 不得发 input");
+    await host.stop(token);
+  } finally {
+    host.dispose();
+  }
+
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_ms_guest");
+  const guestHost = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: guestHost,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const phone = await new Phone("0123456789abcdef");
+      const first = await phone.movePointer(10, 20);
+      const second = await phone.movePointer(30, 40);
+      const errors = [];
+      try { await phone.longPressPointer(first.position, 2001); } catch (error) { errors.push(error.name + ":" + error.message); }
+      try { await phone.swipe(first.position, second.position, 2001); } catch (error) { errors.push(error.name + ":" + error.message); }
+      const accepted = await phone.longPressPointer(first.position, 2000);
+      await phone.stop();
+      return JSON.stringify({ errors, fresh: accepted.fresh });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind === "completed") {
+      const payload = JSON.parse(outcome.result.returnText ?? "{}") as {
+        errors?: string[];
+        fresh?: unknown;
+      };
+      assert.deepEqual(payload.errors, [
+        "TypeError:ms must be between 0 and 2000 milliseconds",
+        "TypeError:ms must be between 0 and 2000 milliseconds",
+      ]);
+      assert.equal(payload.fresh, true);
+    }
+    const inputs = daemon.inputs.filter((command) => command.command === "input");
+    assert.equal(inputs.length, 1, "越界 ms 不得到达 daemon");
+    assert.equal(inputs[0]?.kind, "long-press");
+    assert.equal(inputs[0]?.ms, 2_000);
+    assert.equal(daemon.owner, undefined);
+  } finally {
+    instance.dispose();
+    guestHost.dispose();
   }
 });

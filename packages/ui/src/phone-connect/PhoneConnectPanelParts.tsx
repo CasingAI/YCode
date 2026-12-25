@@ -23,10 +23,12 @@ export function NavButton({
   testId,
   label,
   view,
+  disabled = false,
 }: {
   testId: string;
   label: string;
   view: PhoneConnectView;
+  disabled?: boolean;
 }) {
   return (
     <Button
@@ -34,7 +36,7 @@ export function NavButton({
       variant="outline"
       size="sm"
       data-testid={testId}
-      disabled={view.pending}
+      disabled={view.pending || disabled}
       onClick={() => void view.input({ kind: "nav", nav: navKeyFor(testId) })}
     >
       {label}

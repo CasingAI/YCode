@@ -19,10 +19,10 @@ export interface PhoneScreenDecoderCallbacks {
 
 /** daemon meta 的 codec 名 → WebCodecs codec string。 */
 export function phoneStreamCodecString(codec: string): string | null {
-  // High@L4.2 是手机投屏流的常见档位；Annex-B in-band SPS 修正真实参数，
+  // 覆盖 1440×3200 的高 level；Annex-B in-band SPS 修正真实参数，
   // decoder 只用这个字符串做能力探测与初始化。
-  if (codec === "h264") return "avc1.640029";
-  if (codec === "hevc") return "hev1.1.6.L93.B0";
+  if (codec === "h264") return "avc1.640034";
+  if (codec === "hevc") return "hev1.1.6.L150.B0";
   return null;
 }
 
@@ -38,6 +38,10 @@ export class PhoneScreenDecoder {
   onStreamMeta(codec: string, width: number, height: number): void {
     const codecString = phoneStreamCodecString(codec);
     if (!codecString) {
+      this.configuredKey = "";
+      this.pendingKey = false;
+      this.decoder?.close();
+      this.decoder = null;
       this.callbacks.onError(`不支持的编码：${codec}`);
       this.fatal = true;
       return;
@@ -63,19 +67,30 @@ export class PhoneScreenDecoder {
         // 等 IDR：meta 变化后 delta 帧无法独立解码。
         return;
       }
-      const [, codecString] = this.configuredKey.split(":");
+      // configuredKey 的格式是 `${codecString}:${width}x${height}`，第一段才是 codec string。
+      const [codecString] = this.configuredKey.split(":");
       if (!codecString) return;
       try {
-        this.decoder = new VideoDecoder({
+        const decoder = new VideoDecoder({
           output: (frame) => {
+            if (this.decoder !== decoder) {
+              frame.close();
+              return;
+            }
             this.callbacks.onFrame(frame);
             frame.close();
           },
           error: (cause) => {
-            this.callbacks.onError(`解码失败：${cause.message}`);
+            // 异步解码错误：保留 configuredKey，重置解码器等下一个 IDR 重新 configure。
+            if (this.decoder === decoder) {
+              this.pendingKey = true;
+              this.decoder = null;
+              this.callbacks.onError(`解码失败：${cause.message}`);
+            }
           },
         });
-        this.decoder.configure({
+        this.decoder = decoder;
+        decoder.configure({
           codec: codecString,
           // Annex-B：参数集在流内，不传 description。
           // 项目 lib.dom 的 VideoDecoderConfig 还没收录 format 字段，运行时必须有。
@@ -116,5 +131,6 @@ export class PhoneScreenDecoder {
   dispose(): void {
     this.decoder?.close();
     this.decoder = null;
+    this.pendingKey = true;
   }
 }
