@@ -865,6 +865,7 @@ export const TID_MOBILE_REMOTE_PUBLIC_QR = "mobile-remote-public-qr";
 export const TID_MOBILE_REMOTE_PUBLIC_COPY = "mobile-remote-public-copy";
 export const TID_MOBILE_REMOTE_PUBLIC_ERROR = "mobile-remote-public-error";
 export const TID_MOBILE_REMOTE_PUBLIC_RAW_LOG = "mobile-remote-public-raw-log";
+export const TID_MOBILE_REMOTE_PUBLIC_OPEN_SETTINGS = "mobile-remote-public-open-settings";
 
 /** 手机互联（phone-connect）：设置入口、面板、设备列表、画面与操作区 */
 export const TID_PHONE_CONNECT_TRIGGER = "phone-connect-trigger";

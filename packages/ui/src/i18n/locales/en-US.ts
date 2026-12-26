@@ -7380,15 +7380,15 @@ const enUS: Record<string, string> = {
   "mobileRemote.public.providerHint.localtunnel":
     "Open source and account-free. The subdomain stays the same, so the link can be bookmarked and keeps working after a restart.",
   "mobileRemote.public.providerHint.cloudflare-named":
-    "Runs through a Tunnel in your own Cloudflare account; the public address is fully fixed. Configure the credentials in Settings → Network → Remote access first.",
-  "mobileRemote.public.named.summary":
-    "Credentials come from Settings → Network → Remote access. Public address:",
+    "Runs through a Tunnel in your own Cloudflare account; the public address is fully fixed.",
+  "mobileRemote.public.named.summary": "Public address:",
   "mobileRemote.public.named.target":
     "Point the Cloudflare Public Hostname at http://127.0.0.1:{port}.",
   "mobileRemote.public.named.portDrift":
     "Fixed port {fixedPort} is in use, so remote access is temporarily on port {port}; the own tunnel would still target the fixed port. Free the port or switch providers.",
   "mobileRemote.public.named.needsConfig":
-    "The own-tunnel credentials are not configured yet: paste the Tunnel token from the Cloudflare Dashboard and the Public Hostname address in Settings → Network → Remote access. Both are required.",
+    "The own-tunnel credentials are not configured yet: both the Tunnel token and the Public Hostname address are required.",
+  "mobileRemote.public.named.openSettings": "Open Settings",
   "mobileRemote.public.subdomainLabel": "Public subdomain",
   "mobileRemote.public.subdomainPlaceholder":
     "Leave empty to reuse the last subdomain, e.g. ycode-a1b2c3d4",

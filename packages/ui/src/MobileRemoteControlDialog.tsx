@@ -27,7 +27,9 @@ import {
 } from "@/components/ui/dropdown-menu.js";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import type { MobileRemoteControlView } from "@/hooks/useMobileRemoteControl.js";
+import { useTabStore } from "@/store/TabStoreProvider.js";
 import { AccessCard, OtherAddressList } from "@/mobile-remote-control/AccessCard.js";
 import { PublicTunnelSection } from "@/mobile-remote-control/PublicTunnelSection.js";
 import {
@@ -75,6 +77,14 @@ export function MobileRemoteControlDialog({
   const starting = status.state === "starting" || view.pending;
   const [activeTab, setActiveTab] = useState<"lan" | "public">("lan");
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const openSettingsTab = useTabStore((state) => state.openSettingsTab);
+
+  // 自建隧道凭据在「设置 → 网络」配置：关闭弹窗并带意图直达网络分区，不让用户自己找路径。
+  const handleOpenRemoteSettings = () => {
+    setPendingSettingsSection("network");
+    openSettingsTab();
+    onOpenChange(false);
+  };
 
   const publicState = status.public?.state;
   useEffect(() => {
@@ -200,7 +210,9 @@ export function MobileRemoteControlDialog({
                   </p>
                 </AccessCard>
               ) : null}
-              {activeTab === "public" ? <PublicTunnelSection view={view} /> : null}
+              {activeTab === "public" ? (
+                <PublicTunnelSection view={view} onOpenSettings={handleOpenRemoteSettings} />
+              ) : null}
             </>
           ) : (
             <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-surface px-6 py-8 text-center">

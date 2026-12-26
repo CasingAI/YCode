@@ -92,7 +92,7 @@ test("设置页把分组接进网络分区", () => {
   );
 });
 
-test("弹窗公网 tab：named 无子域名输入、凭据摘要或引导、未配置时禁用创建", () => {
+test("弹窗公网 tab：named 无子域名输入、凭据摘要或可点的直达设置入口", () => {
   assert.match(
     publicSectionSource,
     /status\.config\.defaultPublicProvider/,
@@ -102,8 +102,32 @@ test("弹窗公网 tab：named 无子域名输入、凭据摘要或引导、未�
   assert.match(publicSectionSource, /mobileRemote\.public\.named\.summary/, "已配置时显示凭据摘要");
   assert.match(
     publicSectionSource,
-    /needsCredential && !namedConfigured/,
-    "凭据未配置时本地禁用创建按钮",
+    /const namedNeedsConfig = needsCredential && !namedConfigured/,
+    "未配置判定复用同一份凭据完整性",
+  );
+  assert.match(
+    publicSectionSource,
+    /namedNeedsConfig \? \([\s\S]*?TID_MOBILE_REMOTE_PUBLIC_OPEN_SETTINGS[\s\S]*?onClick=\{onOpenSettings\}/,
+    "未配置时主按钮必须是直达设置的「去设置配置」",
+  );
+  assert.doesNotMatch(
+    publicSectionSource,
+    /\(needsCredential && !namedConfigured\)/,
+    "未配置时不再渲染禁用态的创建按钮",
+  );
+});
+
+test("弹窗「去设置配置」关闭弹窗并带意图直达设置 → 网络分区", () => {
+  const dialogSource = readFileSync(
+    new URL("../src/MobileRemoteControlDialog.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(dialogSource, /setPendingSettingsSection\("network"\)/);
+  assert.match(dialogSource, /openSettingsTab\(\)/, "必须打开设置标签页");
+  assert.match(dialogSource, /onOpenChange\(false\)/, "跳转前关闭弹窗");
+  assert.match(
+    dialogSource,
+    /<PublicTunnelSection view=\{view\} onOpenSettings=\{handleOpenRemoteSettings\}/,
   );
 });
 
@@ -150,6 +174,7 @@ test("中英文提供设置分组所需的全部文案", () => {
     "mobileRemote.public.providerHint.cloudflare-named",
     "mobileRemote.public.named.summary",
     "mobileRemote.public.named.needsConfig",
+    "mobileRemote.public.named.openSettings",
     "mobileRemote.public.named.target",
     "mobileRemote.public.named.portDrift",
     "settings.remoteControl.title",

@@ -13,6 +13,7 @@ import {
   TID_MOBILE_REMOTE_PUBLIC_COPY,
   TID_MOBILE_REMOTE_PUBLIC_CREATE,
   TID_MOBILE_REMOTE_PUBLIC_ERROR,
+  TID_MOBILE_REMOTE_PUBLIC_OPEN_SETTINGS,
   TID_MOBILE_REMOTE_PUBLIC_PROVIDER,
   TID_MOBILE_REMOTE_PUBLIC_QR,
   TID_MOBILE_REMOTE_PUBLIC_RAW_LOG,
@@ -46,7 +47,14 @@ import { AccessCard } from "@/mobile-remote-control/AccessCard.js";
  * Host 的 error 首行是完整人话摘要（含退出码/归因/最后一行原因），其余是隧道进程
  * 原始输出，折叠在「查看原始日志」里，不再整段撑满弹窗。
  */
-export function PublicTunnelSection({ view }: { view: MobileRemoteControlView }) {
+export function PublicTunnelSection({
+  view,
+  onOpenSettings,
+}: {
+  view: MobileRemoteControlView;
+  /** 关闭弹窗并直达设置 → 网络分区，配置自建隧道凭据。 */
+  onOpenSettings: () => void;
+}) {
   const { intl } = useZCodeIntl();
   const { status } = view;
   const publicStatus = status.public;
@@ -70,6 +78,7 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
   const needsCredential = descriptor?.requiresToken ?? false;
   // named 的凭证在设置里配置，弹窗创建时不收集参数；token 与公网地址都齐才算已配置。
   const namedConfigured = isNamedPublicTunnelConfigured(status.config);
+  const namedNeedsConfig = needsCredential && !namedConfigured;
   // 可替代动作按目录生成：当前 Provider 与尚未配齐凭据的 named 不出现。
   const alternativeProviders = PUBLIC_TUNNEL_PROVIDERS.filter(
     (item) => item.id !== provider && (!item.requiresToken || namedConfigured),
@@ -286,7 +295,7 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
                 ) : null}
               </>
             ) : (
-              <p className="text-ui-xs text-foreground-subtlest">
+              <p className="text-ui-sm text-foreground-subtle">
                 {intl.formatMessage({ id: "mobileRemote.public.named.needsConfig" })}
               </p>
             )}
@@ -323,38 +332,49 @@ export function PublicTunnelSection({ view }: { view: MobileRemoteControlView })
         {formError ? <p className="text-ui-sm break-words text-destructive">{formError}</p> : null}
 
         <div className="flex gap-2">
-          <Button
-            type="button"
-            variant="default"
-            className="flex-1"
-            data-testid={TID_MOBILE_REMOTE_PUBLIC_CREATE}
-            disabled={
-              !remoteRunning ||
-              creating ||
-              view.pending ||
-              Boolean(namedPortDriftMessage) ||
-              (needsCredential && !namedConfigured)
-            }
-            onClick={handleCreate}
-          >
-            {creating ? (
-              <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
-            ) : null}
-            {intl.formatMessage({
-              id: creating ? "mobileRemote.public.creating" : "mobileRemote.public.create",
-            })}
-          </Button>
-          {creating ? (
+          {namedNeedsConfig ? (
+            // 凭据未配齐时不摆一个禁用的主按钮：直接给出可点的直达设置入口。
             <Button
               type="button"
-              variant="outline"
-              data-testid={TID_MOBILE_REMOTE_PUBLIC_CANCEL}
-              disabled={view.pending}
-              onClick={() => void view.closePublicUrl()}
+              variant="default"
+              className="flex-1"
+              data-testid={TID_MOBILE_REMOTE_PUBLIC_OPEN_SETTINGS}
+              onClick={onOpenSettings}
             >
-              {intl.formatMessage({ id: "mobileRemote.public.cancel" })}
+              {intl.formatMessage({ id: "mobileRemote.public.named.openSettings" })}
             </Button>
-          ) : null}
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="default"
+                className="flex-1"
+                data-testid={TID_MOBILE_REMOTE_PUBLIC_CREATE}
+                disabled={
+                  !remoteRunning || creating || view.pending || Boolean(namedPortDriftMessage)
+                }
+                onClick={handleCreate}
+              >
+                {creating ? (
+                  <Loader2 data-icon="inline-start" className="animate-spin" aria-hidden="true" />
+                ) : null}
+                {intl.formatMessage({
+                  id: creating ? "mobileRemote.public.creating" : "mobileRemote.public.create",
+                })}
+              </Button>
+              {creating ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  data-testid={TID_MOBILE_REMOTE_PUBLIC_CANCEL}
+                  disabled={view.pending}
+                  onClick={() => void view.closePublicUrl()}
+                >
+                  {intl.formatMessage({ id: "mobileRemote.public.cancel" })}
+                </Button>
+              ) : null}
+            </>
+          )}
         </div>
         {remoteRunning ? null : (
           <p className="text-ui-xs text-foreground-subtlest">

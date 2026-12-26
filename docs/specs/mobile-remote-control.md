@@ -131,7 +131,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 `cloudflare-named` 走 Cloudflare Dashboard「Tunnel → 创建隧道」给出的 connector token：桌面端用内置 cloudflared 执行 `cloudflared tunnel run --token <token>`，公网流量从用户自己的隧道进来。公网地址由用户在面板 Public Hostname 里配置（服务指向 `http://127.0.0.1:<远控端口>`），YCode 无法从 stdout 解析它，因此用户必须在设置里同时填写公网地址。
 
 - token 与公网地址都落盘在 `mobile-remote-control.json`（schema v3），不进 settings.json、不进日志。
-- 创建公网链接时不需要再填参数：凭据从落盘配置取；未配置完整时创建直接报「请先在设置 → 网络里配置」，UI 在本地也会禁用创建按钮。设置徽标与弹窗共用同一份"已配置"判定：**token 已保存且公网地址非空**；只保存其中一项仍视为未配置。
+- 创建公网链接时不需要再填参数：凭据从落盘配置取；未配置完整时 Host 直接报「请先在设置 → 网络里配置」。弹窗公网 tab 在凭据未配齐时不渲染禁用态的「创建公网链接」，而是在一句说明下方给出唯一主按钮「去设置配置」：点击即关闭弹窗并把设置打开到「网络」分区（经设置分区意图直达，不要求用户自己找路径）。Provider 说明只解释隧道本身，不再重复设置路径；弹窗内的未配置提示也只保留一份。设置徽标与弹窗共用同一份"已配置"判定：**token 已保存且公网地址非空**；只保存其中一项仍视为未配置。
 - 公网地址只接受 https origin（`https://域名[:端口]`）：必须带域名、协议为 https，且不能包含用户名/密码、路径、查询参数或片段；非法输入在保存时当场报可读错误。从 Cloudflare 面板复制的 Public Hostname 通常是裸域名（如 `ycode.example.com`），未显式写协议时按 `https://` 补齐再校验，显式写了 `http://` 等非 https 协议仍拒绝。归一化去空白、去尾部斜杠并统一为规范 origin。
 - **Public Hostname 绑定固定端口**：Cloudflare 面板的 Public Hostname 只能指向一个确定的本地端口，即用户配置的远控固定端口。若固定端口被别的程序占用、本次远控临时让位到其它空闲端口，则不能创建 named 隧道——Host 在启动前报包含「当前端口 / 固定端口」的可读错误，UI 在公网 tab 标明端口漂移并禁用创建。凭据摘要同时显示 Public Hostname 应指向的 `http://127.0.0.1:<固定端口>`。
 - 设置里保存新的 token/公网地址或清除凭据、导致 named 凭据发生变化时，若当前公网状态属于 `cloudflare-named`（running / starting / error），Host 立即关闭并清空该状态，避免旧隧道继续以旧配置运行或展示过期错误；其它 Provider 的运行状态不受影响。
@@ -286,7 +286,7 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 35. 「设置 → 网络」分区底部出现「远程控制」分组（Web 端不渲染）：固定端口、首选网卡地址、默认隧道服务商、自建 Cloudflare Tunnel（token + 公网地址）四行；token 输入框为密码态且不回显已保存的原文；只有 token 与公网地址都保存时徽标才显示"已配置"，保存成功后 token 输入框立即清空；点击「清除配置」同时清除已保存的 token 与公网地址并回到"未配置"。
 36. 运行中修改固定端口并保存：先弹确认框说明"重建监听、断开已连接设备并关闭当前公网链接"，确认后监听按同 token 在新端口重建，旧端口与旧公网链接均不可达；需要时在新端口上重新创建公网链接。未运行时保存后下次开启生效；清空固定端口后保存表示下次开启重新选定。
 37. 设置里把首选网卡地址配成某块网卡的 IPv4 后开启远控：主链接与二维码用该地址（不依赖默认路由探测）；配一个不存在的地址时静默退回探测结果；清空保存后恢复自动探测。
-38. 设置里填入 Cloudflare Dashboard 的 Tunnel token 与面板 Public Hostname 公网地址后，弹窗公网 tab 选「Cloudflare 自建隧道」点创建：隧道以 `tunnel run --token` 建立，公网地址就是用户填的那条（拼上 `?token=<远控token>`）；只填 token 或只填地址时弹窗视为未配置，创建按钮禁用并提示去设置配置；凭据摘要显示 Public Hostname 应指向的固定端口地址。
+38. 设置里填入 Cloudflare Dashboard 的 Tunnel token 与面板 Public Hostname 公网地址后，弹窗公网 tab 选「Cloudflare 自建隧道」点创建：隧道以 `tunnel run --token` 建立，公网地址就是用户填的那条（拼上 `?token=<远控token>`）；只填 token 或只填地址时弹窗视为未配置，主按钮为「去设置配置」（不出现禁用的创建按钮），点击后弹窗关闭并直接打开设置 → 网络分区；凭据摘要显示 Public Hostname 应指向的固定端口地址。
 39. named tunnel 启动失败（token 撤销、隧道不存在等）：公网 tab 首行摘要带退出码与进程最后一行原因（如 tunnel not found），原始输出收在折叠区，远控本身不受影响，局域网照常可用；设置里修改 named 凭据或清除配置时，当前属于 `cloudflare-named` 的公网状态（running/starting/error）立即关闭并清空，其它 Provider 不受影响。
 40. 创建公网链接期间（`starting`）：创建按钮转圈并出现独立「取消」按钮，点击取消经 `closePublicUrl` 立即作废在途创建并清空公网状态，不用等 30/60 秒超时；「停止远程控制」在创建期间同样可点并立即取消创建。
 41. 固定端口被占用、远控本次临时使用其它端口时：在公网 tab 选「Cloudflare 自建隧道」会显示端口漂移提示（当前端口与固定端口不一致）并禁用创建；直接 RPC 调用也被 Host 以包含当前端口与固定端口的可读错误拦下，不起隧道；Cloudflare 临时隧道与 localtunnel 仍可正常创建。

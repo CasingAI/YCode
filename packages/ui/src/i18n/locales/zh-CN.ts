@@ -7023,14 +7023,15 @@ const zhCN: Record<string, string> = {
   "mobileRemote.public.providerHint.localtunnel":
     "开源免注册；子域名固定不变，链接可以长期收藏，关掉再开还是同一个地址。",
   "mobileRemote.public.providerHint.cloudflare-named":
-    "用你自己 Cloudflare 账号里的 Tunnel 建立入口，公网地址完全固定；先在 设置 → 网络 → 远程控制 里配置凭据。",
-  "mobileRemote.public.named.summary": "凭据来自设置 → 网络 → 远程控制，公网地址：",
+    "用你自己 Cloudflare 账号里的 Tunnel 建立入口，公网地址完全固定。",
+  "mobileRemote.public.named.summary": "公网地址：",
   "mobileRemote.public.named.target":
     "Cloudflare 面板的 Public Hostname 需指向 http://127.0.0.1:{port}。",
   "mobileRemote.public.named.portDrift":
     "固定端口 {fixedPort} 被占用，本次远控临时使用端口 {port}；自建隧道仍会指向固定端口，请先释放端口或改用其他隧道服务商。",
   "mobileRemote.public.named.needsConfig":
-    "还没有配置自建隧道的凭据：先到 设置 → 网络 → 远程控制 里粘贴 Cloudflare Dashboard 的 Tunnel token，并填写面板 Public Hostname 的公网地址，两项都填好才算配置完成。",
+    "还没有配置自建隧道凭据：需要 Tunnel token 和面板 Public Hostname 的公网地址两项。",
+  "mobileRemote.public.named.openSettings": "去设置配置",
   "mobileRemote.public.subdomainLabel": "公网子域名",
   "mobileRemote.public.subdomainPlaceholder": "留空则沿用上次的子域名，例如 ycode-a1b2c3d4",
   "mobileRemote.public.subdomainHint":

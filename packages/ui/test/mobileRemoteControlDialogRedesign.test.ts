@@ -184,6 +184,7 @@ test("中英文提供改版所需的全部文案，且被替换的旧文案已�
     "mobileRemote.public.named.target",
     "mobileRemote.public.named.portDrift",
     "mobileRemote.public.named.needsConfig",
+    "mobileRemote.public.named.openSettings",
   ];
   for (const id of requiredIds) {
     assert.ok(id in zhCN, `zh-CN 缺少文案：${id}`);
