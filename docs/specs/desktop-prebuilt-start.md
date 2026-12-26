@@ -29,7 +29,7 @@ packages/desktop/src/main/desktopHostProcess.ts
 ## 产品规则（命令语义）
 
 - **入口**：`pnpm start:desktop:prebuilt` / `mise run start`（启动）；`pnpm build:desktop:prebuilt` / `mise run start-build`（仅构建）。mise 的 `run` 任务不接受额外参数，故重建独立成一条任务而不是 `mise run start --build`。
-- **构建判定唯一依据是产物是否存在**：缺产物才构建；产物齐全时 `start` 绝不自动重建。该短路只作用于"启动"路径。
+- **构建判定以产物是否齐全、有效为依据**：常规产物缺才构建；产物齐全且有效时 `start` 绝不自动重建。唯一例外是跨语言协议产物手机互联 `mcl`：内置二进制记录 `SOURCE_HASH`（`crates/` 源码指纹），指纹与当前源码不一致（含缺少 `SOURCE_HASH` 的旧产物）视为无效并触发一次构建，避免继续运行旧协议 daemon；其余产物仍保持"存在即复用"。该短路只作用于"启动"路径。
 - **`--build-only`（`start-build`）无条件重建**：它是"代码改动后的手动重建入口"，不参与产物存在性短路。否则产物齐全时该命令会静默变成空操作（实测 0.06s 退出并打印"复用既有构建产物"），开发者会误以为改动已生效。
 - **强制重建后再启动**：`--build` / `-b` / `--rebuild`，或 `ZCODE_PREBUILT_FORCE_BUILD=1`。
 - **`--check` 只报告不动作**：打印缺失产物清单、构建戳信息、是否有更新的源码，以及"直接启动 / 构建后启动"的判定，然后退出 0，不写任何文件、不启动 Electron。
@@ -51,7 +51,7 @@ packages/desktop/src/main/desktopHostProcess.ts
     - **用户级（跨仓库、跨终端）**：设环境变量 `ZCODE_DEV_HOME_OVERRIDE`，例如 Windows 下 `setx ZCODE_DEV_HOME_OVERRIDE C:\Users\tester`，之后新开的终端都生效。模板专门读这个变量，因此它能压过项目配置里的同名推导结果。实测普通同名环境变量 `ZCODE_DEV_HOME_DIR=...` 与 `MISE_` 前缀环境变量都**压不过**仓库 `mise.toml` 的 `[env]`（`[env]` 是配置项，配置项优先于外部环境变量），所以外部变量必须用模板显式读取的那个名字才有效。
     - **仓库级（只影响本仓库）**：在仓库根写 `mise.local.toml`（已进 `.gitignore`）覆盖 `[env]` + `ZCODE_DEV_HOME_DIR = "C:/Users/tester"`，本地配置文件优先级高于仓库 `mise.toml`。
     - **不能放在用户级 mise 配置里**：`~/.config/mise/config.toml`（用户级）确实会被读取，但同名键优先级低于项目 `mise.toml`，项目已定义 `ZCODE_DEV_HOME_DIR` 时用户级的同名值不生效（2026-10-20 实测：项目删掉该键后用户级值才接管）。用户级配置适合放"所有项目都要"的工具设置，不适合覆盖某个项目已定义的键。
-- **陈旧提示不阻断**：产物集存在即启动，只在源码比构建产物新时打印告警与重建命令。这是刻意的——判定口径保持"只看产物存在性"，陈旧信息只是减少"改了代码没生效"的误判成本。
+- **陈旧提示不阻断（mcl 除外）**：常规产物集存在即启动，只在源码比构建产物新时打印告警与重建命令；手机互联内置二进制属于协议边界，过期会直接导致投屏异常，因此其陈旧会触发重建并阻断后续启动（替换失败时给出明确退出占用进程的指引）。
 - **源码新鲜度扫描必须可降级**：扫描 roots 时忽略不存在或不可读的目录；检查过程自身不能因缺少文件系统能力引用而阻断 build-only 或启动判定。
 - **不做**：不引入 `--watch`、不做增量 tsc、不修改 `dev` / `dev:desktop:*` / `bundle:desktop` / CI 的现有语义。
 

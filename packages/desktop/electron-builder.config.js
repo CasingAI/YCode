@@ -27,6 +27,7 @@ import {
 } from "./scripts/cloudflared-release-plan.mjs";
 import {
   hasBundledPhoneConnect,
+  isBundledPhoneConnectFresh,
   phoneConnectBinaryFileName,
 } from "./scripts/phone-connect-release-plan.mjs";
 import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/history-read-lane-worker-bundle.mjs";
@@ -494,6 +495,14 @@ function assertPackagedPhoneConnectBinary(context) {
   // 的机器没有产物可打包，与 cloudflared 同款条件断言——本机未内置不阻断打包
   // （运行时报"未找到 mcl"并可显式路径兜底）；本机有产物却没打进包，则必须阻断。
   if (!hasBundledPhoneConnect(targetPlatform.key)) return;
+  // 过期产物与当前 crates/ 协议不一致（旧 daemon 会表现为投屏花屏/控制异常），
+  // 不能因为它"存在"就继续打包；与 dev 自检共用 SOURCE_HASH 判定。
+  if (!isBundledPhoneConnectFresh(targetPlatform.key)) {
+    throw new Error(
+      `手机互联 mcl 内置二进制与当前 crates/ 源码不一致（SOURCE_HASH 过期或缺失），` +
+        `请先完全退出占用中的 YCode/mcl 并重跑 pnpm prepare:phone-connect`,
+    );
+  }
   const dir = resolve(resolvePackagedResourcesDir(context), "tools", "phone-connect");
   const binaryPath = resolve(dir, phoneConnectBinaryFileName(targetPlatform.key));
   if (!existsSync(binaryPath))

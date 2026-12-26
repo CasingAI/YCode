@@ -12,6 +12,12 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchDesktopElectron } from "../packages/desktop/scripts/launchDesktopElectron.mjs";
+import {
+  hasBundledPhoneConnect,
+  isBundledPhoneConnectFresh,
+  phoneConnectBinaryFileName,
+  phoneConnectBundledDir,
+} from "../packages/desktop/scripts/phone-connect-release-plan.mjs";
 import { resolvePlatformKeyForPackagedApp } from "../packages/desktop/scripts/target-platform.mjs";
 import { withPinnedNodePath } from "./mise-toolchain-env.mjs";
 import {
@@ -31,6 +37,7 @@ import { runCommand } from "./spawn-command.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const desktopRoot = resolve(repoRoot, "packages", "desktop");
+const targetPlatformKey = resolvePlatformKeyForPackagedApp();
 const pnpmCommand = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const logPrefix = "[prebuilt]";
 const stampPath = resolve(desktopRoot, "out", ".prebuilt-start-stamp.json");
@@ -110,8 +117,29 @@ function isTruthyEnvFlag(value) {
 const requiredArtifacts = buildRequiredPrebuiltArtifacts({
   repoRoot,
   desktopRoot,
-  platformKey: resolvePlatformKeyForPackagedApp(),
+  platformKey: targetPlatformKey,
 });
+
+function resolveBundledPhoneConnectPath() {
+  return resolve(
+    phoneConnectBundledDir(targetPlatformKey),
+    phoneConnectBinaryFileName(targetPlatformKey),
+  );
+}
+
+/**
+ * 手机互联 mcl 的跨语言协议产物：既有产物存在但 SOURCE_HASH 与当前 crates/
+ * 源码不一致（或缺少 SOURCE_HASH）时，视为产物无效并触发一次构建。
+ * 其余产物仍保持"存在即复用"。
+ */
+function findStalePhoneConnectArtifact() {
+  if (!hasBundledPhoneConnect(targetPlatformKey)) return null;
+  if (isBundledPhoneConnectFresh(targetPlatformKey)) return null;
+  return {
+    label: "phone-connect bundled binary (mcl, SOURCE_HASH stale)",
+    path: resolveBundledPhoneConnectPath(),
+  };
+}
 
 /**
  * 构建步骤固定为三件套，全部复用既有脚本，不在这里重复它们的内部逻辑。
@@ -331,8 +359,12 @@ async function main() {
   warnAboutDataBaseDir();
 
   const missing = findMissingPrebuiltArtifacts(requiredArtifacts);
-  if (missing.length === 0) {
+  const stalePhoneConnect = findStalePhoneConnectArtifact();
+  if (missing.length === 0 && !stalePhoneConnect) {
     reportExistingBuild();
+  } else if (missing.length === 0 && stalePhoneConnect) {
+    log("检测到手机互联内置二进制与 crates/ 源码不一致，先重建一次：");
+    log(`  - ${stalePhoneConnect.label}: ${stalePhoneConnect.path}`);
   } else {
     logMissingArtifacts(missing);
   }
@@ -340,7 +372,8 @@ async function main() {
   // --build-only 是"代码改动后的手动重建入口"，必须无条件构建。
   // 如果它也走产物存在性短路，产物齐全时这个命令就变成静默空操作（实测 0.06s 直接退出并打印
   // "复用既有构建产物"），开发者会以为重建过了、改动已生效。
-  const shouldBuild = options.forceBuild || options.buildOnly || missing.length > 0;
+  const shouldBuild =
+    options.forceBuild || options.buildOnly || missing.length > 0 || stalePhoneConnect !== null;
 
   if (options.checkOnly) {
     log(`--check：将执行「${shouldBuild ? "构建后启动" : "直接启动"}」，未做任何改动。`);
@@ -354,6 +387,15 @@ async function main() {
       log("按请求重建全部产物。");
     }
     runPrebuiltBuild();
+    if (
+      hasBundledPhoneConnect(targetPlatformKey) &&
+      !isBundledPhoneConnectFresh(targetPlatformKey)
+    ) {
+      throw new Error(
+        `手机互联内置二进制仍与 crates/ 源码不一致：${resolveBundledPhoneConnectPath()}。` +
+          `请先完全退出正在运行的 YCode / mcl 后重试。`,
+      );
+    }
   }
 
   if (options.buildOnly) {

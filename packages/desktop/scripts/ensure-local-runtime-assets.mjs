@@ -15,7 +15,7 @@ import {
   cloudflaredBinaryFileName,
   hasBundledCloudflared,
 } from "./cloudflared-release-plan.mjs";
-import { hasBundledPhoneConnect } from "./phone-connect-release-plan.mjs";
+import { isBundledPhoneConnectFresh } from "./phone-connect-release-plan.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const target = getTargetPlatform();
@@ -115,12 +115,13 @@ const REQUIRED_LOCAL_RUNTIME_ASSETS = [
   {
     // 手机互联 mcl 内置二进制：从仓库内 crates/ Rust workspace 构建（需要 cargo）。
     // 没有 Rust 工具链的机器视为就绪（不准备、不挡 dev，功能侧报"未找到 mcl"，
-    // 可显式路径兜底）；装了 cargo 的机器首次 dev 自动构建拷入。源码变更后重跑
-    // prepare:phone-connect（增量构建）刷新产物。
+    // 可显式路径兜底）；装了 cargo 的机器首次 dev 自动构建拷入。产物是否有效以
+    // SOURCE_HASH 与 crates/ 源码指纹一致为准：crates/ 改动后自动重建，缺少
+    // SOURCE_HASH 的旧产物也触发准备，避免运行旧协议 daemon。
     label: "phone-connect bundled binary (mcl)",
     script: "prepare:phone-connect",
     optional: true,
-    isReady: () => hasBundledPhoneConnect(target.key),
+    isReady: () => isBundledPhoneConnectFresh(target.key),
   },
   ...(nativeSearchReleasePlan.enabled
     ? [

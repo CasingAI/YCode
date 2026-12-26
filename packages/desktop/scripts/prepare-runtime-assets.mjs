@@ -34,6 +34,9 @@ const localRuntimeScripts = [
   // cloudflared 内置二进制（2026.10.4）：公网临时链接的隧道实现，随包分发。
   // 上游无该平台资产时脚本自身跳过，不会让构建失败。
   "prepare:cloudflared",
+  // 手机互联 mcl 内置二进制：从仓库内 crates/ 构建，随包分发。无 cargo 时脚本
+  // 自身警告跳过；存在旧产物时打包断言会按 SOURCE_HASH 阻断过期产物。
+  "prepare:phone-connect",
   ...(shouldPrepareWindowsBrowserImportHelper ? ["prepare:browser-import-helper"] : []),
   ...(shouldPrepareMacosWindowBounds ? ["prepare:macos-window-bounds"] : []),
 ];
