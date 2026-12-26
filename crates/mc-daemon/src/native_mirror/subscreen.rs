@@ -360,7 +360,8 @@ fn stream(
     let wfd = WfdConfig {
         server: peer,
         connect_timeout: Duration::from_secs(5),
-        prefer_tcp_interleaved: false,
+        // 与主屏投屏一致优先 TCP interleaved，避免 Wi-Fi UDP 丢包导致只输出数帧；不支持时自动回退 UDP。
+        prefer_tcp_interleaved: true,
         auth_key: None,
         preferred_video_size: None,
         emit_raw_ts: false,

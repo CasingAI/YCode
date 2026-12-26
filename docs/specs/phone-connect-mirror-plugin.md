@@ -178,6 +178,12 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - 丢包立即丢弃在途 PES 缓冲与正在聚合的 AU，置 `video_gap`（触发 `wfd_rtsp` 既有的 500ms 节流 `request-idr`），并进入等待关键帧状态：在收到完整关键帧 AU 之前丢弃所有 delta AU，避免残缺 GOP 进入 `AuRingBuffer` / watcher。第一条恢复的关键帧完整输出后回到正常转发。
 - 验收场景：多 PES 拼接的大 HEVC IDR 在下一个 AU 边界前不输出，恢复后完整输出且使用首 PES 的 PTS；RTP 序号跳变（含 16 个 TS 包丢失）时不输出截断 IDR、delta 被丢弃、下一完整关键帧恢复；RTP 序号回绕连续接受；带前缀 SEI 的有界 PES 仍在收齐时立即输出；现有有界 PES 即时输出、音频与 PAT/PMT 用例保持通过。
 
+### WFD 传输选择（TCP interleaved 优先）
+
+- `mcl` 的主屏投屏与分屏/`start-app` WFD 会话默认在 M3 声明 `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play`，并以 SETUP `Transport: RTP/AVP/TCP;interleaved=0-1` 建流。手机与 PC 经 Wi-Fi 的 UDP unicast 会零散丢包，即使 `TsDemuxer` 能检测 RTP 序号缺口和 TS continuity 不连续，每轮丢包都会清空在途 PES/AU、进入等待关键帧并触发节流 IDR 请求；真机表现为长时间只输出数帧甚至无画面。TCP interleaved 与 RTSP 复用连接，由 TCP 重传保证码流完整性。
+- 手机对 TCP interleaved 的 SETUP 返回 `461 Unsupported Transport` 时，客户端自动回退到 `RTP/AVP/UDP;unicast` 并重发 SETUP；UDP 路径继续执行上述 RTP/TS 丢包检测、等待关键帧与 500ms 节流 IDR 请求，不因回退而关闭完整性保护。
+- 验收场景：手机接受 TCP interleaved 时 M3 回复声明 TCP、SETUP 成功并持续输出帧，真机 Wi-Fi 投屏无 RTP/TS 丢包缺口与 IDR 请求风暴；手机首次 SETUP 返回 461 时客户端自动改用 UDP unicast 完成 SETUP/PLAY 并正常接收媒体。
+
 ### 消费链路接入点
 
 1. `packages/shared/src/channels.ts`：`ServiceChannels.PhoneConnect`。

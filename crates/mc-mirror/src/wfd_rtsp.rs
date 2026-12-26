@@ -1410,6 +1410,241 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wfd_setup_461_falls_back_from_tcp_interleaved_to_udp_unicast() {
+        use std::net::UdpSocket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let mut reader = RtspReader::new();
+            let mut buf = [0_u8; 4096];
+            let media = UdpSocket::bind("127.0.0.1:0").expect("bind media");
+
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                .unwrap();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_m2 = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "OPTIONS"
+                    {
+                        let cseq = headers.get("cseq").unwrap();
+                        send_ok_response(&mut sock, cseq, &[], "").unwrap();
+                        got_m2 = true;
+                    }
+                }
+                if got_m2 {
+                    break;
+                }
+            }
+
+            sock.write_all(
+                b"GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: 39\r\n\r\nwfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+            )
+            .unwrap();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_m3 = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Response {
+                        status: 200, body, ..
+                    }) = item
+                        && body.contains("wfd_client_rtp_ports")
+                    {
+                        assert!(body.contains("RTP/AVP/TCP;interleaved mode=play"));
+                        got_m3 = true;
+                    }
+                }
+                if got_m3 {
+                    break;
+                }
+            }
+
+            let m5 = format!(
+                "wfd_presentation_URL: rtsp://127.0.0.1:{}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n",
+                addr.port()
+            );
+            let m5_msg = format!(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{m5}",
+                m5.len()
+            );
+            sock.write_all(m5_msg.as_bytes()).unwrap();
+
+            let mut setup_attempts = 0_u8;
+            let mut client_port = None;
+            let mut play_cseq = None;
+            while play_cseq.is_none() {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                while let Some(item) = reader.next_item().unwrap() {
+                    let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                    else {
+                        continue;
+                    };
+                    let cseq = headers.get("cseq").unwrap().clone();
+                    match method.as_str() {
+                        "SETUP" => {
+                            setup_attempts += 1;
+                            let transport = headers.get("transport").cloned().unwrap_or_default();
+                            if setup_attempts == 1 {
+                                assert!(transport.contains("RTP/AVP/TCP;interleaved"));
+                                sock.write_all(
+                                    format!(
+                                        "RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .unwrap();
+                            } else {
+                                assert!(transport.contains("RTP/AVP/UDP;unicast"));
+                                let port: u16 = transport
+                                    .split("client_port=")
+                                    .nth(1)
+                                    .expect("client_port")
+                                    .split('-')
+                                    .next()
+                                    .unwrap()
+                                    .parse()
+                                    .unwrap();
+                                client_port = Some(port);
+                                let response_transport = format!(
+                                    "RTP/AVP/UDP;unicast;client_port={port}-{};server_port=45000-45001",
+                                    port + 1
+                                );
+                                send_ok_response(
+                                    &mut sock,
+                                    &cseq,
+                                    &[
+                                        ("Session", "998877;timeout=30"),
+                                        ("Transport", response_transport.as_str()),
+                                    ],
+                                    "",
+                                )
+                                .unwrap();
+                            }
+                        }
+                        "PLAY" => {
+                            send_ok_response(
+                                &mut sock,
+                                &cseq,
+                                &[("Session", "998877;timeout=30")],
+                                "",
+                            )
+                            .unwrap();
+                            play_cseq = Some(cseq);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(setup_attempts, 2);
+            let client_port = client_port.expect("client UDP port");
+
+            let mut ts = Vec::new();
+            let mut pat = [0xff_u8; 188];
+            pat[..17].copy_from_slice(&[
+                0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0x00,
+            ]);
+            let mut pmt = [0xff_u8; 188];
+            pmt[..27].copy_from_slice(&[
+                0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x17, 0, 1, 0xc1, 0, 0, 0xe0, 0x10, 0xf0,
+                0x00, 0x1B, 0xe1, 0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x10, 0xf0, 0x00,
+            ]);
+            let mut audio = [0xff_u8; 188];
+            audio[..22].copy_from_slice(&[
+                0x47, 0x41, 0x10, 0x10, 0, 0, 1, 0xc0, 0, 12, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80,
+                0x01, 0x3f, 0xfc, 0x12, 0x34,
+            ]);
+            let mut v1 = [0xff_u8; 188];
+            let pes1 =
+                b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x65\x88";
+            v1[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x10]);
+            v1[4..4 + pes1.len()].copy_from_slice(pes1);
+            let mut v2 = [0xff_u8; 188];
+            let pes2 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x41\x9a";
+            v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x11]);
+            v2[4..4 + pes2.len()].copy_from_slice(pes2);
+            ts.extend_from_slice(&pat);
+            ts.extend_from_slice(&pmt);
+            ts.extend_from_slice(&v1);
+            ts.extend_from_slice(&audio);
+            ts.extend_from_slice(&v2);
+            let mut rtp = vec![0x80, 33, 0, 1, 0, 0, 0, 90, 0, 0, 0, 1];
+            rtp.extend_from_slice(&ts);
+            media
+                .send_to(&rtp, std::net::SocketAddr::from(([127, 0, 0, 1], client_port)))
+                .unwrap();
+
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_teardown = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "TEARDOWN"
+                    {
+                        let cseq = headers.get("cseq").unwrap();
+                        send_ok_response(&mut sock, cseq, &[], "").unwrap();
+                        got_teardown = true;
+                    }
+                }
+                if got_teardown {
+                    break;
+                }
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let mut playing_transport = None;
+        let mut got_keyframe = false;
+        run_wfd_client(
+            &WfdConfig {
+                server: addr,
+                connect_timeout: Duration::from_secs(3),
+                prefer_tcp_interleaved: true,
+                auth_key: None,
+                preferred_video_size: None,
+                emit_raw_ts: false,
+            },
+            &stop,
+            |ev| match ev {
+                WfdEvent::Playing { transport, .. } => playing_transport = Some(transport),
+                WfdEvent::Video(au) if au.is_keyframe => {
+                    got_keyframe = true;
+                    stop_clone.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            },
+        )
+        .expect("wfd client");
+
+        server_thread.join().expect("server thread");
+        assert!(
+            matches!(playing_transport, Some(RtpTransport::UdpUnicast { .. })),
+            "expected UDP fallback, got {playing_transport:?}"
+        );
+        assert!(got_keyframe);
+    }
+
+    #[test]
     fn connection_resets_are_recoverable_but_protocol_errors_are_not() {
         for kind in [
             io::ErrorKind::ConnectionReset,

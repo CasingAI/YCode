@@ -766,7 +766,9 @@ fn run_mirror_with_audio(
                                     let cfg = WfdConfig {
                                         server,
                                         connect_timeout: Duration::from_secs(5),
-                                        prefer_tcp_interleaved: false,
+                                        // 真机 Wi-Fi 下 UDP unicast 零散丢包会触发 RTP 序号缺口与 IDR 请求风暴，
+                                        // 长时间只输出数帧；手机支持 TCP interleaved，SETUP 461 时 wfd_rtsp 自动回退 UDP。
+                                        prefer_tcp_interleaved: true,
                                         auth_key: None,
                                         preferred_video_size: None,
                                         emit_raw_ts: false,
