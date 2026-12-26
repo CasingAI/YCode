@@ -370,6 +370,67 @@ test(
 );
 
 test(
+  "回归问题3触屏路径：点发送键不让编辑器失焦（组合仍存活）→ 提交前先收尾组合，ACK 后立即清空",
+  { timeout: 120_000 },
+  async (t) => {
+    const browser = await loadChromium();
+    if (!browser) {
+      t.skip("未找到独立 Chromium，可设置 ZCODE_TEST_CHROMIUM_PATH 后重跑");
+      return;
+    }
+    const bundle = await buildReproBundle();
+    const instance = await browser.chromium.launch({
+      executablePath: browser.executablePath,
+      headless: true,
+    });
+    try {
+      const { page, errors, input, cdp } = await openReproPage(instance, bundle);
+      try {
+        await input.click();
+        await cdp.send("Input.imeSetComposition", {
+          text: MSG_A,
+          selectionStart: MSG_A.length,
+          selectionEnd: MSG_A.length,
+        });
+        await waitEditorText(page, MSG_A, "口述上屏");
+        // Android 触屏点按钮不会把焦点移给按钮：编辑器不失焦、组合继续存活。
+        // 用程序化 click 触发发送键（不移动焦点），模拟这条真机路径。
+        const focusedBefore = await page.evaluate(
+          () => document.activeElement?.getAttribute("data-testid") ?? null,
+        );
+        assert.equal(focusedBefore, "v4-composer-input", "前置：焦点在编辑器上");
+        await page.evaluate(() =>
+          (document.querySelector('[data-testid="v4-composer-send"]') as HTMLElement).click(),
+        );
+        await waitSentCount(page, "消息发出");
+        await page.evaluate(() => window.__ack());
+        await page.waitForFunction(
+          () => (window as unknown as { __probe: () => Probe }).__probe().editor === "",
+          undefined,
+          { timeout: 5_000 },
+        );
+        const afterAck = await readEditor(page);
+        assert.deepEqual(afterAck.sent, [MSG_A], "消息已发出且正文完整（组合收尾不丢字、不重复）");
+        assert.equal(afterAck.editor, "", "【问题3】触屏点发送后输入框必须清空，不等待组合结束");
+        assert.equal(afterAck.draft, "", "草稿一并清空");
+        assert.deepEqual(errors, []);
+      } catch (error) {
+        const detail = errors.join(" | ");
+        const state = await readEditor(page).catch(() => null);
+        throw new Error(
+          `触屏点击路径: ${detail} :: ${error instanceof Error ? error.message : String(error)} :: 现场=${JSON.stringify(state)}`,
+          { cause: error },
+        );
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await instance.close();
+    }
+  },
+);
+
+test(
   "回归问题3边界：发送等待期用户手敲的新草稿不受影响（不得被这次发送的收尾清掉）",
   { timeout: 120_000 },
   async (t) => {

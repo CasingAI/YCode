@@ -91,6 +91,7 @@ export interface ChatComposerPasteEvent {
 export interface LexicalChatInputHandle {
   clear: () => void;
   focus: () => void;
+  blur: () => void;
   getEditorState: () => EditorState;
   getMarkdown: () => string;
   getText: () => string;
@@ -1457,6 +1458,7 @@ function EditorApiPlugin({
     editorApiRef.current = {
       clear: () => runWhenCompositionSettles(editor, "clear", () => resetEditor(editor)),
       focus: () => editor.focus(),
+      blur: () => editor.blur(),
       getEditorState: () => editor.getEditorState(),
       getMarkdown: () => getEditorMarkdown(editor.getEditorState()),
       getText: () => getEditorMarkdown(editor.getEditorState()),

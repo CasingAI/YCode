@@ -1273,6 +1273,13 @@ function ConversationComposerImpl({
       existingTelemetrySeed?: ConversationPromptTelemetrySeed,
       requestedDelivery?: "startNow" | "queue" | "guide",
     ) => {
+      // 触屏点发送按钮不会让编辑器失焦（与桌面鼠标点击不同），语音听写的组合会继续存活；
+      // 不主动收尾时 ACK 的清空只能排队等 compositionend，而手机上组合可能一直不结束，
+      // 输入框里的已发送文字就留在原地（见 docs/specs/composer-ime-composition-safety.md 第六节）。
+      // 先失焦让输入法提交组合，再冻结本次发送快照。非组合态不动焦点。
+      if (sendTriggerRef.current === "button" && compositionActiveRef.current) {
+        inputApiRef.current?.blur();
+      }
       const trimmed = textRef.current.trim();
       const submittedQueueItemIds =
         snapshotRef.current?.queue.items.map((item) => item.queueItemId) ?? [];
