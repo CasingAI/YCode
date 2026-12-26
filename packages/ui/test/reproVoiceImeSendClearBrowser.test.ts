@@ -316,6 +316,112 @@ test(
 );
 
 test(
+  "回归问题3真实按键路径：点发送按钮让编辑器失焦（组合在提交前收尾）→ ACK 后照常清空",
+  { timeout: 120_000 },
+  async (t) => {
+    const browser = await loadChromium();
+    if (!browser) {
+      t.skip("未找到独立 Chromium，可设置 ZCODE_TEST_CHROMIUM_PATH 后重跑");
+      return;
+    }
+    const bundle = await buildReproBundle();
+    const instance = await browser.chromium.launch({
+      executablePath: browser.executablePath,
+      headless: true,
+    });
+    try {
+      const { page, errors, input, cdp } = await openReproPage(instance, bundle);
+      try {
+        await input.click();
+        await cdp.send("Input.imeSetComposition", {
+          text: MSG_A,
+          selectionStart: MSG_A.length,
+          selectionEnd: MSG_A.length,
+        });
+        await waitEditorText(page, MSG_A, "口述上屏");
+        // 真实鼠标点击发送按钮：mousedown 让编辑器失焦，浏览器在失焦时收尾当前组合
+        await page.locator('[data-testid="v4-composer-send"]').click();
+        await waitSentCount(page, "消息发出");
+        await page.evaluate(() => window.__ack());
+        await page.waitForFunction(
+          () => (window as unknown as { __probe: () => Probe }).__probe().editor === "",
+          undefined,
+          { timeout: 5_000 },
+        );
+        const afterAck = await readEditor(page);
+        assert.deepEqual(afterAck.sent, [MSG_A], "消息已发出");
+        assert.equal(afterAck.editor, "", "【问题3】点发送按钮后输入框必须清空");
+        assert.equal(afterAck.draft, "", "草稿一并清空");
+        assert.deepEqual(errors, []);
+      } catch (error) {
+        const detail = errors.join(" | ");
+        const state = await readEditor(page).catch(() => null);
+        throw new Error(
+          `真实点击路径: ${detail} :: ${error instanceof Error ? error.message : String(error)} :: 现场=${JSON.stringify(state)}`,
+          { cause: error },
+        );
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await instance.close();
+    }
+  },
+);
+
+test(
+  "回归问题3边界：发送等待期用户手敲的新草稿不受影响（不得被这次发送的收尾清掉）",
+  { timeout: 120_000 },
+  async (t) => {
+    const browser = await loadChromium();
+    if (!browser) {
+      t.skip("未找到独立 Chromium，可设置 ZCODE_TEST_CHROMIUM_PATH 后重跑");
+      return;
+    }
+    const bundle = await buildReproBundle();
+    const instance = await browser.chromium.launch({
+      executablePath: browser.executablePath,
+      headless: true,
+    });
+    try {
+      const { page, errors, input } = await openReproPage(instance, bundle);
+      try {
+        await input.click();
+        await page.keyboard.type(MSG_A);
+        await waitEditorText(page, MSG_A, "手敲上屏");
+        await page.evaluate(() => document.querySelector("form")?.requestSubmit());
+        await waitSentCount(page, "消息发出");
+        // ACK 未到，输入框还留着待清空的已发送文字，用户继续敲的新草稿追加在它后面
+        await page.keyboard.type(MSG_B);
+        await waitEditorText(page, MSG_A + MSG_B, "等待期新草稿上屏");
+        await page.evaluate(() => window.__ack());
+        await page.waitForTimeout(300);
+        const afterAck = await readEditor(page);
+        assert.deepEqual(afterAck.sent, [MSG_A], "消息已发出");
+        assert.equal(
+          afterAck.editor,
+          MSG_A + MSG_B,
+          "等待期手敲的新草稿属于用户编辑，不得被本次发送收尾清掉",
+        );
+        assert.equal(afterAck.draft, MSG_A + MSG_B, "当前正文完整保留在草稿状态中");
+        assert.deepEqual(errors, []);
+      } catch (error) {
+        const detail = errors.join(" | ");
+        const state = await readEditor(page).catch(() => null);
+        throw new Error(
+          `等待期手敲: ${detail} :: ${error instanceof Error ? error.message : String(error)} :: 现场=${JSON.stringify(state)}`,
+          { cause: error },
+        );
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await instance.close();
+    }
+  },
+);
+
+test(
   "回归问题3变体：IME 收尾提交在发送之后到达 → 组合内变化不算用户编辑，清空照常执行",
   { timeout: 120_000 },
   async (t) => {
