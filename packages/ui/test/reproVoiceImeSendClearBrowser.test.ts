@@ -44,13 +44,30 @@ const modelSelectionService = {
   }),
   onDidChange: () => disposable,
 };
+// 「添加附件」入口位于动作菜单内，打开菜单会挂载完整的提及面板；面板会触碰多个可选服务。
+// 用 Proxy 给未 stub 的服务方法兜底：事件订阅返回可 dispose，查询返回空结果。
+const serviceProxy = (base) => new Proxy(base, {
+  get(target, prop) {
+    if (typeof prop !== "string") return target[prop];
+    if (prop in target) return target[prop];
+    if (prop.startsWith("on")) return () => {
+      const stop = () => {};
+      stop.dispose = () => {};
+      return stop;
+    };
+    return async () => ({});
+  },
+});
 const services = {
   clientConfigService: { getSnapshot: async () => ({ pluginStoreOrder: null }) },
-  subagentsService: { list: async () => ({ agents: [], capability: null }) },
-  zcodeAgentService: {
+  pluginManagementService: serviceProxy({
+    getPluginReferenceCatalog: async () => ({ plugins: [], authority: null }),
+  }),
+  subagentsService: serviceProxy({ list: async () => ({ agents: [], capability: null }) }),
+  zcodeAgentService: serviceProxy({
     getSkillReferenceCatalog: async () => ({ skills: [], authority: null }),
     onAgentRuntimeRestarted: () => disposable,
-  },
+  }),
 };
 const platform = {};
 
@@ -419,6 +436,53 @@ test(
         const state = await readEditor(page).catch(() => null);
         throw new Error(
           `触屏点击路径: ${detail} :: ${error instanceof Error ? error.message : String(error)} :: 现场=${JSON.stringify(state)}`,
+          { cause: error },
+        );
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await instance.close();
+    }
+  },
+);
+
+test(
+  "问题1：点击添加附件菜单项触发隐藏文件选择器（Web 侧入口链路）",
+  { timeout: 120_000 },
+  async (t) => {
+    const browser = await loadChromium();
+    if (!browser) {
+      t.skip("未找到独立 Chromium，可设置 ZCODE_TEST_CHROMIUM_PATH 后重跑");
+      return;
+    }
+    const bundle = await buildReproBundle();
+    const instance = await browser.chromium.launch({
+      executablePath: browser.executablePath,
+      headless: true,
+    });
+    try {
+      const { page, errors } = await openReproPage(instance, bundle);
+      try {
+        const fileInput = page.locator('input[type="file"]');
+        await fileInput.waitFor({ state: "attached", timeout: 5_000 });
+        assert.equal(
+          await fileInput.getAttribute("multiple"),
+          "",
+          "附件 file input 必须声明 multiple",
+        );
+        await page.locator('[data-testid="chat-attachment-button"]').click();
+        const item = page.locator('[data-testid="chat-attachment-menu-item"]');
+        await item.waitFor({ state: "visible", timeout: 5_000 });
+        const chooserPromise = page.waitForEvent("filechooser", { timeout: 5_000 });
+        await item.click();
+        const chooser = await chooserPromise;
+        assert.equal(chooser.isMultiple(), true, "点击添加附件必须弹出可多选的文件选择器");
+        assert.deepEqual(errors, []);
+      } catch (error) {
+        const detail = errors.join(" | ");
+        throw new Error(
+          `添加附件入口: ${detail} :: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
       } finally {
