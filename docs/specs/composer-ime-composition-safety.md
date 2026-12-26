@@ -43,10 +43,11 @@ Web 端 composer 有两类动作会在组合进行中**打断浏览器组合**�
 - 发送发起（submit）到 ACK 之间，编辑器里仍可能发生内容变化，它们分两类：
   1. **输入法组合态内的变化**：语音听写收尾提交（如提交时补标点）、组合文本被 IME 替换重上屏。这是已发送正文的收尾产物，不是新草稿。
   2. **组合态外的用户编辑**：等待期间用户手敲新内容。当前正文是更新的事实，不能被这次发送的收尾清掉。
-- `contentRevisionRef` 单一计数无法区分两类（都走 onChange）。因此收尾守卫按三路判定，满足任一路即视为「正文未被用户改动」，允许清空：
-  1. `contentRevisionRef.current === cleanupRevision`：等待期无任何变化（快路径）。
-  2. 组合态仍存活（compositionstart 至 compositionend 收尾之间）：此刻编辑器内容归输入法所有，`clear()` 经门控排队，compositionend 后回放清空。
-  3. 变化全部落在组合内：组合结束（compositionend 微任务收尾后）快照一次 `contentRevisionRef`；收尾时当前 revision 等于该快照，说明组合结束后没有新编辑。
+- `contentRevisionRef` 单一计数无法区分两类（都走 onChange），也区分不了「提交时仍在进行的那一段口述」与「等待期新开始的下一段口述」。因此登记**组合代际**（`compositionEpoch`，每次 `compositionstart` 递增）并在提交发起时随 `cleanupRevision` 一起冻结。收尾守卫按三路判定，满足任一路且期间**没有开始新组合**（代际未变）才视为「正文未被用户改动」，允许清空：
+  1. `contentRevisionRef.current === cleanupRevision` 且代际未变：等待期无任何变化（快路径）。
+  2. 同一组合仍存活（提交发起时组合已存活、代际未变且此刻仍在组合中）：此刻编辑器内容归输入法所有，`clear()` 经门控排队，本次 compositionend 后回放清空。
+  3. 变化全部落在组合内且代际未变：组合结束（compositionend 微任务收尾后）快照一次 `contentRevisionRef`；收尾时当前 revision 等于该快照，说明提交时存活的那个组合结束后没有新编辑。
+- 代际变化一律按用户新草稿保护：等待期开始下一段口述时，ACK 即使在新组合存活期间到达（或新组合已结束且 revision 恰等于收尾快照），也不得排队清空——否则新口述会在自己的 `compositionend` 上被回放清空，复现问题 2「语音输入完文字消失」。
 - 组合态快照由 ConversationComposer 本地登记（`onCompositionStateChange` 从 `ComposerCompositionGatePlugin` 上报），不经过草稿 store，不触发重渲染。
 - 已知边界（安全方向偏置）：compositionend 同一轮里门控回放排队写入造成的 revision 推进发生在快照之后，会被第 3 路误判为用户编辑而放弃清空——表现为文字多留一会儿，不会吞字。输入法在组合外直接 commitText（不产生组合事件）的输入按用户编辑处理。
 
@@ -98,3 +99,4 @@ Web 端 composer 有两类动作会在组合进行中**打断浏览器组合**�
 8. **等待期手敲新内容仍受保护**：组合结束后用户手敲新内容（组合事件推进快照或直接无组合输入）→ revision 不再等于组合结束快照 → 收尾放弃清空，用户新正文保留。
 9. **真实点击发送按钮（失焦先结束组合）**：点发送键时编辑器失焦，浏览器在提交前收尾当前组合（compositionend + 提交文本）→ submit 登记的 revision 已含提交文本 → ACK 到达走第 1 路快路径，照常清空。
 10. **触屏点发送键（编辑器不失焦）**：组合存活时按钮提交发起（焦点仍留在编辑器，模拟 Android 触屏路径）→ submit 在冻结快照前 `blur()` 收尾组合，发送正文完整且不重复 → ACK 后输入框立即清空，不等待 `compositionend`。
+11. **等待期开始下一段口述**：首条消息点发送后、ACK 到达前用户开始新组合并上屏 → ACK 到达时不排队清空（代际已变）；新组合 `compositionend` 后新口述完整保留在输入框与草稿中，不被首条发送的收尾清掉。

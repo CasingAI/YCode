@@ -61,10 +61,16 @@ test("等待期间用户又敲了字时，不清掉他更新的正文", () => {
     "清空前必须比对内容版本号（快路径）",
   );
   // 收尾守卫三路判定（docs/specs/composer-ime-composition-safety.md 第五节）：
-  // 输入法组合内的收尾变化不算用户编辑，组合外的手敲才算。
+  // 输入法组合内的收尾变化不算用户编辑，组合外的手敲与等待期新开始的口述才算；
+  // 组合按代际归属，只有提交时存活且期间没换代的同一组合才允许排队清空。
   assert.ok(
-    finalize.includes("compositionActiveRef.current ||"),
-    "组合存活时变化归输入法，不得据此放弃清空",
+    finalize.includes("compositionEpochRef.current === cleanupCompositionEpoch"),
+    "必须按组合代际区分提交时存活的组合与等待期新开始的组合",
+  );
+  assert.ok(
+    finalize.includes("sameCompositionStillActive") &&
+      finalize.includes("cleanupCompositionActive && compositionActiveRef.current"),
+    "同一组合仍存活时变化归输入法，不得据此放弃清空",
   );
   assert.ok(
     finalize.includes(

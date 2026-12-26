@@ -431,6 +431,70 @@ test(
 );
 
 test(
+  "回归问题2边界：发送等待期开始下一段口述（ACK 到达时新组合存活）→ 新口述不得被发送收尾清掉",
+  { timeout: 120_000 },
+  async (t) => {
+    const browser = await loadChromium();
+    if (!browser) {
+      t.skip("未找到独立 Chromium，可设置 ZCODE_TEST_CHROMIUM_PATH 后重跑");
+      return;
+    }
+    const bundle = await buildReproBundle();
+    const instance = await browser.chromium.launch({
+      executablePath: browser.executablePath,
+      headless: true,
+    });
+    try {
+      const { page, errors, input, cdp } = await openReproPage(instance, bundle);
+      try {
+        await input.click();
+        await cdp.send("Input.imeSetComposition", {
+          text: MSG_A,
+          selectionStart: MSG_A.length,
+          selectionEnd: MSG_A.length,
+        });
+        await waitEditorText(page, MSG_A, "首段口述上屏");
+        await page.locator('[data-testid="v4-composer-send"]').click();
+        await waitSentCount(page, "首条消息发出");
+        // ACK 未到，用户已开始下一段口述：新组合在 ACK 之前存活
+        await input.click();
+        await cdp.send("Input.imeSetComposition", {
+          text: MSG_B,
+          selectionStart: MSG_B.length,
+          selectionEnd: MSG_B.length,
+        });
+        await waitEditorText(page, MSG_A + MSG_B, "等待期新口述上屏");
+        await page.evaluate(() => window.__ack());
+        await page.waitForTimeout(200);
+        // 新组合收尾提交
+        await cdp.send("Input.insertText", { text: MSG_B });
+        await page.waitForTimeout(300);
+        const afterNextDictation = await readEditor(page);
+        assert.deepEqual(afterNextDictation.sent, [MSG_A], "首条消息已发出");
+        assert.equal(
+          afterNextDictation.editor,
+          MSG_A + MSG_B,
+          "【问题2】等待期开始的新口述属于用户新草稿，发送收尾不得清掉",
+        );
+        assert.equal(afterNextDictation.draft, MSG_A + MSG_B, "新口述完整保留在草稿状态中");
+        assert.deepEqual(errors, []);
+      } catch (error) {
+        const detail = errors.join(" | ");
+        const state = await readEditor(page).catch(() => null);
+        throw new Error(
+          `等待期新口述: ${detail} :: ${error instanceof Error ? error.message : String(error)} :: 现场=${JSON.stringify(state)}`,
+          { cause: error },
+        );
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await instance.close();
+    }
+  },
+);
+
+test(
   "回归问题3边界：发送等待期用户手敲的新草稿不受影响（不得被这次发送的收尾清掉）",
   { timeout: 120_000 },
   async (t) => {

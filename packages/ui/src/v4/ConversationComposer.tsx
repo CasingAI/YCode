@@ -640,6 +640,9 @@ function ConversationComposerImpl({
   // compositionActiveRef 跟踪组合存活；revisionAtLastCompositionEndRef 在每次组合收尾
   // （含排队回放落定）后快照一次 revision，供 finalize 判定「组合结束后是否还有新编辑」。
   const compositionActiveRef = useRef(false);
+  // 每次 compositionstart 递增：发送收尾只清「提交时存活且期间没换代」的那一段口述，
+  // 等待期新开始的口述即使 ACK 到达时组合仍存活也必须按用户新草稿保护。
+  const compositionEpochRef = useRef(0);
   const revisionAtLastCompositionEndRef = useRef(0);
   // 一次点击形成一次提交 attempt（docs/specs/web-remote-command-recovery.md
   // 「提交 attempt 有会话归属」）：home 记录发起会话（draft 发起记为 null）。
@@ -1296,6 +1299,10 @@ function ConversationComposerImpl({
       // 收尾清空（finalizeSubmittedDraft）要判断「等待期间用户是否又敲了字」。
       // 冻结发送前的内容版本号；与它不同就说明用户动过，当前正文是更新的事实。
       let cleanupRevision = contentRevisionRef.current;
+      // 代际与组合存活态随 revision 一起冻结：等待期开始的新口述（新代际）一律按用户新草稿
+      // 保护，见 docs/specs/composer-ime-composition-safety.md 第五节。
+      const cleanupCompositionEpoch = compositionEpochRef.current;
+      const cleanupCompositionActive = compositionActiveRef.current;
       const submission = createSubmissionFromComposer?.() ?? null;
       const submittedAttachmentIds = attachmentsApi.attachments.map((item) => item.id);
       // 闸门按 attempt 归属判定：同会话在途（防双发）或 draft 视图在途时挡住；
@@ -1408,13 +1415,18 @@ function ConversationComposerImpl({
       const finalizeSubmittedDraft = () => {
         if (!draftSubmissionClaimed) return;
         // 等待期间的正文变化分两类：输入法组合内的收尾变化是已发送正文的收尾产物，
-        // 组合外的手敲才是用户新草稿（后者不能被这次发送的收尾清掉）。revision 单一计数
-        // 区分不了两类，按三路判定：快路径 revision 未变；组合仍存活（此刻内容归输入法，
-        // clear 经门控排队）；或当前 revision 仍等于组合收尾快照（变化全部落在组合内）。
+        // 组合外的手敲或下一段口述才是用户新草稿（后者不能被这次发送的收尾清掉）。
+        // revision 单一计数区分不了两类，也区分不了提交时存活的那段组合与等待期新开始的
+        // 组合，因此按组合代际 + 三路判定：代际未变时，快路径 revision 未变；提交时存活的
+        // 同一组合仍存活（clear 经门控排队）；或 revision 仍等于组合收尾快照。
+        const noNewComposition = compositionEpochRef.current === cleanupCompositionEpoch;
+        const sameCompositionStillActive =
+          cleanupCompositionActive && compositionActiveRef.current && noNewComposition;
         const untouched =
-          contentRevisionRef.current === cleanupRevision ||
-          compositionActiveRef.current ||
-          contentRevisionRef.current === revisionAtLastCompositionEndRef.current;
+          (contentRevisionRef.current === cleanupRevision && noNewComposition) ||
+          sameCompositionStillActive ||
+          (noNewComposition &&
+            contentRevisionRef.current === revisionAtLastCompositionEndRef.current);
         suppressDraftPersistRef.current = false;
         draftSubmissionClaimed = false;
         if (!untouched) return;
@@ -1653,6 +1665,7 @@ function ConversationComposerImpl({
   // 快照要等回放造成的 onChange 落定后再取；期间若又开了新组合则放弃本轮快照。
   const handleComposerCompositionStateChange = useCallback((composing: boolean) => {
     if (composing) {
+      compositionEpochRef.current += 1;
       compositionActiveRef.current = true;
       return;
     }
