@@ -132,10 +132,11 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 
 - token 与公网地址都落盘在 `mobile-remote-control.json`（schema v3），不进 settings.json、不进日志。
 - 创建公网链接时不需要再填参数：凭据从落盘配置取；未配置完整时创建直接报「请先在设置 → 网络里配置」，UI 在本地也会禁用创建按钮。设置徽标与弹窗共用同一份"已配置"判定：**token 已保存且公网地址非空**；只保存其中一项仍视为未配置。
-- 公网地址只接受 https origin（`https://域名[:端口]`）：必须带域名、协议为 https，且不能包含用户名/密码、路径、查询参数或片段；非法输入在保存时当场报可读错误。归一化去空白、去尾部斜杠并统一为规范 origin。
+- 公网地址只接受 https origin（`https://域名[:端口]`）：必须带域名、协议为 https，且不能包含用户名/密码、路径、查询参数或片段；非法输入在保存时当场报可读错误。从 Cloudflare 面板复制的 Public Hostname 通常是裸域名（如 `ycode.example.com`），未显式写协议时按 `https://` 补齐再校验，显式写了 `http://` 等非 https 协议仍拒绝。归一化去空白、去尾部斜杠并统一为规范 origin。
 - **Public Hostname 绑定固定端口**：Cloudflare 面板的 Public Hostname 只能指向一个确定的本地端口，即用户配置的远控固定端口。若固定端口被别的程序占用、本次远控临时让位到其它空闲端口，则不能创建 named 隧道——Host 在启动前报包含「当前端口 / 固定端口」的可读错误，UI 在公网 tab 标明端口漂移并禁用创建。凭据摘要同时显示 Public Hostname 应指向的 `http://127.0.0.1:<固定端口>`。
 - 设置里保存新的 token/公网地址或清除凭据、导致 named 凭据发生变化时，若当前公网状态属于 `cloudflare-named`（running / starting / error），Host 立即关闭并清空该状态，避免旧隧道继续以旧配置运行或展示过期错误；其它 Provider 的运行状态不受影响。
 - 就绪判定：named 模式连接建立后 cloudflared 会输出 `Registered tunnel connection`（内置二进制版本由 prepare-cloudflared.mjs 固定，输出格式风险可控）；启动阶段进程退出按失败处理（带退出码、原因与最后输出），公网地址不做任何解析。
+- **就绪后校验公网地址确实回到本机**：named 连接建立后、发布 running 之前，桌面端从公网地址无 token 请求 `/api/server-info`，必须命中原生远控固定返回的 401 JSON 指纹 `{"error":"Unauthorized"}`。返回其它内容（例如域名已被既有网站/Cloudflare Pages 占用而返回 200 HTML）时立即终止隧道、公网状态置为 error，文案说明返回的不是本机 YCode 并提示到 Cloudflare 面板该 Tunnel 的 Public Hostname 把该域名绑定到本隧道、服务指向 `http://127.0.0.1:<固定端口>`；探测不可达（网络错误或 5xx，重试后仍失败）同样终止隧道并报带检查指引的错误。探测不携带远控 token，避免配置错域名时把凭据交给第三方站点。校验期间用户关闭创建按生命周期代次作废，不发布 running。
 
 ### localtunnel 的固定域名
 
@@ -290,4 +291,5 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 40. 创建公网链接期间（`starting`）：创建按钮转圈并出现独立「取消」按钮，点击取消经 `closePublicUrl` 立即作废在途创建并清空公网状态，不用等 30/60 秒超时；「停止远程控制」在创建期间同样可点并立即取消创建。
 41. 固定端口被占用、远控本次临时使用其它端口时：在公网 tab 选「Cloudflare 自建隧道」会显示端口漂移提示（当前端口与固定端口不一致）并禁用创建；直接 RPC 调用也被 Host 以包含当前端口与固定端口的可读错误拦下，不起隧道；Cloudflare 临时隧道与 localtunnel 仍可正常创建。
 42. localtunnel 子域名落盘时机：填一个已被占用的子域名创建失败后，落盘状态里不写入该子域名；留空自动生成创建失败同样不落盘，下一次重试自动生成新的候选；创建成功后才落盘，关闭再创建或重启后沿用成功落盘值。刷新重开弹窗不残留失败前的候选。
-43. 设置里填写的 named 公网地址包含路径、查询参数、片段或用户名密码（如 `https://rme.example.com/path?x=1`、`https://user:pass@rme.example.com`）时当场报可读错误且不保存；只填 `https://rme.example.com/` 时归一化为 `https://rme.example.com` 并保存成功。
+43. 设置里填写的 named 公网地址包含路径、查询参数、片段或用户名密码（如 `https://rme.example.com/path?x=1`、`https://user:pass@rme.example.com`）时当场报可读错误且不保存；只填 `https://rme.example.com/` 时归一化为 `https://rme.example.com` 并保存成功；直接粘贴面板的裸域名 `ycode.casing-ai.com`（或带端口的裸域名）时按 `https://` 补齐、校验通过并归一化为 `https://ycode.casing-ai.com` 保存；显式写 `http://ycode.casing-ai.com` 仍当场报必须是 https 的错误。
+44. named 隧道就绪后公网地址访问 `/api/server-info` 返回的不是本机 YCode 的 401 JSON 指纹（例如域名已被既有网站占用返回 200 HTML）：创建失败、隧道被终止、公网状态为 error，错误文案明确说明「返回的不是本机 YCode」并给出 Cloudflare Public Hostname 绑定与 `http://127.0.0.1:<固定端口>` 指引；探测期间关闭创建则回收隧道且不发布 running；公网地址确实回到本机时照常 running。

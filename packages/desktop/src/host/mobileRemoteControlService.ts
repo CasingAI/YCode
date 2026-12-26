@@ -44,6 +44,7 @@ import {
 import type { ServerRemoteWorkspaceInfo } from "@zcode/shared";
 import {
   createPublicUrlController,
+  type NamedPublicUrlVerifier,
   type PublicTunnelStarter,
 } from "./mobileRemoteControlPublicUrl.js";
 import {
@@ -100,6 +101,12 @@ export interface MobileRemoteControlRuntimeOptions {
    * 生产路径不传，按 Provider 分派到内置 launcher。
    */
   startPublicTunnel?: PublicTunnelStarter;
+  /**
+   * named 公网地址可达性校验；单测注入假实现，避免真联网。
+   *
+   * 生产路径不传，走默认的公网探测。
+   */
+  verifyNamedPublicUrl?: NamedPublicUrlVerifier;
   /**
    * WebRTC peer 工厂；单测注入假实现，避免真实 UDP/ICE。
    *
@@ -237,6 +244,9 @@ export function createMobileRemoteControlRuntime(
       ? { createLocaltunnelClient: options.createLocaltunnelClient }
       : {}),
     ...(options.startPublicTunnel ? { startTunnel: options.startPublicTunnel } : {}),
+    ...(options.verifyNamedPublicUrl
+      ? { verifyNamedPublicUrl: options.verifyNamedPublicUrl }
+      : {}),
   });
 
   /**

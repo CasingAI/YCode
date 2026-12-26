@@ -176,13 +176,21 @@ export function validatePublicTunnelPort(params: {
   return `远控固定端口 ${params.fixedPort} 被占用，本次临时改用端口 ${params.port}；Cloudflare 自建隧道的 Public Hostname 仍指向固定端口 ${params.fixedPort}，无法转发。请先释放端口 ${params.fixedPort}，或改用其他隧道服务商`;
 }
 
-/** 归一化用户填写的 named 公网地址：去空白、规范 origin（去尾部斜杠、主机名小写）。 */
+/**
+ * 补齐省略的协议：Cloudflare 面板的 Public Hostname 只显示裸域名，
+ * 用户直接粘贴时按 https:// 处理；已显式写出的协议原样保留，交给 https 校验拒绝。
+ */
+function withDefaultHttpsScheme(raw: string): string {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+
+/** 归一化用户填写的 named 公网地址：补协议、去空白、规范 origin（去尾部斜杠、主机名小写）。 */
 export function normalizeNamedPublicUrl(raw: string): string {
-  const trimmed = raw.trim();
+  const trimmed = withDefaultHttpsScheme(raw.trim());
   try {
     return new URL(trimmed).origin;
   } catch {
-    return trimmed.replace(/\/+$/, "");
+    return raw.trim().replace(/\/+$/, "");
   }
 }
 
@@ -190,8 +198,9 @@ export function normalizeNamedPublicUrl(raw: string): string {
  * 校验 named 公网地址；返回可读错误，undefined 表示通过。
  *
  * named 模式的地址 YCode 解析不到，只能靠用户填对，所以格式必须当场拦下：
- * 只接受 https origin（`https://域名[:端口]`），路径/查询/片段/用户名密码都会让
- * `buildPublicAccessUrl` 拼出畸形链接或指向错误入口，直接拒绝，不留给启动阶段才失败。
+ * 只接受 https origin（`https://域名[:端口]`）；从面板复制的裸域名自动补 https://。
+ * 路径/查询/片段/用户名密码都会让 `buildPublicAccessUrl` 拼出畸形链接或指向错误入口，
+ * 直接拒绝，不留给启动阶段才失败。
  */
 export function validateNamedPublicUrl(raw: string | undefined): string | undefined {
   const publicUrl = raw?.trim();
@@ -200,14 +209,15 @@ export function validateNamedPublicUrl(raw: string | undefined): string | undefi
   }
   let parsed: URL;
   try {
-    parsed = new URL(publicUrl);
+    parsed = new URL(withDefaultHttpsScheme(publicUrl));
   } catch {
     return "公网地址格式不正确，请填写完整的 https 地址（含域名）";
   }
   if (parsed.protocol !== "https:") {
     return "公网地址必须是 https:// 开头的完整地址";
   }
-  if (!parsed.hostname) {
+  if (!parsed.hostname || !parsed.hostname.includes(".")) {
+    // 补默认协议后单段主机名（如 not-a-url）也能被 URL 解析，但没有域名不算公网入口。
     return "公网地址格式不正确，请填写完整的 https 地址（含域名）";
   }
   if (parsed.username || parsed.password) {

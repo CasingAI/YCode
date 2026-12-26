@@ -34,6 +34,7 @@ interface RuntimeHarnessOptions {
   webRoot?: string | undefined;
   stateStore?: MobileRemoteControlStateStore;
   startPublicTunnel?: MobileRemoteControlRuntimeOptions["startPublicTunnel"];
+  verifyNamedPublicUrl?: MobileRemoteControlRuntimeOptions["verifyNamedPublicUrl"];
   webRtcPeerFactory?: MobileRemoteControlRuntimeOptions["webRtcPeerFactory"];
 }
 
@@ -50,6 +51,9 @@ function createRuntime(options: RuntimeHarnessOptions = {}) {
     // 默认没有内置 cloudflared：公网链接相关用例另开文件单独覆盖。
     resolveTunnelBinaryPath: () => undefined,
     ...(options.startPublicTunnel ? { startPublicTunnel: options.startPublicTunnel } : {}),
+    ...(options.verifyNamedPublicUrl
+      ? { verifyNamedPublicUrl: options.verifyNamedPublicUrl }
+      : {}),
     ...(options.webRtcPeerFactory ? { webRtcPeerFactory: options.webRtcPeerFactory } : {}),
   });
 }
@@ -399,6 +403,7 @@ describe("mobile remote control runtime", () => {
     let stopCount = 0;
     const runtime = createRuntime({
       stateStore,
+      verifyNamedPublicUrl: async () => undefined,
       startPublicTunnel: async (params) => ({
         url:
           params.provider === "cloudflare-named"
@@ -663,6 +668,12 @@ describe("mobile remote control runtime", () => {
       const cleared = await runtime.service.updateConfig({ preferredAddress: null });
       assert.equal(cleared.config.preferredAddress, undefined);
       assert.equal((await stateStore.read())?.preferredAddress, undefined);
+
+      // 直接粘贴 Cloudflare 面板的裸域名：补 https:// 后落盘。
+      const bare = await runtime.service.updateConfig({
+        cloudflarePublicUrl: "ycode.casing-ai.com",
+      });
+      assert.equal(bare.config.cloudflarePublicUrl, "https://ycode.casing-ai.com");
     } finally {
       runtime.dispose();
     }
@@ -716,6 +727,7 @@ describe("mobile remote control runtime", () => {
     const seenParams: PublicTunnelCreateParams[] = [];
     const runtime = createRuntime({
       stateStore,
+      verifyNamedPublicUrl: async () => undefined,
       startPublicTunnel: async (params) => {
         seenParams.push(params);
         return { url: "https://rme.example.com", stop: async () => undefined };

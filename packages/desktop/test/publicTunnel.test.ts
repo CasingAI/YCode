@@ -233,6 +233,23 @@ describe("named 公网地址", () => {
     assert.equal(normalizeNamedPublicUrl("https://RME.Example.com/"), "https://rme.example.com");
   });
 
+  it("裸域名（Cloudflare 面板 Public Hostname）自动补 https://", () => {
+    assert.equal(normalizeNamedPublicUrl("ycode.casing-ai.com"), "https://ycode.casing-ai.com");
+    assert.equal(normalizeNamedPublicUrl("YCode.Casing-AI.com/"), "https://ycode.casing-ai.com");
+    assert.equal(
+      normalizeNamedPublicUrl("ycode.casing-ai.com:8443"),
+      "https://ycode.casing-ai.com:8443",
+    );
+    assert.equal(validateNamedPublicUrl("ycode.casing-ai.com"), undefined);
+    assert.equal(validateNamedPublicUrl("ycode.casing-ai.com:8443"), undefined);
+    assert.equal(
+      validateRemoteControlConfigPatch({ cloudflarePublicUrl: "ycode.casing-ai.com" }),
+      undefined,
+    );
+    assert.match(validateNamedPublicUrl("http://ycode.casing-ai.com") ?? "", /https/);
+    assert.match(validateNamedPublicUrl("ycode.casing-ai.com/path") ?? "", /公网地址/);
+  });
+
   it("validateNamedPublicUrl：空值、非 https、非法 URL 都给可读原因", () => {
     assert.match(validateNamedPublicUrl(undefined) ?? "", /尚未配置/);
     assert.match(validateNamedPublicUrl("  ") ?? "", /尚未配置/);

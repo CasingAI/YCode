@@ -28,6 +28,7 @@ import {
   type LocaltunnelClientFactory,
 } from "./publicTunnelLocaltunnel.js";
 import type { PublicTunnelHandle, PublicTunnelLogger } from "./publicTunnelTypes.js";
+import { verifyNamedPublicUrlReachability } from "./mobileRemoteControlPublicReachability.js";
 
 /** 创建隧道时宿主提供的现场信息；控制器不自己去查远控状态。 */
 export interface PublicUrlContext {
@@ -71,6 +72,19 @@ export type PublicTunnelStarter = (
   target: PublicTunnelStartTarget,
 ) => Promise<PublicTunnelHandle>;
 
+/**
+ * named 隧道公网地址可达性校验。
+ *
+ * named 的域名由用户在 Cloudflare 面板自己配置，可能被已有网站占用或未绑定到本隧道；
+ * 隧道就绪后必须实测公网地址确实回到本机远控，否则不能发布成自己的公网链接。
+ * 返回 undefined 表示通过；返回字符串是给用户的可读错误。
+ */
+export type NamedPublicUrlVerifier = (input: {
+  publicUrl: string;
+  localPort: number;
+  signal: AbortSignal;
+}) => Promise<string | undefined>;
+
 export interface PublicUrlControllerOptions {
   /** 内置 cloudflared 路径；解析不到返回 undefined。 */
   resolveBinaryPath: () => string | undefined;
@@ -89,6 +103,8 @@ export interface PublicUrlControllerOptions {
    * 生产路径不传，走内置的 Provider 分派。
    */
   startTunnel?: PublicTunnelStarter;
+  /** named 公网可达性校验；单测注入假校验，避免真联网。 */
+  verifyNamedPublicUrl?: NamedPublicUrlVerifier;
 }
 
 export interface PublicUrlController {
@@ -209,6 +225,14 @@ export function createPublicUrlController(
   };
 
   const startTunnel = options.startTunnel ?? defaultStarter;
+  const verifyNamedPublicUrl =
+    options.verifyNamedPublicUrl ??
+    ((input) =>
+      verifyNamedPublicUrlReachability({
+        publicUrl: input.publicUrl,
+        localPort: input.localPort,
+        signal: input.signal,
+      }));
 
   const createInternal = async (
     params: PublicTunnelCreateParams,
@@ -272,6 +296,28 @@ export function createPublicUrlController(
         return;
       }
       tunnel = handle;
+      if (params.provider === "cloudflare-named") {
+        // named 的域名由用户在 Cloudflare 面板配置：隧道就绪后再实测公网地址
+        // 确实回到本机远控，否则打开的是别的网站，不能发布成自己的公网链接。
+        let reachError: string | undefined;
+        try {
+          reachError = await verifyNamedPublicUrl({
+            publicUrl: handle.url,
+            localPort: context.port,
+            signal,
+          });
+        } catch (error: unknown) {
+          reachError = errorMessage(error);
+        }
+        // 校验期间可能被关闭（代次变化并已停掉隧道）或隧道意外退出（句柄已被清掉）。
+        if (gen !== generation) return;
+        if (tunnel !== handle) return;
+        if (reachError) {
+          await stopTunnel();
+          setStatus({ provider: params.provider, state: "error", error: reachError });
+          return;
+        }
+      }
       setStatus({
         provider: params.provider,
         state: "running",

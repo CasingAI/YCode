@@ -275,6 +275,7 @@ describe("公网链接控制器：创建与关闭不能交叉", () => {
       logger: silentLogger,
       onStatus: () => undefined,
       startTunnel: starter,
+      verifyNamedPublicUrl: async () => undefined,
     });
 
     const creating = controller.create(
@@ -295,6 +296,74 @@ describe("公网链接控制器：创建与关闭不能交叉", () => {
 
     assert.equal(controller.status?.state, "running");
     assert.match(controller.status?.url ?? "", /^https:\/\/rme\.example\.com\/\?token=/);
+  });
+
+  it("named 公网地址未回到本机时终止隧道并报错，不发布 running", async () => {
+    const { starter, resolveAt } = createStarter();
+    const statuses: (PublicTunnelStatus | undefined)[] = [];
+    const handle = createHandle("https://ycode.casing-ai.com");
+    const controller = createPublicUrlController({
+      resolveBinaryPath: () => undefined,
+      logger: silentLogger,
+      onStatus: (next) => statuses.push(next),
+      startTunnel: starter,
+      verifyNamedPublicUrl: async () =>
+        "公网地址 ycode.casing-ai.com 返回的不是本机 YCode，请检查 Public Hostname",
+    });
+
+    const creating = controller.create(
+      {
+        provider: "cloudflare-named",
+        token: "cf-token",
+        publicUrl: "https://ycode.casing-ai.com",
+      },
+      () => ({ ...runningContext(), port: 53211, fixedPort: 53211 }),
+    );
+    resolveAt(0, handle.handle);
+    await creating;
+
+    assert.equal(handle.stopCount(), 1);
+    assert.equal(controller.status?.state, "error");
+    assert.match(controller.status?.error ?? "", /不是本机 YCode/);
+    assert.equal(
+      statuses.some((item) => item?.state === "running"),
+      false,
+      "校验失败不得发布 running",
+    );
+  });
+
+  it("named 校验期间关闭：隧道被回收，结果不得发布 running", async () => {
+    const { starter, resolveAt } = createStarter();
+    const handle = createHandle("https://rme.example.com");
+    let releaseVerify: ((error: string | undefined) => void) | undefined;
+    const controller = createPublicUrlController({
+      resolveBinaryPath: () => undefined,
+      logger: silentLogger,
+      onStatus: () => undefined,
+      startTunnel: starter,
+      verifyNamedPublicUrl: () =>
+        new Promise<string | undefined>((resolve) => {
+          releaseVerify = resolve;
+        }),
+    });
+
+    const creating = controller.create(
+      {
+        provider: "cloudflare-named",
+        token: "cf-token",
+        publicUrl: "https://rme.example.com",
+      },
+      () => ({ ...runningContext(), port: 53211, fixedPort: 53211 }),
+    );
+    resolveAt(0, handle.handle);
+    await Promise.resolve();
+    const closing = controller.close();
+    releaseVerify?.(undefined);
+    await creating;
+    await closing;
+
+    assert.equal(handle.stopCount(), 1);
+    assert.equal(controller.status, undefined);
   });
 
   it("端口漂移不拦其它 Provider：Quick 仍可正常创建", async () => {
