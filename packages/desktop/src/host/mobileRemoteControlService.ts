@@ -46,7 +46,10 @@ import {
   createPublicUrlController,
   type PublicTunnelStarter,
 } from "./mobileRemoteControlPublicUrl.js";
-import { createMobileAttachmentRegistry } from "./mobileRemoteControlAttachment.js";
+import {
+  createMobileAttachmentRegistry,
+  readMobileClientBuildFromUrl,
+} from "./mobileRemoteControlAttachment.js";
 import { createMobileRemoteWebRtcController } from "./mobileRemoteControlWebRtc.js";
 import {
   createWeriftPeerFactory,
@@ -297,8 +300,12 @@ export function createMobileRemoteControlRuntime(
     exposeServices: options.exposeServices,
     logRpc: options.logRpc,
     onSizeChanged: setConnectedClients,
-    logAttached: (size) => {
-      options.logger.info(`mobile remote control client attached, clients=${size}`);
+    logAttached: (size, clientBuild) => {
+      // 构建标记来自客户端握手的 build 查询参数，写入前已按白名单字符集校验；
+      // 接入日志据此核实「修复产物是否真的送达手机」。
+      options.logger.info(
+        `mobile remote control client attached, clients=${size}, clientBuild=${clientBuild ?? "unknown"}`,
+      );
     },
   });
 
@@ -443,7 +450,9 @@ export function createMobileRemoteControlRuntime(
               socket.dispose();
               return;
             }
-            attachments.attach(socket);
+            attachments.attach(socket, {
+              clientBuild: readMobileClientBuildFromUrl(request.url),
+            });
           },
         },
         webSockets: [

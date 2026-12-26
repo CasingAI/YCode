@@ -35,6 +35,7 @@ import {
   type WebSocketConnection,
 } from "@zcode/client";
 import { WebApp } from "./WebApp.js";
+import { appendClientBuildParam, readClientBuildStamp } from "./connection/clientBuildReport.js";
 import {
   isKeepBrowserBridgeAvailable,
   isSecureNotificationApiAvailable,
@@ -426,9 +427,11 @@ async function applyWebRoute(
 async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
   const params = new URLSearchParams(window.location.search);
   const remoteId = params.get("remote");
+  // 手机远控页把自身构建标记带给 Host（docs/specs/mobile-remote-control.md）：
+  // 接入日志据此核实客户端实际加载的产物版本。官方 relay 的 /ws/remote 路径不附加该参数。
   const wsUrl = remoteId
     ? `${resolveDefaultWsOrigin()}/ws/remote/${remoteId}`
-    : `${resolveDefaultWsOrigin()}/ws`;
+    : appendClientBuildParam(`${resolveDefaultWsOrigin()}/ws`, readClientBuildStamp());
 
   if (remoteId) {
     return { wsUrl };

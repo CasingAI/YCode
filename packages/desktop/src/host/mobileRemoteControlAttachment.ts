@@ -36,8 +36,24 @@ export interface MobileAttachmentRegistryOptions {
   logRpc: (message: string) => void;
   /** 连接数变化时回调（含首次接入与断开）。 */
   onSizeChanged: (size: number) => void;
-  /** 接入日志。 */
-  logAttached: (size: number) => void;
+  /** 接入日志；clientBuild 来自客户端握手上报，缺失/非法时为 undefined。 */
+  logAttached: (size: number, clientBuild: string | undefined) => void;
+}
+
+/** 客户端构建标记只接受这两种字符集内的短串，避免把任意查询参数写进日志。 */
+const CLIENT_BUILD_PATTERN = /^[0-9A-Za-z._:-]{1,40}$/;
+
+/** 从 `/ws?build=<builtAt>` 握手 URL 读取客户端构建标记；非法或缺失返回 undefined。 */
+export function readMobileClientBuildFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  let value: string | null;
+  try {
+    value = new URL(url, "http://localhost").searchParams.get("build");
+  } catch {
+    return undefined;
+  }
+  const trimmed = value?.trim();
+  return trimmed && CLIENT_BUILD_PATTERN.test(trimmed) ? trimmed : undefined;
 }
 
 export interface MobileAttachmentOptions {
@@ -48,6 +64,8 @@ export interface MobileAttachmentOptions {
    * 升级后不能再把客户端数量翻倍。
    */
   counted?: boolean;
+  /** 客户端构建标记（仅用于接入日志核实产物版本）。 */
+  clientBuild?: string;
 }
 
 export interface MobileAttachmentRegistry {
@@ -119,7 +137,7 @@ export function createMobileAttachmentRegistry(
     if (counted) {
       const size = countedSize();
       options.onSizeChanged(size);
-      options.logAttached(size);
+      options.logAttached(size, attachOptions.clientBuild);
     }
   };
 

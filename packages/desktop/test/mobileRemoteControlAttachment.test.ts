@@ -4,6 +4,7 @@ import { Emitter, VSBuffer, type Event, type IChannelServer, type ISocket } from
 import type { ServiceCollection } from "@zcode/services";
 import {
   createMobileAttachmentRegistry,
+  readMobileClientBuildFromUrl,
   type MobileAttachmentRegistry,
 } from "../src/host/mobileRemoteControlAttachment.js";
 
@@ -76,7 +77,7 @@ interface AttachmentRecord {
 
 function createRegistryHarness() {
   const sizes: number[] = [];
-  const attachedLogs: number[] = [];
+  const attachedLogs: Array<{ size: number; clientBuild: string | undefined }> = [];
   const exposed: AttachmentRecord[] = [];
   const services = {} as ServiceCollection;
   const registry = createMobileAttachmentRegistry({
@@ -94,7 +95,7 @@ function createRegistryHarness() {
     },
     logRpc: () => undefined,
     onSizeChanged: (size) => sizes.push(size),
-    logAttached: (size) => attachedLogs.push(size),
+    logAttached: (size, clientBuild) => attachedLogs.push({ size, clientBuild }),
   });
   return { registry, sizes, attachedLogs, exposed, services };
 }
@@ -121,7 +122,10 @@ describe("mobile attachment registry 计数", () => {
 
     assert.equal(harness.registry.size, 2);
     assert.deepEqual(harness.sizes, [1, 2]);
-    assert.deepEqual(harness.attachedLogs, [1, 2]);
+    assert.deepEqual(
+      harness.attachedLogs.map((entry) => entry.size),
+      [1, 2],
+    );
 
     // RTC 断开不应触发计数变化。
     rtc[0].dispose();
@@ -213,5 +217,31 @@ describe("mobile attachment registry 生命周期", () => {
     assert.equal(socket.disposed, true);
     assert.equal(registry.size, 0);
     assert.deepEqual(sizes, []);
+  });
+});
+
+describe("客户端构建标记（接入日志核实产物版本）", () => {
+  it("从 /ws?build=... 握手 URL 读取构建标记，缺失或非法返回 undefined", () => {
+    assert.equal(
+      readMobileClientBuildFromUrl("/ws?build=2026-12-26T07:33:44.207Z"),
+      "2026-12-26T07:33:44.207Z",
+    );
+    assert.equal(readMobileClientBuildFromUrl("/ws?rtcId=abc&build=stamp-1"), "stamp-1");
+    assert.equal(readMobileClientBuildFromUrl("/ws"), undefined);
+    assert.equal(readMobileClientBuildFromUrl(undefined), undefined);
+    assert.equal(readMobileClientBuildFromUrl("/ws?build="), undefined);
+    assert.equal(readMobileClientBuildFromUrl("/ws?build=has%20space"), undefined);
+    assert.equal(readMobileClientBuildFromUrl(`/ws?build=${"x".repeat(41)}`), undefined);
+  });
+
+  it("接入日志携带连接方上报的 clientBuild，未上报时为 undefined", () => {
+    const harness = createRegistryHarness();
+    harness.registry.attach(new FakeSocket(), { clientBuild: "2026-12-26T07:33:44.207Z" });
+    harness.registry.attach(new FakeSocket());
+
+    assert.deepEqual(harness.attachedLogs, [
+      { size: 1, clientBuild: "2026-12-26T07:33:44.207Z" },
+      { size: 2, clientBuild: undefined },
+    ]);
   });
 });

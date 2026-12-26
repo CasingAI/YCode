@@ -71,6 +71,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 - UI 不持有状态：dialog 只渲染 hook 返回的快照，所有变更都必须经 `start`/`stop`/`resetToken` RPC 落到 Host。
 - Host 侧窗口销毁走 `runtime.suspend()`，不走 `service.stop()`：后者会把用户意图写成关闭，App 下次启动就没有东西可恢复。
 - 远端看到的状态由 Host 的 `activeServices` 决定，不由桌面 renderer 决定；两端共享同一份服务，因此任务列表、会话内容天然一致。
+- **客户端构建标记随握手上报（仅日志）**：web 页面用 `window.__ZCODE_WEB_BUILD__.builtAt` 作为 `build` 查询参数附加到 `/ws` 连接 URL（`/ws?build=...`）；Host 在接入日志记录 `clientBuild=<值>`（缺失或不符合 `[0-9A-Za-z._:-]{1,40}` 时记 `unknown`，不得原样写入日志）。该参数只用于核实产物是否送达设备，不参与鉴权、状态或路由；缺失时行为与改动前一致。
 
 ## 接口
 
