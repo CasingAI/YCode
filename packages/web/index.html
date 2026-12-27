@@ -89,6 +89,11 @@
         });
 
         var zh = /^zh\b/i.test(navigator.language || "");
+        // 面板出现与重试按钮分开设阈值：主 bundle 数 MB，公网隧道/慢网络首次下载普遍
+        // 超过 15 秒，此时 loading 且无错误是「仍在下载」的正常形态，不是故障；过早
+        // 给出重试会让整包下载从头再来，用户反复点击后页面永远打不开（spec 规则 7）。
+        var PANEL_AFTER_MS = 15000;
+        var RETRY_AFTER_MS = 90000;
         var panel = null;
         var timer = setInterval(function () {
           if (boot.stage === "ready" || boot.stage === "failed") {
@@ -96,10 +101,30 @@
             hidePanel();
             return;
           }
-          if (Date.now() - boot.startedAt >= 15000) {
+          if (Date.now() - boot.startedAt >= PANEL_AFTER_MS) {
             showPanel();
           }
         }, 2500);
+
+        function elapsedSeconds() {
+          return Math.round((Date.now() - boot.startedAt) / 1000);
+        }
+
+        function headerCopy() {
+          // 无错误的 loading 是慢链路下载的常态：头部不写「启动遇到问题」，避免误导。
+          if (boot.stage === "loading" && boot.errors.length === 0) {
+            return zh ? "页面加载较慢" : "Still loading";
+          }
+          return zh ? "启动遇到问题" : "Startup issue";
+        }
+
+        function shouldShowRetry() {
+          // 已捕获错误（解析失败等）与连接阶段维持原有行为：立即给出重试。
+          if (boot.errors.length > 0 || boot.stage === "connecting") {
+            return true;
+          }
+          return Date.now() - boot.startedAt >= RETRY_AFTER_MS;
+        }
 
         function stageCopy() {
           if (boot.stage === "connecting") {
@@ -108,9 +133,23 @@
               : "Scripts loaded, connecting to the desktop… if this persists, check the desktop app.";
           }
           if (boot.errors.length === 0) {
+            var seconds = elapsedSeconds();
+            if (Date.now() - boot.startedAt >= RETRY_AFTER_MS) {
+              return zh
+                ? "页面资源仍在加载（已等待 " +
+                    seconds +
+                    " 秒）。可能加载了过期产物或链路卡住，可点击重试；重试会从头重新下载。"
+                : "Assets are still loading (" +
+                    seconds +
+                    "s). The build may be stale or the link is stuck — you can retry; retrying restarts the download.";
+            }
             return zh
-              ? "页面脚本尚未执行完成且未捕获到错误——请确认加载的是最新构建。"
-              : "Scripts not finished and no error captured — please confirm this is the latest build.";
+              ? "页面资源仍在加载（已等待 " +
+                  seconds +
+                  " 秒）。慢网络或公网隧道首次加载可能超过 1 分钟，请保持页面打开等待；此时重试会从头重新下载，反而更慢。"
+              : "Assets are still loading (" +
+                  seconds +
+                  "s). First load over a slow network or tunnel can take over a minute — keep this page open; retrying restarts the download.";
           }
           return zh ? "捕获到以下错误：" : "Captured errors:";
         }
@@ -123,9 +162,8 @@
         }
 
         function showPanel() {
-          if (panel) {
-            return;
-          }
+          // 每 2.5s 整体重建面板：「已等待 N 秒」要随时间推进，整体重建不残留旧状态。
+          hidePanel();
           panel = document.createElement("div");
           panel.style.cssText =
             "position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;" +
@@ -134,7 +172,7 @@
             "border:1px solid #334155;box-shadow:0 8px 24px rgba(0,0,0,.4);word-break:break-all;";
           var build = window.__ZCODE_WEB_BUILD__ || {};
           var lines = [
-            (zh ? "启动遇到问题" : "Startup issue") +
+            headerCopy() +
               " · " +
               (build.version || "?") +
               " · " +
@@ -157,17 +195,19 @@
             row.style.cssText = "margin-top:6px;color:#cbd5e1;";
             content.appendChild(row);
           }
-          var reload = document.createElement("button");
-          reload.type = "button";
-          reload.textContent = zh ? "重试" : "Retry";
-          reload.style.cssText =
-            "margin-top:10px;padding:4px 12px;border-radius:8px;border:1px solid #475569;" +
-            "background:#0f172a;color:#e2e8f0;font-size:12px;";
-          reload.addEventListener("click", function () {
-            window.location.reload();
-          });
           panel.appendChild(content);
-          panel.appendChild(reload);
+          if (shouldShowRetry()) {
+            var reload = document.createElement("button");
+            reload.type = "button";
+            reload.textContent = zh ? "重试" : "Retry";
+            reload.style.cssText =
+              "margin-top:10px;padding:4px 12px;border-radius:8px;border:1px solid #475569;" +
+              "background:#0f172a;color:#e2e8f0;font-size:12px;";
+            reload.addEventListener("click", function () {
+              window.location.reload();
+            });
+            panel.appendChild(reload);
+          }
           (document.getElementById("root") || document.body).appendChild(panel);
         }
       })();

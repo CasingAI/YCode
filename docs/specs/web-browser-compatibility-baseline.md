@@ -13,6 +13,9 @@
 5. **第三方库优先使用其官方 legacy 构建**。pdfjs-dist 5.x 的 modern 与 legacy build 都包含 Safari 16.4+ 才支持的语法与 `Promise.withResolvers`（legacy 只保证到 Safari 16.4），因此必须让它们过打包管线按 target 转译：`packages/ui` 的 pdf-viewer 用 `?worker&url` 引入 legacy worker（打包转译 + banner），主线程由运行时补丁兜底。注意 rolldown 的 `resolve.alias` 字符串是前缀匹配、不支持正则精确匹配裸包名，不要用别名重定向 `pdfjs-dist`。
 6. **桌面端分发链路决定手机实际加载的产物**。打包版桌面端在打包时把 `packages/web/dist` 拷入 extraResources `mobile-web`（`packages/desktop/electron-builder.config.js`），运行期不会更新；只有从本仓库以开发态运行的桌面端才直接读 `packages/web/dist`。修改 web 产物后，必须重打包桌面端（或使用开发态桌面端）才会到达手机。
 7. **启动失败必须可见，不允许静默停留在 loading 壳**。`index.html` 内联脚本在 JS 入口之前捕获 `error` / `unhandledrejection` 并维护 `window.__ZCODE_BOOT__.stage`；主 bundle 解析失败时错误会被捕获并停留在 `loading` 阶段，bundle 正常执行后由 `main.tsx` 推进到 `modules → connecting → ready/failed`。超过 15 秒未 ready 时在页面上展示诊断面板（构建标记、捕获错误、所处阶段、userAgent 与页面地址），ready 后自动消失。构建标记由 web vite 配置的 `web-build-stamp` 插件注入 `window.__ZCODE_WEB_BUILD__`（version/commit/builtAt），用于确认手机端实际加载的产物版本。诊断脚本自身必须保持保守语法，不依赖构建转译。
+
+   **「loading 且无捕获错误」与「已捕获错误」必须区分文案与动作**。主 bundle 数 MB，经公网隧道/慢网络首次下载普遍超过 15 秒，此时 `loading` 无错误是**仍在下载**的正常形态，不是故障：面板必须显示已等待秒数并引导保持等待，头部不得写「启动遇到问题」。此形态下重试按钮延迟到 90 秒后才出现——重试会让整包下载从头再来，用户在慢链路上反复点击重试只会让页面永远打不开；90 秒仍无进展才叠加「可能加载了过期产物或链路卡住」的提示并恢复重试。已捕获错误（解析失败等）与 `connecting` 阶段维持原有立即展示错误/重试的行为。
+
 8. **启动引导的探测请求必须有失败边界**。`resolveWebBootstrap` 的 `/api/server-info` 是 best-effort 探测（失败即降级为直接连 WS），它处在 `connecting` 阶段标记之前：请求若挂起（公网隧道回收/中继无响应的典型形态），`await` 永不返回，页面静默停留在 loading 壳且不显示任何错误。探测请求必须带 AbortController 超时，超时并入既有的降级路径；不允许用无超时的 `await fetch` 阻塞启动。超时值只服务失败边界，不用于掩盖连接层同步问题——连接层（WS/WebRTC）的失败语义由其自身的超时与重试所有者负责。
 9. **正则是独立于语法的兼容性资产**。构建目标只转译语法，不会降级正则：iOS 16.0–16.3 的 JavaScriptCore 编译不了 lookbehind 断言（Safari 16.4+ 才支持，报 `Invalid regular expression: invalid group specifier name`）与 v flag（Safari 17+）。产物中的正则字面量与 `RegExp(...)` / `new RegExp(...)` 构造调用的静态字面量参数由门禁脚本（`scripts/check-web-browser-target.mjs` 第 3 层，acorn 解析后零误报）拦截，防止任何 chunk（含 worker）回归。源码不得新增依赖 iOS 16.0 缺失正则特性的写法；第三方依赖引入时必须用 `pnpm patch` 做逐条等价改写并在 patch 内注明依据（现有 patch：`@pierre/diffs` 的 `SPLIT_WITH_NEWLINES` 改 `Symbol.split` 实现、`mdast-util-gfm-autolink-literal` 的 email autolink 改捕获组、`remend` 的词间 `~` 转义改捕获组、`monaco-editor` 的 hex 颜色预筛正则改消耗前缀字符）。升级这些包时 pnpm 会因 patch 冲突报错，必须重新做等价改写，不得删除 patch 了事。
 
@@ -39,3 +42,4 @@
 6. 桌面端（Electron Chromium）行为不变：无可感知的包体或性能回退。
 7. `/api/server-info` 无响应时（隧道挂起形态）：启动不被永久阻塞，探测超时后降级为直接连 WS 并推进到 `connecting` 阶段；连接失败时出现「Web 启动失败」错误屏而非静默 loading。
 8. iOS 16.1 Safari 打开含 markdown 消息流、diff 渲染、用量统计的页面：不出现 `Invalid regular expression` 类错误；产物门禁对 lookbehind / v flag 保持零命中。
+9. 慢链路（公网隧道）首次加载：15 秒未 ready 且无捕获错误时，面板显示「仍在加载 + 已等待秒数 + 保持等待」提示，头部不写「启动遇到问题」，且不出现重试按钮；ready 后面板自动消失。超过 90 秒仍未 ready 才出现重试按钮与过期产物提示。主 bundle 解析失败（捕获到错误）时不受 90 秒限制，立即展示错误与重试。
