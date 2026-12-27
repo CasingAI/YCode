@@ -1,5 +1,6 @@
 export { createHttpServer, createLanHttpServer } from "./http.js";
 export type {
+  LanHttpConfigureApp,
   LanHttpServer,
   LanHttpServerOptions,
   LanWebSocketEndpoint,

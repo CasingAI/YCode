@@ -16,6 +16,7 @@
 - 当前局域网入口使用 HTTP，因此不设置 `Secure`。HTTPS 部署与反向代理下的 Cookie 属性属于独立变更，不在本规格内。
 - Cookie 持久化只恢复认证，不恢复已经关闭的页面、WebSocket attachment、内存草稿或挂起 RPC。重新打开页面仍按现有生命周期创建新的 WebSocket attachment。
 - `createLanHttpServer().close()` 必须先终止已升级的 WebSocket，再等待 HTTP server 关闭完成；否则远控 `stop()` 或 `resetToken()` 可能被活动连接永久阻塞。
+- 桌面远控新增的工作区文件下载路由（`/api/host-file/*`，2026-12）与本规格共用同一套 Cookie 鉴权：页面同源请求自动携带 Cookie，不新增凭据类型、不豁免 token 保护。下载凭证（ticket）是**路径级授权**，只决定"哪个路径可下载"，不替代 Cookie 鉴权；两者缺一不可。ticket 的生命周期与验收见 `mobile-remote-control.md`。
 - Web 分享页 OAuth、`packages/web/src/auth/*` 的浏览器登录仓储、服务端 `credentials.json` 和 provider refresh token 是另一套认证链路，本规格不修改。
 
 ## 状态所有者与事件顺序
@@ -64,3 +65,4 @@ reset token
 7. 存在已鉴权 WebSocket 时调用 `close()` → 升级连接被终止，`close()` 在有界时间内完成；远控随后可以正常 `stop()` 或 `resetToken()`。
 8. `resetToken()` 与启动中的 `start()` 并发 → 轮换等待旧启动收尾后用新 token 重建；旧启动不会把旧 token 或旧 listener 写回。
 9. 同一 runtime 同时调用两次 `resetToken()` → 两次调用共享同一个轮换结果，监听与落盘 token 保持一致。
+10. 携带有效 Cookie 请求 `/api/host-file/*` → 与其它 `/api/*` 一致放行（下载再受工作区包含或 ticket 校验）；无 Cookie / 错误 Cookie / 轮换后的旧 Cookie → 401。

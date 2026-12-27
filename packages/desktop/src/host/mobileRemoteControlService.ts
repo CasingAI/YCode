@@ -57,6 +57,7 @@ import {
   type WebRtcPeerFactory,
 } from "./mobileRemoteControlWebRtcPeer.js";
 import { resolvePublicSubdomain } from "./mobileRemoteControlPublicSubdomain.js";
+import { registerHostFileDownloadRoutes } from "./mobileRemoteFileDownload.js";
 import type { LocaltunnelClientFactory } from "./publicTunnelLocaltunnel.js";
 
 export interface MobileRemoteControlLogger {
@@ -244,9 +245,7 @@ export function createMobileRemoteControlRuntime(
       ? { createLocaltunnelClient: options.createLocaltunnelClient }
       : {}),
     ...(options.startPublicTunnel ? { startTunnel: options.startPublicTunnel } : {}),
-    ...(options.verifyNamedPublicUrl
-      ? { verifyNamedPublicUrl: options.verifyNamedPublicUrl }
-      : {}),
+    ...(options.verifyNamedPublicUrl ? { verifyNamedPublicUrl: options.verifyNamedPublicUrl } : {}),
   });
 
   /**
@@ -435,6 +434,13 @@ export function createMobileRemoteControlRuntime(
         host: "0.0.0.0",
         token,
         staticRoot,
+        configureApp: (app) => {
+          // 工作区文件下载路由（ticket 表在监听闭包内，重建监听即作废）。
+          registerHostFileDownloadRoutes(app, {
+            getWorkspaceRoots: () => (workspace?.path ? [workspace.path] : []),
+            logger: options.logger,
+          });
+        },
         serverInfo: {
           // authRequired 必须显式给：createServerInfo 默认读的是 ZCODE_SERVER_TOKEN 环境变量，
           // 在桌面 Host 里那是空的，会让手机误判"无需鉴权"。

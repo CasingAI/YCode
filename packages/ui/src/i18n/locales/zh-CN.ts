@@ -1203,6 +1203,8 @@ const zhCN: Record<string, string> = {
   "codeViewer.svgPreview": "预览",
   "codeViewer.svgSource": "代码",
   "codeViewer.wrapLines": "自动换行",
+  "codeViewer.download": "下载",
+  "codeViewer.downloadFailed": "下载失败，请稍后重试。",
   "clipboard.copyFailed": "复制失败：{error}",
   "codeBlock.mermaid.ariaLabel": "Mermaid 图表",
   "codeBlock.wrapLines": "自动换行",

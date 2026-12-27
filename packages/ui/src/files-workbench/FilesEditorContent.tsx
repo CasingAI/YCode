@@ -145,6 +145,15 @@ export function FilesEditorContent({
           workspacePath={buffer.workspace.workspacePath}
           onClose={() => onClose(buffer.id, viewId ?? "")}
           variant="workbench"
+          fileDownload={
+            // 文件工作台的预览来自已打开工作区的文件树：workspace 模式下载入口；
+            // 越界与远程门控由 PreviewPane / Host 兜底（workspace-files.md 下载入口节）。
+            {
+              kind: "workspace",
+              workspacePath: buffer.workspace.workspacePath,
+              path: buffer.path,
+            }
+          }
         />
       ) : (
         <p className="px-6 py-12 text-center text-ui-sm text-foreground-subtle">

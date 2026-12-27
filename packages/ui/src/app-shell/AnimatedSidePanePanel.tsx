@@ -1205,6 +1205,21 @@ export function AnimatedSidePanePanel({
                             workspacePath={workspaceAbsPath}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
+                            fileDownload={
+                              // 仅聊天里 AI 发的文件链接打开的预览给 ticket 模式下载入口；
+                              // 平台/远程门控由 PreviewPane 统一做（workspace-files.md 下载入口节）。
+                              tab.source.type === "file" && tab.source.fromChatFileLink
+                                ? {
+                                    kind: "ticket",
+                                    request: {
+                                      path: tab.source.path,
+                                      workspacePath: tab.source.workspacePath,
+                                      workspaceIdentity: tab.source.workspaceIdentity,
+                                      workspaceRemoteSessionId: tab.source.workspaceRemoteSessionId,
+                                    },
+                                  }
+                                : undefined
+                            }
                             onOpenInFilesView={
                               tab.source.path
                                 ? () =>

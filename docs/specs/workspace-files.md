@@ -188,6 +188,16 @@ VS Code 编辑器组里 **unpinned = 预览**：斜体标题；一组最多一�
 4. 已有脏草稿（包括旧版本图片误开后产生的草稿）仍按草稿恢复，不被类型修正或异步读取覆盖；读取期间的改名 / 删除不得让旧结果重新建立旧路径标签。
 5. 两个本地 / 远程工作区具有同名同路径资源时，文件服务仍按 `workspaceIdentity?.trim() || workspacePath` 和 `workspaceRemoteSessionId` 隔离；首次进入文件视图前不新增读盘。
 
+### 预览与文件工作台的下载入口（2026-12）
+
+手机 / 网页端（无本机保存能力的平台）的 `PreviewPane` 头部 "..." 菜单提供「下载」，触发浏览器原生下载；桌面 Electron 端不显示（文件在本机，已有「打开方式」）。二进制文件（预览显示二进制提示的）同样提供，入口不依赖正文加载。可见性按**打开来源**判定，Host 校验兜底：
+
+- **工作区内 = 白名单**：文件树 / 文件工作台打开的路径，属于当前已注册工作区即直接可下载。工作台预览标签与 Side Pane 都适用。
+- **工作区外 = 仅限聊天链接打开**：预览经点击聊天里 AI 发的文件链接打开时（source 带 `fromChatFileLink` 标记，唯一打点在会话文件链接的打开处理），打开时向桌面 Host 换取一张绑定该路径的下载凭证（ticket）；工作区外的路径只有持凭证可下载。
+- 远程工作区（`workspaceRemoteSessionId` 非空）不提供下载：文件不在本机，HTTP 通道无法送达。
+- UI 的可见性判定只是提示；服务端按「Cookie 鉴权 + 工作区包含 / ticket 校验」做真正的授权。路由、ticket 生命周期与验收场景见 `mobile-remote-control.md`；鉴权共用 `zcode_lite_token` Cookie，规则见 `web-lite-token-auth.md`。
+- 下载实现收敛在一个 hook：同源换票、构造下载 URL、`<a download>` 触发；ticket 在预览打开时预取、临近过期（服务端有效期的一半）再点击时自动换新，保证点击时手里的票必然有效；不把文件整体读进内存，不在下载 URL 携带主 token。
+
 ### Side Pane 文本预览（2026-11-13）
 
 - Side Pane 的普通文本预览与文件工作台共用 `readFilesTextForOpen`（`files-workbench/filesEditorTextReader.ts`）及其 typed 窗口读取，不再直接调用 `readTextFile` 的 256 KiB 截断读取。合法 UTF-8 文本无论文件大小都逐窗读到 EOF、按 `nextOffset` 连续拼接后渲染完整正文；不以 `truncated` 清空正文，也不把合法文本误报为「文件过大」。

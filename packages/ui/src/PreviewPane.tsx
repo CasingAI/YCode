@@ -14,6 +14,7 @@ import {
 import type { EditorInfo } from "@zcode/shared";
 import {
   ChevronRightIcon,
+  DownloadIcon,
   Ellipsis,
   EyeIcon,
   ExternalLinkIcon,
@@ -26,8 +27,9 @@ import { Button } from "@/components/ui/button.js";
 import { toast } from "@/components/ui/toast.js";
 import { cn } from "@/components/lib/utils.js";
 import type { FileBinaryPreview, FileTextSlice } from "@zcode/shared";
-import { TID_PREVIEW_PANE } from "@zcode/shared";
+import { TID_PREVIEW_PANE, isHostFilePathInsideWorkspace } from "@zcode/shared";
 import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useHostFileDownload, type HostFileDownloadMode } from "@/hooks/useHostFileDownload.js";
 import { useImagePreview } from "@/hooks/useImagePreview.js";
 import { usePptxFileWatch } from "@/hooks/usePptxFileWatch.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -453,6 +455,7 @@ export function PreviewPane({
   markdownSelectionTarget,
   variant = "side-pane",
   onOpenInFilesView,
+  fileDownload,
 }: {
   source: CodeViewerSource | null;
   onClose: () => void;
@@ -465,6 +468,11 @@ export function PreviewPane({
   markdownSelectionTarget?: MarkdownSelectionTarget;
   variant?: "side-pane" | "workbench";
   onOpenInFilesView?: () => void;
+  /**
+   * 网页端「下载」入口的打开来源（宿主计算；可见性规则见
+   * docs/specs/workspace-files.md「预览与文件工作台的下载入口」）。
+   */
+  fileDownload?: HostFileDownloadMode;
 }) {
   const platform = usePlatform();
   const { intl } = useZCodeIntl();
@@ -491,6 +499,24 @@ export function PreviewPane({
     source?.workspaceRemoteSessionId ||
     matchedOpenContext.isRemoteWorkspace,
   );
+  /**
+   * 下载入口门控：仅网页端（桌面文件在本机）；远程工作区文件不在 Host 磁盘上；
+   * workspace 模式还要求路径真的落在传入的工作区内。Host 仍是授权边界。
+   */
+  const fileDownloadMode = useMemo<HostFileDownloadMode | null>(() => {
+    if (!fileDownload) return null;
+    if (platform?.saveFile) return null;
+    if (isRemoteSource) return null;
+    if (fileDownload.kind === "ticket") {
+      if (fileDownload.request.workspaceRemoteSessionId?.trim()) return null;
+      return fileDownload;
+    }
+    return isHostFilePathInsideWorkspace(fileDownload.path, fileDownload.workspacePath)
+      ? fileDownload
+      : null;
+  }, [fileDownload, isRemoteSource, platform]);
+  const { available: fileDownloadAvailable, download: downloadFile } =
+    useHostFileDownload(fileDownloadMode);
   const fileActions = useFileContextActions();
   const { fileService, fileWatcherService, mediaPreviewService } = useWorkspaceServices(
     sourceWorkspacePath,
@@ -1638,6 +1664,16 @@ export function PreviewPane({
                   {source.path ? (
                     <>
                       {hasMoreMenu ? <DropdownMenuSeparator /> : null}
+                      {fileDownloadAvailable ? (
+                        <>
+                          {/* 网页端下载入口：打开来源决定可见性（workspace 白名单 / 聊天链接凭证）。 */}
+                          <DropdownMenuItem onSelect={() => void downloadFile()}>
+                            <DownloadIcon className="size-4" />
+                            {intl.formatMessage({ id: "codeViewer.download" })}
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                        </>
+                      ) : null}
                       <DropdownMenuItem
                         onSelect={() => void fileActions.copyAbsolutePath({ path: source.path! })}
                       >

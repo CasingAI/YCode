@@ -42,6 +42,11 @@
 - **设置分区承载高级配置（2026-12）**：「设置 → 网络」分区底部追加「远程控制」分组，承载四项高级配置：固定端口、首选网卡地址、默认隧道服务商、自建 Cloudflare Tunnel 凭据。配置经 `updateConfig(patch)` 单一命令入口落到远控服务并写入 `mobile-remote-control.json`，**不进全局 settings.json**——named tunnel 的 token 与远控 token 同属"可直接访问桌面 Host 的凭据"，不跟着会导出/迁移的通用配置走。该分组只在当前 attachment 提供远控服务时渲染（Web 端不出现）。运行中修改固定端口按同 token 重建监听（与重置 Token 共用同一条重建路径，确认框说明"已连接设备会断开，当前公网链接也会关闭，需要重新创建"）；未运行时保存后下次开启生效。首选网卡地址填本机某网卡的 IPv4：开启时命中候选就排到主链接首位，未命中静默退回默认路由探测；留空恢复自动探测。named tunnel 的 token 只写不读：只有 token 与公网地址都保存时设置里才显示"已配置"标记，不回显原文；保存成功后清空 token 输入框，并单独提供「清除配置」同时清除 token 与公网地址。
 - **地址选择按默认路由优先**：候选地址不再按字符串排序取第一个——那会把虚拟网卡（WSL/Hyper-V/Docker 的内部交换机，字符串 `172.*` 恰好排在 `192.168.*` 之前）顶成主链接，手机永远连不上。规则：通过本机路由表探测默认路由实际走哪个地址（UDP connect 探测的本机源地址，不发包），把该地址排到候选首位作为主链接；探测失败（离线、无默认路由）退回原有排序。VPN 场景下默认路由可能落在 VPN 虚拟网卡上，此时主链接未必是手机可达的地址，由用户从备选完整链接里自行选择——因此备选必须完整。
 - **备选地址必须是完整链接**：「其他可用地址」里每一条都是可直接打开的 `http://<IP>:<端口>/?token=<token>`，并带独立的复制按钮；不允许展示让用户手工拼令牌的半截 origin。token 在同一份状态里已经随主链接暴露，备选补上它不增加新的暴露面。
+- **工作区文件下载（2026-12）**：手机/网页端预览提供「下载」，浏览器原生下载、流式发送，不在网页里攒大文件。下载入口只在网页端出现（桌面端文件在本机，已有打开方式）。可见性按打开来源判定，由预览层表达、Host 校验兜底：
+  - 工作区内的文件是白名单：从文件树/文件视图打开（路径属于已注册工作区）即直接可下载；
+  - 工作区外的文件：仅当预览是点击聊天里 AI 发的文件链接打开时才可下载——打开动作即时向 Host 换取一张绑定该路径的下载凭证（ticket），凭证规则见接口节；
+  - 远程工作区（文件在另一台机器，`workspaceRemoteSessionId` 非空）暂不支持下载，不显示入口；
+  - 下载请求凭页面 Cookie 鉴权（与其它 `/api/*` 一致），**下载 URL 不携带主 token**；UI 的可见性判定只是提示，不是授权边界。
 
 ## 状态所有者与事件顺序
 
@@ -82,6 +87,11 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 - 浏览器凭据：共享 HTTP 鉴权在首次验证时设置一年期 `zcode_lite_token` HttpOnly Cookie；Cookie 不是 Host 状态，也不进入 `mobile-remote-control.json`，具体期限、撤销和负面边界见 `web-lite-token-auth.md`。
 - 复用点：`packages/services/src/collection.ts` 的 `exposeOnChannelServer` 新增 `excludeChannelNames` 选项；`packages/server/src/http.ts` 抽出 `createLanHttpServer`，`createHttpServer` 基于它实现，保证静态服务与鉴权只有一条实现路径。
 - 产物根：Host 环境变量 `ZCODE_MOBILE_WEB_ROOT`，由 main 进程在启动 Host 时注入。解析顺序（`desktopRuntimeEnv.ts` 的 `resolveBundledMobileWebRoot`，命中即止）：打包态 `resources/mobile-web`；开发态按产物位置定位的 `<repo>/packages/web/dist`；cwd 兜底 `<cwd>/packages/web/dist` 与 `<cwd>/../web/dist`。都要求目录内有 `index.html`，否则不注入该变量，Host 在 `start()` 时报「未找到远程控制页面的 Web 产物」。开发态因此需要先执行一次 `pnpm --filter @zcode/web build`，且该变量在 main 启动时求值，构建后要重启 dev 才会生效。
+- 工作区文件下载路由（2026-12）：`packages/desktop/src/host/mobileRemoteFileDownload.ts` 经 `createLanHttpServer` 的 `configureApp`（桌面端首次使用该钩子，位于 token 中间件之后、静态 fallback 之前）注册 `POST /api/host-file/download-ticket` 与 `GET /api/host-file/download`；路径常量与请求/响应类型统一定义在 `packages/shared/src/hostFileDownload.ts`，桌面端与网页端共用，不手写格式。
+  - **ticket 内存表**：`ticketId → { realpath, name, sizeBytes, expiresAt }`，TTL 30 分钟，LRU 上限 64，签发与取用时清理过期；换票时即 `stat` + `realpath` 锁定路径，下载只发锁定路径的当前内容。表存活于监听闭包内：`stop()`、`resetToken()` 或端口重建监听时随之作废。
+  - **换票**：仅接受网页端预览打开（聊天链接来源）的请求；拒绝携带 `workspaceRemoteSessionId` 的请求（远程工作区文件不在本机，明确报不支持）；请求凭 Cookie 鉴权，与其它 `/api/*` 一致。
+  - **下载**：ticket 模式查表校验过期；workspace 模式校验 `workspacePath` 属于本机已注册工作区（防止传 `/` 等任意目录绕过）且文件 `realpath` 包含于工作区内（resolve + realpath 防穿越）。流式发送（`Readable.toWeb(createReadStream(...))`），响应头固定 `Content-Type: application/octet-stream`、`Content-Disposition: attachment`（RFC 5987 `filename*` 转义并去除文件名中的控制字符）、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store` 与 stat 得到的 `Content-Length`；v1 不做 Range/断点续传。
+  - **日志**：换票与下载经 Host 注入 logger 记 info（事件、字节数、结果），不落完整路径与文件内容。
 
 ## 已知限制
 
@@ -293,3 +303,14 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 42. localtunnel 子域名落盘时机：填一个已被占用的子域名创建失败后，落盘状态里不写入该子域名；留空自动生成创建失败同样不落盘，下一次重试自动生成新的候选；创建成功后才落盘，关闭再创建或重启后沿用成功落盘值。刷新重开弹窗不残留失败前的候选。
 43. 设置里填写的 named 公网地址包含路径、查询参数、片段或用户名密码（如 `https://rme.example.com/path?x=1`、`https://user:pass@rme.example.com`）时当场报可读错误且不保存；只填 `https://rme.example.com/` 时归一化为 `https://rme.example.com` 并保存成功；直接粘贴面板的裸域名 `ycode.casing-ai.com`（或带端口的裸域名）时按 `https://` 补齐、校验通过并归一化为 `https://ycode.casing-ai.com` 保存；显式写 `http://ycode.casing-ai.com` 仍当场报必须是 https 的错误。
 44. named 隧道就绪后公网地址访问 `/api/server-info` 返回的不是本机 YCode 的 401 JSON 指纹（例如域名已被既有网站占用返回 200 HTML）：创建失败、隧道被终止、公网状态为 error，错误文案明确说明「返回的不是本机 YCode」并给出 Cloudflare Public Hostname 绑定与 `http://127.0.0.1:<固定端口>` 指引；探测期间关闭创建则回收隧道且不发布 running；公网地址确实回到本机时照常 running。
+
+## 验收场景：工作区文件下载（2026-12）
+
+手机/网页端需要真机；服务端行为已有 `node --test` 覆盖（`packages/desktop/test/mobileRemoteFileDownload.test.ts`）。
+
+1. 手机打开远控页面，在聊天里点 AI 发的工作区内文件链接（如 APK）→ 预览打开且 "..." 菜单出现「下载」；点击后手机浏览器原生下载，文件名与磁盘一致，大文件流式不卡页面。
+2. 点 AI 发的**工作区外**文件链接 → 同样可下载；用电脑浏览器或其他手段直接拼 `GET /api/host-file/download?workspacePath=<已注册工作区>&path=<工作区外路径>` → 被拒（越界）。
+3. 伪造 ticket、过期 ticket、未知 ticket → 下载请求被拒；预览持票超过有效期一半后再点「下载」会自动换新票，正常下载。
+4. 文件树里浏览工作区内的文件 → 文件视图预览可「下载」；浏览工作区外路径（经其它入口打开）→ 不出现「下载」。
+5. 手动把带 `workspaceRemoteSessionId` 的预览（远程工作区文件）打开 → 无「下载」入口；直接调换票接口也被拒。
+6. 「重置 Token」或停止远控后，旧 ticket 与旧下载 URL 立即失效；无 Cookie 的请求一律 401。

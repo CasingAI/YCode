@@ -27,6 +27,12 @@ export interface FileCodeViewerSource extends CodeViewerWorkspaceScope {
   type: "file";
   title: string;
   path: string;
+  /**
+   * 预览经点击聊天里 AI 发的文件链接打开时置位（唯一打点在会话文件链接的打开处理）。
+   * 网页端据此提供「下载」入口；工作区外路径只有带此标记的预览可下载，
+   * 规则见 docs/specs/workspace-files.md「预览与文件工作台的下载入口」。
+   */
+  fromChatFileLink?: true;
 }
 
 export interface CodeReviewAnchor {

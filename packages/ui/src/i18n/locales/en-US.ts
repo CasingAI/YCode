@@ -1317,6 +1317,8 @@ const enUS: Record<string, string> = {
   "codeViewer.svgPreview": "Preview",
   "codeViewer.svgSource": "Code",
   "codeViewer.wrapLines": "Wrap lines",
+  "codeViewer.download": "Download",
+  "codeViewer.downloadFailed": "Download failed. Please try again later.",
   "clipboard.copyFailed": "Copy failed: {error}",
   "codeBlock.mermaid.ariaLabel": "Mermaid diagram",
   "codeBlock.wrapLines": "Wrap lines",

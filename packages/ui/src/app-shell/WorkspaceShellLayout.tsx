@@ -1584,6 +1584,9 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
             workspacePath: target.workspacePath,
             workspaceIdentity: target.workspaceIdentity,
             workspaceRemoteSessionId: target.workspaceRemoteSessionId,
+            // 该预览来自聊天里 AI 发的文件链接：网页端「下载」入口的唯一依据，
+            // 打开动作即"AI 发的"凭证（docs/specs/workspace-files.md 下载入口节）。
+            fromChatFileLink: true,
           });
           return;
         }
