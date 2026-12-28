@@ -10,7 +10,7 @@ Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discove
 
 ## Before you start
 
-1. On the Xiaomi phone, Xiaomi 互联/跨屏协作 must be enabled, the same Xiaomi account signed in, and the YCode companion app「YCode 唤醒」installed with all permissions enabled (the app keeps the phone discoverable and wakes the screen automatically; after the one-time install it needs no ADB wake-up). The phone and this machine must be on the same network.
+1. On the Xiaomi phone, Xiaomi 互联/跨屏协作 must be enabled, the same Xiaomi account signed in, and the YCode companion app「YCode 唤醒」installed with all permissions enabled (the app keeps the phone discoverable, turns on the screen automatically when unplugged, and while charging shows a built-in screensaver that exits with a single tap and no unlock; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back; after the one-time install it needs no ADB wake-up). The phone and this machine must be on the same network.
 2. In `JSVM`, confirm discovery:
 
 ```js

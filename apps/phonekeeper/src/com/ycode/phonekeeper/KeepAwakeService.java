@@ -4,11 +4,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 
 public class KeepAwakeService extends Service {
@@ -18,13 +21,29 @@ public class KeepAwakeService extends Service {
   private PowerManager.WakeLock screenLock;
   private WifiManager.WifiLock wifiLock;
   private long lastWakeAttempt = 0;
+  private long lastScreensaverAttempt = 0;
+  private long lastCastCheck = 0;
+  private boolean castCached = false;
 
   private final Runnable loop = new Runnable() {
     @Override public void run() {
       try {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean plugged = isPlugged();
         if (!pm.isInteractive()) {
-          wakeScreen(pm);
+          if (plugged && !isCasting()) {
+            // 插着电源且未在投屏时用自带全屏屏保代替息屏/锁屏，保持设备可发现。
+            showScreensaver();
+          } else if (plugged) {
+            // 投屏/协同模式期间小米会按投屏策略自动息屏（远程注入点击后约 5 秒进入挂起），
+            // 此时只点亮屏幕、保留当前前台界面，不能拉起屏保覆盖 AI 正在操作的画面。
+            wakeScreen(pm);
+          } else {
+            wakeScreen(pm);
+          }
+        } else if (ScreensaverActivity.showing && !plugged) {
+          // 拔掉电源后自动退出屏保，避免一直亮屏耗电。
+          ScreensaverActivity.finishIfShowing();
         }
       } catch (Throwable t) {
         Log.e("YCodeKeepAwake", "wake loop error", t);
@@ -32,6 +51,48 @@ public class KeepAwakeService extends Service {
       handler.postDelayed(this, 300);
     }
   };
+
+  private boolean isPlugged() {
+    try {
+      Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+      if (battery != null) {
+        return battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+      }
+    } catch (Throwable ignored) {}
+    BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+    return bm != null && bm.isCharging();
+  }
+
+  /** 小米投屏/协同模式标识（设置项 synergy_mode 仅在投屏会话存续期间为 1）。 */
+  private boolean isCasting() {
+    long now = System.currentTimeMillis();
+    if (now - lastCastCheck < 500) return castCached;
+    lastCastCheck = now;
+    try {
+      castCached = Settings.Secure.getInt(getContentResolver(), "synergy_mode", 0) == 1;
+    } catch (Throwable ignored) {
+      castCached = false;
+    }
+    return castCached;
+  }
+
+  private void showScreensaver() {
+    long now = System.currentTimeMillis();
+    if (now - lastScreensaverAttempt < 800) return;
+    lastScreensaverAttempt = now;
+    try {
+      Intent intent = new Intent(this, ScreensaverActivity.class);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+          | Intent.FLAG_ACTIVITY_SINGLE_TOP
+          | Intent.FLAG_ACTIVITY_NO_USER_ACTION);
+      startActivity(intent);
+      Log.i("YCodeKeepAwake", "show screensaver");
+    } catch (Throwable t) {
+      Log.e("YCodeKeepAwake", "screensaver start error", t);
+      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+      wakeScreen(pm);
+    }
+  }
 
   private void wakeScreen(PowerManager pm) {
     long now = System.currentTimeMillis();
@@ -55,12 +116,12 @@ public class KeepAwakeService extends Service {
     if (Build.VERSION.SDK_INT >= 26) {
       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
       NotificationChannel ch = new NotificationChannel(channelId, "YCode 唤醒保活", NotificationManager.IMPORTANCE_LOW);
-      ch.setDescription("保持手机可被互联服务发现和唤醒");
+      ch.setDescription("插电息屏时自动进入屏保，保持手机可被互联服务发现和唤醒");
       nm.createNotificationChannel(ch);
     }
     Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, channelId) : new Notification.Builder(this);
     nb.setContentTitle("YCode 唤醒保活运行中")
-      .setContentText("手机可被互联服务发现和唤醒")
+      .setContentText("插电息屏自动进入屏保，轻触即可退出")
       .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
       .setOngoing(true);
     startForeground(1, nb.build());
@@ -96,6 +157,7 @@ public class KeepAwakeService extends Service {
   @Override public void onDestroy() {
     running = false;
     handler.removeCallbacks(loop);
+    ScreensaverActivity.finishIfShowing();
     try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
     try { if (screenLock != null && screenLock.isHeld()) screenLock.release(); } catch (Throwable ignored) {}
     try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) {}

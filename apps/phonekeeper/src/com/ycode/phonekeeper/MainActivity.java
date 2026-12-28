@@ -76,7 +76,7 @@ public class MainActivity extends Activity {
     root.addView(rows);
 
     TextView note = new TextView(this);
-    note.setText("所有权限都可以在这里自动检测；未开启的项点右侧按钮去开启，返回后状态自动刷新。全部开启后，装好这个软件就不需要电脑再用 ADB 唤醒手机。");
+    note.setText("所有权限都可以在这里自动检测；未开启的项点右侧按钮去开启，返回后状态自动刷新。全部开启后，装好这个软件就不需要电脑再用 ADB 唤醒手机：插电息屏会自动进入屏保，轻触一下即可退出（无需解锁）；未插电息屏仍会自动点亮。");
     note.setTextColor(Color.rgb(170, 175, 185));
     note.setTextSize(13);
     note.setPadding(0, dp(18), 0, 0);
