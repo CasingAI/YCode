@@ -17,6 +17,7 @@ import android.util.Log;
 public class KeepAwakeService extends Service {
   public static volatile boolean running = false;
   private Handler handler = new Handler();
+  private CompanionServer companion;
   private PowerManager.WakeLock wakeLock;
   private PowerManager.WakeLock screenLock;
   private WifiManager.WifiLock wifiLock;
@@ -109,6 +110,20 @@ public class KeepAwakeService extends Service {
     }
   }
 
+  /** 由伴生命令服务调用：点亮屏幕并通过系统启动入口把目标应用带到主画面。 */
+  boolean startFromCompanion(Intent launch) {
+    try {
+      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+      if (!pm.isInteractive()) wakeScreen(pm);
+      startActivity(launch);
+      Log.i("YCodeKeepAwake", "companion launch " + launch);
+      return true;
+    } catch (Throwable t) {
+      Log.e("YCodeKeepAwake", "companion launch error", t);
+      return false;
+    }
+  }
+
   @Override public void onCreate() {
     super.onCreate();
     running = true;
@@ -138,6 +153,8 @@ public class KeepAwakeService extends Service {
         wifiLock.acquire();
       }
     } catch (Throwable t) { Log.e("YCodeKeepAwake", "wifi lock error", t); }
+    companion = new CompanionServer(this);
+    companion.start();
     handler.post(loop);
   }
 
@@ -157,6 +174,10 @@ public class KeepAwakeService extends Service {
   @Override public void onDestroy() {
     running = false;
     handler.removeCallbacks(loop);
+    if (companion != null) {
+      companion.stop();
+      companion = null;
+    }
     ScreensaverActivity.finishIfShowing();
     try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
     try { if (screenLock != null && screenLock.isHeld()) screenLock.release(); } catch (Throwable ignored) {}

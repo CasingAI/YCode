@@ -21,10 +21,11 @@
 
 - 允许在小米手机安装配套 APK（包名 `com.ycode.phonekeeper`，名称「YCode 唤醒」），用于和桌面客户端互联、保持可发现与可唤醒；首次安装 APK 仍需一次 ADB 或系统安装器，安装后不再需要电脑用 ADB 唤醒手机。
 - 只针对小米 HyperOS 系统；其他 Android 系统不承诺。
+- 受控启动应用：保活服务在局域网监听 TCP 45879，只接受经 HMAC-SHA256 挑战应答认证的 `LAUNCH <package>` 请求；密钥由桌面端账号身份证书包文件内容派生，首次安装后用一次 ADB 把密钥写入配套 APK，之后无需 ADB。服务调用系统启动入口在主画面打开指定应用，并等待界面切换完成后回复；未配对、包名非法、未安装或无启动入口时拒绝并返回明确错误码，不提供 shell 或任意命令执行。
 - 打开 App 自动检测权限（通知、悬浮窗/后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示），每个未开启项显示状态与「去开启」按钮并跳转到对应系统/MIUI 页面，返回后每 1.5 秒自动刷新；全部开启显示「权限已齐全，手机可由软件自动唤醒」。
 - 保活行为：前台服务常驻（持 PARTIAL_WAKE_LOCK 与高性能 WIFI 锁）、`BOOT_COMPLETED` 后自启服务、任务移除后重启服务；不解除锁屏、不申请设备管理员、不启动解锁页面。
 - 充电屏保：HyperOS 关闭了系统屏保的自动触发（系统设置“充电时”在息屏超时后只会进入息屏显示，不能进入屏保；手动预览才能进入），因此由配套软件自己提供屏保。手机插着电源且屏幕熄灭时，保活服务自动拉起全屏「YCode 屏保」界面并保持屏幕常亮（保持设备可被互联服务发现，不进入锁屏）；轻触一下退出屏保，回到进入屏保前的界面，不弹出锁屏或解锁页。投屏/协同会话存续期间（系统 `synergy_mode=1`）小米会按投屏策略自动息屏（远程注入点击后约 5 秒挂起），期间屏幕熄灭时保活服务只通过 wake lock 点亮屏幕、不拉起屏保，避免屏保重新覆盖 AI 正在操作的界面；投屏结束后恢复插电屏保与常亮。未插电时屏幕熄灭仍按原逻辑通过 wake lock 自动点亮；拔电后若屏保正在显示则自动退出。
-- 源码与构建：`apps/phonekeeper/`（AndroidManifest、4 个 Java 源文件、`build.sh`），产物由 `bash apps/phonekeeper/build.sh` 生成。验收：真机安装后六项权限全部可检测/开启；插电息屏后自动进入「YCode 屏保」且保持常亮，mcl `devices` 能发现手机并建立 HEVC 投屏流，轻触一下退出到原界面且不显示锁屏，投屏期间系统自动息屏不会重新弹出屏保、界面可持续操作，停止投屏后恢复插电屏保；未插电息屏自动亮屏；重启后服务自动恢复。
+- 源码与构建：`apps/phonekeeper/`（AndroidManifest、5 个 Java 源文件、`build.sh`），产物由 `bash apps/phonekeeper/build.sh` 生成。验收：真机安装后六项权限全部可检测/开启；插电息屏后自动进入「YCode 屏保」且保持常亮，mcl `devices` 能发现手机并建立 HEVC 投屏流，轻触一下退出到原界面且不显示锁屏，投屏期间系统自动息屏不会重新弹出屏保、界面可持续操作，停止投屏后恢复插电屏保；未插电息屏自动亮屏；重启后服务自动恢复。
 
 ## 状态所有者与事件顺序
 
@@ -70,7 +71,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                   |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                   |
 | `screenshot`   | `out`                                                                                                                         | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG（HEVC 不依赖系统解码扩展） |
-| `start-app`    | `package`                                                                                                                     | 按包名在手机虚拟屏启动应用                                                 |
+| `start-app`    | `package`                                                                                                                     | 经已配对配套 APK 在主画面启动应用；失败返回错误，成功后续截图/输入直接作用于该应用 |
 | `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）；只返回 `[{name, package}]`（不下发 icon 字节）    |
 | `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                             |
 | `shutdown`     | —                                                                                                                             | 停止 daemon                                                                |
@@ -198,7 +199,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 ### WFD 传输选择（TCP interleaved 优先）
 
-- `mcl` 的主屏投屏与分屏/`start-app` WFD 会话默认在 M3 声明 `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play`，并以 SETUP `Transport: RTP/AVP/TCP;interleaved=0-1` 建流。手机与 PC 经 Wi-Fi 的 UDP unicast 会零散丢包，即使 `TsDemuxer` 能检测 RTP 序号缺口和 TS continuity 不连续，每轮丢包都会清空在途 PES/AU、进入等待关键帧并触发节流 IDR 请求；真机表现为长时间只输出数帧甚至无画面。TCP interleaved 与 RTSP 复用连接，由 TCP 重传保证码流完整性。
+- `mcl` 的主屏投屏 WFD 会话默认在 M3 声明 `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play`，并以 SETUP `Transport: RTP/AVP/TCP;interleaved=0-1` 建流。手机与 PC 经 Wi-Fi 的 UDP unicast 会零散丢包，即使 `TsDemuxer` 能检测 RTP 序号缺口和 TS continuity 不连续，每轮丢包都会清空在途 PES/AU、进入等待关键帧并触发节流 IDR 请求；真机表现为长时间只输出数帧甚至无画面。TCP interleaved 与 RTSP 复用连接，由 TCP 重传保证码流完整性。
 - 手机对 TCP interleaved 的 SETUP 返回 `461 Unsupported Transport` 时，客户端自动回退到 `RTP/AVP/UDP;unicast` 并重发 SETUP；UDP 路径继续执行上述 RTP/TS 丢包检测、等待关键帧与 500ms 节流 IDR 请求，不因回退而关闭完整性保护。
 - 验收场景：手机接受 TCP interleaved 时 M3 回复声明 TCP、SETUP 成功并持续输出帧，真机 Wi-Fi 投屏无 RTP/TS 丢包缺口与 IDR 请求风暴；手机首次 SETUP 返回 461 时客户端自动改用 UDP unicast 完成 SETUP/PLAY 并正常接收媒体。
 

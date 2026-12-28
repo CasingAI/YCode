@@ -13,7 +13,7 @@
 ### 手机端前提（配套 APK）
 
 - 目标手机为小米 HyperOS，需登录与桌面相同的小米账号、开启互联/跨屏协作、与电脑同网。
-- 允许在手机上安装配套 APK「YCode 唤醒」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后插电息屏自动进入屏保（保持可发现，轻触一下退出屏保、不弹锁屏）、投屏/协同期间系统自动息屏时只点亮屏幕而不重新弹出屏保覆盖界面、投屏结束后恢复插电屏保、未插电息屏自动点亮、重启后保活，后续不再需要 ADB 唤醒手机。
+- 允许在手机上安装配套 APK「YCode 唤醒」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后插电息屏自动进入屏保（保持可发现，轻触一下退出屏保、不弹锁屏）、投屏/协同期间系统自动息屏时只点亮屏幕而不重新弹出屏保覆盖界面、投屏结束后恢复插电屏保、未插电息屏自动点亮、重启后保活，后续不再需要 ADB 唤醒手机。配套 APK 同时提供受认证的拉起应用命令（TCP 45879，密钥由桌面身份证书包派生并在首次安装时经 ADB 配对），用于在手机主画面启动任意已安装应用；未配对、未安装或无启动入口时拒绝。
 - 配套 APK 只负责保活、点亮屏幕与充电屏保，不解除锁屏；锁屏解锁不考虑。
 - `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 唤醒」确认所有权限已开启；首次安装仍允许使用一次 ADB。
 
@@ -80,7 +80,7 @@
   - `typeText`：`input { kind: "text", text }`；
   - `pressKey`：`input { kind: "key", code }`（映射见下表）；
   - `nav`：`input { kind: "nav", which }`。
-- `startApp(pkg)`：`start-app { package }` 后执行不带屏障的 `capture`（daemon 走 `request-idr` 降级路径等待新 IDR，返回 `fresh: "degraded"` 或超时 `false`）。
+- `startApp(pkg)`：`start-app { package }` 由 daemon 通过配套 APK 在手机当前投屏主画面启动指定应用并等待其回复；失败时以明确错误上抛（配套 APK 未配对/未运行、包名非法、未安装或无启动入口），成功后执行不带屏障的 `capture`（daemon 走 `request-idr` 降级路径等待新 IDR，返回 `fresh: "degraded"` 或超时 `false`）；返回画面应为目标应用界面。
 - `screenshot()`：不带屏障直接 `capture`（并不叠指针句柄之外的新状态；`pointer: true` 使画面保留当前指针位置）。
 - `movePointer(x, y)`：先取得当前分辨率并校验 `0 <= x < width && 0 <= y < height`，发送 `pointer-move` 后再 `capture { pointer: true }` 得到带叠层画面与句柄；返回值不含 `fresh`。
 - 按键映射：`enter=66`、`backspace=67`、`delete=112`、`dpad-up=19`、`dpad-down=20`、`dpad-left=21`、`dpad-right=22`、`dpad-center=23`。

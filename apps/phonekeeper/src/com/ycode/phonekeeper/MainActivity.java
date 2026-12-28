@@ -84,10 +84,31 @@ public class MainActivity extends Activity {
 
     setContentView(sv);
 
+    handlePairIntent(getIntent());
     startKeepAlive();
     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
       requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 10);
     }
+  }
+
+  @Override protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    handlePairIntent(intent);
+    refresh();
+  }
+
+  /** 首次安装时由桌面端经 ADB 传入 64 位十六进制配对密钥；只在格式合法时保存。 */
+  private void handlePairIntent(Intent intent) {
+    if (intent == null) return;
+    String key = intent.getStringExtra(CompanionServer.PAIR_KEY);
+    if (key == null) return;
+    key = key.trim().toLowerCase(java.util.Locale.US);
+    if (!key.matches("[0-9a-f]{64}")) return;
+    getSharedPreferences(CompanionServer.PAIR_PREF, MODE_PRIVATE)
+        .edit()
+        .putString(CompanionServer.PAIR_KEY, key)
+        .commit();
   }
 
   private void startKeepAlive() {
@@ -227,6 +248,11 @@ public class MainActivity extends Activity {
     addRow("锁屏显示", lockShow < 0 ? "请到其他权限里打开" : (lockShowOk ? "已开启" : "未开启"), lockShowOk, lockShowOk ? null : "去开启", new Runnable() {
       @Override public void run() { openMiuiOtherPermissions(); }
     });
+
+    String pairKey = getSharedPreferences(CompanionServer.PAIR_PREF, MODE_PRIVATE)
+        .getString(CompanionServer.PAIR_KEY, "");
+    boolean paired = pairKey != null && pairKey.matches("[0-9a-f]{64}");
+    addRow("受控启动应用", paired ? "已由电脑配对" : "未配对（安装时由电脑写入密钥）", paired, null, null);
 
     boolean all = notif && overlay && battery && autoOk && bgOk && lockShowOk;
     summary.setText(all ? "权限已齐全，手机可由软件自动唤醒" : "还有权限未开启，请逐项开启");

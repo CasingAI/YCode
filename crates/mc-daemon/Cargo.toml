@@ -26,6 +26,7 @@ mc-clipboard.workspace = true
 mc-ble.workspace = true
 mc-mirror.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 ring.workspace = true
 signal-hook.workspace = true
 tempfile = "3"

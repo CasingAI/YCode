@@ -2021,31 +2021,25 @@ fn handle_command(
             }
         }
         MirrorCommand::StartApp(package) => {
-            let guard = session.lock().expect("session mutex");
-            let Some(controller) = guard.as_ref() else {
-                return json!({"ok": false, "error": "mirror session is not running"});
+            let peer_ip = {
+                let guard = session.lock().expect("session mutex");
+                let Some(controller) = guard.as_ref() else {
+                    return json!({"ok": false, "error": "mirror session is not running"});
+                };
+                controller.peer().ip()
             };
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
-            let status_slot = Arc::clone(status);
-            let seq_slot = Arc::clone(state_seq);
             let package_name = package.clone();
-            match controller.open_window(
-                package,
-                move |_au| {
-                    // Application-window video is not forwarded yet; the main
-                    // screen stream stays authoritative (PRD open question 2).
-                },
-                |_| {},
-                move |event| {
-                    *status_slot.lock().expect("status mutex") = serde_json::to_value(&event).ok();
-                    seq_slot.fetch_add(1, Ordering::SeqCst);
-                },
-            ) {
-                Ok(_) => json!({"ok": true, "package": package_name}),
-                Err(error) => json!({"ok": false, "error": error}),
+            let key = match crate::companion::pairing_key() {
+                Ok(key) => key,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            if let Err(error) = crate::companion::launch_app(peer_ip, &key, &package) {
+                return json!({"ok": false, "error": error});
             }
+            json!({"ok": true, "package": package_name})
         }
         MirrorCommand::RecentApps => {
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
