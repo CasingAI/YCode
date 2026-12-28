@@ -6,7 +6,8 @@
 // Unix 连 ~/.config/mcl/mirror-serve/control.sock。一行 JSON 命令进，
 // 一行 JSON 回复出。连接短命，不持有流；daemon 未启动时给明确中文提示。
 
-import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { readFile, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -193,5 +194,164 @@ export async function sendPhoneCommand(
         );
       }
     });
+  });
+}
+
+// ============================================================
+// daemon 自动拉起（ensure）
+// ============================================================
+// 规格见 docs/specs/sandbox-phone-control.md「daemon 自动拉起」：服务未运行
+// 时不甩锅给用户，用随包 mcl 自行拉起。顺序为串行锁内先 ping（可达即复用，
+// 含桌面面板/用户手工启动的实例），不可达再清陈旧端点 → detached spawn →
+// 轮询等待端点就绪；失败进 30 秒冷却，避免坏二进制被反复拉起成崩溃循环。
+// daemon 一经拉起即脱离本进程常驻（用户级服务），CLI 不持有句柄、会话结束
+// 不停止；对桌面端而言与"用户手工启动的外部实例"同语义。
+
+/** 桌面 main → host → agent 逐层下发的随包 mcl 二进制路径环境变量。 */
+export const PHONE_CONNECT_BINARY_ENV = "ZCODE_PHONE_CONNECT_BINARY";
+
+const ENSURE_READY_TIMEOUT_MS = 10_000;
+const ENSURE_READY_POLL_MS = 200;
+const ENSURE_PING_TIMEOUT_MS = 1_500;
+const ENSURE_FAILURE_COOLDOWN_MS = 30_000;
+
+/** 模块级串行锁与失败冷却：每 CLI 进程一份（规格「状态所有者」表）。 */
+let ensureInFlight: Promise<"spawned" | "reused"> | null = null;
+let lastEnsureFailureAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * daemon 自动拉起的可注入形态：串行锁与失败冷却由默认实现内部处理，
+ * 注入方（测试/装配）只需提供同样语义的无参动作。
+ */
+export type PhoneDaemonEnsurer = () => Promise<"spawned" | "reused">;
+
+export interface EnsurePhoneDaemonOptions {
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  readyTimeoutMs?: number;
+  readyPollMs?: number;
+  cooldownMs?: number;
+  /** 测试注入：daemon 可达性探测（默认短超时 status 命令）。 */
+  ping?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
+  /** 测试注入：拉起 daemon（默认 detached spawn mcl mirror-serve）。 */
+  spawnDaemon?: (binaryPath: string) => Promise<void>;
+}
+
+/** 清掉 daemon 挂掉后残留的端点描述，给新 daemon 一个干净的 bind 环境。 */
+async function removeStaleEndpointFiles(env: NodeJS.ProcessEnv): Promise<void> {
+  const dir = resolvePhoneMirrorServeDir(env);
+  const names =
+    process.platform === "win32"
+      ? ["control.json", "stream.json"]
+      : ["control.sock", "stream.json"];
+  await Promise.all(
+    names.map(async (name) => {
+      try {
+        await rm(join(dir, name), { force: true });
+      } catch {
+        // 删不掉（权限等）留给后续 ping 超时暴露真实原因。
+      }
+    }),
+  );
+}
+
+function defaultPing(env: NodeJS.ProcessEnv): Promise<boolean> {
+  return sendPhoneCommand({ command: "status" }, { env, timeoutMs: ENSURE_PING_TIMEOUT_MS }).then(
+    () => true,
+    () => false,
+  );
+}
+
+/** detached 启动常驻 daemon：不随 CLI 进程退出而停止；spawn 失败立即拒绝。 */
+function defaultSpawnDaemon(binaryPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(binaryPath, ["mirror-serve", "--width", "1080", "--height", "2400"], {
+      stdio: "ignore",
+      detached: true,
+      windowsHide: true,
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+async function runEnsurePhoneDaemon(
+  options: EnsurePhoneDaemonOptions,
+): Promise<"spawned" | "reused"> {
+  const env = options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const readyTimeoutMs = options.readyTimeoutMs ?? ENSURE_READY_TIMEOUT_MS;
+  const readyPollMs = options.readyPollMs ?? ENSURE_READY_POLL_MS;
+  const ping = options.ping ?? defaultPing;
+  const spawnDaemon = options.spawnDaemon ?? defaultSpawnDaemon;
+  // 锁内先 ping：并发调用、桌面面板或用户手工启动的实例直接复用。
+  if (await ping(env)) return "reused";
+  const binaryPath = env[PHONE_CONNECT_BINARY_ENV]?.trim();
+  if (!binaryPath) {
+    // 没有随包二进制（如未装桌面端的独立 CLI）：保持旧提示，不盲目 spawn。
+    throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", DAEMON_UNAVAILABLE_MESSAGE);
+  }
+  try {
+    await removeStaleEndpointFiles(env);
+    try {
+      await spawnDaemon(binaryPath);
+    } catch (cause) {
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        `手机互联服务自动启动失败（${cause instanceof Error ? cause.message : String(cause)}）；请在桌面端手机互联面板手动连接后重试。`,
+      );
+    }
+    const deadline = now() + readyTimeoutMs;
+    for (;;) {
+      if (await ping(env)) return "spawned";
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        throw new PhoneDaemonClientError(
+          "PHONE_DAEMON_UNAVAILABLE",
+          `手机互联服务自动启动超时（${Math.round(readyTimeoutMs / 1000)} 秒内端点未就绪）；请在桌面端手机互联面板手动连接后重试。`,
+        );
+      }
+      await delay(Math.min(readyPollMs, remaining));
+    }
+  } catch (error) {
+    lastEnsureFailureAt = now();
+    throw error;
+  }
+}
+
+/**
+ * 确保 daemon 可达：可达即复用（`"reused"`），否则拉起并等待就绪（`"spawned"`）。
+ * 返回 `"spawned"` 时旧控制租约必然失效，调用方应清本地租约状态。
+ */
+export async function ensurePhoneDaemonRunning(
+  options: EnsurePhoneDaemonOptions = {},
+): Promise<"spawned" | "reused"> {
+  const now = options.now ?? Date.now;
+  const cooldownMs = options.cooldownMs ?? ENSURE_FAILURE_COOLDOWN_MS;
+  if (now() - lastEnsureFailureAt < cooldownMs) {
+    throw new PhoneDaemonClientError(
+      "PHONE_DAEMON_UNAVAILABLE",
+      "手机互联服务自动启动刚刚失败，请稍等约半分钟再试，或在桌面端手机互联面板手动连接。",
+    );
+  }
+  if (ensureInFlight) return ensureInFlight;
+  ensureInFlight = runEnsurePhoneDaemon(options).finally(() => {
+    ensureInFlight = null;
+  });
+  return ensureInFlight;
+}
+
+/** 仅供测试：清空模块级串行锁与冷却状态，避免用例间互相污染。 */
+export function resetPhoneDaemonEnsureState(): void {
+  ensureInFlight = null;
+  lastEnsureFailureAt = Number.NEGATIVE_INFINITY;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.max(0, ms));
   });
 }

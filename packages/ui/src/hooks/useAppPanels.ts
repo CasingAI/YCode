@@ -42,6 +42,8 @@ import {
   applyBrowserUseSidePaneVisibilityEvent,
   applyBrowserTabResidencyEvent,
   BROWSER_USE_OPERATION_INDICATOR_DURATION_MS,
+  upsertPhoneUseSidePane,
+  prunePhoneUseSidePane,
   openCodeViewerSidePane,
   openCodeViewerSidePanes,
   activateGitSidePane,
@@ -76,6 +78,7 @@ import {
   type OpenScopedWorkflowActorSessionSideTabRequest,
   type OpenScopedWorkflowArtifactSideTabRequest,
   type OpenScopedWorkflowWorkspaceSideTabRequest,
+  type PhoneUseSidePaneTab,
   type WorkspaceSidePaneState,
   type WorkspaceSidePaneTab,
 } from "@/lib/workspaceSidePane.js";
@@ -85,7 +88,7 @@ import { getPathLeaf, joinFilePath, toFileUrl } from "@/lib/path.js";
 import { shouldOpenWorkflowArtifactInBrowser } from "@/lib/workflowArtifactOpen.js";
 import { useWhiteboardStore } from "@/store/whiteboardStore.js";
 import { useModelTrajectoryOpenBridge } from "@/hooks/useModelTrajectoryOpenBridge.js";
-import { useServices } from "@/hooks/useServices.js";
+import { useServices, useOptionalServices } from "@/hooks/useServices.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { useIsNarrowViewport } from "@/hooks/useIsNarrowViewport.js";
 import { clearSelectionSideChat } from "@/lib/selectionSideChatRuntime.js";
@@ -376,6 +379,70 @@ export function useAppPanels(options: {
     sidePaneOwnerId,
     workspaceRemoteSessionId,
   ]);
+
+  // ============================================================
+  // 「正在操作手机」侧边 tab 派生（桌面 + Web 同构）
+  // ============================================================
+  // 唯一事实源是 daemon 的 control.client（经手机互联状态事件下发），UI 不存
+  // 第二份租约事实（规格：docs/specs/phone-connect-mirror-plugin.md「AI 操作
+  // 手机侧边 Tab」）。归属变为 sandbox-<会话id> 且正是当前查看的会话时建 tab
+  // （只出现，不展开面板）；归属清空或易主时自动删 tab。同一归属持续期间用户
+  // 手动关掉的 tab 不重建（关闭记忆在 ref，归属离开该会话时清除——AI 再次拿
+  // 到控制权视为新一轮）。
+  const phoneConnectService = useOptionalServices()?.phoneConnectService;
+  const [phoneControlOwner, setPhoneControlOwner] = useState<string | null>(null);
+  useEffect(() => {
+    if (!phoneConnectService) {
+      setPhoneControlOwner(null);
+      return;
+    }
+    let mounted = true;
+    // 只投影 controlOwner（归一 undefined → null，值不变时 setState 直接 bail out，
+    // 高频状态刷新不会推动 useAppPanels 重渲染）。
+    const subscription = phoneConnectService.onDidChangeStatus((next) => {
+      if (mounted) setPhoneControlOwner(next.controlOwner ?? null);
+    });
+    void phoneConnectService.getStatus().then(
+      (next) => {
+        if (mounted) setPhoneControlOwner(next.controlOwner ?? null);
+      },
+      () => {
+        // 服务暂不可达：保持 null（不建 tab），后续事件会补上。
+      },
+    );
+    return () => {
+      mounted = false;
+      subscription.dispose();
+    };
+  }, [phoneConnectService]);
+  const phoneUseOwnerSessionId =
+    phoneControlOwner !== null && phoneControlOwner.startsWith("sandbox-")
+      ? phoneControlOwner.slice("sandbox-".length) || null
+      : null;
+  const phoneUseClosedSessionIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    // 手动关闭记忆只对「同一归属持续期间」有效：归属离开某会话即过期。
+    for (const sessionId of phoneUseClosedSessionIdsRef.current) {
+      if (sessionId !== phoneUseOwnerSessionId) {
+        phoneUseClosedSessionIdsRef.current.delete(sessionId);
+      }
+    }
+    commitSidePaneState((current) => {
+      let next = prunePhoneUseSidePane(current, phoneUseOwnerSessionId);
+      if (
+        phoneUseOwnerSessionId !== null &&
+        phoneUseOwnerSessionId === sidePaneOwnerIdRef.current &&
+        !phoneUseClosedSessionIdsRef.current.has(phoneUseOwnerSessionId)
+      ) {
+        next = upsertPhoneUseSidePane(next, {
+          sessionId: phoneUseOwnerSessionId,
+          workspaceKey: activeWorkspaceKeyRef.current,
+          remoteSessionId: workspaceRemoteSessionId ?? null,
+        });
+      }
+      return next;
+    });
+  }, [phoneUseOwnerSessionId, sidePaneOwnerId, commitSidePaneState, workspaceRemoteSessionId]);
 
   const handleOpenCodeViewer = useCallback(
     (source: CodeViewerSource) => {
@@ -1434,7 +1501,10 @@ export function useAppPanels(options: {
 
   const rememberClosedSidePaneTabs = useCallback((tabs: WorkspaceSidePaneTab[]) => {
     const restorableTabs = tabs.filter(
-      (tab) => tab.type !== "selection-side-chat" && tab.type !== "browser-use",
+      (tab) =>
+        tab.type !== "selection-side-chat" &&
+        tab.type !== "browser-use" &&
+        tab.type !== "phone-use",
     );
     if (restorableTabs.length === 0) {
       return;
@@ -1495,12 +1565,38 @@ export function useAppPanels(options: {
     [isDesktop, platform, workspaceRemoteSessionId],
   );
 
+  /**
+   * 「正在操作手机」tab 的关闭即夺权：先以会话名义发 lease-release，再删 UI 壳。
+   *
+   * 命令先于删壳发出（fire-and-forget）：等待回执会让关 tab 在 daemon 卡顿时挂起
+   * 十几秒，而夺权对用户的意义是「AI 立刻停手」——lease-release 一到 daemon，
+   * AI 的下一个手机操作就会失败。夺权失败（daemon 已退出等）不阻止删壳：连接都没了，
+   * 控制权无从谈起。同时记下关闭记忆：同一归属持续期间 tab 不重建（规格产品规则）。
+   */
+  const revokePhoneUseTabsWithAuthority = useCallback(
+    (tabs: readonly WorkspaceSidePaneTab[]) => {
+      const phoneTabs = tabs.filter((tab): tab is PhoneUseSidePaneTab => tab.type === "phone-use");
+      for (const tab of phoneTabs) {
+        phoneUseClosedSessionIdsRef.current.add(tab.sessionId);
+        if (!phoneConnectService) continue;
+        void phoneConnectService.revokeSandboxControl(tab.sessionId).catch((cause: unknown) => {
+          logger.warn("[App] 关闭「正在操作手机」tab 的夺权命令失败", {
+            sessionId: tab.sessionId,
+            error: cause instanceof Error ? cause.message : String(cause),
+          });
+        });
+      }
+    },
+    [phoneConnectService],
+  );
+
   const handleCloseSidePaneTab = useCallback(
     (tabId: string) => {
       const closingTab = sidePaneState?.tabs.find((tab) => tab.id === tabId);
       if (closingTab?.type === "selection-side-chat") {
         closeSelectionSideChatRuntime(closingTab);
       }
+      revokePhoneUseTabsWithAuthority(closingTab ? [closingTab] : []);
       void closeBrowserTabsWithAuthority(closingTab ? [closingTab] : []).then((authorized) => {
         if (!authorized) return;
         if (closingTab) rememberClosedSidePaneTabs([closingTab]);
@@ -1528,6 +1624,7 @@ export function useAppPanels(options: {
       activeTaskId,
       closeSelectionSideChatRuntime,
       closeBrowserTabsWithAuthority,
+      revokePhoneUseTabsWithAuthority,
       commitSidePaneState,
       rememberClosedSidePaneTabs,
       sidePaneState?.tabs,
@@ -1545,6 +1642,7 @@ export function useAppPanels(options: {
         ) ?? [];
       const targetExists = visibleTabs.some((tab) => tab.id === tabId);
       const closingTabs = targetExists ? visibleTabs.filter((tab) => tab.id !== tabId) : [];
+      revokePhoneUseTabsWithAuthority(closingTabs);
       void closeBrowserTabsWithAuthority(closingTabs).then((authorized) => {
         if (!authorized) return;
         for (const tab of closingTabs) {
@@ -1575,6 +1673,7 @@ export function useAppPanels(options: {
       activeTaskId,
       closeSelectionSideChatRuntime,
       closeBrowserTabsWithAuthority,
+      revokePhoneUseTabsWithAuthority,
       commitSidePaneState,
       rememberClosedSidePaneTabs,
       sidePaneState?.tabs,
@@ -1588,6 +1687,7 @@ export function useAppPanels(options: {
       sidePaneState?.tabs.filter((tab) =>
         isSidePaneTabVisibleForParent(tab, activeTaskId, workspaceRemoteSessionId),
       ) ?? [];
+    revokePhoneUseTabsWithAuthority(visibleTabs);
     void closeBrowserTabsWithAuthority(visibleTabs).then((authorized) => {
       if (!authorized) return;
       for (const tab of visibleTabs) {
@@ -1611,6 +1711,7 @@ export function useAppPanels(options: {
     activeTaskId,
     closeSelectionSideChatRuntime,
     closeBrowserTabsWithAuthority,
+    revokePhoneUseTabsWithAuthority,
     commitSidePaneState,
     rememberClosedSidePaneTabs,
     sidePaneState?.tabs,

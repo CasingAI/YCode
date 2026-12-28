@@ -2,13 +2,32 @@
 
 ## 目标
 
-`JSVM` 活实例可以列出局域网发现的小米/HyperOS 手机，并在租约约束下看画面、点按、滑动、输入文本、按键与启动应用。手机控制复用桌面主机已持有的 `mcl mirror-serve` daemon（见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md) 的「AI 控制协议」），JSVM 不另起 daemon、不直连手机。
+`JSVM` 活实例可以列出局域网发现的小米/HyperOS 手机，并在租约约束下看画面、点按、滑动、输入文本、按键与启动应用。手机控制复用 `mcl mirror-serve` daemon（见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md) 的「AI 控制协议」），JSVM 不直连手机。daemon 通常由桌面端手机互联面板拉起；服务未运行时，JSVM 宿主可用随包分发的 mcl 二进制自行拉起（见「daemon 自动拉起」），拉起的实例对桌面端而言与用户手工启动的外部实例同语义。
 
 - 手机侧控制权（owner 租约、真新帧屏障、`capture` PNG、指针叠层）由 daemon 唯一裁定。
 - 每个 `JSVM` 会话对应一个固定 `client`（`sandbox-<sessionId>`）；主线程宿主维护租约心跳与不透明指针句柄。
 - guest 只拿到设备哈希、不透明指针句柄与图片对象；图片对象可直接交给 `emitImage(image)`。
 
 ## 产品规则
+
+### daemon 自动拉起（ensure）
+
+- 触发：任意 daemon 命令失败且错误码为 `PHONE_DAEMON_UNAVAILABLE`（端点缺失或连接失败）时，宿主先尝试自动拉起，成功后把原命令重试一次；`PHONE_DAEMON_PROTOCOL`（daemon 已应答但回复异常）不触发拉起，直接上抛。
+- 前置条件：环境变量 `ZCODE_PHONE_CONNECT_BINARY`（桌面 main → host → agent 逐层下发，指向随包分发的 mcl）。缺失时不尝试拉起，保持原提示（请先在桌面端打开手机互联面板）。
+- 事件顺序（进程内串行锁，并发调用共用一次尝试）：
+  1. 锁内先 ping（短超时 `status`）：可达即复用现有实例（含桌面面板或用户手工启动的），不 spawn；
+  2. 不可达则清理陈旧端点文件（`control.json`/`control.sock`、`stream.json`）；
+  3. detached spawn `mcl mirror-serve --width 1080 --height 2400`（stdio ignore，`unref`）：daemon 是用户级常驻服务，不随 JSVM 会话或 CLI 进程退出而停止；
+  4. 轮询 ping 直到端点就绪（默认 10 秒超时、200ms 间隔）。
+- 失败语义：spawn 失败（含二进制缺失之外的 ENOENT）或等待超时，抛出带原因的中文错误（仍提示可在桌面端面板手动连接），并进入 30 秒冷却期；冷却期内的后续命令直接报错，不再尝试 spawn，避免坏二进制被反复拉起形成崩溃循环。
+- 所有权与边界：CLI 拉起的 daemon 不被任何 YCode 组件长期持有——CLI 不保存进程句柄、不在会话结束时停止它；桌面端按既有外部实例语义处理（面板复用、`stopDaemon` 拒绝、登录后的重启逻辑不适用）。桌面 `PhoneConnectService` 不感知本能力；JSVM 不读桌面状态、不向 UI 发布状态。
+- 已知竞态与既有姿态一致：CLI 与桌面窗口同时 spawn 的窗口极窄（双方都是锁内先 ping 再 spawn），后果是 control 端点文件被后写者覆盖（先写者空闲残留至机器重启），不影响租约与会话裁定（daemon 唯一裁定，client 各自带 id）。
+
+### 用户夺权与 AI 行为规则
+
+- 桌面/Web 的「正在操作手机」侧边 Tab 关闭即夺权：UI 触发 host 服务方法（见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「AI 操作手机侧边 Tab」），host 校验当前控制权归属确为 `sandbox-<sessionId>` 后，以该 client 名义发 `lease-release`（daemon 无 client 身份认证，租约即时清空），投屏流不断、手机互联面板不受影响。
+- 夺权后 AI 的下一步手机操作立即被 daemon 拒绝（无租约 busy → `PHONE_NO_LEASE`）；宿主清空本地租约/句柄/心跳，并给出"控制权已被夺回，不要自动重新获取，先向用户说明并确认"的错误文案。规则：**AI 不得自动重新获取控制权**，必须先向用户报告并经确认（技能文档同步）。
+- daemon 被重新拉起（自动拉起路径返回 `"spawned"`）时旧租约必然失效，宿主按同样口径清空本地状态并报 `PHONE_NO_LEASE`。
 
 ### Guest API
 
@@ -72,12 +91,12 @@
 
 ### 宿主编排接口与 Worker 操作
 
-- 主线程新文件 `sandbox/phone-daemon-client.ts`：独立发现 daemon control 端点并发送一行 JSON 命令（与桌面服务同一端点规则：Windows `%APPDATA%\mcl\mirror-serve\control.json` 的 loopback TCP + token；Unix `~/.config/mcl/mirror-serve/control.sock`）。端点缺失、连接失败或回复不可解析时给出明确错误并提示先在桌面端启动手机互联。
-- 主线程新文件 `sandbox/phone-host-context.ts`：`SandboxPhoneHost` 接口与默认实现（租约、心跳、句柄、动作编排、`dispose`）；`resolvePhoneHost` 可由装配注入。
+- 主线程新文件 `sandbox/phone-daemon-client.ts`：独立发现 daemon control 端点并发送一行 JSON 命令（与桌面服务同一端点规则：Windows `%APPDATA%\mcl\mirror-serve\control.json` 的 loopback TCP + token；Unix `~/.config/mcl/mirror-serve/control.sock`）。端点缺失、连接失败或回复不可解析时给出明确错误并提示先在桌面端启动手机互联。同一文件提供 `ensurePhoneDaemonRunning`（「daemon 自动拉起」的默认实现：ping → 清陈旧端点 → detached spawn → 轮询等待，模块级串行锁与 30 秒失败冷却）。
+- 主线程新文件 `sandbox/phone-host-context.ts`：`SandboxPhoneHost` 接口与默认实现（租约、心跳、句柄、动作编排、daemon 自动拉起与单次重试、`dispose`）；`resolvePhoneHost` 可由装配注入。`CreateSandboxPhoneHostOptions.ensureDaemon` 允许测试注入拉起替身。
 - Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。
 - guest 安装器 `sandbox/install-sandbox-phone.ts` 安装 `devices` 与 `Phone`；参数形态与键名白名单在 guest 与宿主双侧校验。
 - 实例装配：`SandboxInstanceWorkerOptions.phoneHost` 注入；实例 `dispose()` 调用 `phoneHost.dispose()`。实例表按会话创建默认 `SandboxPhoneHost`（或由 `resolvePhoneHost` 注入），创建失败时释放已建宿主。
-- 桌面端的手机互联面板与 `PhoneConnectService` 不受本能力影响；JSVM 不触发 `ensureDaemon`，也不向 UI 发布状态。
+- 桌面端的手机互联面板与 `PhoneConnectService` 不受本能力影响；JSVM 不调用桌面 `PhoneConnectService` 的 `ensureDaemon`（自行拉起见「daemon 自动拉起」），也不向 UI 发布状态。
 
 ## 状态所有者与事件顺序
 
@@ -122,12 +141,13 @@ sequenceDiagram
 | --- | --- |
 | 当前控制权租约、指针位置、真新帧屏障、PNG 生成 | daemon（唯一裁定者） |
 | `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份） |
+| daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
 | VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
 | 图片交付到模型 | 现有 `emitImage` 通道（按 eval 归属收集） |
 
 ## 验收场景
 
-1. **设备列表**：`devices()` 返回 `[{hash, name}]`，不含 `did`；daemon 未运行时抛错并提示先在桌面端启动手机互联。
+1. **设备列表**：`devices()` 返回 `[{hash, name}]`，不含 `did`；daemon 未运行且无法自动拉起时抛错并提示先在桌面端启动手机互联。
 2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；成功后停止。
 3. **指针两步**：`const { image, position } = await phone.movePointer(x, y)` 得到的 `position` 是 32 位 hex；`await phone.clickPointer(position)` 的 daemon 命令顺序为 `status → input(tap) → capture(barrier_90k, pointer:true)`，`capture` 带 `input` 回复的屏障。
 3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
@@ -139,7 +159,11 @@ sequenceDiagram
 7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`recent-apps`/`request-idr` 与其余受限命令一样由 daemon 校验 owner；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
 8. **图片交付**：动作返回的 `image` 直接传给 `emitImage(image)`，eval 结果携带对应 PNG 图片块。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
-10. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
+10. **自动拉起**：命令遇到 `PHONE_DAEMON_UNAVAILABLE` 且环境变量存在时，宿主先拉起再重试原命令一次，`devices()` 最终返回设备列表；并发命令共用同一次拉起（串行锁），锁内 ping 可达时不重复 spawn。`PHONE_DAEMON_PROTOCOL` 不触发拉起。
+11. **无二进制回退**：`ZCODE_PHONE_CONNECT_BINARY` 缺失时不尝试 spawn，错误与旧版一致（提示在桌面端打开手机互联面板）。
+12. **拉起失败冷却**：spawn 失败或端点等待超时时抛出带原因的错误并进入 30 秒冷却；冷却期内的后续命令直接报错且不再 spawn（测试注入 `now` 验证时间推进后恢复尝试）。
+13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
+14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 
 ## 真机验收清单（待真机安排）
 

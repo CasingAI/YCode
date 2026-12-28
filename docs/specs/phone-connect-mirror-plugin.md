@@ -120,7 +120,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ### JSVM 手机控制（`apps/zcode-cli/packages/core`）
 
-`JSVM` 活实例通过每会话 `SandboxPhoneHost` 复用 daemon 的 AI 控制协议：固定 `client = sandbox-<sessionId>`、租约心跳、指针句柄（TTL 60s、分辨率绑定）与 `input → barrier → capture` 编排；guest 暴露 `devices()` 与 `Phone`。guest API、宿主状态与验收见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)。
+`JSVM` 活实例通过每会话 `SandboxPhoneHost` 复用 daemon 的 AI 控制协议：固定 `client = sandbox-<sessionId>`、租约心跳、指针句柄（TTL 60s、分辨率绑定）与 `input → barrier → capture` 编排；guest 暴露 `devices()` 与 `Phone`。daemon 未运行时 JSVM 宿主用随包 mcl 二进制自行拉起（对桌面端而言与用户手工启动的外部实例同语义：面板复用、`stopDaemon` 拒绝、登录后的重启逻辑不适用），不经桌面 `PhoneConnectService`。guest API、宿主状态、自动拉起规则与验收见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)。
 
 ### 服务契约（`packages/services/src/phone-connect/`）
 
@@ -135,6 +135,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `stopDaemon()`                         | 只对**自己 spawn** 的 daemon 发 shutdown；复用的外部实例拒绝并报错                                                                                                                                                                                                                                                              |
 | `input(action)`                        | 注入转发（tap/swipe/long-press/text/key/nav，手机像素坐标）。**高频路径**：不 `ensureDaemon`（投屏中 daemon 必然在跑）、成功后**不刷新 status**——注入不改变会话/流事实，而每次刷新会 publish 新状态并推动 UI 解码器 reconfigure（丢 delta 帧直到下一个 IDR），表现为每点一下画面冻结/跳变。失败不改写持久状态投影，只抛给调用方（UI 用临时错误横幅呈现原因，下一次成功输入或错误解除时清除）；进程/会话真的没了由 daemon 退出回调与 `Stopped` 事件归零流投影 |
 | `releaseControl()`                     | 只发 `lease-release`（带 desktop-host），释放控制权但不断开投屏流；之后 `status.controlOwner` 变化，面板禁用输入直到重新连接/获取控制权 |
+| `revokeSandboxControl(sessionId)`      | 「正在操作手机」侧边 Tab 的关闭动作（见「AI 操作手机侧边 Tab」）：校验当前 `controlOwner` 确为 `sandbox-<sessionId>` 后，以该会话名义发 `lease-release`（daemon 客户端身份即自报字符串，无需 daemon 改动），随后刷新状态；归属不符（已被释放/被他人接管）视为已夺权成功，不报错。投屏流不断，面板不受影响 |
 | `requestIdr()`                         | 转发 `request-idr`（带 desktop-host）；解码器重同步/重开面板时请求新 IDR。失败不抛错也不改写状态（如当前 owner 不是桌面端时静默忽略） |
 | `openStream()` / `closeStream()`       | 订阅驱动的 AU 流转发开关（幂等计数；计数归零断开 watcher TCP）。UI 只表达订阅意愿：`openStream()` 失败**不抛错、不回滚计数**（面板先开、daemon 后起是连接优先面板的标准时序）；watcher TCP 的实际建立由 Host 状态驱动——每次 daemon `status` 刷新时若计数 >0 且无 socket 则自动补连，失败留待下次刷新重试。否则「打开面板时 daemon 未起 → 订阅失败被丢弃 → mirror-start 后无人重连」会让画面永久黑屏而状态徽章照常显示「投屏中」  |
 | `getAccount()`                         | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态 |
@@ -154,11 +155,12 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
                      mcl mirror-serve（daemon，会话唯一所有者）
 ```
 
-- Host 不轮询 daemon 会话状态：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。唯一的周期请求是 10 秒租约心跳 `status`（不 publish）。
+- Host 不轮询 daemon 会话状态：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。唯一的周期请求是 10 秒租约心跳 `status`：回复的 `control.client` 与当前投影不同时走既有 `refreshFromDaemon` 发布（这是「AI 操作手机侧边 Tab」的感知来源；JSVM 拉起的 daemon 无 spawn 句柄，只能靠心跳感知归属变化）。heartbeat 本身仍不发状态事件，事件一律由 refresh 的 epoch 机制发出，避免双路径。
+- daemon 存在性守望：daemon 未由本 Host spawn（JSVM 自动拉起或用户手工启动）时，Host 每 3 秒检查端点文件；出现即 ping，可达则转入 running 并按计数补连 stream watcher——这与面板 `ensureDaemon()` 复用外部实例是同一条规则，只是把触发从「打开面板」扩展为「常驻守望」。
 - watcher socket 与 daemon 时序解耦（订阅意愿归 UI，连接建立归 Host）：`openStream()` 登记意愿并尝试连接，失败保留计数；`refreshFromDaemon` 在 daemon 健康（status ok）时补连；socket 意外断开（`streamSocket === socket` 判定）清空引用并按退避定时自动重连（重新读取 stream 端口）。`openStreamSocket` 在 `await` 之后重检订阅计数，快速 closeStream 不会残留 socket；旧 socket 的 data 回调按 `streamSocket === socket` 丢弃。
 - 首帧顺序屏障：watcher 每个新连接关闭视频闸门，收到的 video 帧先入有界队列；收到 meta 帧后 Host 先同步 publish 含 stream meta 的 `running` 状态（值未变复用 stream 引用），再打开闸门按序 flush 队列，随后再异步 `refreshFromDaemon()` 校准。空 meta 清空队列并投影 `streaming:false`。保证 UI 在收到任何 AU 前已拿到 codec/分辨率；重开面板或重连后也不会丢掉首个 IDR。
 - 状态刷新 epoch：`refreshFromDaemon` 捕获调用时的命令 epoch 与刷新序号；命令失败/停止/daemon 退出会推进 epoch，旧回复不得覆盖更新的状态；较早的并发刷新在更晚的刷新已发出时被丢弃。
-- 多窗口生命周期：spawn 通过进程内串行锁并二次 ping，避免两个窗口同时删除端点/各起一个 daemon；窗口 `dispose()` 在 daemon 仍在投屏或控制权属于其他 client 时不关闭 daemon，只发 `lease-release` 并留待其他窗口/JSVM 继续使用。
+- 多窗口生命周期：spawn 通过进程内串行锁并二次 ping，避免两个窗口同时删除端点/各起一个 daemon；窗口 `dispose()` 在 daemon 仍在投屏或控制权属于其他 client 时不关闭 daemon，只发 `lease-release` 并留待其他窗口/JSVM 继续使用。JSVM 侧拉起的外部实例同语义（复用、不接管）；JSVM 侧的拉起顺序与冷却规则见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「daemon 自动拉起」。
 - 会话结束的投影归零（daemon → Host → UI 单链路）：手机端断开/锁屏/网络断时 daemon 的 `Stopped` 事件**清空流 meta**（codec 空 / 尺寸 0），watcher 立即收到空 meta 帧 → Host `refreshFromDaemon` → `streaming=false` → 面板退出画面回设备列表。不清 session（回调在 controller 线程内，不能自锁 drop），`running` 保持 true 但 Host 投影由 codec 决定；再次 `mirror-start` 时 daemon take 旧 controller 换新。
 - 会话非正常结束投影为错误而不是静默归零：`Stopped` 的 `reason` 不是 `"stopped"`（手机拒绝投屏授权、握手失败、手机断开/断网）时，Host `sessionStopFailure` 投影为 `state:"error", errorCode:"command-failed", streaming:false`——设备列表上方横幅显示原因并可重连该设备，不再静默无反应。同一条 `Stopped` 由 `state_seq` 去重（`lastHandledStopSeq`：同一 seq 只报一次，后续状态刷新恢复 running 投影）；`state_seq` 回退（换了新 daemon、计数从 0 重来）或 `spawnDaemon` 时重置去重记录，避免新实例的序号撞号被当成已报过。
 - 进程轴失败归零流投影：`daemon-failed`（daemon 崩溃/不可达）发布 `streaming:false` 且不带 `stream`——保留 streaming=true 会让面板把冻结画面当活流渲染（错误卡片只在非投屏视图，用户看不到提示）；其余错误（`command-failed`/`binary-missing`）保留 `MirrorController` 事实（streaming 由 daemon 投影决定）。
@@ -217,6 +219,17 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`），触控按 `canvas 显示尺寸 → 手机像素` 线性映射并 clamp 到 `[0,width-1]×[0,height-1]`；pointer 序列判 tap / swipe（按 canvas 显示像素位移超 10px）/ long-press（按压超 500ms）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。解码器创建 effect 在 meta effect 之前，并在创建时应用当前 stream meta，重开面板不会漏配。解码器 WebCodecs codec string 取覆盖 1440×3200 的高 level（H.264 `avc1.640034`，HEVC `hev1.1.6.L150.B0`）；异步解码错误回调重置解码器状态、等下一个 IDR，并调用 `requestIdr()` 触发新关键帧。首帧渲染前显示「等待画面…」占位；`status.locked` 为 true 时显示「手机已锁屏」覆盖提示。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`；投屏工具条增加「释放控制权」按钮（`TID_PHONE_CONNECT_RELEASE`）。`controlOwner` 既不是 `desktop-host` 也不是缺省（他人持有或 `null` 无租约）时输入与释放按钮禁用并显示原因：他人持有显示「控制权属于 {owner}」，无租约显示「当前窗口没有控制权，请重新连接以获取」；输入失败在投屏区顶部显示临时错误横幅。
 
+### AI 操作手机侧边 Tab（phone-use）
+
+AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`）时，桌面与 Web 的侧边面板出现会话级「正在操作手机」Tab（参照 browser-use Tab 的建模：挂会话、按会话可见）。产品规则（用户已确认）：
+
+- **只出现，不展开**：Tab 出现在侧边面板 Tab 条，面板不自动展开；用户点开才显示画面。面板整体收起时 Tab 不可见（内存保留，切回会话恢复）。
+- **只观看**：Tab 内容是只读画面（复用面板的流订阅解码），不注入输入、不抢控制权；想操作就关 Tab（夺权）或用手机互联面板。
+- **关 Tab 即夺权**：关闭 Tab 先调用 `revokeSandboxControl(sessionId)`（host 校验归属后以 `sandbox-<sessionId>` 名义发 `lease-release`，投屏流不断），成功后才删 Tab 壳——对齐 browser Tab「先授权后删壳」的关闭模式。AI 的下一个手机操作立即失败并按 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「用户夺权与 AI 行为规则」先报告再问，不自动重抢。
+- **生命周期由归属变化驱动**（单一事实源是 daemon 的 `control.client`，UI 不存第二份租约事实）：`controlOwner` 从空/其他值变为 `sandbox-<sid>` 且该会话已知 → 建 Tab；从 `sandbox-<sid>` 变出（AI 释放/会话结束/手机断开）→ 自动删 Tab，无需夺权命令。同一归属持续期间用户手动关掉的 Tab 不重建。
+- **Tab 出现的感知链路（host 侧补两条既有缺口）**：① daemon 存在性守望——host 未感知 daemon 时每 3 秒检查端点文件，出现即 ping 转入 running（覆盖 JSVM 自动拉起/用户手工启动的实例）；② 心跳归属发布——daemon 心跳 `status` 回复的 `control.client` 与当前投影不同时走既有 `refreshFromDaemon` 发布（epoch 防串台），不新增轮询路径。Tab 最迟在 AI 拿到控制权后约一个心跳周期（10 秒）出现。
+- **桌面与 Web 同构**：Tab 派生/关闭逻辑在共享 UI（`packages/ui`），手机互联服务在桌面 MessagePort 与远控 WS/WebRTC 链路上都已可用，Web 远控天然获得同一行为；夺权命令走手机互联服务（两端都有），不依赖桌面独有桥接。
+
 ## 插件形态（M4）
 
 - 插件包：`apps/zcode-cli/packages/phone-connect-plugin/`，对齐 `browser-use-plugin` 的结构（`.zcode-plugin/plugin.json` + `SKILL.md` + doctor）。
@@ -260,9 +273,10 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
    - 服务启动失败时设备区不出现搜索转圈，错误卡片有人话主文案、技术详情与「重试」；设备列表页内点选投屏失败时列表保留（错误为上方横幅），横幅重试重连该设备；
    - 已登录账号的设备列表中，同账号设备带「同一账号」标记排前，其他账号设备标「其他账号」排后，设备行不展示 ip:port；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
+   - 「正在操作手机」侧边 Tab（与 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 验收 10–13 联动）：AI 会话经 JSVM 拿到控制权后 ≤1 个心跳周期，桌面侧边 Tab 条出现「正在操作手机」Tab 且**面板不自动展开**；点开 Tab 显示只读画面（与面板解码互不干扰）；关 Tab → 控制权回到无主，AI 下一步操作失败并按「先报告再问」规则提示，投屏流与面板不受影响；AI 主动释放/会话结束 → Tab 自动消失；同一归属持续期间手动关掉的 Tab 不重建；Tab 打开期间折叠/切换侧边面板再回来，画面从中断处继续（解码器保活）；桌面与手机 Web 远控两侧看到同样的 Tab 行为。
 
 ## 边界
 
 - 不修改既有远控（mobile-remote-control）链路的任何语义；phone-connect 只是其上的一个消费者。
 - 不为手机另起 Agent、Local Host 或远程会话（复用仓库既有 attachment 规则）。
-- daemon 属于外部进程：YCode 只管理自己 spawn 的实例，不接管用户手工启动的 `mcl mirror-serve`（端点文件已被占用时报错并提示）。
+- daemon 属于外部进程：YCode 只管理自己 spawn 的实例（桌面面板与 JSVM 自动拉起各自 spawn 的实例各自负责生命周期，JSVM 拉起的 daemon 对桌面端按「外部实例」同语义复用），不接管用户手工启动的 `mcl mirror-serve`。

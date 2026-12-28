@@ -15,6 +15,7 @@ import {
   NotepadTextIcon,
   PackageIcon,
   PaletteIcon,
+  SmartphoneIcon,
   SquareTerminalIcon,
   TerminalIcon,
   WaypointsIcon,
@@ -349,6 +350,12 @@ export function SidePaneTabIcon({ tab }: { tab: WorkspaceSidePaneTab }) {
     return <BrowserUseTabIcon tab={tab} />;
   }
 
+  // 同 getSidePaneTabTitle——phone-use tab 无 source，若不在此拦截会 fallthrough
+  // 到下方 `tab.source.type` 读 undefined.type 崩溃。手机形与弹窗面板一致。
+  if (tab.type === "phone-use") {
+    return <SmartphoneIcon className="size-3.5" />;
+  }
+
   if (tab.source.type === "patch") {
     const fileDisplayTarget = getPatchFileDisplayTarget(tab.source);
     if (fileDisplayTarget) {
@@ -565,6 +572,11 @@ export function getSidePaneTabTitle(
     // tab 上，不再从 subagent-session tab 反查，因此关闭会话 tab 不会让标题失去归属。
     const viewerTitle = tab.viewerTitle?.trim();
     return viewerTitle ? `${pageTitle} · ${viewerTitle}` : pageTitle;
+  }
+
+  // 同上——phone-use tab 无 source 字段，不在此拦截会 fallthrough 崩溃。
+  if (tab.type === "phone-use") {
+    return formatMessage({ id: "sidePane.phoneUse" });
   }
 
   return tab.source.title || formatMessage({ id: "codeViewer.title" });

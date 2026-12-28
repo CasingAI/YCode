@@ -9,8 +9,8 @@
 import { randomBytes } from "node:crypto";
 import type { SessionId } from "@zcode/contracts";
 import { SandboxHostError, sandboxHostErrorInfo } from "./host-args.js";
-import type { PhoneControlReply } from "./phone-daemon-client.js";
-import { sendPhoneCommand } from "./phone-daemon-client.js";
+import type { PhoneControlReply, PhoneDaemonEnsurer } from "./phone-daemon-client.js";
+import { ensurePhoneDaemonRunning, sendPhoneCommand } from "./phone-daemon-client.js";
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_POINTER_TTL_MS = 60_000;
@@ -70,6 +70,8 @@ export interface CreateSandboxPhoneHostOptions {
   sessionId: SessionId;
   /** 测试注入：替换 daemon 控制面调用（命令已带 client）。 */
   sendCommand?: PhoneDaemonCommandSender;
+  /** 测试注入：替换 daemon 自动拉起（默认 ensurePhoneDaemonRunning）。 */
+  ensureDaemon?: PhoneDaemonEnsurer;
   now?: () => number;
   heartbeatIntervalMs?: number;
   pointerTtlMs?: number;
@@ -109,6 +111,8 @@ export function createSandboxPhoneHost(
   const client = `sandbox-${String(options.sessionId)}`;
   const sendRaw: PhoneDaemonCommandSender =
     options.sendCommand ?? ((command) => sendPhoneCommand(command));
+  const ensureDaemon: PhoneDaemonEnsurer =
+    options.ensureDaemon ?? (() => ensurePhoneDaemonRunning());
   const now = options.now ?? Date.now;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const pointerTtlMs = options.pointerTtlMs ?? DEFAULT_POINTER_TTL_MS;
@@ -135,7 +139,8 @@ export function createSandboxPhoneHost(
     }
   }
 
-  async function send(command: Record<string, unknown>): Promise<PhoneControlReply> {
+  /** 守护路径（心跳/释放/销毁）：错误归一但不触发 daemon 自动拉起。 */
+  async function sendHousekeeping(command: Record<string, unknown>): Promise<PhoneControlReply> {
     try {
       return await sendRaw({ ...command, client });
     } catch (error) {
@@ -145,6 +150,47 @@ export function createSandboxPhoneHost(
         throw new SandboxHostError(info.code, info.message, info.name);
       }
       throw hostError("PHONE_DAEMON_UNAVAILABLE", `手机互联通信失败：${info.message}`);
+    }
+  }
+
+  /** guest 动作路径：服务未运行时先自动拉起，再把原命令重试一次（规格「daemon 自动拉起」）。 */
+  async function send(command: Record<string, unknown>): Promise<PhoneControlReply> {
+    const attempt = async (): Promise<PhoneControlReply> => {
+      try {
+        return await sendRaw({ ...command, client });
+      } catch (error) {
+        if (error instanceof SandboxHostError) throw error;
+        const info = sandboxHostErrorInfo(error);
+        if (info.code === "PHONE_DAEMON_UNAVAILABLE" || info.code === "PHONE_DAEMON_PROTOCOL") {
+          throw new SandboxHostError(info.code, info.message, info.name);
+        }
+        throw hostError("PHONE_DAEMON_UNAVAILABLE", `手机互联通信失败：${info.message}`);
+      }
+    };
+    try {
+      return await attempt();
+    } catch (error) {
+      // PROTOCOL 说明 daemon 已应答但回复异常，重启解决不了，原样上抛。
+      if (!(error instanceof SandboxHostError) || error.code !== "PHONE_DAEMON_UNAVAILABLE") {
+        throw error;
+      }
+      let ensured: "spawned" | "reused";
+      try {
+        ensured = await ensureDaemon();
+      } catch (ensureError) {
+        const info = sandboxHostErrorInfo(ensureError);
+        throw new SandboxHostError("PHONE_DAEMON_UNAVAILABLE", info.message, info.name);
+      }
+      if (ensured === "spawned" && lease !== undefined) {
+        // daemon 被重新拉起：旧租约在新 daemon 里必然不存在，按控制权被释放
+        // 收口（规格：夺权后不自动重抢，由模型先向用户说明并确认）。
+        clearLocalLease();
+        throw hostError(
+          "PHONE_NO_LEASE",
+          "手机互联服务被重新启动，原控制权已失效。不要自动重新获取控制权；请先向用户说明情况，经确认后再继续操作手机。",
+        );
+      }
+      return await attempt();
     }
   }
 
@@ -166,7 +212,7 @@ export function createSandboxPhoneHost(
       }
       return hostError(
         "PHONE_NO_LEASE",
-        "手机控制权已失效（可能已过期或被释放），请重新创建 Phone 实例获取控制权。",
+        "手机控制权已失效（可能已过期或被释放，也可能是用户夺回了控制权）。不要自动重新获取控制权；请先向用户说明并经确认后再继续操作手机。",
       );
     }
     const detail =
@@ -221,7 +267,7 @@ export function createSandboxPhoneHost(
     clearHeartbeat();
     heartbeat = setInterval(() => {
       if (disposed || !lease) return;
-      void send({ command: "status" })
+      void sendHousekeeping({ command: "status" })
         .then((reply) => {
           if (!reply.ok || disposed || !lease) return;
           // 旧 daemon 没有 control 字段，不据此清租约；新 daemon 的 control
@@ -298,7 +344,7 @@ export function createSandboxPhoneHost(
     clearLocalLease();
     if (!hadLease) return;
     try {
-      await send({ command: "lease-release" });
+      await sendHousekeeping({ command: "lease-release" });
     } catch {
       // 旧租约释放失败由 daemon 的 TTL 收口，不阻断新租约获取。
     }
@@ -308,7 +354,7 @@ export function createSandboxPhoneHost(
     if (!lease || lease.token !== token) {
       throw hostError(
         "PHONE_NO_LEASE",
-        "手机控制权已释放或尚未获取，请重新创建 Phone 实例获取控制权。",
+        "手机控制权已释放或尚未获取。若控制权刚被用户夺回（例如关闭了「正在操作手机」的侧边栏），不要自动重新获取；请先向用户说明并经确认后再继续操作手机。",
       );
     }
     return lease;
@@ -709,7 +755,7 @@ export function createSandboxPhoneHost(
     const hadLease = lease !== undefined;
     clearLocalLease();
     if (hadLease) {
-      void send({ command: "lease-release" }).catch(() => undefined);
+      void sendHousekeeping({ command: "lease-release" }).catch(() => undefined);
     }
   }
 

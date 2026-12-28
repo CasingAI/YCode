@@ -54,6 +54,7 @@ export type PhoneConnectServiceMethods = Pick<
   | "startMirror"
   | "input"
   | "releaseControl"
+  | "revokeSandboxControl"
   | "requestIdr"
   | "openStream"
   | "closeStream"
@@ -139,6 +140,32 @@ export function createPhoneConnectServiceMethods(
         if (reply.error === "busy") {
           throw new Error("控制权不在本窗口（busy）");
         }
+        throw new Error(typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令");
+      }
+      await deps.refreshFromDaemon();
+    },
+    async revokeSandboxControl(sessionId: string) {
+      if (deps.isDisposed()) return;
+      const ownerClient = `sandbox-${sessionId}`;
+      // 归属不符（已被 AI 释放或被他人接管）时夺权目的已达成，直接返回；
+      // 不发命令也不用报错——用户关 Tab 关心的是「AI 停手」，不是回执。
+      if (deps.getStatus().controlOwner !== ownerClient) return;
+      deps.bumpStateEpoch();
+      let reply: ControlReply;
+      try {
+        // 以 AI 会话名义发 lease-release：daemon 的客户端身份是自报字符串
+        // （规格「AI 操作手机侧边 Tab」），无需 daemon 改动即可夺回。
+        reply = await ports.sendCommand(
+          JSON.stringify({ command: "lease-release", client: ownerClient }),
+          COMMAND_TIMEOUT_MS,
+        );
+      } catch (cause: unknown) {
+        throw new Error(cause instanceof Error ? cause.message : String(cause));
+      }
+      if (reply.ok !== true && reply.error === "busy") {
+        // 校验后到命令执行之间归属恰好易主（AI 自行释放/他人接管）：
+        // 同样视为已达成，随后的刷新把真实归属发布给 UI。
+      } else if (reply.ok !== true) {
         throw new Error(typeof reply.error === "string" ? reply.error : "daemon 拒绝了命令");
       }
       await deps.refreshFromDaemon();

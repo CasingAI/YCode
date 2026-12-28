@@ -1,6 +1,6 @@
 # Sandbox phone control (`devices` / `Phone`)
 
-The `JSVM` live instance can list discovered Xiaomi/HyperOS phones and control one through the desktop `mcl mirror-serve` daemon. This works only when the desktop Phone Connect panel has started the daemon and the phone is discoverable; `JSVM` does not spawn the daemon or connect the phone itself.
+The `JSVM` live instance can list discovered Xiaomi/HyperOS phones and control one through the desktop `mcl mirror-serve` daemon. The daemon starts automatically: when it is not running, the host launches the bundled binary and retries, so a `devices()` call normally just works without opening the desktop Phone Connect panel first. `JSVM` never talks to the phone directly.
 
 ## Discover and acquire control
 
@@ -12,7 +12,9 @@ const phone = await new Phone(list[0].hash);
 - `devices()` resolves to `Array<{ hash: string; name: string }>`. `hash` is a 16-character lowercase hex device identifier; there is no `did`.
 - `await new Phone(hash)` validates the hash against the current `devices()` list and acquires control. It rejects when the device is unknown or when another client owns the control lease.
 - The session uses one fixed client identifier (`sandbox-<sessionId>`). A second `new Phone(hash)` in the same session releases the first lease and invalidates its pointer handles.
-- When the daemon is unavailable, errors tell you to start the desktop Phone Connect panel. Do not start the daemon yourself.
+- If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after the automatic retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel.
+- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and retry, then ask the user to check the phone preconditions (same Xiaomi account, 互联/跨屏协作 enabled, phone awake, same network) or to log in via the desktop panel.
+- If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone side-pane tab). Explain and ask before continuing.
 
 ## Instance methods
 

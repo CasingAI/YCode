@@ -10,16 +10,18 @@ Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discove
 
 ## Before you start
 
-1. The phone side needs Xiaomi 互联/跨屏协作 enabled and the phone awake.
-2. The desktop side needs the Phone Connect panel opened at least once so its `mcl mirror-serve` daemon is running and has discovered the phone. `JSVM` does not start the daemon.
-3. In `JSVM`, confirm discovery:
+1. The phone side needs Xiaomi 互联/跨屏协作 enabled and the phone awake, signed into the same Xiaomi account as this machine and on the same network.
+2. In `JSVM`, confirm discovery:
 
 ```js
 const list = await devices();
 return list; // [{ hash, name }]
 ```
 
-If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE`, ask the user to open the desktop Phone Connect panel and connect the phone. Do not start the daemon or look for paths yourself.
+The phone-connect daemon starts automatically: when it is not running, the host launches the bundled `mcl mirror-serve` and retries, so a `devices()` call normally just works without opening the desktop panel first.
+
+- If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after a retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel and connect the phone there.
+- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1, or to open the desktop Phone Connect panel to log in to the Xiaomi account.
 
 ## Basic flow
 
@@ -76,6 +78,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 - Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
 - Coordinates are phone pixels. Use the returned image's `width` and `height` to scale from a normalized position.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
+- If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone tab in the side pane). Explain what happened and ask before continuing phone operations.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
 - This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

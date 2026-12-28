@@ -21,6 +21,7 @@ import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { WorkspaceSidePaneToggleButton } from "@/WorkspaceSidePaneToggleButton.js";
 import { DesktopWindowControls } from "@/DesktopWindowControls.js";
 import { BrowserUseSidePaneContent } from "@/browser-use/BrowserUseSidePaneContent.js";
+import { PhoneUseSidePaneContent } from "@/phone-connect/PhoneUseSidePaneContent.js";
 import { findScreenshotSurfaceTabForRender } from "@/browser-use/useBrowserScreenshotSurfaceRequest.js";
 import { HumanBrowserView } from "@/browser-use/HumanBrowserView.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
@@ -874,6 +875,7 @@ export function AnimatedSidePanePanel({
         }),
         terminalTitle: intl.formatMessage({ id: "terminal.title" }),
         sandboxConsoleTitle: intl.formatMessage({ id: "sandboxConsole.tabTitle" }),
+        phoneUseTitle: intl.formatMessage({ id: "sidePane.phoneUse" }),
         subagentTypeLabel: intl.formatMessage({ id: "sidePane.subagent" }),
         builtInSubagentTypeTexts: {
           "general-purpose": intl.formatMessage({
@@ -1289,6 +1291,10 @@ export function AnimatedSidePanePanel({
                               enabled={isVisible && tab.id === visibleActiveTabId}
                             />
                           </ServiceProvider>
+                        ) : tab.type === "phone-use" ? (
+                          // AI 正在操作手机的只读画面：内容自订阅手机互联服务，
+                          // 不需要宿主透传回调；保活策略走 shouldMountSidePaneContent。
+                          <PhoneUseSidePaneContent />
                         ) : tab.type === "terminal" ? (
                           <SidePaneTerminalPane
                             services={services}

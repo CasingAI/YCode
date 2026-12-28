@@ -5,7 +5,7 @@
 // ============================================================
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,9 +15,12 @@ import { SandboxInstance } from "../src/sandbox/instance.js";
 import { SandboxInstanceTable } from "../src/sandbox/instance-table.js";
 import { createSandboxPhoneHost } from "../src/sandbox/phone-host-context.js";
 import {
+  ensurePhoneDaemonRunning,
   PhoneDaemonClientError,
   readPhoneControlEndpoint,
+  resetPhoneDaemonEnsureState,
   sendPhoneCommand,
+  type EnsurePhoneDaemonOptions,
   type PhoneControlReply,
 } from "../src/sandbox/phone-daemon-client.js";
 
@@ -1030,5 +1033,257 @@ test("JSVM guest 与宿主：手势时长 ms 上限 2000 校验", async () => {
   } finally {
     instance.dispose();
     guestHost.dispose();
+  }
+});
+
+// ============================================================
+// daemon 自动拉起（ensure）：编排、串行锁、冷却与宿主重试路径
+// （见 docs/specs/sandbox-phone-control.md「daemon 自动拉起」）
+// ============================================================
+
+test("ensurePhoneDaemonRunning：不可达时清理陈旧端点并拉起，并发共用一次拉起", async () => {
+  resetPhoneDaemonEnsureState();
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-ensure-"));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      APPDATA: root,
+      HOME: root,
+      ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl",
+    };
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    const controlName = process.platform === "win32" ? "control.json" : "control.sock";
+    await writeFile(join(mirrorDir, controlName), "stale");
+    await writeFile(join(mirrorDir, "stream.json"), "stale");
+
+    let spawnCount = 0;
+    let ready = false;
+    const options: EnsurePhoneDaemonOptions = {
+      env,
+      ping: async () => ready,
+      spawnDaemon: async () => {
+        spawnCount += 1;
+        ready = true;
+      },
+      readyTimeoutMs: 1_000,
+      readyPollMs: 10,
+    };
+
+    // 并发两次调用共用同一次拉起（串行锁内一次 ping + 一次 spawn）。
+    const [first, second] = await Promise.all([
+      ensurePhoneDaemonRunning(options),
+      ensurePhoneDaemonRunning(options),
+    ]);
+    assert.equal(first, "spawned");
+    assert.equal(second, "spawned");
+    assert.equal(spawnCount, 1);
+    // 陈旧端点文件在 spawn 前被清理。
+    await assert.rejects(readFile(join(mirrorDir, controlName)));
+    await assert.rejects(readFile(join(mirrorDir, "stream.json")));
+
+    // daemon 可达后再次调用直接复用，不 spawn。
+    const reused = await ensurePhoneDaemonRunning(options);
+    assert.equal(reused, "reused");
+    assert.equal(spawnCount, 1);
+  } finally {
+    resetPhoneDaemonEnsureState();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensurePhoneDaemonRunning：无二进制保持旧提示，失败进入冷却，冷却后恢复", async () => {
+  resetPhoneDaemonEnsureState();
+  try {
+    let nowMs = 1_000;
+    let spawnCount = 0;
+    const baseOptions = (env: NodeJS.ProcessEnv): EnsurePhoneDaemonOptions => ({
+      env,
+      ping: async () => false,
+      spawnDaemon: async () => {
+        spawnCount += 1;
+        throw new Error("boom");
+      },
+      now: () => nowMs,
+      cooldownMs: 30_000,
+      readyTimeoutMs: 100,
+      readyPollMs: 10,
+    });
+
+    // 无二进制环境：保持"请先在桌面端打开手机互联面板"的旧提示，不 spawn。
+    await assert.rejects(
+      ensurePhoneDaemonRunning(baseOptions({})),
+      (error: unknown) => {
+        assert.ok(error instanceof PhoneDaemonClientError);
+        assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+        assert.match(error.message, /桌面端/);
+        return true;
+      },
+    );
+    assert.equal(spawnCount, 0);
+
+    // 拉起失败：报带原因的中文错误并进入冷却。
+    await assert.rejects(
+      ensurePhoneDaemonRunning(baseOptions({ ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl" })),
+      (error: unknown) => {
+        assert.ok(error instanceof PhoneDaemonClientError);
+        assert.match(error.message, /自动启动失败/);
+        assert.match(error.message, /boom/);
+        return true;
+      },
+    );
+    assert.equal(spawnCount, 1);
+
+    // 冷却期内：直接报冷却错误，不再尝试 spawn。
+    await assert.rejects(
+      ensurePhoneDaemonRunning(baseOptions({ ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl" })),
+      (error: unknown) => {
+        assert.ok(error instanceof PhoneDaemonClientError);
+        assert.match(error.message, /刚刚失败/);
+        return true;
+      },
+    );
+    assert.equal(spawnCount, 1);
+
+    // 推进时间超过冷却期后恢复尝试。
+    nowMs += 31_000;
+    await assert.rejects(
+      ensurePhoneDaemonRunning(baseOptions({ ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl" })),
+      /自动启动失败/,
+    );
+    assert.equal(spawnCount, 2);
+  } finally {
+    resetPhoneDaemonEnsureState();
+  }
+});
+
+test("SandboxPhoneHost：服务未运行时自动拉起并重试原命令", async () => {
+  const daemon = createFakePhoneDaemon();
+  let failing = true;
+  let ensureCalls = 0;
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    if (failing) {
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        "手机互联服务未运行：请先在桌面端打开手机互联面板并连接手机，再重试。",
+      );
+    }
+    return daemon.sendCommand(command);
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_ensure_retry"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      failing = false;
+      return "reused";
+    },
+  });
+  try {
+    const list = await host.devices();
+    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    assert.equal(ensureCalls, 1);
+    // daemon 命令收到原始 devices 命令（带 client），重试成功。
+    assert.equal(daemon.commands[0]?.command, "devices");
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：daemon 被重新拉起后旧租约按失效收口且不自动重抢", async () => {
+  const daemon = createFakePhoneDaemon();
+  let failing = false;
+  let ensureResult: "spawned" | "reused" = "reused";
+  let ensureCalls = 0;
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    if (failing) {
+      throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+    }
+    return daemon.sendCommand(command);
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_ensure_lease"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      return ensureResult;
+    },
+  });
+  try {
+    const acquired = await host.open("0123456789abcdef");
+    assert.ok(daemon.owner?.startsWith("sandbox-"));
+
+    // daemon 挂掉后被重新拉起：下一个动作按"控制权已释放"收口。
+    failing = true;
+    ensureResult = "spawned";
+    await assert.rejects(
+      host.action(acquired.token, "screenshot", []),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+        assert.match(error.message, /不要自动重新获取/);
+        return true;
+      },
+    );
+    assert.equal(ensureCalls, 1);
+
+    // 本地租约已清空：旧 token 的后续动作直接报 PHONE_NO_LEASE，不再触达 daemon。
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    assert.equal(ensureCalls, 1);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：拉起失败把原因带上 PHONE_DAEMON_UNAVAILABLE", async () => {
+  const sendCommand = async (): Promise<PhoneControlReply> => {
+    throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_ensure_fail"),
+    sendCommand,
+    ensureDaemon: async () => {
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        "手机互联服务刚刚自动启动失败，请稍后重试或在桌面端手机互联面板手动连接。",
+      );
+    },
+  });
+  try {
+    await assert.rejects(host.devices(), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.match(error.message, /自动启动失败/);
+      return true;
+    });
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：协议错误不触发自动拉起", async () => {
+  const daemon = createFakePhoneDaemon();
+  let ensureCalls = 0;
+  const sendCommand = async (): Promise<PhoneControlReply> => {
+    throw new PhoneDaemonClientError("PHONE_DAEMON_PROTOCOL", "手机互联服务回复无法解析。");
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_ensure_protocol"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      return "reused";
+    },
+  });
+  try {
+    await assert.rejects(host.devices(), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_DAEMON_PROTOCOL");
+      return true;
+    });
+    assert.equal(ensureCalls, 0);
+    assert.equal(daemon.commands.length, 0);
+  } finally {
+    host.dispose();
   }
 });

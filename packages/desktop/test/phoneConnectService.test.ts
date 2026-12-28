@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { PhoneConnectStatus } from "@zcode/services";
 import type {
   ControlReply,
   MclCommandResult,
@@ -1675,5 +1676,193 @@ describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
     assert.equal(stopped.locked, false);
     assert.equal(stopped.controlOwner, null);
     assert.equal("controlOwner" in stopped, true);
+  });
+});
+
+describe("createPhoneConnectRuntime 外部 daemon 守望与 AI 归属感知", () => {
+  it("守望发现外部 daemon：不调用 ensureDaemon 也转 running 并发布归属", async () => {
+    let daemonUp = false;
+    let statusEvents: PhoneConnectStatus[] = [];
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      daemonWatchIntervalMs: 15,
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          if (!line.includes('"status"') || !daemonUp) {
+            return Promise.reject(new Error("mirror-serve daemon 未运行（端点文件不存在）"));
+          }
+          return Promise.resolve({
+            ok: true,
+            running: false,
+            control: { client: "sandbox-s1", last_seen_ms: 1 },
+          } as ControlReply);
+        },
+      },
+    });
+    try {
+      runtime.service.onDidChangeStatus((next) => {
+        statusEvents.push(next);
+      });
+      await delay(30);
+      daemonUp = true;
+      await waitUntil(
+        () =>
+          statusEvents.some(
+            (next) => next.state === "running" && next.controlOwner === "sandbox-s1",
+          ),
+        2_000,
+      );
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "running");
+      assert.equal(status.controlOwner, "sandbox-s1");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("心跳发现 AI 拿到控制权：归属变化触发状态发布，无变化不发布", async () => {
+    let ownerClient: string | null = null;
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      heartbeatIntervalMs: 10,
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: false,
+              control: ownerClient ? { client: ownerClient, last_seen_ms: 1 } : null,
+            } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      let statusEvents: PhoneConnectStatus[] = [];
+      runtime.service.onDidChangeStatus((next) => {
+        statusEvents.push(next);
+      });
+      await delay(60);
+      assert.equal(statusEvents.length, 0, "归属未变化时心跳不得发布");
+      ownerClient = "sandbox-s1";
+      await waitUntil(
+        () => statusEvents.some((next) => next.controlOwner === "sandbox-s1"),
+        2_000,
+      );
+      assert.ok(
+        statusEvents.some((next) => next.controlOwner === "sandbox-s1"),
+        "心跳应在归属变化后触发一次刷新发布",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("revokeSandboxControl：归属匹配时以 sandbox 名义发 lease-release 并刷新", async () => {
+    let ownerClient: string | undefined = "sandbox-s1";
+    const commands: string[] = [];
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          commands.push(line);
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: true,
+              stream: { codec: "h264", width: 1080, height: 2400 },
+              control: ownerClient ? { client: ownerClient, last_seen_ms: 1 } : null,
+            } as ControlReply);
+          }
+          if (line.includes('"lease-release"')) {
+            ownerClient = undefined;
+            return Promise.resolve({ ok: true } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await runtime.service.startMirror("did:ab12");
+      const before = await runtime.service.getStatus();
+      assert.equal(before.controlOwner, "sandbox-s1");
+      assert.equal(before.streaming, true, "投屏流不因夺权命令受影响（先验证会话在）");
+
+      await runtime.service.revokeSandboxControl("s1");
+      assert.ok(
+        commands.some(
+          (line) => line.includes('"lease-release"') && line.includes('"client":"sandbox-s1"'),
+        ),
+        "夺权必须以 sandbox-<sessionId> 名义发送 lease-release",
+      );
+      const after = await runtime.service.getStatus();
+      assert.equal(after.controlOwner, null);
+      assert.equal(after.streaming, true, "夺权后投屏流必须仍在（面板继续可看）");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("revokeSandboxControl：归属不符时不发命令直接返回；busy 视为已达成", async () => {
+    let ownerClient: string | undefined = "desktop-host";
+    let busyReplied = false;
+    const commands: string[] = [];
+    const base = createPorts();
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...base,
+        sendCommand: (line) => {
+          commands.push(line);
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: false,
+              control: ownerClient ? { client: ownerClient, last_seen_ms: 1 } : null,
+            } as ControlReply);
+          }
+          if (line.includes('"lease-release"')) {
+            busyReplied = true;
+            return Promise.resolve({
+              ok: false,
+              error: "busy",
+              owner: { client: "desktop-host", last_seen_ms: 1 },
+            } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      // 归属是 desktop-host：夺权 s1 的前置校验不过，一条命令都不发。
+      await runtime.service.revokeSandboxControl("s1");
+      assert.equal(
+        commands.some((line) => line.includes('"lease-release"')),
+        false,
+        "归属不符时不得发送 lease-release",
+      );
+
+      // 校验后归属易主的竞态（daemon 回 busy）：不当作失败。
+      ownerClient = "sandbox-s1";
+      await runtime.service.startMirror("did:ab12");
+      commands.length = 0;
+      await runtime.service.revokeSandboxControl("s1");
+      assert.equal(busyReplied, true, "busy 分支应被走到");
+      assert.equal(
+        commands.some((line) => line.includes('"lease-release"')),
+        true,
+      );
+    } finally {
+      await runtime.dispose();
+    }
   });
 });

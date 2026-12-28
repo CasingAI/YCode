@@ -468,6 +468,26 @@ export interface OpenScopedWorkflowWorkspaceSideTabRequest extends OpenWorkflowW
 }
 
 /**
+ * AI 会话持有手机控制权时的「正在操作手机」只观看 tab。
+ *
+ * 见 docs/specs/phone-connect-mirror-plugin.md「AI 操作手机侧边 Tab」：建模对齐
+ * browser-use（挂会话、按会话可见），但生命周期完全由 daemon `status.control.owner`
+ * 派生（useAppPanels 订阅手机互联状态建/删），不是任何进程的权威视图——内容只是
+ * 复用流订阅解码的只读画面；关闭 tab 先以会话名义夺权（revokeSandboxControl）
+ * 再删壳，同一归属持续期间手动关掉的不重建（关闭记忆在 hook 里）。
+ */
+export interface PhoneUseSidePaneTab {
+  id: string;
+  type: "phone-use";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  remoteSessionId?: string | null;
+  /** 持有控制权的 AI 会话 id（daemon `control.client` 的 `sandbox-<sessionId>`）。 */
+  sessionId: string;
+  openedAt?: number;
+}
+
+/**
  * 一个 dwf **产物**的全尺寸查看 tab。
  *
  * ⚠ 术语：这里的 artifact 是脚本经 `artifact.*` 发布给用户看的产出（一个文件 / 一段 markdown /
@@ -607,6 +627,7 @@ export type WorkspaceSidePaneTab =
   | DeveloperToolsSidePaneTab
   | TerminalSidePaneTab
   | BrowserUseSidePaneTab
+  | PhoneUseSidePaneTab
   | SubagentSessionSidePaneTab
   | SubagentDirectorySidePaneTab
   | SelectionSideChatPaneTab
@@ -620,7 +641,9 @@ export type WorkspaceSidePaneTab =
 
 /**
  * Browser/browser-use 的页面与 CDP 生命周期依赖 `<webview>` 持续连接 DOM。
- * 面板折叠或切到其它对话时仍必须后台挂载，只有显式关闭 tab 才能销毁页面状态。
+ * phone-use 的画面同理：AI 操作期间用户随时可能点开观看，面板折叠或切到
+ * 其它对话时保持解码器挂载（流订阅在 tab 存续期间不断）。只有显式关闭 tab
+ * 才能销毁这些后台状态。
  */
 export function shouldMountSidePaneContent(
   isVisible: boolean,
@@ -629,7 +652,11 @@ export function shouldMountSidePaneContent(
   return (
     isVisible ||
     tabs.some(
-      (tab) => tab.type === "browser" || tab.type === "browser-use" || tab.type === "bash-output",
+      (tab) =>
+        tab.type === "browser" ||
+        tab.type === "browser-use" ||
+        tab.type === "bash-output" ||
+        tab.type === "phone-use",
     )
   );
 }
@@ -1341,6 +1368,12 @@ function getVisibleSidePaneTabsByScope(
     if (tab.type === "browser-use") {
       return isBrowserUseTabVisibleForScope(tab, scope);
     }
+    if (tab.type === "phone-use") {
+      // 只在「正被 AI 操作的那个会话」里可见（同 browser-use 的自身页面规则），
+      // 不需要 viewer 归属；remote scope 严格一致，避免远端串台。
+      if (!sidePaneTabMatchesRemoteSession(tab, scope.remoteSessionId)) return false;
+      return tab.sessionId === scope.ownerTaskId;
+    }
     if (
       tab.type === "subagent-session" ||
       tab.type === "subagent-directory" ||
@@ -1723,6 +1756,56 @@ export function applyBrowserTabResidencyEvent(
     residencyGeneration: event.generation,
   };
   return { ...current, tabs };
+}
+
+/**
+ * 「正在操作手机」tab 出现：归属变为 `sandbox-<sessionId>` 时由 useAppPanels 调用。
+ *
+ * 只追加不激活（产品规则「只出现，不展开」）：`activeTabId` 保持原样，面板不自动展开。
+ * 已存在的 tab 原样返回（openedAt 不刷新）——重复 status 刷新幂等。
+ */
+export function upsertPhoneUseSidePane(
+  current: WorkspaceSidePaneState | null,
+  options: { sessionId: string; workspaceKey: string; remoteSessionId?: string | null },
+): WorkspaceSidePaneState | null {
+  const id = `phone-use:${options.sessionId}`;
+  if (current?.tabs.some((tab) => tab.type === "phone-use" && tab.id === id)) {
+    return current;
+  }
+  const tab: PhoneUseSidePaneTab = {
+    id,
+    type: "phone-use",
+    ownerTaskId: options.sessionId,
+    workspaceKey: options.workspaceKey,
+    ...(options.remoteSessionId ? { remoteSessionId: options.remoteSessionId } : {}),
+    sessionId: options.sessionId,
+    openedAt: Date.now(),
+  };
+  if (!current) {
+    return { tabs: [tab], activeTabId: "" };
+  }
+  return { ...current, tabs: [...current.tabs, tab] };
+}
+
+/**
+ * 「正在操作手机」tab 消失：归属清空或易主时删掉不再命中的 tab（自动删除，
+ * 无需夺权命令）。删除命中激活 tab 时回退到最后一个保留 tab。
+ */
+export function prunePhoneUseSidePane(
+  current: WorkspaceSidePaneState | null,
+  ownerSessionId: string | null,
+): WorkspaceSidePaneState | null {
+  if (!current) return null;
+  const kept = current.tabs.filter(
+    (tab) => tab.type !== "phone-use" || tab.sessionId === ownerSessionId,
+  );
+  if (kept.length === current.tabs.length) return current;
+  if (kept.length === 0) return null;
+  const activeKept = kept.some((tab) => tab.id === current.activeTabId);
+  return {
+    tabs: kept,
+    activeTabId: activeKept ? current.activeTabId : kept[kept.length - 1]!.id,
+  };
 }
 
 export function openCodeViewerSidePane(

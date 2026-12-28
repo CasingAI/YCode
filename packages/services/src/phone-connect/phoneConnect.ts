@@ -239,6 +239,15 @@ export interface IPhoneConnectService {
    * 失败抛错；成功后刷新状态，`controlOwner` 随之下发。
    */
   releaseControl(): Promise<void>;
+  /**
+   * 夺回 AI 会话持有的手机控制权（「正在操作手机」侧边 Tab 的关闭动作）。
+   *
+   * 校验当前 `controlOwner` 确为 `sandbox-<sessionId>` 后，以该会话名义发
+   * `lease-release`（daemon 客户端身份即自报字符串，无需 daemon 改动），
+   * 随后刷新状态。归属不符（已被释放或被他人接管）视为已夺权成功，
+   * 不报错。投屏流不断，面板不受影响。
+   */
+  revokeSandboxControl(sessionId: string): Promise<void>;
   /** 转发 `request-idr`（带 desktop-host）；失败静默忽略，不改写状态。 */
   requestIdr(): Promise<void>;
   /**

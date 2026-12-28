@@ -45,6 +45,12 @@ import {
   pingPhoneConnectDaemon,
   waitForPhoneConnectDaemon,
 } from "./phoneConnectDaemonProbe.js";
+import {
+  createPhoneConnectLiveness,
+  DEFAULT_DAEMON_WATCH_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+} from "./phoneConnectLiveness.js";
+import { runWithSpawnLock } from "./phoneConnectSpawnLock.js";
 import { disposePhoneConnectRuntime } from "./phoneConnectDispose.js";
 
 export {
@@ -57,32 +63,9 @@ const logger = createServiceLogger("phone-connect");
 
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
-/** 租约心跳：daemon 存续期间每 10 秒刷新一次 `last_seen`（TTL 30s）。 */
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 /** watcher 意外断开后的重连退避：初始值与上限。 */
 const DEFAULT_STREAM_RECONNECT_INITIAL_MS = 500;
 const DEFAULT_STREAM_RECONNECT_MAX_MS = 5_000;
-
-/** 进程内 spawn 串行锁：多个窗口同时 ensureDaemon 时不各自删端点/起 daemon。 */
-let spawnQueue: Promise<void> = Promise.resolve();
-
-async function runWithSpawnLock<T>(task: () => Promise<T>): Promise<T> {
-  const previous = spawnQueue;
-  let release!: () => void;
-  spawnQueue = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await previous;
-  try {
-    return await task();
-  } finally {
-    release();
-  }
-}
-
-function unrefTimer(timer: ReturnType<typeof setInterval>): void {
-  (timer as { unref?: () => void }).unref?.();
-}
 
 export interface PhoneConnectRuntimeOptions {
   /** 解析到的 `mcl` 二进制路径（main 经 ZCODE_PHONE_CONNECT_BINARY 下发）；undefined 表示未内置。 */
@@ -91,6 +74,8 @@ export interface PhoneConnectRuntimeOptions {
   ports?: PhoneConnectDaemonPorts;
   /** 租约心跳间隔；默认 10s，测试可注入更短值。 */
   heartbeatIntervalMs?: number;
+  /** 外部 daemon 守望间隔；默认 3s，测试可注入更短值。 */
+  daemonWatchIntervalMs?: number;
   /** watcher 断线重连初始退避；默认 500ms，测试可注入更短值。 */
   streamReconnectInitialMs?: number;
   /** watcher 断线重连退避上限；默认 5s。 */
@@ -108,6 +93,8 @@ export function createPhoneConnectRuntime(
 ): PhoneConnectRuntime {
   const ports = options.ports ?? createNodeDaemonPorts();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const daemonWatchIntervalMs =
+    options.daemonWatchIntervalMs ?? DEFAULT_DAEMON_WATCH_INTERVAL_MS;
   const streamReconnectInitialMs =
     options.streamReconnectInitialMs ?? DEFAULT_STREAM_RECONNECT_INITIAL_MS;
   const streamReconnectMaxMs =
@@ -121,8 +108,9 @@ export function createPhoneConnectRuntime(
   let disposed = false;
   // daemon 是否可达（自己 spawn 或复用的外部实例）：心跳/重连的启用条件。
   let daemonRunning = false;
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  let heartbeatInFlight = false;
+  // 当前已发布投影里的控制权归属（undefined 与 null 都归一成 null 比较）：
+  // 心跳用它发现归属变化（AI 拿/放控制权），变化才触发刷新发布。
+  let lastPublishedControlOwner: string | null = null;
   // 状态刷新 epoch：命令/停止/daemon 退出/meta 同步都会推进，旧 status 回复不得覆盖。
   let stateEpoch = 0;
   let refreshIssued = 0;
@@ -146,45 +134,39 @@ export function createPhoneConnectRuntime(
 
   const publish = (next: PhoneConnectStatus): PhoneConnectStatus => {
     status = next;
+    // 记录已发布归属：心跳据此判断「归属变化」，只有变化才触发刷新发布。
+    lastPublishedControlOwner = next.controlOwner ?? null;
     onDidChangeStatus.fire(next);
     return next;
   };
 
-  function stopHeartbeat(): void {
-    if (heartbeatTimer !== null) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  }
-
-  async function sendHeartbeat(): Promise<void> {
-    if (disposed || !daemonRunning || heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    try {
-      // 心跳只刷新 daemon 侧 last_seen；不 publish、不改写状态投影。
-      await ports.sendCommand(hostCommand("status"), COMMAND_TIMEOUT_MS);
-    } catch {
-      // daemon 死亡由 child exit 回调或下一次命令暴露；心跳失败保持静默。
-    } finally {
-      heartbeatInFlight = false;
-    }
-  }
-
-  function startHeartbeat(): void {
-    if (heartbeatTimer !== null || disposed || !daemonRunning || heartbeatIntervalMs <= 0) return;
-    const timer = setInterval(() => {
-      void sendHeartbeat();
-    }, heartbeatIntervalMs);
-    unrefTimer(timer);
-    heartbeatTimer = timer;
-  }
+  // 存活感知（心跳 + 外部守望）定时器：细节在 phoneConnectLiveness，
+  // 这里只接线——心跳发现归属变化、守望发现外部 daemon 都走同一条
+  // refreshFromDaemon（epoch 防串台）发布完整投影。
+  const liveness = createPhoneConnectLiveness({
+    ports,
+    commandTimeoutMs: COMMAND_TIMEOUT_MS,
+    heartbeatIntervalMs,
+    daemonWatchIntervalMs,
+    isDisposed: () => disposed,
+    isDaemonReachable: () => daemonRunning,
+    getPublishedControlOwner: () => lastPublishedControlOwner,
+    onControlOwnerChanged: () => {
+      void refreshFromDaemon();
+    },
+    mayWatchTick: () => !disposed && !daemonRunning && ensureInFlight === null,
+    watchStillValid: () => !disposed && !daemonRunning,
+    onExternalDaemonDiscovered: () => {
+      void refreshFromDaemon();
+    },
+  });
 
   function setDaemonRunning(available: boolean): void {
     daemonRunning = available;
     if (available) {
-      startHeartbeat();
+      liveness.startHeartbeat();
     } else {
-      stopHeartbeat();
+      liveness.stopHeartbeat();
       stream?.clearReconnect();
     }
   }
@@ -253,6 +235,11 @@ export function createPhoneConnectRuntime(
     reconnectInitialMs: streamReconnectInitialMs,
     reconnectMaxMs: streamReconnectMaxMs,
   });
+
+  // 外部 daemon 守望的语义（何时看、看到后怎么复用）由 phoneConnectLiveness
+  // 的常驻定时器执行：可达即走 refreshFromDaemon——它会把 daemonRunning 置真、
+  // 按订阅计数补连 stream watcher 并发布完整投影（含 controlOwner），与
+  // ensureDaemon 复用外部实例是同一条规则，只是触发从「打开面板」扩展为「常驻守望」。
 
   const spawnDaemon = (): Promise<PhoneConnectStatus> =>
     runWithSpawnLock(async () => {
@@ -463,6 +450,8 @@ export function createPhoneConnectRuntime(
     async dispose() {
       if (disposed) return;
       disposed = true;
+      // 心跳与守望定时器一并停掉；daemon 进程轴仍交 disposePhoneConnectRuntime 处置。
+      liveness.dispose();
       bumpStateEpoch();
       const daemonReachable = daemonRunning;
       await disposePhoneConnectRuntime({
