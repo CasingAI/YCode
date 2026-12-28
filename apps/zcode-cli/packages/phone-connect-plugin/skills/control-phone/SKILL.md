@@ -6,11 +6,11 @@ description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS
 
 # Phone control (phone-connect)
 
-Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, and listing recent apps. The phone must be signed into the same Xiaomi account as this machine and reachable over the network.
+Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, and listing recent apps. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
 
 ## Before you start
 
-1. The phone side needs Xiaomi 互联/跨屏协作 enabled and the phone awake, signed into the same Xiaomi account as this machine and on the same network.
+1. On the Xiaomi phone, Xiaomi 互联/跨屏协作 must be enabled, the same Xiaomi account signed in, and the YCode companion app「YCode 唤醒」installed with all permissions enabled (the app keeps the phone discoverable and wakes the screen automatically; after the one-time install it needs no ADB wake-up). The phone and this machine must be on the same network.
 2. In `JSVM`, confirm discovery:
 
 ```js
@@ -21,7 +21,7 @@ return list; // [{ hash, name }]
 The phone-connect daemon starts automatically: when it is not running, the host launches the bundled `mcl mirror-serve` and retries, so a `devices()` call normally just works without opening the desktop panel first.
 
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after a retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel and connect the phone there.
-- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1, or to open the desktop Phone Connect panel to log in to the Xiaomi account.
+- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 唤醒」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
 
 ## Basic flow
 

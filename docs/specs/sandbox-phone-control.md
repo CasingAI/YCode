@@ -10,6 +10,13 @@
 
 ## 产品规则
 
+### 手机端前提（配套 APK）
+
+- 目标手机为小米 HyperOS，需登录与桌面相同的小米账号、开启互联/跨屏协作、与电脑同网。
+- 允许在手机上安装配套 APK「YCode 唤醒」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后息屏自动点亮、重启后保活，后续不再需要 ADB 唤醒手机。
+- 配套 APK 只负责保活与点亮屏幕，不解除锁屏；锁屏解锁不考虑。
+- `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 唤醒」确认所有权限已开启；首次安装仍允许使用一次 ADB。
+
 ### daemon 自动拉起（ensure）
 
 - 触发：任意 daemon 命令失败且错误码为 `PHONE_DAEMON_UNAVAILABLE`（端点缺失或连接失败）时，宿主先尝试自动拉起，成功后把原命令重试一次；`PHONE_DAEMON_PROTOCOL`（daemon 已应答但回复异常）不触发拉起，直接上抛。
@@ -153,6 +160,7 @@ sequenceDiagram
 3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
 3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。
 3c. **会话结束收口**：daemon 因手机断开/锁屏发 `Stopped` 后租约被清除；宿主心跳收到 `status.control` 不再属于本 client 时清空本地租约与句柄，后续动作报「控制权已释放」。
+3d. **HEVC 截图/捕获**：未安装 HEVC 扩展的 Windows 上，真机 HEVC 流的 `screenshot`/`capture` 返回正确尺寸 PNG，`emitImage` 后模型可看到画面（不报 `cannot create the screenshot decoder`）。
 4. **句柄校验**：未知/伪造句柄、过期（超过 60s）、其他手机的句柄、分辨率变化后的旧句柄均被拒绝且不发出 `input`；分辨率变化时清空全部句柄。
 5. **滑动**：`swipe(from, to)` 校验两个句柄同设备同分辨率，发送 `input(swipe)`、`pointer-move(to)` 后以屏障采集。
 6. **其余动作**：`typeText`/`pressKey`/`nav` 走 `input` + 屏障 `capture`；`pressKey` 越界键名被拒；`startApp` 先 `start-app` 再无屏障 `capture`；`recentApps` 返回 `[{name, package}]`；`screenshot` 直接 `capture`。

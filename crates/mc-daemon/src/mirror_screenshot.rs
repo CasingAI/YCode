@@ -146,6 +146,7 @@ pub mod platform {
     use std::path::Path;
     use std::sync::OnceLock;
 
+    use rust_h265::{Decoder, Frame, PixelData, parse_annex_b};
     use windows::Win32::Media::MediaFoundation::{
         CMSH264DecoderMFT, IMFActivate, IMFSample, IMFMediaType, IMFTransform, MFMediaType_Video,
         MFSTARTUP_FULL, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -233,8 +234,36 @@ pub mod platform {
         if width == 0 || height == 0 {
             return Err("stream size is not known yet; try again once streaming starts".to_owned());
         }
+        let is_h264 = last.is_h264 || is_h264;
+        let (mut bgra, picture_width, picture_height) = if is_h264 {
+            let frame = decode_h264_gop_to_nv12(frames, width, height)?;
+            let bgra = nv12_to_bgra(&frame);
+            (bgra, frame.width, frame.height)
+        } else {
+            decode_hevc_gop_to_bgra(frames)?
+        };
+        if let Some((x, y)) = pointer {
+            super::draw_pointer_bgra(
+                &mut bgra,
+                picture_width,
+                picture_height,
+                x,
+                y,
+                super::pointer_size_for(picture_height),
+            );
+        }
+        let png = encode_png_bytes(&bgra, picture_width, picture_height)?;
+        Ok((png, picture_width, picture_height))
+    }
+
+    /// Decodes an H.264 GOP through the inbox Media Foundation decoder MFT.
+    fn decode_h264_gop_to_nv12(
+        frames: &[AuFrame],
+        width: u32,
+        height: u32,
+    ) -> Result<Nv12Frame, String> {
         mf_runtime();
-        let mut decoder = MftDecoder::new(last.is_h264 || is_h264, width, height)
+        let mut decoder = MftDecoder::new(true, width, height)
             .map_err(|error| format!("cannot create the screenshot decoder: {error}"))?;
         let mut newest: Option<Nv12Frame> = None;
         for frame in frames {
@@ -251,23 +280,157 @@ pub mod platform {
                 newest = Some(picture);
             }
         }
-        let frame = newest.ok_or_else(|| {
+        newest.ok_or_else(|| {
             "the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay"
                 .to_owned()
-        })?;
-        let mut bgra = nv12_to_bgra(&frame);
-        if let Some((x, y)) = pointer {
-            super::draw_pointer_bgra(
-                &mut bgra,
-                frame.width,
-                frame.height,
-                x,
-                y,
-                super::pointer_size_for(frame.height),
-            );
+        })
+    }
+
+    /// Decodes an HEVC GOP with the bundled pure-Rust decoder, so screenshots
+    /// do not depend on a Windows HEVC decoder MFT or store extension.
+    fn decode_hevc_gop_to_bgra(frames: &[AuFrame]) -> Result<(Vec<u8>, u32, u32), String> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let mut decoder = Decoder::new().with_display_order().with_threads(threads);
+        let mut newest: Option<Frame> = None;
+        let mut decode_error: Option<String> = None;
+        for frame in frames {
+            for nal in parse_annex_b(&frame.data) {
+                if let Err(error) = decoder.decode_nal(&nal) {
+                    decode_error = Some(error.to_string());
+                }
+            }
+            while let Some(picture) = decoder.next_output() {
+                newest = Some(picture);
+            }
         }
-        let png = encode_png_bytes(&bgra, frame.width, frame.height)?;
-        Ok((png, frame.width, frame.height))
+        while let Some(picture) = decoder.flush() {
+            newest = Some(picture);
+        }
+        if let Some(error) = decoder.next_error() {
+            decode_error = Some(error.to_string());
+        }
+        let Some(frame) = newest else {
+            return Err(match decode_error {
+                Some(error) => format!("the screenshot decoder failed: {error}"),
+                None => {
+                    "the decoder produced no picture; dump the GOP as .hevc and inspect it with ffplay"
+                        .to_owned()
+                }
+            });
+        };
+        let bgra = hevc_frame_to_bgra(&frame)?;
+        Ok((bgra, frame.width, frame.height))
+    }
+
+    /// Converts one decoded HEVC frame to packed BGRA.
+    fn hevc_frame_to_bgra(frame: &Frame) -> Result<Vec<u8>, String> {
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        if width == 0 || height == 0 {
+            return Err("the decoder produced an empty picture".to_owned());
+        }
+        let shift = u32::from(frame.bit_depth.saturating_sub(8));
+        let y_plane = hevc_plane_to_8bit(&frame.y, shift);
+        let (u_plane, v_plane) = if frame.chroma_format_idc == 0 {
+            (None, None)
+        } else {
+            (
+                Some(hevc_plane_to_8bit(&frame.u, shift)),
+                Some(hevc_plane_to_8bit(&frame.v, shift)),
+            )
+        };
+        yuv_planes_to_bgra(
+            &y_plane,
+            u_plane.as_deref(),
+            v_plane.as_deref(),
+            width,
+            height,
+            frame.chroma_format_idc,
+        )
+    }
+
+    /// Scales a 10/12-bit plane down to 8 bits; 8-bit planes pass through.
+    fn hevc_plane_to_8bit(plane: &PixelData, shift: u32) -> Vec<u8> {
+        match plane {
+            PixelData::U8(data) => data.clone(),
+            PixelData::U16(data) => data
+                .iter()
+                .map(|&sample| u8::try_from(sample >> shift).unwrap_or(255))
+                .collect(),
+        }
+    }
+
+    /// Converts planar 8-bit YUV (4:0:0, 4:2:0 or 4:4:4) to tightly packed
+    /// BGRA using the same BT.709 limited-range coefficients as NV12.
+    fn yuv_planes_to_bgra(
+        y_plane: &[u8],
+        u_plane: Option<&[u8]>,
+        v_plane: Option<&[u8]>,
+        width: usize,
+        height: usize,
+        chroma_format_idc: u32,
+    ) -> Result<Vec<u8>, String> {
+        let chroma_size = match chroma_format_idc {
+            0 => None,
+            1 => Some((width.div_ceil(2), height.div_ceil(2))),
+            3 => Some((width, height)),
+            other => {
+                return Err(format!(
+                    "unsupported HEVC chroma format {other} (only 4:0:0, 4:2:0 and 4:4:4 are supported)"
+                ));
+            }
+        };
+        if y_plane.len() < width * height {
+            return Err("the decoder returned a truncated luma plane".to_owned());
+        }
+        if let Some((chroma_width, chroma_height)) = chroma_size {
+            let needed = chroma_width * chroma_height;
+            let has_chroma = u_plane.is_some_and(|plane| plane.len() >= needed)
+                && v_plane.is_some_and(|plane| plane.len() >= needed);
+            if !has_chroma {
+                return Err("the decoder returned a truncated chroma plane".to_owned());
+            }
+        }
+        let mut out = vec![0_u8; width * height * 4];
+        for row in 0..height {
+            let y_row = &y_plane[row * width..(row + 1) * width];
+            let out_row = &mut out[row * width * 4..(row + 1) * width * 4];
+            for col in 0..width {
+                let (u, v) = match (chroma_format_idc, u_plane, v_plane) {
+                    (0, _, _) | (_, None, None) => (128, 128),
+                    (1, Some(u), Some(v)) => {
+                        let cw = width.div_ceil(2);
+                        let index = (row / 2) * cw + col / 2;
+                        (u[index], v[index])
+                    }
+                    (_, Some(u), Some(v)) => {
+                        let index = row * width + col;
+                        (u[index], v[index])
+                    }
+                    _ => (128, 128),
+                };
+                let pixel = yuv_to_bgra(y_row[col], u, v);
+                out_row[col * 4..col * 4 + 4].copy_from_slice(&pixel);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Converts one BT.709 limited-range YUV sample to packed BGRA.
+    fn yuv_to_bgra(y: u8, u: u8, v: u8) -> [u8; 4] {
+        const Y_OFFSET: i32 = 16;
+        const Y_SCALE: i32 = 1192;
+        const R_V: i32 = 1836;
+        const G_U: i32 = -218;
+        const G_V: i32 = -546;
+        const B_U: i32 = 2163;
+        let yy = (i32::from(y) - Y_OFFSET) * Y_SCALE;
+        let u_offset = i32::from(u) - 128;
+        let v_offset = i32::from(v) - 128;
+        let blue = clamp_u8((yy + B_U * u_offset + 512) >> 10);
+        let green = clamp_u8((yy + G_U * u_offset + G_V * v_offset + 512) >> 10);
+        let red = clamp_u8((yy + R_V * v_offset + 512) >> 10);
+        [blue, green, red, 255]
     }
 
     /// Software wrapper around the inbox Media Foundation decoder MFT.
@@ -634,6 +797,69 @@ pub mod platform {
                 "luma 100 → grey ~97, got {red}"
             );
         }
+    }
+
+    #[test]
+    fn hevc_8bit_planes_convert_to_bgra() {
+        let y = vec![100_u8; 2 * 2];
+        let u = vec![120_u8];
+        let v = vec![140_u8];
+        let bgra = yuv_planes_to_bgra(&y, Some(&u), Some(&v), 2, 2, 1).unwrap();
+        let expected = yuv_to_bgra(100, 120, 140);
+        assert_eq!(bgra.len(), 2 * 2 * 4);
+        for pixel in bgra.as_chunks::<4>().0 {
+            assert_eq!(*pixel, expected);
+        }
+    }
+
+    #[test]
+    fn hevc_10bit_planes_scale_to_8bit() {
+        let plane = PixelData::U16(vec![400, 1000]);
+        assert_eq!(hevc_plane_to_8bit(&plane, 2), vec![100, 250]);
+        assert_eq!(hevc_plane_to_8bit(&PixelData::U8(vec![7]), 2), vec![7]);
+    }
+
+    #[test]
+    fn hevc_444_planes_convert_per_pixel() {
+        let y = vec![100_u8; 4];
+        let u = vec![90, 100, 110, 120];
+        let v = vec![200, 210, 220, 230];
+        let bgra = yuv_planes_to_bgra(&y, Some(&u), Some(&v), 2, 2, 3).unwrap();
+        let expected = [
+            yuv_to_bgra(100, 90, 200),
+            yuv_to_bgra(100, 100, 210),
+            yuv_to_bgra(100, 110, 220),
+            yuv_to_bgra(100, 120, 230),
+        ]
+        .concat();
+        assert_eq!(bgra, expected);
+    }
+
+    #[test]
+    fn hevc_rejects_unsupported_or_truncated_planes() {
+        let error = yuv_planes_to_bgra(&[0; 4], Some(&[0; 2]), Some(&[0; 2]), 2, 2, 2)
+            .unwrap_err();
+        assert!(error.contains("unsupported HEVC chroma format 2"), "{error}");
+        let error = yuv_planes_to_bgra(&[0; 3], Some(&[0; 1]), Some(&[0; 1]), 2, 2, 1)
+            .unwrap_err();
+        assert!(error.contains("truncated luma plane"), "{error}");
+        let error = yuv_planes_to_bgra(&[0; 4], Some(&[0; 0]), Some(&[0; 1]), 2, 2, 1)
+            .unwrap_err();
+        assert!(error.contains("truncated chroma plane"), "{error}");
+    }
+
+    #[test]
+    fn hevc_empty_gop_returns_error() {
+        let frame = AuFrame {
+            seq: 0,
+            is_h264: false,
+            keyframe: true,
+            data: Vec::new(),
+            pts_90khz: None,
+            recv_mono_ms: 0,
+        };
+        let error = decode_hevc_gop_to_bgra(&[frame]).unwrap_err();
+        assert!(error.contains("no picture"), "{error}");
     }
 
     #[test]

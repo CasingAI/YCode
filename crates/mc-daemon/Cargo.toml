@@ -37,6 +37,9 @@ windows = { version = "0.101", features = [
     "Win32_System_Com",
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Pure-Rust HEVC decoder for screenshot/capture PNGs; Windows 10 has no
+# built-in HEVC decoder MFT without the store video extension.
+rust_h265 = "0.5"
 
 [lints]
 workspace = true

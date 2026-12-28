@@ -9,13 +9,21 @@
 ## 已决事项（与 PRD 一致）
 
 - 传输纯 TCP：公网链路（Cloudflare tunnel/localtunnel）不支持 UDP，画面与控制全部走既有远控链路（TLS + 配对 token）。
-- 编码固定 H.264 先行（HEVC 能协商则兼容），AV1 后置（无硬编需求）。
+- 编码支持 H.264 与 HEVC（手机实际协商哪个都可用；daemon 截图/捕获的 PNG 解码不依赖系统 HEVC 扩展），AV1 后置（无硬编需求）。
 - daemon 全程零解码零重编码：手机编码的 H.264 Annex-B AU 原样转发，前端 WebCodecs 解码。
 - 弱网三层策略：丢 GOP（停转发 + 主动 IDR）→ 降分辨率 → 掐断重连（新连接从最新 IDR + 降级配置起步）。细节后置到流传输调优里程碑。
 - 投屏会话与面板显隐解耦：面板显隐是纯前端状态，后端会话由消费者（截图/面板）驱动启停。
 - 并发：单会话独占，其他会话无法接管；已接受的 busy/running 输入沿用 `CommandInbox` 串行 admission。
-- 锁屏/息屏、公网画面加密（另做）、App 行为风控（R6）、敏感操作确认：均不做。
+- 锁屏解锁不做（手机端配套软件负责息屏自动点亮与保活，不解除锁屏密码/手势）；公网画面加密（另做）、App 行为风控（R6）、敏感操作确认：均不做。
 - OCR 解析层挪第二期；一期只交付画面与控制原语。
+
+## 手机端配套软件（`apps/phonekeeper`）
+
+- 允许在小米手机安装配套 APK（包名 `com.ycode.phonekeeper`，名称「YCode 唤醒」），用于和桌面客户端互联、保持可发现与可唤醒；首次安装 APK 仍需一次 ADB 或系统安装器，安装后不再需要电脑用 ADB 唤醒手机。
+- 只针对小米 HyperOS 系统；其他 Android 系统不承诺。
+- 打开 App 自动检测权限（通知、悬浮窗/后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示），每个未开启项显示状态与「去开启」按钮并跳转到对应系统/MIUI 页面，返回后每 1.5 秒自动刷新；全部开启显示「权限已齐全，手机可由软件自动唤醒」。
+- 保活行为：前台服务常驻（持 PARTIAL_WAKE_LOCK 与高性能 WIFI 锁）、`BOOT_COMPLETED` 后自启服务、任务移除后重启服务；屏幕熄灭时由服务通过 wake lock 自动点亮屏幕，不解除锁屏、不申请设备管理员、不启动解锁页面。
+- 源码与构建：`apps/phonekeeper/`（AndroidManifest、3 个 Java 源文件、`build.sh`），产物由 `bash apps/phonekeeper/build.sh` 生成。验收：真机安装后六项权限全部可检测/开启；息屏自动亮屏且前台保持桌面；重启后服务自动恢复；mcl `devices` 能发现手机并建立 HEVC 投屏流。
 
 ## 状态所有者与事件顺序
 
@@ -29,7 +37,8 @@
        │     慢消费者只在自身 TCP backpressure 阻塞，落后即 resync 到最新 IDR
        ├─ control 端点：Windows loopback TCP + token（端点文件
        │     %APPDATA%\mcl\mirror-serve\control.json / stream.json）；一行 JSON 命令一行 JSON 回复
-       └─ screenshot：dump GOP(.h264) 或 软件 MFT 解码最新帧 → PNG
+       └─ screenshot / capture：dump GOP(.h264/.hevc) 或 软件解码最新帧 → PNG
+            （H.264 走系统 Media Foundation，HEVC 走内置纯 Rust 解码器）
 
 YCode Host（desktop main / host）
   └─ PhoneConnectService：daemon 生命周期（spawn/健康检查/重启）、
@@ -59,7 +68,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名（daemon 内经发现表解析，最长等 4s，找不到报 `device not found`） | 打开投屏会话                                                               |
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                   |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                   |
-| `screenshot`   | `path`                                                                                                                        | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG                    |
+| `screenshot`   | `out`                                                                                                                         | `.h264/.hevc/.264` dump GOP；其余扩展名解码最新帧为 PNG（HEVC 不依赖系统解码扩展） |
 | `start-app`    | `package`                                                                                                                     | 按包名在手机虚拟屏启动应用                                                 |
 | `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）；只返回 `[{name, package}]`（不下发 icon 字节）    |
 | `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                             |
@@ -98,6 +107,12 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 - `devices` 回复每台设备新增 `hash`：`SHA-256(did 的 UTF-8 字节)` 前 8 字节的小写十六进制（16 个 hex 字符）；`did` 仍保留，客户端可用 `hash` 做稳定匿名标识。
 - `recent-apps` 回复去掉 icon 字节，只返回 `[{name, package}]`。
+
+### 截图与捕获解码（Windows daemon）
+
+- `screenshot`（非原始 dump 扩展名）与 `capture` 解码当前 GOP 的最新显示帧并编码 PNG。编码由 AU 判定：H.264 使用系统 Media Foundation 软件解码器；HEVC 使用内置纯 Rust HEVC 解码器（不依赖 Windows「HEVC 视频扩展」或硬件解码 MFT），支持 Main/Main10、8/10/12 bit、4:2:0 与 4:4:4，Annex-B 输入、显示顺序输出。
+- 解码结果统一按 BT.709 limited-range 转为 BGRA；4:2:0 色度上采样、4:4:4 逐像素取色、单色按中性色度；不支持的色度格式（如 4:2:2）返回明确错误。解码全部失败且无可用画面时返回 `ok:false` 与原因，不输出空图；单帧损坏但已有可显示画面时使用最新可显示画面。
+- 验收：在未安装 HEVC 视频扩展的 Windows 上，真实手机 HEVC 1080×2400 GOP 可解出完整 27 帧并生成正确尺寸/颜色 PNG，`capture` 返回内联 PNG 且指针叠层正常；H.264 解码路径回归不变；`cargo test -p mc-daemon` 覆盖格式转换与错误分支。
 
 ### 桌面 Host 适配（`phoneConnectService.ts`）
 
@@ -251,7 +266,7 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
 1. crates/：`cargo check --workspace` 清零、`cargo test -p mc-daemon` 全过、clippy 全绿（已达成）。
 2. 真机 M1 验证清单（等真机）：
    - AU 流实际参数（GOP 长度/码率/自适应行为）；
-   - 能否协商固定 H.264（排除 HEVC 分支）；
+   - 投屏编码实测为 HEVC 1080×2400：检查能否协商固定 H.264（非必需；HEVC 已由内置解码器支持截图/捕获）；
    - 投屏帧分辨率与注入坐标系一致性；
    - `open_window` 后主屏表现（PRD 开放问题 2）；
    - `preferred_video_size` RTSP 协商实际效果；

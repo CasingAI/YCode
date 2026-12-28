@@ -836,6 +836,7 @@ dependencies = [
  "mc-proto",
  "mc-transport",
  "ring",
+ "rust_h265",
  "serde",
  "serde_json",
  "sha2",
@@ -1147,6 +1148,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rust_h265"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "136c8cbd70fc2e95b3d40a089a06f8af6a5d913aae29954ef26faf78369773f6"
 
 [[package]]
 name = "rustc_version"
