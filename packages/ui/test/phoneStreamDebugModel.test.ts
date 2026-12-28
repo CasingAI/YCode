@@ -15,8 +15,8 @@ import {
 test("草稿与目标参数互转：自动码率用空串表示，自定义分辨率识别为自定义档", () => {
   const draft = draftFromTarget(DEFAULT_STREAM_TARGET);
   assert.deepEqual(draft, {
-    width: "1080",
-    height: "2400",
+    width: "360",
+    height: "800",
     bitrateKbps: "",
     codec: "auto",
     fps: "60",
@@ -29,7 +29,7 @@ test("草稿与目标参数互转：自动码率用空串表示，自定义分�
     sameStreamTarget(DEFAULT_STREAM_TARGET, { ...DEFAULT_STREAM_TARGET, fps: 30 }),
     false,
   );
-  assert.equal(draftResolutionPresetId(draft), "1080x2400");
+  assert.equal(draftResolutionPresetId(draft), "360x800");
   assert.equal(
     draftResolutionPresetId({ width: "700", height: "1500" }),
     CUSTOM_RESOLUTION_PRESET_ID,
@@ -71,8 +71,10 @@ test("校验错误与手机服务规则一致并给出明确错误 key", () => {
   check({ width: "2400", height: "2000" }, "phoneStreamDebug.error.pixels");
   check({ bitrateKbps: "100" }, "phoneStreamDebug.error.bitrateRange");
   check({ bitrateKbps: "20001" }, "phoneStreamDebug.error.bitrateRange");
-  check({ fps: "9" }, "phoneStreamDebug.error.fpsRange");
+  check({ fps: "0" }, "phoneStreamDebug.error.fpsRange");
   check({ fps: "61" }, "phoneStreamDebug.error.fpsRange");
+  assert.equal(parseStreamDraft({ ...base, fps: "1" }).errorId, null);
+  assert.equal(parseStreamDraft({ ...base, fps: "9" }).errorId, null);
 
   const auto = parseStreamDraft({ ...base, bitrateKbps: "" });
   assert.equal(auto.config?.bitrateKbps, 0);

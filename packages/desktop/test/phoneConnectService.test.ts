@@ -1999,13 +1999,13 @@ describe("scopePhoneConnectServiceForAttachment 预览订阅回收", () => {
 describe("画面参数调试", () => {
   function streamConfig(overrides: Record<string, unknown> = {}) {
     return {
-      target: { width: 1080, height: 2400, bitrate_kbps: 0, codec: "auto", fps: 60 },
-      actual: { width: 1080, height: 2400, codec: "hevc", fps: null, bitrate_kbps: null },
+      target: { width: 360, height: 800, bitrate_kbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 360, height: 800, codec: "hevc", fps: 60, bitrate_kbps: null },
       measured: { fps: 60.6, bitrate_kbps: 2881.5 },
       effective: true,
       applying: false,
       error: null,
-      source: "wfd",
+      source: "companion",
       ...overrides,
     };
   }
@@ -2019,13 +2019,13 @@ describe("画面参数调试", () => {
     };
     const first = projectDaemonReply(reply);
     assert.deepEqual(first.streamConfig, {
-      target: { width: 1080, height: 2400, bitrateKbps: 0, codec: "auto", fps: 60 },
-      actual: { width: 1080, height: 2400, codec: "hevc", fps: null, bitrateKbps: null },
+      target: { width: 360, height: 800, bitrateKbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 360, height: 800, codec: "hevc", fps: 60, bitrateKbps: null },
       measured: { fps: 60.6, bitrateKbps: 2881.5 },
       effective: true,
       applying: false,
       error: null,
-      source: "wfd",
+      source: "companion",
     });
     const reused = projectDaemonReply(reply, first.stream, first.streamConfig);
     assert.equal(reused.streamConfig, first.streamConfig);
@@ -2056,6 +2056,32 @@ describe("画面参数调试", () => {
       stream: { codec: "h264", width: 1080, height: 2400 },
     });
     assert.equal(missing.streamConfig, undefined);
+  });
+
+  it("projectDaemonReply 解析原始显示分辨率 display，非法值时省略", () => {
+    const reply: ControlReply = {
+      ok: true,
+      running: true,
+      stream: { codec: "h264", width: 360, height: 800 },
+      display: { width: 1080, height: 2400 },
+    };
+    const first = projectDaemonReply(reply);
+    assert.deepEqual(first.display, { width: 1080, height: 2400 });
+    const reused = projectDaemonReply(reply, first.stream, first.streamConfig, first.display);
+    assert.equal(reused.display, first.display);
+    const changed = projectDaemonReply(
+      { ...reply, display: { width: 1440, height: 3200 } },
+      first.stream,
+      first.streamConfig,
+      first.display,
+    );
+    assert.deepEqual(changed.display, { width: 1440, height: 3200 });
+    assert.notEqual(changed.display, first.display);
+    assert.equal(
+      projectDaemonReply({ ...reply, display: { width: 0, height: 2400 } }).display,
+      undefined,
+    );
+    assert.equal(projectDaemonReply({ ok: true, running: true }).display, undefined);
   });
 
   it("applyStreamConfig 发送目标参数并刷新实际值与实测值，保留控制权", async () => {
@@ -2230,6 +2256,7 @@ describe("画面参数调试", () => {
               ok: true,
               running: true,
               stream: { codec: "h264", width: 1080, height: 2400 },
+              display: { width: 1080, height: 2400 },
               stream_config: config,
               control: { client: "sandbox-s1", last_seen_ms: 1 },
             } as ControlReply;
@@ -2254,17 +2281,93 @@ describe("画面参数调试", () => {
       assert.equal(result.streaming, true);
       assert.equal(result.controlOwner, "sandbox-s1");
       assert.deepEqual(result.streamConfig?.target, {
-        width: 1080,
-        height: 2400,
+        width: 360,
+        height: 800,
         bitrateKbps: 0,
         codec: "auto",
         fps: 60,
       });
-      assert.equal(result.streamConfig?.source, "wfd");
+      assert.equal(result.streamConfig?.source, "companion");
+      assert.deepEqual(result.display, { width: 1080, height: 2400 });
     } finally {
       await runtime.dispose();
     }
   });
+  it("可见预览收到视频帧后按间隔刷新实测参数", async () => {
+    let measuredFps = 0;
+    let statusCalls = 0;
+    const sockets: ControllableSocket[] = [];
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      heartbeatIntervalMs: 0,
+      daemonWatchIntervalMs: 0,
+      ports: {
+        ...createPorts((line) => {
+          if (line.includes('"status"')) {
+            statusCalls += 1;
+            return {
+              ok: true,
+              running: true,
+              stream: { codec: "h264", width: 360, height: 800 },
+              stream_config: streamConfig({
+                target: { width: 360, height: 800, bitrate_kbps: 0, codec: "auto", fps: 1 },
+                actual: { width: 360, height: 800, codec: "h264", fps: 1, bitrate_kbps: 1000 },
+                measured: measuredFps > 0 ? { fps: measuredFps, bitrate_kbps: 400 } : null,
+              }),
+              control: { client: "desktop-host", last_seen_ms: 1 },
+            } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        readStreamPort: () => Promise.resolve(7777),
+        openStreamSocket: () => {
+          const controllable = createControllableSocket();
+          sockets.push(controllable);
+          return Promise.resolve(controllable.socket);
+        },
+      },
+    });
+    const waitMeasured = async (fps: number): Promise<boolean> => {
+      const deadline = Date.now() + 1_500;
+      while (Date.now() < deadline) {
+        const current = await runtime.service.getStatus();
+        if (current.streamConfig?.measured?.fps === fps) return true;
+        await delay(5);
+      }
+      return false;
+    };
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.applyStreamConfig({
+        width: 360,
+        height: 800,
+        bitrateKbps: 0,
+        codec: "auto",
+        fps: 1,
+      });
+      await runtime.service.openStream("debug");
+      await waitUntil(() => sockets.length === 1);
+      const socket = sockets[0]!;
+      socket.emitData(metaFrame({ codec: "h264", width: 360, height: 800 }));
+      measuredFps = 1;
+      // 关键帧通过首帧闸门后才触发 onVideo，从而触发一次实测刷新。
+      socket.emitData(videoFrame(1, true, new Uint8Array([1])));
+      assert.equal(await waitMeasured(1), true, "预览收帧后必须刷新实测参数");
+
+      const callsAfterFirst = statusCalls;
+      socket.emitData(videoFrame(2, false, new Uint8Array([2])));
+      await delay(30);
+      assert.equal(statusCalls, callsAfterFirst, "刷新间隔内不得逐帧查询状态");
+
+      measuredFps = 2;
+      await delay(1_050);
+      socket.emitData(videoFrame(3, false, new Uint8Array([3])));
+      assert.equal(await waitMeasured(2), true, "超过间隔后下一帧必须刷新实测参数");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
   it("resetStreamConfig 失败时保留投屏与控制权并抛出明确错误", async () => {
     const custom = streamConfig({
       target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },

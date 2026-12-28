@@ -6,6 +6,7 @@
  * Stopped 事件后清空），未会话时不得展示流信息。
  */
 import type {
+  PhoneConnectDisplayInfo,
   PhoneConnectStatus,
   PhoneConnectStreamConfigStatus,
   PhoneConnectStreamInfo,
@@ -83,6 +84,33 @@ export function parseStreamConfigReply(
   };
 }
 
+/** daemon `status.display` 投影；宽度或高度非正整数时返回 undefined。 */
+export function parseDisplayReply(reply: ControlReply): PhoneConnectDisplayInfo | undefined {
+  const raw = asRecord(reply.display);
+  if (!raw) return undefined;
+  const { width, height } = raw;
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return undefined;
+  }
+  return { width, height };
+}
+
+/** 值未变时复用旧 display 引用，避免状态刷新推动下游重算。 */
+export function reuseDisplay(
+  previous: PhoneConnectDisplayInfo | undefined,
+  next: PhoneConnectDisplayInfo | undefined,
+): PhoneConnectDisplayInfo | undefined {
+  if (!previous || !next) return next;
+  return previous.width === next.width && previous.height === next.height ? previous : next;
+}
+
 /** 值未变时复用旧 streamConfig 引用，避免状态刷新带动调试表单重算。 */
 export function reuseStreamConfig(
   previous: PhoneConnectStreamConfigStatus | undefined,
@@ -127,14 +155,18 @@ export function reuseStreamConfig(
 /** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
 export function projectStatusBase(
   status: PhoneConnectStatus,
-): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"> {
+): Pick<
+  PhoneConnectStatus,
+  "streaming" | "stream" | "display" | "controlOwner" | "locked" | "streamConfig"
+> {
   const base: Pick<
     PhoneConnectStatus,
-    "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"
+    "streaming" | "stream" | "display" | "controlOwner" | "locked" | "streamConfig"
   > =
     status.streaming && status.stream
       ? { streaming: true, stream: status.stream }
       : { streaming: false };
+  if (status.display !== undefined) base.display = status.display;
   if (status.controlOwner !== undefined) base.controlOwner = status.controlOwner;
   if (status.locked !== undefined) base.locked = status.locked;
   if (status.streamConfig !== undefined) base.streamConfig = status.streamConfig;
@@ -155,6 +187,7 @@ export function projectStreamMetaStatus(
       ? previous
       : meta;
   const next: PhoneConnectStatus = { state: "running", streaming: true, stream };
+  if (status.display !== undefined) next.display = status.display;
   if (status.controlOwner !== undefined) next.controlOwner = status.controlOwner;
   if (status.locked !== undefined) next.locked = status.locked;
   if (status.streamConfig !== undefined) next.streamConfig = status.streamConfig;
@@ -165,7 +198,11 @@ export function projectDaemonReply(
   reply: ControlReply,
   previous?: PhoneConnectStreamInfo,
   previousConfig?: PhoneConnectStreamConfigStatus,
-): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"> {
+  previousDisplay?: PhoneConnectDisplayInfo,
+): Pick<
+  PhoneConnectStatus,
+  "streaming" | "stream" | "display" | "controlOwner" | "locked" | "streamConfig"
+> {
   const running = reply.running === true;
   const stream = reply.stream;
   const meta =
@@ -177,7 +214,7 @@ export function projectDaemonReply(
   const height = typeof meta?.height === "number" ? meta.height : 0;
   const projected: Pick<
     PhoneConnectStatus,
-    "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"
+    "streaming" | "stream" | "display" | "controlOwner" | "locked" | "streamConfig"
   > =
     running && codec !== "" && width > 0 && height > 0
       ? {
@@ -193,6 +230,8 @@ export function projectDaemonReply(
               : { codec, width, height },
         }
       : { streaming: false };
+  const display = reuseDisplay(previousDisplay, parseDisplayReply(reply));
+  if (display !== undefined) projected.display = display;
   const controlOwner = controlOwnerFromReply(reply);
   if (controlOwner !== undefined) projected.controlOwner = controlOwner;
   if (typeof reply.locked === "boolean") projected.locked = reply.locked;

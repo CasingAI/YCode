@@ -77,6 +77,9 @@ export function PhoneConnectDialog({
   const streamCodec = stream?.codec;
   const streamWidth = stream?.width;
   const streamHeight = stream?.height;
+  // 触控坐标以手机原始显示分辨率映射；预览编码分辨率只用于解码绘制。
+  const displayWidth = status.display?.width ?? streamWidth;
+  const displayHeight = status.display?.height ?? streamHeight;
   // 旧版 daemon 不返回 control 字段（undefined）时保持兼容不限制；null 表示
   // 新版 daemon 当前无活跃租约，本窗口同样没有控制权。
   const inputLockedByOwner =
@@ -94,8 +97,8 @@ export function PhoneConnectDialog({
   });
   const { onPointerDown, onPointerUp, onPointerCancel } = usePhoneCanvasInput({
     canvasRef,
-    width: streamWidth,
-    height: streamHeight,
+    width: displayWidth,
+    height: displayHeight,
     locked: inputLockedByOwner,
     input: view.input,
   });

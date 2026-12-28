@@ -2,7 +2,8 @@ package com.ycode.phonekeeper;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -18,23 +19,30 @@ import android.opengl.EGLExt;
 import android.opengl.EGLSurface;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
+import android.opengl.Matrix;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Display;
 import android.view.Surface;
+import android.view.WindowManager;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.ArrayDeque;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.LockSupport;
 
 /**
- * 配套软件的屏幕采集与编码引擎：MediaProjection + VirtualDisplay 输出到
- * SurfaceTexture，按目标帧率用 EGL 重绘到 MediaCodec 输入 Surface，以 Annex-B
- * 输出 H.264/HEVC。这样分辨率、码率、帧率和编码格式都由本机真正控制，
- * 不依赖系统投屏协议是否接受参数。
+ * 配套软件的共享屏幕采集核心与可替换编码器。
+ *
+ * 采集核心只持有一次 MediaProjection 和一个按手机原生显示分辨率创建的
+ * VirtualDisplay，持续把最新画面更新到 SurfaceTexture。视频编码器是可创建、
+ * 替换、拆除的消费者；原始画面服务直接读取同一纹理，因此切换串流参数、
+ * 编码器重连、预览隐藏都不会影响 AI 的原始截图。
  */
 final class ScreenCaptureEngine {
   static final String TAG = "YCodeCapture";
@@ -53,8 +61,6 @@ final class ScreenCaptureEngine {
       this.fps = fps;
       this.codec = codec;
     }
-
-    String key() { return width + "x" + height + "@" + fps + "#" + bitrateBps + "/" + codec; }
   }
 
   static final class Meta {
@@ -72,6 +78,22 @@ final class ScreenCaptureEngine {
     }
   }
 
+  static final class RawFrame {
+    final int width;
+    final int height;
+    final byte[] rgba;
+    final long tsUs;
+    final boolean fresh;
+
+    RawFrame(int width, int height, byte[] rgba, long tsUs, boolean fresh) {
+      this.width = width;
+      this.height = height;
+      this.rgba = rgba;
+      this.tsUs = tsUs;
+      this.fresh = fresh;
+    }
+  }
+
   interface Listener {
     void onReady(Meta meta);
     void onFrame(boolean keyframe, long ptsUs, byte[] annexB);
@@ -83,7 +105,7 @@ final class ScreenCaptureEngine {
   private final Object lock = new Object();
 
   private MediaProjection projection;
-  private VirtualDisplay virtualDisplay;
+  private Core core;
   private Session active;
   private boolean consentPending = false;
   private int consentResultCode = 0;
@@ -133,76 +155,90 @@ final class ScreenCaptureEngine {
     if (result != Activity.RESULT_OK || data == null) {
       throw new IllegalStateException("手机拒绝了屏幕录制授权");
     }
-    MediaProjection created = projectionManager.getMediaProjection(result, data);
+    final MediaProjection created = projectionManager.getMediaProjection(result, data);
     if (created == null) throw new IllegalStateException("无法创建屏幕录制会话");
     created.registerCallback(new MediaProjection.Callback() {
       @Override public void onStop() {
-        synchronized (lock) {
-          if (projection == created) {
-            projection = null;
-            releaseVirtualDisplayLocked();
-            // 保留 active 让连接线程收到错误后调用 stopSession 完整回收资源。
-            if (active != null) active.fail("系统已停止屏幕录制");
-          }
-        }
+        onProjectionStopped(created);
       }
     }, new Handler(Looper.getMainLooper()));
     projection = created;
     return projection;
   }
 
-  private void releaseVirtualDisplayLocked() {
-    if (virtualDisplay != null) {
-      try { virtualDisplay.setSurface(null); } catch (Throwable ignored) {}
-      try { virtualDisplay.release(); } catch (Throwable ignored) {}
-      virtualDisplay = null;
+  private void onProjectionStopped(MediaProjection stopped) {
+    Core oldCore;
+    Session oldSession;
+    synchronized (lock) {
+      if (projection != stopped) return;
+      projection = null;
+      oldCore = core;
+      core = null;
+      oldSession = active;
+      active = null;
+      if (oldSession != null) oldSession.fail("系统已停止屏幕录制");
+      if (oldCore != null) oldCore.signalFailure("系统已停止屏幕录制");
     }
+    if (oldSession != null) oldSession.stop();
+    if (oldCore != null) oldCore.stopIfSignaled();
   }
 
-  /** 开始采集配置指定的画面，返回本次会话；再次调用会替换旧会话。 */
-  Session start(Config config, Listener listener) throws Exception {
-    synchronized (lock) {
-      if (active != null) {
-        stopSessionLocked(active);
+  /** 手机原生显示分辨率，不依赖投屏或预览是否启动。 */
+  int[] screenSize() {
+    try {
+      WindowManager wm = (WindowManager) service.getSystemService(Context.WINDOW_SERVICE);
+      Display display = wm == null ? null : wm.getDefaultDisplay();
+      if (display != null) {
+        Point size = new Point();
+        display.getRealSize(size);
+        if (size.x > 0 && size.y > 0) return new int[] {size.x, size.y};
       }
+    } catch (Throwable t) {
+      Log.w(TAG, "window size fallback", t);
+    }
+    android.util.DisplayMetrics metrics = service.getResources().getDisplayMetrics();
+    return new int[] {metrics.widthPixels, metrics.heightPixels};
+  }
+
+  private Core ensureCoreLocked() throws Exception {
+    if (core != null && core.isRunning()) return core;
+    if (core != null) {
+      core.stop();
+      core = null;
+    }
+    int[] size = screenSize();
+    int dpi = service.getResources().getDisplayMetrics().densityDpi;
+    for (int attempt = 0; attempt < 2; attempt++) {
       MediaProjection p = obtainProjectionLocked();
       try {
-        return startSessionLocked(p, config, listener);
+        Core created = new Core(p, size[0], size[1], dpi);
+        core = created;
+        created.start();
+        return created;
       } catch (SecurityException | IllegalStateException first) {
-        // Android 14+ 的授权令牌可能只能用于一次 VirtualDisplay；重新走系统授权。
-        Log.w(TAG, "projection reuse failed, request new consent", first);
-        try { p.stop(); } catch (Throwable ignored) {}
-        if (projection == p) projection = null;
-        releaseVirtualDisplayLocked();
-        MediaProjection fresh = obtainProjectionLocked();
-        return startSessionLocked(fresh, config, listener);
+        if (attempt == 0 && projection == p) {
+          // Android 14+ 授权令牌可能只能创建一次 VirtualDisplay，换一份新授权重试。
+          Log.w(TAG, "projection core failed, request fresh consent", first);
+          try { p.stop(); } catch (Throwable ignored) {}
+          projection = null;
+          continue;
+        }
+        throw first;
       }
     }
+    throw new IllegalStateException("无法启动屏幕采集");
   }
 
-  private Session startSessionLocked(MediaProjection p, Config config, Listener listener)
-      throws Exception {
-    Session session = new Session(this.service, p, config, listener, new SurfaceAttacher() {
-      @Override public void attach(Surface surface, int width, int height, int dpi) {
-        synchronized (lock) {
-          if (virtualDisplay == null) {
-            virtualDisplay = p.createVirtualDisplay(
-                "YCodeCapture", width, height, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface, null, new Handler(Looper.getMainLooper()));
-            if (virtualDisplay == null) {
-              throw new IllegalStateException("无法创建屏幕采集显示");
-            }
-          } else {
-            virtualDisplay.resize(width, height, dpi);
-            virtualDisplay.setSurface(surface);
-          }
-        }
-      }
-    });
-    active = session;
-    session.start();
-    return session;
+  /** 开始编码配置指定的画面；只替换编码器，采集核心保持存活。 */
+  Session start(Config config, Listener listener) throws Exception {
+    synchronized (lock) {
+      if (active != null) stopSessionLocked(active);
+      Core c = ensureCoreLocked();
+      Session session = new Session(c, config, listener);
+      session.start();
+      active = session;
+      return session;
+    }
   }
 
   void stopSession(Session session) {
@@ -210,7 +246,6 @@ final class ScreenCaptureEngine {
       if (session == null) return;
       if (active == session) {
         active = null;
-        releaseVirtualDisplayLocked();
         session.stop();
       }
     }
@@ -218,7 +253,6 @@ final class ScreenCaptureEngine {
 
   private void stopSessionLocked(Session session) {
     if (active == session) active = null;
-    releaseVirtualDisplayLocked();
     session.stop();
   }
 
@@ -226,112 +260,98 @@ final class ScreenCaptureEngine {
     if (session != null) session.requestKeyframe();
   }
 
-  void shutdown() {
+  /** 从共享采集核心取一帧原始 RGBA 画面，与编码连接/参数完全无关。 */
+  RawFrame captureRaw(long barrierUs, int timeoutMs) throws Exception {
+    Core c;
     synchronized (lock) {
-      if (active != null) {
-        stopSessionLocked(active);
-      }
-      releaseVirtualDisplayLocked();
-      if (projection != null) {
-        final MediaProjection p = projection;
-        projection = null;
-        try { p.stop(); } catch (Throwable ignored) {}
-      }
-      if (consentPending) {
-        lock.notifyAll();
-      }
+      c = ensureCoreLocked();
+    }
+    return c.requestRaw(barrierUs, timeoutMs);
+  }
+
+  void shutdown() {
+    Session oldSession;
+    Core oldCore;
+    MediaProjection oldProjection;
+    synchronized (lock) {
+      oldSession = active;
+      active = null;
+      oldCore = core;
+      core = null;
+      oldProjection = projection;
+      projection = null;
+      if (oldSession != null) oldSession.fail("采集服务已停止");
+      if (oldSession != null) oldSession.stop();
+      if (oldCore != null) oldCore.stop();
+    }
+    if (oldProjection != null) {
+      try { oldProjection.stop(); } catch (Throwable ignored) {}
+    }
+    synchronized (lock) {
+      if (consentPending) lock.notifyAll();
     }
   }
 
-  interface SurfaceAttacher {
-    void attach(Surface surface, int width, int height, int dpi);
+  private static void joinQuietly(Thread t, long timeoutMs) {
+    if (t == null || t == Thread.currentThread()) return;
+    try { t.join(timeoutMs); } catch (InterruptedException ignored) {}
   }
 
-  /** 单次采集编码会话。配置切换时整体重建编码器与 EGL 管线。 */
-  static final class Session {
-    private final Config config;
+  /** 持久采集核心：原生分辨率虚拟显示 + SurfaceTexture + EGL 渲染线程。 */
+  static final class Core {
     private final MediaProjection projection;
-    private final Listener listener;
-    private final SurfaceAttacher attacher;
-    private final AtomicBoolean running = new AtomicBoolean(true);
+    private final int width;
+    private final int height;
+    private final Object monitor = new Object();
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean frameAvailable = new AtomicBoolean(false);
+    private final ArrayDeque<RawRequest> rawQueue = new ArrayDeque<RawRequest>();
 
-    private MediaCodec codec;
-    private Surface inputSurface;
-    private Thread renderThread;
-    private Thread drainThread;
-
-    private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
-    private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
-    private EGLSurface eglWindow = EGL14.EGL_NO_SURFACE;
-    private EGLSurface eglPbuffer = EGL14.EGL_NO_SURFACE;
-    private EGLConfig eglConfig;
-    private int program = 0;
-    private int textureId = 0;
-    private android.graphics.SurfaceTexture surfaceTexture;
-    private Surface virtualSurface;
-    private int uTexMatrix = -1;
-    private int uTex = -1;
-    private int aPos = -1;
-    private int aTex = -1;
     private final FloatBuffer quadPos;
     private final FloatBuffer quadTex;
-    private final AtomicBoolean frameAvailable = new AtomicBoolean(false);
-    private final Object csdLock = new Object();
-    private final ByteArrayOutputStream csd = new ByteArrayOutputStream();
-    private volatile int actualWidth;
-    private volatile int actualHeight;
-    private volatile boolean readySent = false;
-    private final String mime;
+    private final float[] texMatrix = new float[16];
 
-    Session(Context context, MediaProjection projection, Config config, Listener listener,
-        SurfaceAttacher attacher) throws Exception {
-      this.config = config;
+    private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
+    private EGLConfig eglConfig;
+    private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
+    private EGLSurface eglPbuffer = EGL14.EGL_NO_SURFACE;
+    private int program = 0;
+    private int aPos = -1;
+    private int aTex = -1;
+    private int uTexMatrix = -1;
+    private int uTex = -1;
+    private int textureId = 0;
+    private SurfaceTexture surfaceTexture;
+    private Surface virtualSurface;
+    private VirtualDisplay virtualDisplay;
+    private int fbo = 0;
+    private int fboTexture = 0;
+
+    private Session encoder;
+    private EGLSurface currentWindow = EGL14.EGL_NO_SURFACE;
+    private Thread renderThread;
+
+    private boolean hasTexture = false;
+    private long latestTsUs = 0;
+
+    Core(MediaProjection projection, int width, int height, int dpi) throws Exception {
       this.projection = projection;
-      this.listener = listener;
-      this.attacher = attacher;
-      this.actualWidth = config.width;
-      this.actualHeight = config.height;
-      this.mime = "hevc".equals(config.codec) ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+      this.width = width;
+      this.height = height;
+      Matrix.setIdentityM(texMatrix, 0);
       quadPos = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
       quadPos.put(new float[] {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f}).position(0);
       quadTex = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
       quadTex.put(new float[] {0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f}).position(0);
       try {
-        setup(context);
-      } catch (Throwable t) {
-        cleanup();
+        setup(projection, dpi);
+      } catch (Exception t) {
+        cleanupSetup();
         throw t;
       }
     }
 
-    private void setup(Context context) throws Exception {
-      codec = MediaCodec.createEncoderByType(mime);
-      MediaFormat format = MediaFormat.createVideoFormat(mime, config.width, config.height);
-      format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-          MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-      format.setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps);
-      format.setInteger(MediaFormat.KEY_FRAME_RATE, config.fps);
-      format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-      try {
-        MediaCodecInfo.CodecCapabilities caps = codec.getCodecInfo().getCapabilitiesForType(mime);
-        if (caps.getEncoderCapabilities().isBitrateModeSupported(
-            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
-          format.setInteger(MediaFormat.KEY_BITRATE_MODE,
-              MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-        }
-      } catch (Throwable ignored) {}
-      try {
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-      } catch (IllegalArgumentException e) {
-        // 某些编码器不支持显式码率模式，退回默认 VBR。
-        format.setInteger(MediaFormat.KEY_BITRATE_MODE,
-            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-      }
-      inputSurface = codec.createInputSurface();
-      codec.start();
-
-      // 在当前线程建立 EGL 上下文与 SurfaceTexture，再把上下文交给渲染线程。
+    private void setup(MediaProjection p, int dpi) throws Exception {
       eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
       if (eglDisplay == EGL14.EGL_NO_DISPLAY) throw new IllegalStateException("EGL display unavailable");
       int[] version = new int[2];
@@ -347,7 +367,6 @@ final class ScreenCaptureEngine {
       if (!EGL14.eglMakeCurrent(eglDisplay, eglPbuffer, eglPbuffer, eglContext)) {
         throw new IllegalStateException("EGL makeCurrent failed");
       }
-
       int[] textures = new int[1];
       GLES20.glGenTextures(1, textures, 0);
       textureId = textures[0];
@@ -356,26 +375,27 @@ final class ScreenCaptureEngine {
       GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
       GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
       GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-
-      surfaceTexture = new android.graphics.SurfaceTexture(textureId);
-      surfaceTexture.setDefaultBufferSize(config.width, config.height);
-      surfaceTexture.setOnFrameAvailableListener(new android.graphics.SurfaceTexture.OnFrameAvailableListener() {
-        @Override public void onFrameAvailable(android.graphics.SurfaceTexture st) {
-          frameAvailable.set(true);
-        }
-      });
-      virtualSurface = new Surface(surfaceTexture);
       compileProgram();
 
-      eglWindow = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, inputSurface,
-          new int[] {EGL14.EGL_NONE}, 0);
-      if (eglWindow == EGL14.EGL_NO_SURFACE) throw new IllegalStateException("EGL window surface failed");
-      if (!EGL14.eglMakeCurrent(eglDisplay, eglWindow, eglWindow, eglContext)) {
-        throw new IllegalStateException("EGL encoder surface failed");
-      }
-
-      int dpi = context.getResources().getDisplayMetrics().densityDpi;
-      attacher.attach(virtualSurface, config.width, config.height, dpi);
+      surfaceTexture = new SurfaceTexture(textureId);
+      surfaceTexture.setDefaultBufferSize(width, height);
+      // 采集核心运行在没有 Looper 的线程上，单参数监听会让首帧后不再收到帧回调，画面冻结在初始帧；
+      // 显式绑定主线程 Looper 才能持续收到新帧回调，让原始截图和视频编码共享同一份实时画面。
+      surfaceTexture.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener() {
+        @Override public void onFrameAvailable(SurfaceTexture st) {
+          synchronized (monitor) {
+            frameAvailable.set(true);
+            monitor.notifyAll();
+          }
+        }
+      }, new Handler(Looper.getMainLooper()));
+      virtualSurface = new Surface(surfaceTexture);
+      virtualDisplay = p.createVirtualDisplay(
+          "YCodeCapture", width, height, dpi,
+          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+          virtualSurface, null, new Handler(Looper.getMainLooper()));
+      if (virtualDisplay == null) throw new IllegalStateException("无法创建屏幕采集显示");
+      EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
     }
 
     private EGLConfig chooseConfig() throws Exception {
@@ -436,16 +456,425 @@ final class ScreenCaptureEngine {
     }
 
     void start() {
-      // 在 setup 线程释放 EGL 当前上下文，交给渲染线程重新绑定。
-      EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+      running.set(true);
       renderThread = new Thread(new Runnable() {
         @Override public void run() { renderLoop(); }
       }, "ycode-capture-render");
       renderThread.start();
+    }
+
+    boolean isRunning() {
+      return running.get();
+    }
+
+    /** 编码线程调用：为当前编码器的输入 Surface 创建 EGL 窗口并登记。 */
+    EGLSurface attachEncoder(Surface inputSurface) throws Exception {
+      EGLSurface window = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, inputSurface,
+          new int[] {EGL14.EGL_NONE}, 0);
+      if (window == EGL14.EGL_NO_SURFACE) throw new IllegalStateException("EGL encoder surface failed");
+      return window;
+    }
+
+    void setEncoder(Session session, EGLSurface window) {
+      synchronized (monitor) {
+        encoder = session;
+        monitor.notifyAll();
+      }
+    }
+
+    RawFrame requestRaw(long barrierUs, int timeoutMs) throws Exception {
+      RawRequest request = new RawRequest(barrierUs, timeoutMs);
+      synchronized (monitor) {
+        if (!running.get()) throw new IllegalStateException("屏幕采集尚未就绪");
+        rawQueue.add(request);
+        monitor.notifyAll();
+      }
+      synchronized (request) {
+        long waitMs = Math.max(100L, timeoutMs) + 2500L;
+        long deadline = System.currentTimeMillis() + waitMs;
+        while (!request.done) {
+          long left = deadline - System.currentTimeMillis();
+          if (left <= 0) break;
+          try { request.wait(left); } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            break;
+          }
+        }
+        if (!request.done) throw new IllegalStateException("等待手机原始画面超时");
+        if (request.error != null) throw new IllegalStateException(request.error);
+        return request.frame;
+      }
+    }
+
+    private static final class RawRequest {
+      final long barrierUs;
+      final long deadlineNs;
+      RawFrame frame;
+      String error;
+      boolean done;
+      RawRequest(long barrierUs, int timeoutMs) {
+        this.barrierUs = barrierUs;
+        this.deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(50, timeoutMs));
+      }
+      void complete(RawFrame frame) {
+        this.frame = frame;
+        this.done = true;
+        synchronized (this) { notifyAll(); }
+      }
+      void fail(String error) {
+        this.error = error;
+        this.done = true;
+        synchronized (this) { notifyAll(); }
+      }
+    }
+
+    private void renderLoop() {
+      try {
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglPbuffer, eglPbuffer, eglContext)) {
+          throw new IllegalStateException("render EGL makeCurrent failed");
+        }
+        long nextEncodeNs = System.nanoTime();
+        while (running.get()) {
+          Session enc;
+          synchronized (monitor) { enc = encoder; }
+          if (enc != null && !enc.isRunning()) {
+            detachEncoder(enc);
+            enc = null;
+          }
+          if (frameAvailable.getAndSet(false)) {
+            try {
+              surfaceTexture.updateTexImage();
+              surfaceTexture.getTransformMatrix(texMatrix);
+              long ts = surfaceTexture.getTimestamp();
+              latestTsUs = ts > 0 ? ts / 1000L : System.nanoTime() / 1000L;
+              hasTexture = true;
+            } catch (Throwable t) {
+              Log.w(TAG, "updateTexImage failed", t);
+            }
+          }
+          RawRequest[] pending;
+          synchronized (monitor) { pending = rawQueue.toArray(new RawRequest[0]); }
+          processRawRequests(pending);
+          if (enc != null && enc.isRunning()) {
+            long now = System.nanoTime();
+            if (now >= nextEncodeNs) {
+              drawEncoder(enc);
+              long intervalNs = 1_000_000_000L / Math.max(1, enc.config.fps);
+              nextEncodeNs += intervalNs;
+              if (nextEncodeNs < now - intervalNs * 4) nextEncodeNs = now + intervalNs;
+            }
+          }
+          long waitMs = 50L;
+          if (enc != null && enc.isRunning()) {
+            long leftNs = nextEncodeNs - System.nanoTime();
+            long leftMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(leftNs));
+            waitMs = Math.min(waitMs, leftMs);
+          }
+          synchronized (monitor) {
+            if (!running.get()) break;
+            if (frameAvailable.get()) continue;
+            if (encoder != null && !encoder.isRunning()) continue;
+            try { monitor.wait(Math.max(1L, waitMs)); } catch (InterruptedException ignored) {}
+          }
+        }
+      } catch (Throwable t) {
+        if (running.get()) {
+          Log.e(TAG, "render loop failed", t);
+          failPending("原始画面获取失败: " + t.getMessage());
+        }
+      } finally {
+        Session enc;
+        synchronized (monitor) { enc = encoder; }
+        if (enc != null) {
+          Session current = enc;
+          detachEncoderOnRenderThread(current);
+        }
+        failPending("屏幕采集已停止");
+        cleanupRender();
+        running.set(false);
+      }
+    }
+
+    private void detachEncoder(Session session) {
+      detachEncoderOnRenderThread(session);
+    }
+
+    private void detachEncoderOnRenderThread(Session session) {
+      synchronized (monitor) {
+        if (encoder == session) encoder = null;
+      }
+      // 当前窗口可能已经切回共享 pbuffer；无论当前窗口是什么，都必须解绑并销毁这个编码器自己的窗口。
+      if (currentWindow != EGL14.EGL_NO_SURFACE) {
+        try {
+          EGL14.eglMakeCurrent(eglDisplay, eglPbuffer, eglPbuffer, eglContext);
+        } catch (Throwable ignored) {}
+        currentWindow = EGL14.EGL_NO_SURFACE;
+      }
+      if (session.eglWindow != EGL14.EGL_NO_SURFACE) {
+        try { EGL14.eglDestroySurface(eglDisplay, session.eglWindow); } catch (Throwable ignored) {}
+        session.eglWindow = EGL14.EGL_NO_SURFACE;
+      }
+      session.detached.countDown();
+      synchronized (monitor) { monitor.notifyAll(); }
+    }
+
+    private void drawTexture(float[] matrix) {
+      GLES20.glUseProgram(program);
+      GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+      GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId);
+      GLES20.glUniform1i(uTex, 0);
+      GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, matrix, 0);
+      GLES20.glEnableVertexAttribArray(aPos);
+      GLES20.glEnableVertexAttribArray(aTex);
+      quadPos.position(0);
+      quadTex.position(0);
+      GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quadPos);
+      GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 0, quadTex);
+      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+      GLES20.glDisableVertexAttribArray(aPos);
+      GLES20.glDisableVertexAttribArray(aTex);
+    }
+
+    private void drawEncoder(Session session) {
+      try {
+        if (currentWindow != session.eglWindow) {
+          if (!EGL14.eglMakeCurrent(eglDisplay, session.eglWindow, session.eglWindow, eglContext)) {
+            throw new IllegalStateException("render EGL makeCurrent failed");
+          }
+          currentWindow = session.eglWindow;
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, session.config.width, session.config.height);
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        if (hasTexture) drawTexture(texMatrix);
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, session.eglWindow, System.nanoTime());
+        if (!EGL14.eglSwapBuffers(eglDisplay, session.eglWindow)) {
+          throw new IllegalStateException("eglSwapBuffers failed");
+        }
+      } catch (Throwable t) {
+        if (running.get()) {
+          Log.e(TAG, "encoder render failed", t);
+          session.fail("采集渲染失败: " + t.getMessage());
+        }
+      }
+    }
+
+    private void processRawRequests(RawRequest[] pending) {
+      if (pending.length == 0) return;
+      long now = System.nanoTime();
+      for (RawRequest req : pending) {
+        if (req.done) {
+          synchronized (monitor) { rawQueue.remove(req); }
+          continue;
+        }
+        if (!hasTexture) {
+          if (now >= req.deadlineNs) {
+            synchronized (monitor) { rawQueue.remove(req); }
+            req.fail("手机尚未产生可用的画面，请点亮手机后重试");
+          }
+          continue;
+        }
+        boolean met = req.barrierUs <= 0 || latestTsUs >= req.barrierUs;
+        boolean expired = now >= req.deadlineNs;
+        if (met || expired) {
+          try {
+            RawFrame frame = grabRawFrame(met);
+            synchronized (monitor) { rawQueue.remove(req); }
+            req.complete(frame);
+          } catch (Throwable t) {
+            synchronized (monitor) { rawQueue.remove(req); }
+            req.fail("读取原始画面失败: " + t.getMessage());
+          }
+        }
+      }
+    }
+
+    private RawFrame grabRawFrame(boolean fresh) throws Exception {
+      if (fbo == 0) {
+        int[] textures = new int[1];
+        GLES20.glGenTextures(1, textures, 0);
+        fboTexture = textures[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexture);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        int[] framebuffers = new int[1];
+        GLES20.glGenFramebuffers(1, framebuffers, 0);
+        fbo = framebuffers[0];
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, fboTexture, 0);
+        int status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+          throw new IllegalStateException("FBO incomplete: " + status);
+        }
+      }
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+      GLES20.glViewport(0, 0, width, height);
+      GLES20.glClearColor(0f, 0f, 0f, 1f);
+      GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+      drawTexture(texMatrix);
+      int size = width * height * 4;
+      ByteBuffer pixels = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder());
+      GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 4);
+      GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+      pixels.position(0);
+      byte[] raw = new byte[size];
+      pixels.get(raw);
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+      // GL 的行序自下而上，PNG 与截图坐标都使用自上而下，这里按行翻正。
+      byte[] flipped = new byte[size];
+      int rowBytes = width * 4;
+      for (int y = 0; y < height; y++) {
+        System.arraycopy(raw, y * rowBytes, flipped, (height - 1 - y) * rowBytes, rowBytes);
+      }
+      return new RawFrame(width, height, flipped, latestTsUs, fresh);
+    }
+
+    private void failPending(String message) {
+      RawRequest[] pending;
+      synchronized (monitor) {
+        pending = rawQueue.toArray(new RawRequest[0]);
+        rawQueue.clear();
+      }
+      for (RawRequest req : pending) {
+        if (!req.done) req.fail(message);
+      }
+    }
+
+    void signalFailure(String message) {
+      running.set(false);
+      failPending(message);
+      synchronized (monitor) { monitor.notifyAll(); }
+    }
+
+    void stopIfSignaled() {
+      joinQuietly(renderThread, 2000);
+    }
+
+    void stop() {
+      if (!running.get()) {
+        // 可能还没 start 或已经由失败路径退出；确保资源仍被回收。
+        if (renderThread != null && renderThread.isAlive()) joinQuietly(renderThread, 2000);
+        else cleanupSetup();
+        return;
+      }
+      running.set(false);
+      synchronized (monitor) { monitor.notifyAll(); }
+      joinQuietly(renderThread, 2500);
+    }
+
+    private void cleanupRender() {
+      try {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+          EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+        }
+      } catch (Throwable ignored) {}
+      try { if (fbo != 0) GLES20.glDeleteFramebuffers(1, new int[] {fbo}, 0); } catch (Throwable ignored) {}
+      try { if (fboTexture != 0) GLES20.glDeleteTextures(1, new int[] {fboTexture}, 0); } catch (Throwable ignored) {}
+      try { if (textureId != 0) GLES20.glDeleteTextures(1, new int[] {textureId}, 0); } catch (Throwable ignored) {}
+      cleanupSetup();
+    }
+
+    private void cleanupSetup() {
+      try { if (virtualDisplay != null) { virtualDisplay.setSurface(null); virtualDisplay.release(); } } catch (Throwable ignored) {}
+      virtualDisplay = null;
+      try { if (surfaceTexture != null) surfaceTexture.release(); } catch (Throwable ignored) {}
+      surfaceTexture = null;
+      try { if (virtualSurface != null) virtualSurface.release(); } catch (Throwable ignored) {}
+      virtualSurface = null;
+      try {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+          if (eglPbuffer != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(eglDisplay, eglPbuffer);
+            eglPbuffer = EGL14.EGL_NO_SURFACE;
+          }
+          if (eglContext != EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglDestroyContext(eglDisplay, eglContext);
+            eglContext = EGL14.EGL_NO_CONTEXT;
+          }
+          EGL14.eglTerminate(eglDisplay);
+          eglDisplay = EGL14.EGL_NO_DISPLAY;
+        }
+      } catch (Throwable ignored) {}
+    }
+  }
+
+  /** 单个视频编码会话：只持有 MediaCodec 和输出线程，不拥有采集核心。 */
+  static final class Session {
+    final Config config;
+    private final Core core;
+    private final Listener listener;
+    private final AtomicBoolean running = new AtomicBoolean(true);
+    final CountDownLatch detached = new CountDownLatch(1);
+
+    private MediaCodec codec;
+    private Surface inputSurface;
+    volatile EGLSurface eglWindow = EGL14.EGL_NO_SURFACE;
+    private Thread drainThread;
+    private final Object csdLock = new Object();
+    private final ByteArrayOutputStream csd = new ByteArrayOutputStream();
+    private volatile int actualWidth;
+    private volatile int actualHeight;
+    private volatile boolean readySent = false;
+    private final String mime;
+
+    Session(Core core, Config config, Listener listener) throws Exception {
+      this.core = core;
+      this.config = config;
+      this.listener = listener;
+      this.actualWidth = config.width;
+      this.actualHeight = config.height;
+      this.mime = "hevc".equals(config.codec) ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+      try {
+        setup();
+      } catch (Exception t) {
+        cleanupCodec();
+        throw t;
+      }
+    }
+
+    private void setup() throws Exception {
+      codec = MediaCodec.createEncoderByType(mime);
+      MediaFormat format = MediaFormat.createVideoFormat(mime, config.width, config.height);
+      format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+          MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+      format.setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps);
+      format.setInteger(MediaFormat.KEY_FRAME_RATE, config.fps);
+      format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+      try {
+        MediaCodecInfo.CodecCapabilities caps = codec.getCodecInfo().getCapabilitiesForType(mime);
+        if (caps.getEncoderCapabilities().isBitrateModeSupported(
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+          format.setInteger(MediaFormat.KEY_BITRATE_MODE,
+              MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+        }
+      } catch (Throwable ignored) {}
+      try {
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+      } catch (IllegalArgumentException e) {
+        // 某些编码器不支持显式码率模式，退回默认 VBR。
+        format.setInteger(MediaFormat.KEY_BITRATE_MODE,
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+      }
+      inputSurface = codec.createInputSurface();
+      codec.start();
+    }
+
+    void start() throws Exception {
+      eglWindow = core.attachEncoder(inputSurface);
+      core.setEncoder(this, eglWindow);
       drainThread = new Thread(new Runnable() {
         @Override public void run() { drainLoop(); }
       }, "ycode-capture-drain");
       drainThread.start();
+    }
+
+    boolean isRunning() {
+      return running.get();
     }
 
     void requestKeyframe() {
@@ -457,64 +886,6 @@ final class ScreenCaptureEngine {
         current.setParameters(params);
       } catch (Throwable t) {
         Log.w(TAG, "request sync frame failed", t);
-      }
-    }
-
-    private void renderLoop() {
-      try {
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglWindow, eglWindow, eglContext)) {
-          throw new IllegalStateException("render EGL makeCurrent failed");
-        }
-        GLES20.glViewport(0, 0, config.width, config.height);
-        GLES20.glUseProgram(program);
-        float[] matrix = new float[16];
-        boolean hasTexture = false;
-        long intervalNs = 1_000_000_000L / Math.max(1, config.fps);
-        long nextFrame = System.nanoTime();
-        while (running.get()) {
-          if (frameAvailable.getAndSet(false)) {
-            surfaceTexture.updateTexImage();
-            surfaceTexture.getTransformMatrix(matrix);
-            hasTexture = true;
-          }
-          GLES20.glClearColor(0f, 0f, 0f, 1f);
-          GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-          if (hasTexture) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId);
-            GLES20.glUniform1i(uTex, 0);
-            GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, matrix, 0);
-            GLES20.glEnableVertexAttribArray(aPos);
-            GLES20.glEnableVertexAttribArray(aTex);
-            quadPos.position(0);
-            quadTex.position(0);
-            GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quadPos);
-            GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 0, quadTex);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            GLES20.glDisableVertexAttribArray(aPos);
-            GLES20.glDisableVertexAttribArray(aTex);
-          }
-          long presentationNs = System.nanoTime();
-          EGLExt.eglPresentationTimeANDROID(eglDisplay, eglWindow, presentationNs);
-          if (!EGL14.eglSwapBuffers(eglDisplay, eglWindow)) {
-            throw new IllegalStateException("eglSwapBuffers failed");
-          }
-          nextFrame += intervalNs;
-          long sleepNs = nextFrame - System.nanoTime();
-          if (sleepNs > 0) {
-            LockSupport.parkNanos(Math.min(sleepNs, intervalNs));
-          } else if (sleepNs < -intervalNs * 4) {
-            // 长时间卡顿后不要疯狂补帧，从当前时间重新对齐。
-            nextFrame = System.nanoTime();
-          }
-        }
-      } catch (Throwable t) {
-        if (running.get()) {
-          Log.e(TAG, "render loop failed", t);
-          listener.onError("采集渲染失败: " + t.getMessage());
-        }
-      } finally {
-        running.set(false);
       }
     }
 
@@ -543,8 +914,8 @@ final class ScreenCaptureEngine {
               buffer.limit(info.offset + info.size);
               buffer.get(data);
               boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-              boolean config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-              if (config) {
+              boolean configFlag = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+              if (configFlag) {
                 appendCsd(normalizeAnnexB(data));
               } else {
                 byte[] annexB = normalizeAnnexB(data);
@@ -558,7 +929,7 @@ final class ScreenCaptureEngine {
                     annexB = joined;
                   }
                 }
-                listener.onFrame(key, info.presentationTimeUs, annexB);
+                if (running.get()) listener.onFrame(key, info.presentationTimeUs, annexB);
               }
             }
             codec.releaseOutputBuffer(index, false);
@@ -567,7 +938,7 @@ final class ScreenCaptureEngine {
       } catch (Throwable t) {
         if (running.get()) {
           Log.e(TAG, "encoder drain failed", t);
-          listener.onError("编码输出失败: " + t.getMessage());
+          fail("编码输出失败: " + t.getMessage());
         }
       }
     }
@@ -575,7 +946,9 @@ final class ScreenCaptureEngine {
     private void sendReadyOnce() {
       if (readySent) return;
       readySent = true;
-      listener.onReady(new Meta(actualWidth, actualHeight, config.codec, config.fps, config.bitrateBps));
+      if (running.get()) {
+        listener.onReady(new Meta(actualWidth, actualHeight, config.codec, config.fps, config.bitrateBps));
+      }
     }
 
     private void collectCsd(MediaFormat fmt) {
@@ -600,9 +973,7 @@ final class ScreenCaptureEngine {
     }
 
     private byte[] currentCsd() {
-      synchronized (csdLock) {
-        return csd.toByteArray();
-      }
+      synchronized (csdLock) { return csd.toByteArray(); }
     }
 
     private static boolean startsWithStartCode(byte[] data) {
@@ -632,50 +1003,23 @@ final class ScreenCaptureEngine {
     }
 
     void fail(String message) {
-      if (running.get()) {
-        listener.onError(message);
+      if (running.compareAndSet(true, false)) {
+        try { listener.onError(message); } catch (Throwable ignored) {}
       }
-      running.set(false);
+      synchronized (core.monitor) { core.monitor.notifyAll(); }
     }
 
     void stop() {
       running.set(false);
-      try { if (drainThread != null) drainThread.interrupt(); } catch (Throwable ignored) {}
-      try { if (renderThread != null) renderThread.interrupt(); } catch (Throwable ignored) {}
-      joinQuietly(renderThread, 1500);
+      synchronized (core.monitor) { core.monitor.notifyAll(); }
+      try { detached.await(2000, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
       joinQuietly(drainThread, 1500);
-      cleanup();
+      cleanupCodec();
     }
 
-    private static void joinQuietly(Thread t, long timeoutMs) {
-      if (t == null || t == Thread.currentThread()) return;
-      try { t.join(timeoutMs); } catch (InterruptedException ignored) {}
-    }
-
-    private void cleanup() {
-      // 清理线程内可能仍持有 EGL 上下文；先切到当前线程再释放。
-      try {
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-          EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-          if (eglWindow != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroySurface(eglDisplay, eglWindow);
-            eglWindow = EGL14.EGL_NO_SURFACE;
-          }
-          if (eglPbuffer != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroySurface(eglDisplay, eglPbuffer);
-            eglPbuffer = EGL14.EGL_NO_SURFACE;
-          }
-          if (eglContext != EGL14.EGL_NO_CONTEXT) {
-            EGL14.eglDestroyContext(eglDisplay, eglContext);
-            eglContext = EGL14.EGL_NO_CONTEXT;
-          }
-          EGL14.eglTerminate(eglDisplay);
-          eglDisplay = EGL14.EGL_NO_DISPLAY;
-        }
-      } catch (Throwable ignored) {}
-      try { if (surfaceTexture != null) surfaceTexture.release(); } catch (Throwable ignored) {}
-      try { if (virtualSurface != null) virtualSurface.release(); } catch (Throwable ignored) {}
+    private void cleanupCodec() {
       try { if (inputSurface != null) inputSurface.release(); } catch (Throwable ignored) {}
+      inputSurface = null;
       try {
         if (codec != null) {
           try { codec.stop(); } catch (Throwable ignored) {}

@@ -56,6 +56,8 @@ const COMMAND_TIMEOUT_MS = 15_000;
 /** watcher 意外断开后的重连退避：初始值与上限。 */
 const DEFAULT_STREAM_RECONNECT_INITIAL_MS = 500;
 const DEFAULT_STREAM_RECONNECT_MAX_MS = 5_000;
+/** 预览收到视频帧时刷新实测参数的间隔：只在可见预览真正收帧时触发，隐藏后停止。 */
+const STREAM_TELEMETRY_REFRESH_INTERVAL_MS = 1_000;
 
 export interface PhoneConnectRuntimeOptions {
   /** 解析到的 `mcl` 二进制路径（main 经 ZCODE_PHONE_CONNECT_BINARY 下发）；undefined 表示未内置。 */
@@ -113,6 +115,7 @@ export function createPhoneConnectRuntime(
   let lastHandledStopSeq: number | null = null;
   // stream watcher：由独立控制器管理订阅计数、重连、meta 闸门与 socket 生命周期。
   let stream!: PhoneConnectStreamController;
+  let lastTelemetryRefreshAt = 0;
   const onDidChangeStatus = new Emitter<PhoneConnectStatus>();
   const onVideo = new Emitter<PhoneConnectVideoChunk>();
 
@@ -220,7 +223,19 @@ export function createPhoneConnectRuntime(
       logger.info("stream meta 更新", { ...meta });
       void refreshFromDaemon();
     },
-    onVideo: (chunk) => onVideo.fire(chunk),
+    onVideo: (chunk) => {
+      // 实测帧率/码率由 daemon 按帧累计，apply 返回时首帧尚未到达；可见预览
+      // 收帧期间按秒补拉状态，才能把真实输出更新到界面，隐藏后自然不会触发。
+      const now = Date.now();
+      if (
+        status.streamConfig !== undefined &&
+        now - lastTelemetryRefreshAt >= STREAM_TELEMETRY_REFRESH_INTERVAL_MS
+      ) {
+        lastTelemetryRefreshAt = now;
+        void refreshFromDaemon();
+      }
+      onVideo.fire(chunk);
+    },
     reconnectInitialMs: streamReconnectInitialMs,
     reconnectMaxMs: streamReconnectMaxMs,
   });

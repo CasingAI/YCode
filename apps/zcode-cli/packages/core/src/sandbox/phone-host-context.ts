@@ -36,7 +36,7 @@ const NAV_MAP: Record<string, string> = {
   recents: "menu",
 };
 
-export type SandboxPhoneFreshness = boolean | "degraded";
+export type SandboxPhoneFreshness = boolean;
 
 export interface SandboxPhoneImage {
   png_b64: string;
@@ -299,9 +299,10 @@ export function createSandboxPhoneHost(
     for (;;) {
       const reply = await send({ command: "status" });
       if (!reply.ok) throw replyError(reply, "status");
-      const stream = asRecord(reply.stream);
-      const width = positiveInteger(stream?.width);
-      const height = positiveInteger(stream?.height);
+      // 坐标与分辨率基准是手机原始显示分辨率，不是预览编码流分辨率。
+      const display = asRecord(reply.display);
+      const width = positiveInteger(display?.width);
+      const height = positiveInteger(display?.height);
       if (width !== undefined && height !== undefined) {
         changed = noteResolution(width, height) || changed;
         return { width, height, changed };
@@ -434,9 +435,7 @@ export function createSandboxPhoneHost(
   }
 
   function normalizeFreshness(value: unknown): SandboxPhoneFreshness {
-    if (value === true) return true;
-    if (value === "degraded") return "degraded";
-    return false;
+    return value === true;
   }
 
   async function capture(
@@ -677,7 +676,7 @@ export function createSandboxPhoneHost(
     const resolution = await queryResolution();
     const reply = await send({ command: "start-app", package: pkg });
     if (!reply.ok) throw replyError(reply, "start-app");
-    // start-app 无输入时刻屏障：不带 barrier 的 capture 由 daemon 走 request-idr 降级等待。
+    // start-app 无输入时刻屏障：原始画面通道直接取当前帧（fresh: true），不等视频关键帧。
     const result = await capture(resolution);
     return { image: result.image, fresh: result.fresh };
   }

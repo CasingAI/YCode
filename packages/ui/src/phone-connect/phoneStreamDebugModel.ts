@@ -11,8 +11,8 @@ export interface PhoneStreamDebugDraft {
 
 /** 默认画面参数（与手机服务保持一致）。 */
 export const DEFAULT_STREAM_TARGET: PhoneConnectStreamTargetConfig = {
-  width: 1080,
-  height: 2400,
+  width: 360,
+  height: 800,
   bitrateKbps: 0,
   codec: "auto",
   fps: 60,
@@ -117,7 +117,7 @@ export function parseStreamDraft(draft: PhoneStreamDebugDraft): ParsedStreamDraf
   if (draft.codec !== "auto" && draft.codec !== "h264" && draft.codec !== "hevc") {
     return { config: null, errorId: "phoneStreamDebug.error.codec" };
   }
-  if (fps < 10 || fps > 60) {
+  if (fps < 1 || fps > 60) {
     return { config: null, errorId: "phoneStreamDebug.error.fpsRange" };
   }
   return {

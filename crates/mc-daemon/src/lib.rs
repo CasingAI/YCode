@@ -26,6 +26,7 @@ pub mod mirror_screenshot;
 pub mod native_mirror;
 pub mod native_send;
 pub mod platform;
+pub mod raw_capture;
 pub mod receive_probe;
 
 /// Registry Run key that launches user processes at logon (Windows).

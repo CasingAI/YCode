@@ -144,7 +144,10 @@ export function createPhoneConnectServiceMethods(
       deps.bumpStateEpoch();
       let reply: ControlReply;
       try {
-        reply = await ports.sendCommand(hostCommand("reset-stream-config"), COMMAND_TIMEOUT_MS);
+        reply = await ports.sendCommand(
+          hostCommand("reset-stream-config"),
+          APPLY_STREAM_CONFIG_TIMEOUT_MS,
+        );
       } catch (cause: unknown) {
         await deps.refreshFromDaemon();
         throw new Error(cause instanceof Error ? cause.message : String(cause));

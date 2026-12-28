@@ -47,7 +47,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | --- | --- |
 | `await devices()` | List discovered phones as `{ hash, name }` (no `did`) |
 | `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
-| `await phone.movePointer(x, y)` | Validate phone pixel coordinates, move the pointer, return `{ image, position }` |
+| `await phone.movePointer(x, y)` | Validate phone native-display pixel coordinates, move the pointer, return `{ image, position }` |
 | `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |
 | `await phone.longPressPointer(position, ms?)` | Long-press at the handle; optional duration in milliseconds |
 | `await phone.swipe(fromPosition, toPosition, ms?)` | Swipe between two handles on the same device and resolution |
@@ -62,21 +62,21 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 ### Images and freshness
 
 - `image` is `{ bytes: Uint8Array, mimeType: "image/png", width, height }`. Pass it straight to `emitImage(image)`.
-- `fresh` is `true` when the frame is at or after the input barrier, `false` when waiting timed out and the newest frame was returned, and `"degraded"` when the daemon requested a fresh IDR because no PTS barrier was available.
+- `fresh` is `true` when the frame is the current raw display frame (no barrier) or at/after the input barrier, and `false` when waiting timed out and the newest raw frame was returned. Captures come from the raw uncompressed display channel, independent of the preview stream, codec parameters, or keyframes.
 - If `fresh` is `false` for a just-performed action, capture again or repeat the action rather than assuming the old frame shows the result.
 
 ### Pointer handles
 
 - Coordinates cannot be tapped directly. Call `movePointer(x, y)` first to get `position` (an opaque 32-hex string), then pass it to `clickPointer`, `longPressPointer`, or `swipe`.
 - A handle expires after 60 seconds and is bound to the session, device, and resolution.
-- Resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`). Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
+- Native display resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`); changing only the preview stream resolution does not affect coordinates or existing handles. Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
 - `swipe` requires two handles from the same device and resolution.
 - `pressKey` supports `enter`, `backspace`, `delete`, `dpad-up`, `dpad-down`, `dpad-left`, `dpad-right`, `dpad-center`.
 
 ## Operating rules
 
 - Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
-- Coordinates are phone pixels. Use the returned image's `width` and `height` to scale from a normalized position.
+- Coordinates are phone native-display pixels. Use the returned image's `width` and `height` to scale from a normalized position.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
 - If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone tab in the side pane). Explain what happened and ask before continuing phone operations.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.

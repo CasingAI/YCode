@@ -7,7 +7,7 @@
 // 一行 JSON 回复出。连接短命，不持有流；daemon 未启动时给明确中文提示。
 
 import { spawn } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,13 +26,25 @@ export interface SendPhoneCommandOptions {
   timeoutMs?: number;
 }
 
+export type PhoneDaemonFailureReason =
+  | "endpoint-missing"
+  | "connect-failed"
+  | "timeout"
+  | "socket"
+  | "protocol";
+
+export type PhoneDaemonProbe = "alive" | "unreachable" | "unresponsive";
+
 export class PhoneDaemonClientError extends Error {
   readonly code: string;
+  /** 区分“端点不存在/连接被拒绝”和服务“已连上但未及时响应”。 */
+  readonly reason?: PhoneDaemonFailureReason;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, reason?: PhoneDaemonFailureReason) {
     super(message);
     this.name = "PhoneDaemonClientError";
     this.code = code;
+    this.reason = reason;
   }
 }
 
@@ -97,10 +109,15 @@ export async function sendPhoneCommand(
   const timeoutMs = options.timeoutMs ?? CONTROL_TIMEOUT_MS;
   const endpoint = await readPhoneControlEndpoint(env);
   if (!endpoint) {
-    throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", DAEMON_UNAVAILABLE_MESSAGE);
+    throw new PhoneDaemonClientError(
+      "PHONE_DAEMON_UNAVAILABLE",
+      DAEMON_UNAVAILABLE_MESSAGE,
+      "endpoint-missing",
+    );
   }
   return new Promise<PhoneControlReply>((resolve, reject) => {
     let settled = false;
+    let connected = false;
     let buffer = "";
     const socket = "tcp" in endpoint
       ? connect({ host: "127.0.0.1", port: endpoint.tcp.port })
@@ -118,12 +135,14 @@ export async function sendPhoneCommand(
         new PhoneDaemonClientError(
           "PHONE_DAEMON_UNAVAILABLE",
           "手机互联服务响应超时：请确认桌面端手机互联面板处于打开状态后重试。",
+          "timeout",
         ),
       );
     }, timeoutMs);
     timer.unref?.();
     socket.setEncoding("utf8");
     socket.on("connect", () => {
+      connected = true;
       const payload = "tcp" in endpoint
         ? `${endpoint.tcp.token}\n${JSON.stringify(command)}\n`
         : `${JSON.stringify(command)}\n`;
@@ -138,6 +157,7 @@ export async function sendPhoneCommand(
             new PhoneDaemonClientError(
               "PHONE_DAEMON_PROTOCOL",
               "手机互联服务回复过长，无法解析。",
+              "protocol",
             ),
           );
         }
@@ -149,7 +169,11 @@ export async function sendPhoneCommand(
         parsed = JSON.parse(line);
       } catch {
         finish(
-          new PhoneDaemonClientError("PHONE_DAEMON_PROTOCOL", "手机互联服务回复无法解析。"),
+          new PhoneDaemonClientError(
+            "PHONE_DAEMON_PROTOCOL",
+            "手机互联服务回复无法解析。",
+            "protocol",
+          ),
         );
         return;
       }
@@ -160,27 +184,38 @@ export async function sendPhoneCommand(
         typeof (parsed as { ok?: unknown }).ok !== "boolean"
       ) {
         finish(
-          new PhoneDaemonClientError("PHONE_DAEMON_PROTOCOL", "手机互联服务回复格式不正确。"),
+          new PhoneDaemonClientError(
+            "PHONE_DAEMON_PROTOCOL",
+            "手机互联服务回复格式不正确。",
+            "protocol",
+          ),
         );
         return;
       }
       finish(undefined, parsed as PhoneControlReply);
     });
     socket.on("error", (error: NodeJS.ErrnoException) => {
+      const unreachable = error.code === "ENOENT" || error.code === "ECONNREFUSED";
       if (
-        error.code === "ENOENT" ||
-        error.code === "ECONNREFUSED" ||
+        unreachable ||
         error.code === "ECONNRESET" ||
         error.code === "EPIPE" ||
         error.code === "ETIMEDOUT"
       ) {
-        finish(new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", DAEMON_UNAVAILABLE_MESSAGE));
+        finish(
+          new PhoneDaemonClientError(
+            "PHONE_DAEMON_UNAVAILABLE",
+            DAEMON_UNAVAILABLE_MESSAGE,
+            unreachable ? "connect-failed" : "socket",
+          ),
+        );
         return;
       }
       finish(
         new PhoneDaemonClientError(
           "PHONE_DAEMON_UNAVAILABLE",
           `${DAEMON_UNAVAILABLE_MESSAGE}（${error.message}）`,
+          connected ? "socket" : "connect-failed",
         ),
       );
     });
@@ -190,6 +225,7 @@ export async function sendPhoneCommand(
           new PhoneDaemonClientError(
             "PHONE_DAEMON_UNAVAILABLE",
             DAEMON_UNAVAILABLE_MESSAGE,
+            connected ? "socket" : "connect-failed",
           ),
         );
       }
@@ -201,11 +237,12 @@ export async function sendPhoneCommand(
 // daemon 自动拉起（ensure）
 // ============================================================
 // 规格见 docs/specs/sandbox-phone-control.md「daemon 自动拉起」：服务未运行
-// 时不甩锅给用户，用随包 mcl 自行拉起。顺序为串行锁内先 ping（可达即复用，
-// 含桌面面板/用户手工启动的实例），不可达再清陈旧端点 → detached spawn →
-// 轮询等待端点就绪；失败进 30 秒冷却，避免坏二进制被反复拉起成崩溃循环。
-// daemon 一经拉起即脱离本进程常驻（用户级服务），CLI 不持有句柄、会话结束
-// 不停止；对桌面端而言与"用户手工启动的外部实例"同语义。
+// 时不甩锅给用户，用随包 mcl 自行拉起。顺序为串行锁内先探测端点：可达即复用，
+// 已连上但 response 超时/异常则报“服务正在运行但暂未响应”，不删端点、不拉起
+// 第二个 daemon、不清现有租约；只有端点不存在或连接被拒绝才 detached spawn，
+// 由新 daemon 在确认旧端点无人监听后替换陈旧文件，随后轮询等待就绪；失败进
+// 30 秒冷却，避免坏二进制被反复拉起成崩溃循环。daemon 一经拉起即脱离本进程
+// 常驻（用户级服务），CLI 不持有句柄、会话结束不停止。
 
 /** 桌面 main → host → agent 逐层下发的随包 mcl 二进制路径环境变量。 */
 export const PHONE_CONNECT_BINARY_ENV = "ZCODE_PHONE_CONNECT_BINARY";
@@ -232,40 +269,41 @@ export interface EnsurePhoneDaemonOptions {
   readyPollMs?: number;
   cooldownMs?: number;
   /** 测试注入：daemon 可达性探测（默认短超时 status 命令）。 */
+  probe?: (env: NodeJS.ProcessEnv) => Promise<PhoneDaemonProbe>;
+  /** 兼容测试注入：true 视为可达，false 视为端点不存在/不可达。 */
   ping?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
   /** 测试注入：拉起 daemon（默认 detached spawn mcl mirror-serve）。 */
   spawnDaemon?: (binaryPath: string) => Promise<void>;
 }
 
-/** 清掉 daemon 挂掉后残留的端点描述，给新 daemon 一个干净的 bind 环境。 */
-async function removeStaleEndpointFiles(env: NodeJS.ProcessEnv): Promise<void> {
-  const dir = resolvePhoneMirrorServeDir(env);
-  const names =
-    process.platform === "win32"
-      ? ["control.json", "stream.json"]
-      : ["control.sock", "stream.json"];
-  await Promise.all(
-    names.map(async (name) => {
-      try {
-        await rm(join(dir, name), { force: true });
-      } catch {
-        // 删不掉（权限等）留给后续 ping 超时暴露真实原因。
-      }
-    }),
-  );
+function probeFromEnsureError(error: unknown): PhoneDaemonProbe {
+  if (error instanceof PhoneDaemonClientError) {
+    if (error.reason === "endpoint-missing" || error.reason === "connect-failed") {
+      return "unreachable";
+    }
+    if (
+      error.reason === "timeout" ||
+      error.reason === "socket" ||
+      error.reason === "protocol"
+    ) {
+      return "unresponsive";
+    }
+  }
+  // 无法归类的失败不能证明旧实例已消失，按正在运行但未响应处理，避免误起第二个。
+  return "unresponsive";
 }
 
-function defaultPing(env: NodeJS.ProcessEnv): Promise<boolean> {
+function defaultProbe(env: NodeJS.ProcessEnv): Promise<PhoneDaemonProbe> {
   return sendPhoneCommand({ command: "status" }, { env, timeoutMs: ENSURE_PING_TIMEOUT_MS }).then(
-    () => true,
-    () => false,
+    () => "alive",
+    (error: unknown) => probeFromEnsureError(error),
   );
 }
 
 /** detached 启动常驻 daemon：不随 CLI 进程退出而停止；spawn 失败立即拒绝。 */
 function defaultSpawnDaemon(binaryPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, ["mirror-serve", "--width", "1080", "--height", "2400"], {
+    const child = spawn(binaryPath, ["mirror-serve"], {
       stdio: "ignore",
       detached: true,
       windowsHide: true,
@@ -285,17 +323,31 @@ async function runEnsurePhoneDaemon(
   const now = options.now ?? Date.now;
   const readyTimeoutMs = options.readyTimeoutMs ?? ENSURE_READY_TIMEOUT_MS;
   const readyPollMs = options.readyPollMs ?? ENSURE_READY_POLL_MS;
-  const ping = options.ping ?? defaultPing;
+  const probe =
+    options.probe ??
+    (options.ping
+      ? async (targetEnv: NodeJS.ProcessEnv): Promise<PhoneDaemonProbe> =>
+          (await options.ping!(targetEnv)) ? "alive" : "unreachable"
+      : defaultProbe);
   const spawnDaemon = options.spawnDaemon ?? defaultSpawnDaemon;
-  // 锁内先 ping：并发调用、桌面面板或用户手工启动的实例直接复用。
-  if (await ping(env)) return "reused";
+  // 锁内先探测：并发调用、桌面面板或用户手工启动的实例直接复用。
+  const initial = await probe(env);
+  if (initial === "alive") return "reused";
+  if (initial === "unresponsive") {
+    // 端点连得上但没在短时间内答复：旧实例仍可能持有租约与串流，
+    // 不删端点、不 spawn 第二个 daemon、不进入失败冷却。
+    throw new PhoneDaemonClientError(
+      "PHONE_DAEMON_UNAVAILABLE",
+      "手机互联服务正在运行但没有及时响应，请稍后重试；当前控制权保持不变。",
+      "timeout",
+    );
+  }
   const binaryPath = env[PHONE_CONNECT_BINARY_ENV]?.trim();
   if (!binaryPath) {
     // 没有随包二进制（如未装桌面端的独立 CLI）：保持旧提示，不盲目 spawn。
     throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", DAEMON_UNAVAILABLE_MESSAGE);
   }
   try {
-    await removeStaleEndpointFiles(env);
     try {
       await spawnDaemon(binaryPath);
     } catch (cause) {
@@ -306,7 +358,7 @@ async function runEnsurePhoneDaemon(
     }
     const deadline = now() + readyTimeoutMs;
     for (;;) {
-      if (await ping(env)) return "spawned";
+      if ((await probe(env)) === "alive") return "spawned";
       const remaining = deadline - now();
       if (remaining <= 0) {
         throw new PhoneDaemonClientError(

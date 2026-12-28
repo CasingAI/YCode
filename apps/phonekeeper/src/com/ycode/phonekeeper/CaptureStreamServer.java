@@ -306,7 +306,7 @@ final class CaptureStreamServer {
     if ((width & 1) != 0 || (height & 1) != 0) return false;
     if ((long) width * height > 4_000_000L) return false;
     if (bitrateBps < 200_000 || bitrateBps > 20_000_000) return false;
-    if (fps < 10 || fps > 60) return false;
+    if (fps < 1 || fps > 60) return false;
     return true;
   }
 

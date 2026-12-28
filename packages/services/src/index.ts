@@ -147,6 +147,7 @@ export { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
 export type {
   PhoneConnectAccount,
   PhoneConnectDevice,
+  PhoneConnectDisplayInfo,
   PhoneConnectErrorCode,
   PhoneConnectInputAction,
   PhoneConnectLoginErrorCode,

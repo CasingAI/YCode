@@ -7500,7 +7500,7 @@ const enUS: Record<string, string> = {
   "phoneStreamDebug.error.bitrateRange":
     "Bitrate must be between 200 and 20000 kbps (leave empty for auto)",
   "phoneStreamDebug.error.codec": "Codec must be Auto, H.264 or HEVC",
-  "phoneStreamDebug.error.fpsRange": "Frame rate must be between 10 and 60",
+  "phoneStreamDebug.error.fpsRange": "Frame rate must be between 1 and 60",
   "phoneStreamDebug.error.applyFailed": "Failed to apply stream settings",
   "phoneStreamDebug.error.resetFailed": "Failed to restore default stream settings",
   "webConnectionInfo.title": "Connection info",

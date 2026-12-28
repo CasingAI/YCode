@@ -56,6 +56,8 @@ interface FakePhoneDaemonOptions {
   pngBytes?: number[];
   width?: number;
   height?: number;
+  streamWidth?: number;
+  streamHeight?: number;
 }
 
 function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
@@ -73,8 +75,11 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
   ];
   let owner: string | undefined;
   let pointer: { x: number; y: number } | undefined;
-  let width = options.width ?? 360;
-  let height = options.height ?? 640;
+  // display 是原始显示分辨率（坐标/截图基准），stream 是预览编码分辨率，两者独立。
+  let displayWidth = options.width ?? 360;
+  let displayHeight = options.height ?? 640;
+  let streamWidth = options.streamWidth ?? 1080;
+  let streamHeight = options.streamHeight ?? 2400;
   const pngBytes = options.pngBytes ?? [1, 2, 3];
 
   const busyReply = (client: string | undefined): PhoneControlReply | undefined => {
@@ -108,7 +113,8 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         return {
           ok: true,
           running: true,
-          stream: { codec: "h264", width, height, frames: 1, bytes: 1 },
+          stream: { codec: "h264", width: streamWidth, height: streamHeight, frames: 1, bytes: 1 },
+          display: { width: displayWidth, height: displayHeight },
           state: null,
           state_seq: 0,
           control: owner ? { client: owner, last_seen_ms: 1 } : null,
@@ -125,8 +131,8 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         if (busy) return busy;
         const x = command.x as number;
         const y = command.y as number;
-        if (x < 0 || y < 0 || x >= width || y >= height) {
-          return { ok: false, error: "pointer is outside the stream resolution" };
+        if (x < 0 || y < 0 || x >= displayWidth || y >= displayHeight) {
+          return { ok: false, error: "pointer is outside the display resolution" };
         }
         pointer = { x, y };
         return { ok: true, pointer: { x, y } };
@@ -143,10 +149,10 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         return {
           ok: true,
           png_b64: b64(pngBytes),
-          width,
-          height,
+          width: displayWidth,
+          height: displayHeight,
           pts_90k: 1,
-          fresh: command.barrier_90k !== undefined ? true : "degraded",
+          fresh: true,
         };
       }
       case "start-app": {
@@ -172,8 +178,12 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     inputs,
     sendCommand,
     setResolution(nextWidth: number, nextHeight: number) {
-      width = nextWidth;
-      height = nextHeight;
+      displayWidth = nextWidth;
+      displayHeight = nextHeight;
+    },
+    setStreamResolution(nextWidth: number, nextHeight: number) {
+      streamWidth = nextWidth;
+      streamHeight = nextHeight;
     },
     setOwner(nextOwner: string | undefined) {
       owner = nextOwner;
@@ -466,7 +476,7 @@ test("SandboxPhoneHost：指针两步、动作编排顺序、白名单与句柄 
     assert.deepEqual(swipeOrder, ["input", "pointer-move", "capture"]);
     assert.deepEqual(daemon.pointer, { x: 300, y: 500 });
 
-    // startApp / screenshot 无屏障 capture（daemon 降级路径 fresh:"degraded"）。
+    // startApp / screenshot 无屏障走原始画面通道，直接返回当前帧 fresh:true。
     const beforeApp = daemon.commands.length;
     const started = await host.action(token, "startApp", ["com.android.settings"]);
     assert.deepEqual(
@@ -474,12 +484,25 @@ test("SandboxPhoneHost：指针两步、动作编排顺序、白名单与句柄 
       ["status", "start-app", "capture"],
     );
     assert.equal(daemon.commands.at(-1)?.barrier_90k, undefined);
-    assert.equal(started.fresh, "degraded");
+    assert.equal(started.fresh, true);
     const shot = await host.action(token, "screenshot", []);
-    assert.equal(shot.fresh, "degraded");
+    assert.equal(shot.fresh, true);
     assert.deepEqual(await host.action(token, "recentApps", []), {
       apps: [{ name: "设置", package: "com.android.settings" }],
     });
+
+    // 仅预览编码流分辨率变化：不改原始坐标、不使旧句柄失效，也不拒绝显示范围内的坐标。
+    daemon.setStreamResolution(360, 800);
+    const beforeStreamChangeClick = daemon.inputs.length;
+    await host.action(token, "clickPointer", [toPosition]);
+    assert.equal(daemon.inputs.length, beforeStreamChangeClick + 1);
+    assert.deepEqual(
+      { x: daemon.inputs.at(-1)?.x, y: daemon.inputs.at(-1)?.y },
+      { x: 300, y: 500 },
+    );
+    const movedAfterStream = await host.action(token, "movePointer", [40, 60]);
+    assert.equal(movedAfterStream.image.width, 360);
+    assert.equal(movedAfterStream.image.height, 640);
 
     // TTL 过期：句柄超过 60s 后拒绝，且不发 input。
     nowMs += 60_001;
@@ -630,7 +653,7 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
     assert.equal(payload.keyedFresh, true);
     assert.match(String(payload.badly), /^TypeError:Unsupported key/);
     assert.deepEqual(payload.apps, [{ name: "设置", package: "com.android.settings" }]);
-    assert.equal(payload.shotFresh, "degraded");
+    assert.equal(payload.shotFresh, true);
     assert.deepEqual(outcome.result.images, [{ base64: b64([1, 2, 3]), mimeType: "image/png" }]);
 
     // 真实宿主侧的编排顺序：movePointer capture 后，click/type/key 都是 input → 带 barrier 的 capture。
@@ -1041,7 +1064,7 @@ test("JSVM guest 与宿主：手势时长 ms 上限 2000 校验", async () => {
 // （见 docs/specs/sandbox-phone-control.md「daemon 自动拉起」）
 // ============================================================
 
-test("ensurePhoneDaemonRunning：不可达时清理陈旧端点并拉起，并发共用一次拉起", async () => {
+test("ensurePhoneDaemonRunning：不可达时不预删端点并拉起，并发共用一次拉起", async () => {
   resetPhoneDaemonEnsureState();
   const root = await mkdtemp(join(tmpdir(), "ycode-phone-ensure-"));
   try {
@@ -1069,7 +1092,7 @@ test("ensurePhoneDaemonRunning：不可达时清理陈旧端点并拉起，并�
       readyPollMs: 10,
     };
 
-    // 并发两次调用共用同一次拉起（串行锁内一次 ping + 一次 spawn）。
+    // 并发两次调用共用同一次拉起（串行锁内一次探测 + 一次 spawn）。
     const [first, second] = await Promise.all([
       ensurePhoneDaemonRunning(options),
       ensurePhoneDaemonRunning(options),
@@ -1077,14 +1100,74 @@ test("ensurePhoneDaemonRunning：不可达时清理陈旧端点并拉起，并�
     assert.equal(first, "spawned");
     assert.equal(second, "spawned");
     assert.equal(spawnCount, 1);
-    // 陈旧端点文件在 spawn 前被清理。
-    await assert.rejects(readFile(join(mirrorDir, controlName)));
-    await assert.rejects(readFile(join(mirrorDir, "stream.json")));
+    // 旧端点文件不被 CLI 预先删除，由新 daemon 确认无人监听后自行替换。
+    assert.equal(await readFile(join(mirrorDir, controlName), "utf8"), "stale");
+    assert.equal(await readFile(join(mirrorDir, "stream.json"), "utf8"), "stale");
 
     // daemon 可达后再次调用直接复用，不 spawn。
     const reused = await ensurePhoneDaemonRunning(options);
     assert.equal(reused, "reused");
     assert.equal(spawnCount, 1);
+  } finally {
+    resetPhoneDaemonEnsureState();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensurePhoneDaemonRunning：服务已连上但未响应时不删端点、不拉起、不进冷却", async () => {
+  resetPhoneDaemonEnsureState();
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-unresponsive-"));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      APPDATA: root,
+      HOME: root,
+      ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl",
+    };
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    const controlName = process.platform === "win32" ? "control.json" : "control.sock";
+    await writeFile(join(mirrorDir, controlName), "live");
+    await writeFile(join(mirrorDir, "stream.json"), "live");
+
+    let spawnCount = 0;
+    let probes = 0;
+    let mode: "unresponsive" | "alive" = "unresponsive";
+    const options: EnsurePhoneDaemonOptions = {
+      env,
+      probe: async () => {
+        probes += 1;
+        return mode;
+      },
+      spawnDaemon: async () => {
+        spawnCount += 1;
+      },
+      readyTimeoutMs: 100,
+      readyPollMs: 10,
+      cooldownMs: 30_000,
+    };
+
+    await assert.rejects(ensurePhoneDaemonRunning(options), (error: unknown) => {
+      assert.ok(error instanceof PhoneDaemonClientError);
+      assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.equal(error.reason, "timeout");
+      assert.match(error.message, /正在运行但没有及时响应/);
+      return true;
+    });
+    assert.equal(spawnCount, 0);
+    // 不删除仍在运行实例的端点文件，电流租约保持不受影响。
+    assert.equal(await readFile(join(mirrorDir, controlName), "utf8"), "live");
+    assert.equal(await readFile(join(mirrorDir, "stream.json"), "utf8"), "live");
+
+    // 未进入失败冷却：立刻再次调用仍会先探测。
+    await assert.rejects(ensurePhoneDaemonRunning(options), /正在运行但没有及时响应/);
+    assert.equal(probes, 2);
+    assert.equal(spawnCount, 0);
+
+    // 恢复响应后直接复用，不追加拉起。
+    mode = "alive";
+    assert.equal(await ensurePhoneDaemonRunning(options), "reused");
+    assert.equal(probes, 3);
+    assert.equal(spawnCount, 0);
   } finally {
     resetPhoneDaemonEnsureState();
     await rm(root, { recursive: true, force: true });
@@ -1234,6 +1317,47 @@ test("SandboxPhoneHost：daemon 被重新拉起后旧租约按失效收口且不
     assert.equal(ensureCalls, 1);
   } finally {
     host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：ensure 报服务正在运行但未响应时保留租约，恢复后继续操作", async () => {
+  const daemon = createFakePhoneDaemon();
+  let unavailableOnce = false;
+  const clientHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_ensure_unresponsive"),
+    sendCommand: async (command) => {
+      if (unavailableOnce) {
+        unavailableOnce = false;
+        throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+      }
+      return daemon.sendCommand(command);
+    },
+    ensureDaemon: async () => {
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        "手机互联服务正在运行但没有及时响应，请稍后重试；当前控制权保持不变。",
+        "timeout",
+      );
+    },
+  });
+  try {
+    const acquired = await clientHost.open("0123456789abcdef");
+    assert.ok(daemon.owner?.startsWith("sandbox-"));
+    unavailableOnce = true;
+    await assert.rejects(
+      clientHost.action(acquired.token, "screenshot", []),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_DAEMON_UNAVAILABLE");
+        assert.match((error as Error).message, /正在运行但没有及时响应/);
+        return true;
+      },
+    );
+    // ensure 失败不清本地租约，daemon 侧 owner 也不变；恢复后可继续用同一 token。
+    assert.ok(daemon.owner?.startsWith("sandbox-"));
+    const shot = await clientHost.action(acquired.token, "screenshot", []);
+    assert.ok(shot.image);
+  } finally {
+    clientHost.dispose();
   }
 });
 

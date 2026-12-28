@@ -214,7 +214,8 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
               <SelectContent position="popper">
                 {STREAM_RESOLUTION_PRESETS.map((preset) => (
                   <SelectItem key={preset.id} value={preset.id}>
-                    {preset.id === "1080x2400"
+                    {preset.width === DEFAULT_STREAM_TARGET.width &&
+                    preset.height === DEFAULT_STREAM_TARGET.height
                       ? intl.formatMessage(
                           { id: "phoneStreamDebug.resolutionDefault" },
                           { preset: `${preset.width}×${preset.height}` },

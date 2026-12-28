@@ -825,6 +825,7 @@ name = "mc-daemon"
 version = "0.2.1"
 dependencies = [
  "base64",
+ "flate2",
  "hmac",
  "image",
  "mc-ble",

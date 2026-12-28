@@ -18,6 +18,7 @@ interface PointerSequence {
 /** canvas 上的指针手势序列判定：位移大 → swipe；按住超阈值 → long-press；否则 tap。 */
 export function usePhoneCanvasInput(options: {
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  /** 触控映射目标宽高：手机原始显示分辨率，不是预览编码流分辨率。 */
   width?: number;
   height?: number;
   locked: boolean;
@@ -31,7 +32,7 @@ export function usePhoneCanvasInput(options: {
   // pointer 序列的中间态走 ref：注入判定不需要重渲染。
   const pointerRef = useRef<PointerSequence | null>(null);
 
-  /** canvas 显示坐标 → 手机像素坐标，并限制在画面边界内。 */
+  /** canvas 显示坐标 → 手机原始显示像素坐标，并限制在显示边界内。 */
   const toPhonePoint = useCallback(
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const canvas = canvasRef.current;
@@ -75,7 +76,7 @@ export function usePhoneCanvasInput(options: {
       if (locked || !gesture || gesture.id !== event.pointerId) return;
       const point = toPhonePoint(event.clientX, event.clientY);
       if (!point) return;
-      // 位移阈值用显示像素（CSS px），与手机分辨率无关。
+      // 位移阈值用显示像素（CSS px），与手机原始显示分辨率无关。
       const displayDistance = Math.hypot(
         event.clientX - gesture.startClientX,
         event.clientY - gesture.startClientY,

@@ -33,6 +33,12 @@ export interface PhoneConnectStreamInfo {
   height: number;
 }
 
+/** 手机原始显示分辨率；用于触控坐标映射与原始画面校验，与预览编码流分辨率无关。 */
+export interface PhoneConnectDisplayInfo {
+  width: number;
+  height: number;
+}
+
 /** 调试区的目标画面参数；只保存在运行中的手机服务内存里，不写配置文件。 */
 export interface PhoneConnectStreamTargetConfig {
   /** 目标宽度（像素）。 */
@@ -156,6 +162,8 @@ export interface PhoneConnectStatus {
   streaming: boolean;
   /** 流元信息；仅在 streaming 时提供。 */
   stream?: PhoneConnectStreamInfo;
+  /** 手机原始显示分辨率；原始画面服务探测成功后提供，与预览流分辨率无关。 */
+  display?: PhoneConnectDisplayInfo;
   /** 画面调试参数状态；旧版 daemon 未返回时缺省。 */
   streamConfig?: PhoneConnectStreamConfigStatus;
   /**
@@ -266,7 +274,7 @@ export interface IPhoneConnectService {
    * 会短暂中断并重连；失败时手机服务恢复原参数并抛明确错误，不改变控制权归属。
    */
   applyStreamConfig(config: PhoneConnectStreamTargetConfig): Promise<PhoneConnectStatus>;
-  /** 恢复默认画面参数（回到系统投屏）。 */
+  /** 恢复默认画面参数（360×800、自动码率与编码、60fps，由手机配套软件采集编码）。 */
   resetStreamConfig(): Promise<PhoneConnectStatus>;
   /**
    * 停止 daemon。只对自己 spawn 的实例生效；复用的外部实例拒绝，

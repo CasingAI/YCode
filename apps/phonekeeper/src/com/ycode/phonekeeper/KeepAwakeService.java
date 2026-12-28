@@ -22,6 +22,7 @@ public class KeepAwakeService extends Service {
   private CompanionServer companion;
   private ScreenCaptureEngine captureEngine;
   private CaptureStreamServer captureServer;
+  private RawCaptureServer rawServer;
   private PowerManager.WakeLock wakeLock;
   private PowerManager.WakeLock screenLock;
   private WifiManager.WifiLock wifiLock;
@@ -188,6 +189,8 @@ public class KeepAwakeService extends Service {
     companion = new CompanionServer(this);
     companion.start();
     captureEngine = new ScreenCaptureEngine(this);
+    rawServer = new RawCaptureServer(this, captureEngine);
+    rawServer.start();
     captureServer = new CaptureStreamServer(this, captureEngine);
     captureServer.start();
     handler.post(loop);
@@ -210,6 +213,10 @@ public class KeepAwakeService extends Service {
     running = false;
     instance = null;
     handler.removeCallbacks(loop);
+    if (rawServer != null) {
+      rawServer.stop();
+      rawServer = null;
+    }
     if (captureServer != null) {
       captureServer.stop();
       captureServer = null;

@@ -139,6 +139,44 @@ pub fn draw_pointer_bgra(bgra: &mut [u8], width: u32, height: u32, x: u32, y: u3
     }
 }
 
+/// Encodes tightly packed RGBA bytes as PNG on every platform.
+pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "invalid image dimensions".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer size {} does not match {width}x{height}",
+            rgba.len()
+        ));
+    }
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| format!("cannot encode PNG: {error}"))?;
+    Ok(png)
+}
+
+/// Draws the pointer on tightly packed RGBA and encodes the result as PNG.
+///
+/// The pointer itself is pure black/white, so its BGRA and RGBA byte layouts
+/// are identical; the existing scanline rasterizer applies directly.
+pub fn encode_rgba_png_with_pointer(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    pointer: Option<(u32, u32)>,
+) -> Result<Vec<u8>, String> {
+    if let Some((x, y)) = pointer {
+        draw_pointer_bgra(rgba, width, height, x, y, pointer_size_for(height));
+    }
+    encode_rgba_png(rgba, width, height)
+}
+
 /// Windows Media Foundation software decoding for the screenshot command.
 #[cfg(windows)]
 #[allow(unsafe_code)]
