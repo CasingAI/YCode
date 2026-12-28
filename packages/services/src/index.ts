@@ -155,7 +155,11 @@ export type {
   PhoneConnectNavKey,
   PhoneConnectState,
   PhoneConnectStatus,
+  PhoneConnectStreamActual,
+  PhoneConnectStreamConfigStatus,
   PhoneConnectStreamInfo,
+  PhoneConnectStreamMeasured,
+  PhoneConnectStreamTargetConfig,
   PhoneConnectVideoChunk,
 } from "./phone-connect/phoneConnect.js";
 export {

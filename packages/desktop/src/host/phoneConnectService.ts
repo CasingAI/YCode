@@ -27,10 +27,7 @@ import {
   type PhoneConnectDaemonPorts,
   type PhoneConnectStreamSocket,
 } from "./phoneConnectPorts.js";
-import {
-  projectStatusBase,
-  projectStreamMetaStatus,
-} from "./phoneConnectProjection.js";
+import { projectStatusBase, projectStreamMetaStatus } from "./phoneConnectProjection.js";
 import {
   createPhoneConnectStream,
   type PhoneConnectStreamController,
@@ -41,10 +38,7 @@ import {
   replyErrorCode,
 } from "./phoneConnectServiceMethods.js";
 import { refreshPhoneConnectStatus } from "./phoneConnectStatusRefresh.js";
-import {
-  pingPhoneConnectDaemon,
-  waitForPhoneConnectDaemon,
-} from "./phoneConnectDaemonProbe.js";
+import { pingPhoneConnectDaemon, waitForPhoneConnectDaemon } from "./phoneConnectDaemonProbe.js";
 import {
   createPhoneConnectLiveness,
   DEFAULT_DAEMON_WATCH_INTERVAL_MS,
@@ -53,11 +47,7 @@ import {
 import { runWithSpawnLock } from "./phoneConnectSpawnLock.js";
 import { disposePhoneConnectRuntime } from "./phoneConnectDispose.js";
 
-export {
-  createNodeDaemonPorts,
-  type PhoneConnectDaemonPorts,
-  type PhoneConnectStreamSocket,
-};
+export { createNodeDaemonPorts, type PhoneConnectDaemonPorts, type PhoneConnectStreamSocket };
 
 const logger = createServiceLogger("phone-connect");
 
@@ -93,12 +83,10 @@ export function createPhoneConnectRuntime(
 ): PhoneConnectRuntime {
   const ports = options.ports ?? createNodeDaemonPorts();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
-  const daemonWatchIntervalMs =
-    options.daemonWatchIntervalMs ?? DEFAULT_DAEMON_WATCH_INTERVAL_MS;
+  const daemonWatchIntervalMs = options.daemonWatchIntervalMs ?? DEFAULT_DAEMON_WATCH_INTERVAL_MS;
   const streamReconnectInitialMs =
     options.streamReconnectInitialMs ?? DEFAULT_STREAM_RECONNECT_INITIAL_MS;
-  const streamReconnectMaxMs =
-    options.streamReconnectMaxMs ?? DEFAULT_STREAM_RECONNECT_MAX_MS;
+  const streamReconnectMaxMs = options.streamReconnectMaxMs ?? DEFAULT_STREAM_RECONNECT_MAX_MS;
   // daemon 进程轴是本实例唯一的可变状态；会话事实每次从 daemon status 重新投影。
   let daemon: MirrorServeDaemon | null = null;
   let ownsDaemon = false;
@@ -214,7 +202,8 @@ export function createPhoneConnectRuntime(
     onMeta(meta, flushQueued) {
       bumpStateEpoch();
       if (meta === null) {
-        publish({ state: "running", streaming: false });
+        // 保留 controlOwner/locked/streamConfig：短暂无 meta 不代表会话字段清零。
+        publish({ ...projectStatusBase({ ...status, streaming: false }), state: "running" });
         void refreshFromDaemon();
         return;
       }

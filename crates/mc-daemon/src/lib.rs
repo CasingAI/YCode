@@ -16,6 +16,7 @@ use mc_proto::pb::Field;
 use serde::Serialize;
 
 pub mod companion;
+pub mod companion_capture;
 pub mod config;
 pub mod control;
 mod mesh_initiator;

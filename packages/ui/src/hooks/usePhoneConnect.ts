@@ -5,6 +5,7 @@ import type {
   PhoneConnectInputAction,
   PhoneConnectLoginState,
   PhoneConnectStatus,
+  PhoneConnectStreamTargetConfig,
 } from "@zcode/services";
 import { logger } from "../logger.js";
 import { useOptionalServices } from "./useServices.js";
@@ -33,6 +34,10 @@ export interface PhoneConnectView {
   startMirror: (target: string) => Promise<void>;
   /** 关闭投屏会话（daemon 保留）。 */
   stopMirror: () => Promise<void>;
+  /** 应用画面调试参数；失败时抛明确错误（手机服务已恢复原参数）。 */
+  applyStreamConfig: (config: PhoneConnectStreamTargetConfig) => Promise<PhoneConnectStatus>;
+  /** 恢复默认画面参数。 */
+  resetStreamConfig: () => Promise<PhoneConnectStatus>;
   /** 停止 daemon（只对自己 spawn 的实例生效）。 */
   stopDaemon: () => Promise<void>;
   /** 注入一次触控/文本/按键。 */
@@ -186,6 +191,21 @@ export function usePhoneConnect(): PhoneConnectView {
     startMirror: useCallback((target: string) => run("startMirror", target), [run]),
     stopMirror: useCallback(() => run("stopMirror"), [run]),
     stopDaemon: useCallback(() => run("stopDaemon"), [run]),
+    applyStreamConfig: useCallback(
+      async (config: PhoneConnectStreamTargetConfig) => {
+        if (!service) throw new Error("手机互联服务不可用");
+        const next = await service.applyStreamConfig(config);
+        if (mountedRef.current) setStatus(next);
+        return next;
+      },
+      [service],
+    ),
+    resetStreamConfig: useCallback(async () => {
+      if (!service) throw new Error("手机互联服务不可用");
+      const next = await service.resetStreamConfig();
+      if (mountedRef.current) setStatus(next);
+      return next;
+    }, [service]),
     input: useCallback(
       async (action: PhoneConnectInputAction) => {
         if (!service) return;

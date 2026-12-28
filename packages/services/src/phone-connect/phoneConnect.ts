@@ -33,6 +33,52 @@ export interface PhoneConnectStreamInfo {
   height: number;
 }
 
+/** 调试区的目标画面参数；只保存在运行中的手机服务内存里，不写配置文件。 */
+export interface PhoneConnectStreamTargetConfig {
+  /** 目标宽度（像素）。 */
+  width: number;
+  /** 目标高度（像素）。 */
+  height: number;
+  /** 目标码率（kbps），`0` 表示自动。 */
+  bitrateKbps: number;
+  /** 目标编码：`auto`、`h264` 或 `hevc`。 */
+  codec: "auto" | "h264" | "hevc";
+  /** 目标帧率。 */
+  fps: number;
+}
+
+/** 手机实际输出的画面参数（来自手机回报）。 */
+export interface PhoneConnectStreamActual {
+  width: number;
+  height: number;
+  codec: string;
+  /** 手机确认的目标帧率；系统投屏不返回时为空。 */
+  fps?: number | null;
+  /** 手机确认的目标码率（kbps）；自动码率或系统投屏时为空。 */
+  bitrateKbps?: number | null;
+}
+
+/** 实际测得的码率与帧率。 */
+export interface PhoneConnectStreamMeasured {
+  fps: number;
+  bitrateKbps: number;
+}
+
+/** 调试面板展示的画面参数状态。 */
+export interface PhoneConnectStreamConfigStatus {
+  target: PhoneConnectStreamTargetConfig;
+  actual: PhoneConnectStreamActual | null;
+  measured: PhoneConnectStreamMeasured | null;
+  /** 目标参数是否已在实际画面生效。 */
+  effective: boolean;
+  /** 是否正在按新参数协商画面。 */
+  applying: boolean;
+  /** 最近一次应用/回退的失败原因；无错误为空。 */
+  error: string | null;
+  /** 当前画面来源：系统投屏或手机配套软件采集。 */
+  source: "wfd" | "companion";
+}
+
 /**
  * 本地小米账号状态。
  *
@@ -110,6 +156,8 @@ export interface PhoneConnectStatus {
   streaming: boolean;
   /** 流元信息；仅在 streaming 时提供。 */
   stream?: PhoneConnectStreamInfo;
+  /** 画面调试参数状态；旧版 daemon 未返回时缺省。 */
+  streamConfig?: PhoneConnectStreamConfigStatus;
   /**
    * 当前控制权租约持有者的 client id（daemon `status.control` 投影）。
    *
@@ -214,6 +262,13 @@ export interface IPhoneConnectService {
   /** 关闭投屏会话（daemon 保留在跑）。 */
   stopMirror(): Promise<PhoneConnectStatus>;
   /**
+   * 应用画面调试参数：让手机按目标分辨率/码率/编码/帧率重新输出画面。
+   * 会短暂中断并重连；失败时手机服务恢复原参数并抛明确错误，不改变控制权归属。
+   */
+  applyStreamConfig(config: PhoneConnectStreamTargetConfig): Promise<PhoneConnectStatus>;
+  /** 恢复默认画面参数（回到系统投屏）。 */
+  resetStreamConfig(): Promise<PhoneConnectStatus>;
+  /**
    * 停止 daemon。只对自己 spawn 的实例生效；复用的外部实例拒绝，
    * 提示由启动方管理。
    */
@@ -251,16 +306,17 @@ export interface IPhoneConnectService {
   /** 转发 `request-idr`（带 desktop-host）；失败静默忽略，不改写状态。 */
   requestIdr(): Promise<void>;
   /**
-   * 打开 AU 流转发（幂等计数）。
+   * 打开 AU 流转发（按订阅标识幂等）。
    *
-   * 每个消费者（面板）打开时计数 +1 并建立（或复用）watcher 连接；
-   * 计数归零时断开 watcher——没有订阅者就不该有带宽和 CPU 消耗。
+   * 每次可见预览用自己的订阅标识登记并建立（或复用）watcher 连接；
+   * 最后一个订阅释放时断开 watcher——没有可见预览就不该有带宽和 CPU 消耗。
+   * 订阅标识缺省时按匿名计数兼容旧调用方。
    */
-  openStream(): Promise<void>;
-  /** 关闭本消费者的流转发（计数 -1，归零断开 watcher）。 */
-  closeStream(): Promise<void>;
+  openStream(subscriptionId?: string): Promise<void>;
+  /** 释放一个预览订阅（归零断开 watcher 并取消自动重连）。 */
+  closeStream(subscriptionId?: string): Promise<void>;
   /**
-   * AU 帧事件。仅在 openStream 后开始 fire；首帧总是当前 GOP 的 IDR。
+   * AU 帧事件。仅在存在可见预览订阅时转发；首帧总是与当前 meta 对应的关键帧。
    * tuple 形状的原因见 PhoneConnectVideoChunk 注释。
    */
   readonly onVideo: Event<PhoneConnectVideoChunk>;

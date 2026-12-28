@@ -28,6 +28,7 @@ import { useOptionalServices } from "@/hooks/useServices.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
+import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import {
   NavButton,
   errorHeadlineId,
@@ -81,8 +82,11 @@ export function PhoneConnectDialog({
   const inputLockedByOwner =
     status.controlOwner !== undefined && status.controlOwner !== DESKTOP_HOST_CLIENT;
 
+  const [streamRequested, setStreamRequested] = useState(false);
   const { canvasRef, hasFrame, decodeError } = usePhoneStreamDecoder({
-    open,
+    // 只有面板打开且确实进入画面等待/显示阶段才订阅；引导页、设备列表页不占连接。
+    // 页面/窗口切到后台由 hook 内部统一断开。
+    open: open && (Boolean(stream) || streamRequested),
     service,
     codec: streamCodec,
     width: streamWidth,
@@ -127,11 +131,35 @@ export function PhoneConnectDialog({
 
   // 打开面板：回到引导页 + 查询账号状态。刻意不自动搜设备/启动服务。
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setStreamRequested(false);
+      return;
+    }
     setPhase("guide");
     setConnectAttempted(false);
+    setStreamRequested(false);
     void view.refreshAccount();
   }, [open, view.refreshAccount]);
+
+  // 从设备列表发起投屏：先进入画面等待态并订阅 watcher，meta 到达后才能显示画面。
+  const requestMirror = useCallback(
+    (target: string) => {
+      setStreamRequested(true);
+      void view.startMirror(target);
+    },
+    [view.startMirror],
+  );
+
+  // 投屏启动失败（status 落回错误态）或画面已建立时收起临时等待标记；
+  // 不能只依赖 startMirror 返回，因为会话协商与 meta 到达发生在其后。
+  useEffect(() => {
+    if (!streamRequested) return;
+    if (stream) {
+      setStreamRequested(false);
+    } else if (!view.pending && status.state === "error") {
+      setStreamRequested(false);
+    }
+  }, [streamRequested, stream, view.pending, status.state]);
 
   // 扫码登录成功 → 刷新账号状态（未登录 → 已登录）。
   useEffect(() => {
@@ -194,13 +222,14 @@ export function PhoneConnectDialog({
   const errorVisible = !stream && connectAttempted && !connecting && status.state === "error";
   const showFullErrorCard = errorVisible && phase === "guide";
   const showDevicesErrorBanner = errorVisible && phase === "devices";
+  const awaitingStream = streamRequested && !stream && !errorVisible;
   const lastDevice = lastAttemptedDeviceRef.current;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid={TID_PHONE_CONNECT_DIALOG}
-        className="flex max-h-[calc(100dvh-2rem)] w-[min(420px,calc(100vw-2rem))] flex-col gap-3 overflow-clip"
+        className="flex max-h-[calc(100dvh-2rem)] w-[min(420px,calc(100vw-2rem))] flex-col gap-3 overflow-x-hidden overflow-y-auto"
       >
         <DialogHeader className="pr-8">
           <div className="flex items-center gap-2">
@@ -287,7 +316,9 @@ export function PhoneConnectDialog({
                 role="status"
                 className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs break-words text-foreground-subtle"
               >
-                {status.controlOwner === null || status.controlOwner === undefined || status.controlOwner === ""
+                {status.controlOwner === null ||
+                status.controlOwner === undefined ||
+                status.controlOwner === ""
                   ? intl.formatMessage({ id: "phoneConnect.controlNotHeld" })
                   : intl.formatMessage(
                       { id: "phoneConnect.controlNotOwned" },
@@ -336,13 +367,22 @@ export function PhoneConnectDialog({
                   // 中重开面板时 phase 会被初始化回 guide，直接停屏会落到
                   // 引导页——用户刚用完投屏，回设备列表才符合上下文。
                   setPhase("devices");
+                  setStreamRequested(false);
                   void view.stopMirror();
                 }}
               >
                 {intl.formatMessage({ id: "phoneConnect.disconnect" })}
               </Button>
             </div>
+            <PhoneStreamDebugPanel view={view} />
           </>
+        ) : awaitingStream ? (
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-8 text-center">
+            <Loader2 className="size-5 animate-spin text-foreground-subtle" aria-hidden="true" />
+            <p className="text-ui-sm text-foreground-subtle">
+              {intl.formatMessage({ id: "phoneConnect.waitingFrame" })}
+            </p>
+          </div>
         ) : showFullErrorCard ? (
           <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface px-4 py-5">
             <div data-testid={TID_PHONE_CONNECT_ERROR} role="alert" className="flex flex-col gap-1">
@@ -388,7 +428,7 @@ export function PhoneConnectDialog({
                     size="sm"
                     data-testid={TID_PHONE_CONNECT_RETRY_DEVICE}
                     disabled={view.pending}
-                    onClick={() => void view.startMirror(`did:${lastDevice.did}`)}
+                    onClick={() => requestMirror(`did:${lastDevice.did}`)}
                   >
                     {intl.formatMessage({ id: "phoneConnect.retryDevice" })}
                   </Button>
@@ -401,7 +441,7 @@ export function PhoneConnectDialog({
               onBack={() => setPhase("guide")}
               onSelect={(device) => {
                 lastAttemptedDeviceRef.current = device;
-                void view.startMirror(`did:${device.did}`);
+                requestMirror(`did:${device.did}`);
               }}
             />
           </div>

@@ -46,15 +46,11 @@ export async function refreshPhoneConnectStatus(
     // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
     ctx.retryStream();
     const status = ctx.getStatus();
-    const projection = projectDaemonReply(reply, status.stream);
+    const projection = projectDaemonReply(reply, status.stream, status.streamConfig);
     const stopFailure = projection.streaming ? undefined : sessionStopFailure(reply);
     if (stopFailure) {
       let lastStopSeq = ctx.getLastStopSeq();
-      if (
-        stopFailure.seq !== null &&
-        lastStopSeq !== null &&
-        stopFailure.seq < lastStopSeq
-      ) {
+      if (stopFailure.seq !== null && lastStopSeq !== null && stopFailure.seq < lastStopSeq) {
         // state_seq 回退 = 换了新 daemon（计数从 0 重来）：旧去重记录作废，
         // 否则新实例的 Stopped 可能恰好撞上旧序号被当成「已报过」。
         lastStopSeq = null;

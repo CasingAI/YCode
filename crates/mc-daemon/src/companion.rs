@@ -139,7 +139,7 @@ fn valid_package(package: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
 }
 
-fn client_nonce() -> String {
+pub(crate) fn client_nonce() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = Sha256::new();
     hasher.update(std::process::id().to_le_bytes());
@@ -153,14 +153,14 @@ fn client_nonce() -> String {
     hex_encode(&digest[..16])
 }
 
-fn hmac_hex(key: &[u8], payload: &str) -> String {
+pub(crate) fn hmac_hex(key: &[u8], payload: &str) -> String {
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(payload.as_bytes());
     hex_encode(&mac.finalize().into_bytes())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
@@ -169,7 +169,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn is_hex(value: &str, length: usize) -> bool {
+pub(crate) fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

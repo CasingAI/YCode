@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ycode.phonekeeper" android:versionCode="8" android:versionName="8.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ycode.phonekeeper" android:versionCode="9" android:versionName="9.0">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33"/>
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
@@ -18,7 +19,8 @@
       </intent-filter>
     </activity>
     <activity android:name=".ScreensaverActivity" android:exported="false" android:launchMode="singleInstance" android:excludeFromRecents="true" android:screenOrientation="portrait" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>
-    <service android:name=".KeepAwakeService" android:exported="false"/>
+    <service android:name=".KeepAwakeService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+    <activity android:name=".CaptureConsentActivity" android:exported="false" android:excludeFromRecents="true" android:launchMode="singleTop" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
     <receiver android:name=".BootReceiver" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED"/>

@@ -65,6 +65,7 @@ import {
 } from "@zcode/services";
 import { createMobileRemoteControlRuntime } from "./mobileRemoteControlService.js";
 import { createPhoneConnectRuntime } from "./phoneConnectService.js";
+import { scopePhoneConnectServiceForAttachment } from "./phoneConnectAttachmentService.js";
 import {
   createLocalServices,
   getOffPeakRequestAuthBuilder,
@@ -2357,6 +2358,14 @@ function buildAttachmentOverrides(
   const overrides = new Map<string, unknown>([
     [IWindowControllerService.channelName, controllerAttachment],
   ]);
+  // phone-connect 预览订阅按连接隔离；Web 崩溃/断连时随连接销毁一次性释放。
+  const phoneConnectService = services.getOptional(IPhoneConnectService);
+  const phoneConnectAttachment = phoneConnectService
+    ? scopePhoneConnectServiceForAttachment(phoneConnectService)
+    : undefined;
+  if (phoneConnectAttachment) {
+    overrides.set(IPhoneConnectService.channelName, phoneConnectAttachment.service);
+  }
   // 当前 attachment 持有自己的取消凭据；所有调用仍经同一 Main owner。
   const storage = services.getOptional(IStorageService);
   const storageScope = storage ? createStorageRpcScope(storage) : undefined;
@@ -2408,6 +2417,9 @@ function buildAttachmentOverrides(
     disposeAttachmentServices: () => {
       storageScope?.dispose();
       controllerAttachment.dispose();
+      void phoneConnectAttachment?.dispose().catch((error: unknown) => {
+        logger.warn("failed to dispose phone connect attachment", error);
+      });
       void remoteMediaPreviewProxy?.dispose().catch((error: unknown) => {
         logger.warn("failed to dispose remote media preview proxy", error);
       });

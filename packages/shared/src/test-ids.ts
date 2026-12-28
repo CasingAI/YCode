@@ -886,6 +886,13 @@ export const TID_PHONE_CONNECT_NAV_HOME = "phone-connect-nav-home";
 export const TID_PHONE_CONNECT_NAV_BACK = "phone-connect-nav-back";
 export const TID_PHONE_CONNECT_NAV_RECENTS = "phone-connect-nav-recents";
 export const TID_PHONE_CONNECT_RELEASE = "phone-connect-release";
+export const TID_PHONE_STREAM_DEBUG = "phone-stream-debug";
+export const TID_PHONE_STREAM_DEBUG_TOGGLE = "phone-stream-debug-toggle";
+export const TID_PHONE_STREAM_DEBUG_APPLY = "phone-stream-debug-apply";
+export const TID_PHONE_STREAM_DEBUG_RESET = "phone-stream-debug-reset";
+export const TID_PHONE_STREAM_DEBUG_ERROR = "phone-stream-debug-error";
+export const TID_PHONE_STREAM_DEBUG_CONFIRM = "phone-stream-debug-confirm";
+export const TID_PHONE_STREAM_DEBUG_CANCEL = "phone-stream-debug-cancel";
 
 /** 网页版顶部标题栏（isDesktop=false 的 shell 顶部 48px 带子） */
 export const TID_WEB_TOP_BAR = "web-top-bar";

@@ -1,6 +1,6 @@
 //! One application display shares the main control channel, but owns its WFD worker.
 use super::{
-    Arc, AtomicBool, AudioAccessUnit, ChannelClient, DragBridgeOp, Duration, HANDSHAKE_TIMEOUT,
+    Arc, AtomicBool, AtomicU64, AudioAccessUnit, ChannelClient, DragBridgeOp, Duration, HANDSHAKE_TIMEOUT,
     Instant, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MirrorController, MirrorInputCommand,
     MirrorOptions, MirrorStateEvent, Ordering, ProtoScreenAction, ProtoScreenConfigurationChanged,
     ScreenActionKind, ScreenConfiguration, SocketAddr, VideoAccessUnit, WfdConfig, WfdEvent,
@@ -322,6 +322,7 @@ impl MirrorController {
             // The application-window stream thread has no idle IDR-refresh loop
             // yet; the flag stays inert until one is wired in.
             refresh: Arc::new(AtomicBool::new(false)),
+            stream_size: Arc::new(AtomicU64::new(0)),
         })
     }
 }

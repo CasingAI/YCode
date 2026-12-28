@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -304,6 +304,8 @@ pub struct MirrorController {
     input_tx: mpsc::Sender<MirrorInputCommand>,
     /// Set to ask the WFD source for a fresh IDR; shared with the RTSP worker.
     refresh: Arc<AtomicBool>,
+    /// 当前对外发布的画面流分辨率（高 32 位宽、低 32 位高）；输入坐标从流像素换算到手机显示像素。
+    stream_size: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -324,6 +326,24 @@ impl MirrorController {
         on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
         on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_audio_and_stream_size(
+            options,
+            Arc::new(AtomicU64::new(0)),
+            on_video,
+            on_audio,
+            on_state,
+        )
+    }
+
+    /// 与 [`Self::start_with_audio`] 相同，但由调用方持有画面流分辨率句柄，
+    /// 以便推流源不是系统镜像时同步输入坐标换算。
+    pub fn start_with_audio_and_stream_size(
+        options: MirrorOptions,
+        stream_size: Arc<AtomicU64>,
+        on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+        on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+        on_state: impl Fn(MirrorStateEvent) + Send + Sync + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let peer = options.peer;
         let (windows, requests) = mpsc::channel();
@@ -331,6 +351,7 @@ impl MirrorController {
         let stop_bg = Arc::clone(&stop);
         let refresh = Arc::new(AtomicBool::new(false));
         let refresh_bg = Arc::clone(&refresh);
+        let stream_size_bg = Arc::clone(&stream_size);
         let on_video = Arc::new(on_video);
         let on_state = Arc::new(on_state);
         let join = std::thread::Builder::new()
@@ -344,6 +365,7 @@ impl MirrorController {
                     Some(&input_rx),
                     &requests,
                     &refresh_bg,
+                    &stream_size_bg,
                     move |au| video_cb(au),
                     on_audio,
                     move |st| state_cb(st),
@@ -364,8 +386,14 @@ impl MirrorController {
             peer,
             input_tx,
             refresh,
+            stream_size,
             join,
         }
+    }
+
+    /// 更新当前对外画面流的分辨率（用于把流像素坐标换算成手机显示坐标）。
+    pub fn set_stream_size(&self, width: u32, height: u32) {
+        store_stream_size(&self.stream_size, width, height);
     }
 
     /// Queues an input command for immediate transmission on the mirror control channel.
@@ -419,10 +447,28 @@ pub fn run_mirror_blocking(
         input_rx,
         &mpsc::channel().1,
         &Arc::new(AtomicBool::new(false)),
+        &Arc::new(AtomicU64::new(0)),
         on_video,
         |_| {},
         on_state,
     )
+}
+
+/// 打包流分辨率句柄的值：高 32 位宽度、低 32 位高度，`0` 表示未知。
+pub(crate) fn pack_stream_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+/// 写入当前对外画面流的分辨率。
+pub(crate) fn store_stream_size(handle: &AtomicU64, width: u32, height: u32) {
+    handle.store(pack_stream_size(width, height), Ordering::Relaxed);
+}
+
+fn load_stream_size(handle: &AtomicU64) -> Option<(u32, u32)> {
+    let packed = handle.load(Ordering::Relaxed);
+    let width = u32::try_from(packed >> 32).ok()?;
+    let height = u32::try_from(packed & 0xffff_ffff).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -432,6 +478,7 @@ fn run_mirror_with_audio(
     input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
     requests: &mpsc::Receiver<Subscreen>,
     request_keyframe: &Arc<AtomicBool>,
+    stream_size: &Arc<AtomicU64>,
     on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
     on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
     mut on_state: impl FnMut(MirrorStateEvent),
@@ -1065,7 +1112,15 @@ fn run_mirror_with_audio(
                             }
                             _ => {}
                         }
-                        dispatch_input(&mut channel, active_session_id, active_screen_id, &other)?;
+                        // 画面流分辨率可能小于手机显示分辨率（配套软件按目标参数采集），
+                        // 发往手机前把流像素坐标线性换算到当前显示坐标。
+                        let scaled = scale_input_command(
+                            &other,
+                            load_stream_size(stream_size),
+                            active_width,
+                            active_height,
+                        );
+                        dispatch_input(&mut channel, active_session_id, active_screen_id, &scaled)?;
                     }
                 }
             }
@@ -1167,6 +1222,91 @@ fn mouse_button_state(action: MouseAction) -> u32 {
         MouseAction::LeftDown | MouseAction::LeftDoubleClick | MouseAction::Move => 1,
         MouseAction::RightDown => 512,
         _ => 0,
+    }
+}
+
+/// 将流像素坐标换算到手机当前显示分辨率并限制在屏幕范围内。
+fn scale_point(
+    x: i32,
+    y: i32,
+    stream: (u32, u32),
+    active: (u32, u32),
+) -> (i32, i32) {
+    if stream == active || stream.0 == 0 || stream.1 == 0 || active.0 == 0 || active.1 == 0 {
+        return (x, y);
+    }
+    let map = |value: i32, from: u32, to: u32| -> i32 {
+        let max_from = i32::try_from(from.saturating_sub(1)).unwrap_or(i32::MAX);
+        let max_to = i32::try_from(to.saturating_sub(1)).unwrap_or(i32::MAX);
+        let clamped = value.clamp(0, max_from);
+        let scaled = (i64::from(clamped) * i64::from(to) + i64::from(from / 2)) / i64::from(from);
+        i32::try_from(scaled.clamp(0, i64::from(max_to))).unwrap_or(max_to)
+    };
+    (map(x, stream.0, active.0), map(y, stream.1, active.1))
+}
+
+/// 把所有带屏幕坐标的输入命令从画面流坐标换算到手机显示坐标。
+fn scale_input_command(
+    cmd: &MirrorInputCommand,
+    stream: Option<(u32, u32)>,
+    active_width: u32,
+    active_height: u32,
+) -> MirrorInputCommand {
+    let active = (active_width, active_height);
+    let Some(stream) = stream.filter(|_| active.0 > 0 && active.1 > 0) else {
+        return cmd.clone();
+    };
+    match cmd {
+        MirrorInputCommand::Mouse {
+            action,
+            x,
+            y,
+            scroll_delta,
+        } => {
+            let (nx, ny) = scale_point(*x, *y, stream, active);
+            MirrorInputCommand::Mouse {
+                action: *action,
+                x: nx,
+                y: ny,
+                scroll_delta: *scroll_delta,
+            }
+        }
+        MirrorInputCommand::Touch { action, x, y } => {
+            let (nx, ny) = scale_point(*x, *y, stream, active);
+            MirrorInputCommand::Touch {
+                action: *action,
+                x: nx,
+                y: ny,
+            }
+        }
+        MirrorInputCommand::TouchFrame(frame) => {
+            let mut frame = frame.clone();
+            for coord in &mut frame.coords {
+                let (nx, ny) = scale_point(coord.x, coord.y, stream, active);
+                coord.x = nx;
+                coord.y = ny;
+            }
+            MirrorInputCommand::TouchFrame(frame)
+        }
+        MirrorInputCommand::Drag {
+            session_id,
+            action,
+            x,
+            y,
+            files,
+            text,
+        } => {
+            let (nx, ny) = scale_point(*x, *y, stream, active);
+            MirrorInputCommand::Drag {
+                session_id: *session_id,
+                action: *action,
+                x: nx,
+                y: ny,
+                files: files.clone(),
+                text: text.clone(),
+            }
+        }
+        other => other.clone(),
     }
 }
 
@@ -1970,7 +2110,10 @@ mod tests {
 
     use mc_mirror::wire::MouseAction;
 
-    use super::{TrustUiTracker, mouse_button_state, wait_for_wfd_retry, wfd_reconnect_delay};
+    use super::{
+        MirrorInputCommand, TrustUiTracker, mouse_button_state, scale_input_command, scale_point,
+        wait_for_wfd_retry, wfd_reconnect_delay,
+    };
 
     #[test]
     fn trust_ui_tracker_keeps_bound_on_transient_status_2_until_confirmed() {
@@ -2069,5 +2212,47 @@ mod tests {
         assert_eq!(mouse_button_state(MouseAction::RightDown), 512);
         assert_eq!(mouse_button_state(MouseAction::RightUp), 0);
         assert_eq!(mouse_button_state(MouseAction::WheelForward), 0);
+    }
+
+    #[test]
+    fn input_coordinates_scale_from_stream_to_active_display() {
+        assert_eq!(scale_point(0, 0, (720, 1600), (1080, 2400)), (0, 0));
+        assert_eq!(scale_point(359, 799, (720, 1600), (1080, 2400)), (539, 1199));
+        assert_eq!(scale_point(719, 1599, (720, 1600), (1080, 2400)), (1079, 2399));
+        assert_eq!(scale_point(5000, -5, (720, 1600), (1080, 2400)), (1079, 0));
+        assert_eq!(scale_point(100, 200, (1080, 2400), (1080, 2400)), (100, 200));
+        assert_eq!(scale_point(100, 200, (0, 0), (1080, 2400)), (100, 200));
+
+        let touch = MirrorInputCommand::Touch { action: mc_mirror::wire::TouchAction::Down, x: 360, y: 800 };
+        assert_eq!(
+            scale_input_command(&touch, Some((720, 1600)), 1080, 2400),
+            MirrorInputCommand::Touch { action: mc_mirror::wire::TouchAction::Down, x: 540, y: 1200 }
+        );
+        assert_eq!(scale_input_command(&touch, None, 1080, 2400), touch);
+
+        let mouse = MirrorInputCommand::Mouse { action: mc_mirror::wire::MouseAction::Move, x: 180, y: 400, scroll_delta: 1 };
+        assert_eq!(
+            scale_input_command(&mouse, Some((720, 1600)), 1080, 2400),
+            MirrorInputCommand::Mouse { action: mc_mirror::wire::MouseAction::Move, x: 270, y: 600, scroll_delta: 1 }
+        );
+
+        let finger = mc_mirror::wire::ProtoFinger {
+            session_id: 7,
+            screen_id: 3,
+            action: 0,
+            coords: vec![
+                mc_mirror::wire::FingerCoord { x: 360, y: 800, pointer_id: 0 },
+                mc_mirror::wire::FingerCoord { x: 720, y: 1600, pointer_id: 1 },
+            ],
+            x_precision: 1,
+            y_precision: 1,
+            pointer_count: 2,
+        };
+        let scaled = scale_input_command(&MirrorInputCommand::TouchFrame(finger.clone()), Some((720, 1600)), 1080, 2400);
+        let MirrorInputCommand::TouchFrame(frame) = scaled else { panic!("expected touch frame") };
+        assert_eq!(frame.coords[0].x, 540);
+        assert_eq!(frame.coords[0].y, 1200);
+        assert_eq!(frame.coords[1].x, 1079);
+        assert_eq!(frame.coords[1].y, 2399);
     }
 }

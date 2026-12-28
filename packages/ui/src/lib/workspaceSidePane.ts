@@ -640,10 +640,9 @@ export type WorkspaceSidePaneTab =
   | WorkflowArtifactSidePaneTab;
 
 /**
- * Browser/browser-use 的页面与 CDP 生命周期依赖 `<webview>` 持续连接 DOM。
- * phone-use 的画面同理：AI 操作期间用户随时可能点开观看，面板折叠或切到
- * 其它对话时保持解码器挂载（流订阅在 tab 存续期间不断）。只有显式关闭 tab
- * 才能销毁这些后台状态。
+ * Browser/browser-use 的页面与 CDP 生命周期依赖 `<webview>` 持续连接 DOM，
+ * 面板折叠期间仍需保活；bash-output 同理保留输出状态。phone-use 只是可随时
+ * 重建的只读预览，不能因为它在 tabs 里就常驻挂载，隐藏时必须释放解码与订阅。
  */
 export function shouldMountSidePaneContent(
   isVisible: boolean,
@@ -652,11 +651,7 @@ export function shouldMountSidePaneContent(
   return (
     isVisible ||
     tabs.some(
-      (tab) =>
-        tab.type === "browser" ||
-        tab.type === "browser-use" ||
-        tab.type === "bash-output" ||
-        tab.type === "phone-use",
+      (tab) => tab.type === "browser" || tab.type === "browser-use" || tab.type === "bash-output",
     )
   );
 }

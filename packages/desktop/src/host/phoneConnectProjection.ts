@@ -5,7 +5,11 @@
  * fork 的 StreamMeta 在 Streaming 事件前是空 codec（手机端断开触发
  * Stopped 事件后清空），未会话时不得展示流信息。
  */
-import type { PhoneConnectStatus, PhoneConnectStreamInfo } from "@zcode/services";
+import type {
+  PhoneConnectStatus,
+  PhoneConnectStreamConfigStatus,
+  PhoneConnectStreamInfo,
+} from "@zcode/services";
 import type { ControlReply } from "@zcode/services/node";
 
 /**
@@ -23,16 +27,117 @@ export function controlOwnerFromReply(reply: ControlReply): string | null | unde
   return trimmed === "" ? null : trimmed;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** daemon `status.stream_config` 投影；字段不全时返回 undefined。 */
+export function parseStreamConfigReply(
+  reply: ControlReply,
+): PhoneConnectStreamConfigStatus | undefined {
+  const raw = asRecord(reply.stream_config);
+  if (!raw) return undefined;
+  const target = asRecord(raw.target);
+  if (!target) return undefined;
+  const { width, height, bitrate_kbps: bitrateKbps, codec, fps } = target;
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    typeof bitrateKbps !== "number" ||
+    typeof fps !== "number" ||
+    (codec !== "auto" && codec !== "h264" && codec !== "hevc")
+  ) {
+    return undefined;
+  }
+  const actualRaw = asRecord(raw.actual);
+  const actual =
+    actualRaw &&
+    typeof actualRaw.width === "number" &&
+    typeof actualRaw.height === "number" &&
+    typeof actualRaw.codec === "string"
+      ? {
+          width: actualRaw.width,
+          height: actualRaw.height,
+          codec: actualRaw.codec,
+          fps: typeof actualRaw.fps === "number" ? actualRaw.fps : null,
+          bitrateKbps: typeof actualRaw.bitrate_kbps === "number" ? actualRaw.bitrate_kbps : null,
+        }
+      : null;
+  const measuredRaw = asRecord(raw.measured);
+  const measured =
+    measuredRaw &&
+    typeof measuredRaw.fps === "number" &&
+    typeof measuredRaw.bitrate_kbps === "number"
+      ? { fps: measuredRaw.fps, bitrateKbps: measuredRaw.bitrate_kbps }
+      : null;
+  return {
+    target: { width, height, bitrateKbps, codec, fps },
+    actual,
+    measured,
+    effective: raw.effective === true,
+    applying: raw.applying === true,
+    error: typeof raw.error === "string" ? raw.error : null,
+    source: raw.source === "companion" ? "companion" : "wfd",
+  };
+}
+
+/** 值未变时复用旧 streamConfig 引用，避免状态刷新带动调试表单重算。 */
+export function reuseStreamConfig(
+  previous: PhoneConnectStreamConfigStatus | undefined,
+  next: PhoneConnectStreamConfigStatus | undefined,
+): PhoneConnectStreamConfigStatus | undefined {
+  if (!previous || !next) return next;
+  const sameTarget =
+    previous.target.width === next.target.width &&
+    previous.target.height === next.target.height &&
+    previous.target.bitrateKbps === next.target.bitrateKbps &&
+    previous.target.codec === next.target.codec &&
+    previous.target.fps === next.target.fps;
+  const sameActual =
+    previous.actual === next.actual ||
+    (previous.actual !== null &&
+      next.actual !== null &&
+      previous.actual.width === next.actual.width &&
+      previous.actual.height === next.actual.height &&
+      previous.actual.codec === next.actual.codec &&
+      (previous.actual.fps ?? null) === (next.actual.fps ?? null) &&
+      (previous.actual.bitrateKbps ?? null) === (next.actual.bitrateKbps ?? null));
+  const sameMeasured =
+    previous.measured === next.measured ||
+    (previous.measured !== null &&
+      next.measured !== null &&
+      previous.measured.fps === next.measured.fps &&
+      previous.measured.bitrateKbps === next.measured.bitrateKbps);
+  if (
+    sameTarget &&
+    sameActual &&
+    sameMeasured &&
+    previous.effective === next.effective &&
+    previous.applying === next.applying &&
+    previous.error === next.error &&
+    previous.source === next.source
+  ) {
+    return previous;
+  }
+  return next;
+}
+
 /** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
 export function projectStatusBase(
   status: PhoneConnectStatus,
-): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> {
-  const base: Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> =
+): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"> {
+  const base: Pick<
+    PhoneConnectStatus,
+    "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"
+  > =
     status.streaming && status.stream
       ? { streaming: true, stream: status.stream }
       : { streaming: false };
   if (status.controlOwner !== undefined) base.controlOwner = status.controlOwner;
   if (status.locked !== undefined) base.locked = status.locked;
+  if (status.streamConfig !== undefined) base.streamConfig = status.streamConfig;
   return base;
 }
 
@@ -52,13 +157,15 @@ export function projectStreamMetaStatus(
   const next: PhoneConnectStatus = { state: "running", streaming: true, stream };
   if (status.controlOwner !== undefined) next.controlOwner = status.controlOwner;
   if (status.locked !== undefined) next.locked = status.locked;
+  if (status.streamConfig !== undefined) next.streamConfig = status.streamConfig;
   return next;
 }
 
 export function projectDaemonReply(
   reply: ControlReply,
   previous?: PhoneConnectStreamInfo,
-): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> {
+  previousConfig?: PhoneConnectStreamConfigStatus,
+): Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"> {
   const running = reply.running === true;
   const stream = reply.stream;
   const meta =
@@ -68,7 +175,10 @@ export function projectDaemonReply(
   const codec = typeof meta?.codec === "string" ? meta.codec : "";
   const width = typeof meta?.width === "number" ? meta.width : 0;
   const height = typeof meta?.height === "number" ? meta.height : 0;
-  const projected: Pick<PhoneConnectStatus, "streaming" | "stream" | "controlOwner" | "locked"> =
+  const projected: Pick<
+    PhoneConnectStatus,
+    "streaming" | "stream" | "controlOwner" | "locked" | "streamConfig"
+  > =
     running && codec !== "" && width > 0 && height > 0
       ? {
           streaming: true,
@@ -86,6 +196,8 @@ export function projectDaemonReply(
   const controlOwner = controlOwnerFromReply(reply);
   if (controlOwner !== undefined) projected.controlOwner = controlOwner;
   if (typeof reply.locked === "boolean") projected.locked = reply.locked;
+  const streamConfig = reuseStreamConfig(previousConfig, parseStreamConfigReply(reply));
+  if (streamConfig !== undefined) projected.streamConfig = streamConfig;
   return projected;
 }
 

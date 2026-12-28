@@ -11,10 +11,7 @@ import {
   createServiceLogger,
   type AuStreamFrame,
 } from "@zcode/services/node";
-import type {
-  PhoneConnectDaemonPorts,
-  PhoneConnectStreamSocket,
-} from "./phoneConnectPorts.js";
+import type { PhoneConnectDaemonPorts, PhoneConnectStreamSocket } from "./phoneConnectPorts.js";
 
 const logger = createServiceLogger("phone-connect");
 
@@ -34,8 +31,8 @@ export interface PhoneConnectStreamOptions {
 }
 
 export interface PhoneConnectStreamController {
-  open(): Promise<void>;
-  close(): Promise<void>;
+  open(subscriptionId?: string): Promise<void>;
+  close(subscriptionId?: string): Promise<void>;
   retry(): void;
   closeSocket(): Promise<void>;
   clearReconnect(): void;
@@ -71,7 +68,10 @@ function parseStreamMeta(payload: Uint8Array): PhoneConnectStreamInfo | null {
 export function createPhoneConnectStream(
   options: PhoneConnectStreamOptions,
 ): PhoneConnectStreamController {
-  let streamRefCount = 0;
+  // 显式订阅标识按集合幂等登记；无标识调用保持匿名计数以兼容旧调用方。
+  const subscriptions = new Set<string>();
+  let anonymousSubscriptions = 0;
+  const hasSubscribers = (): boolean => subscriptions.size > 0 || anonymousSubscriptions > 0;
   let streamSocket: PhoneConnectStreamSocket | null = null;
   let streamAssembler = new AuStreamAssembler();
   let openingStream = false;
@@ -103,7 +103,7 @@ export function createPhoneConnectStream(
     if (
       options.isDisposed() ||
       !options.isDaemonRunning() ||
-      streamRefCount === 0 ||
+      !hasSubscribers() ||
       streamSocket !== null
     ) {
       return;
@@ -120,7 +120,7 @@ export function createPhoneConnectStream(
         if (
           options.isDisposed() ||
           !options.isDaemonRunning() ||
-          streamRefCount === 0 ||
+          !hasSubscribers() ||
           streamSocket !== null
         ) {
           return;
@@ -138,12 +138,12 @@ export function createPhoneConnectStream(
     if (port === null) {
       throw new Error("stream 端点不存在（daemon 未就绪）");
     }
-    if (options.isDisposed() || !options.isDaemonRunning() || streamRefCount === 0) return;
+    if (options.isDisposed() || !options.isDaemonRunning() || !hasSubscribers()) return;
     const socket = await options.ports.openStreamSocket(port);
     if (
       options.isDisposed() ||
       !options.isDaemonRunning() ||
-      streamRefCount === 0 ||
+      !hasSubscribers() ||
       streamSocket !== null
     ) {
       // await 期间订阅归零、daemon 失联或已有活连接：不残留无人消费/重复的 socket。
@@ -155,8 +155,11 @@ export function createPhoneConnectStream(
     streamAssembler = new AuStreamAssembler();
     streamSocket = socket;
     const assembler = streamAssembler;
-    // 首帧顺序闸门：meta 到达前积压有界视频队列，meta 同步 publish 后再按序放行。
+    // 首帧顺序闸门：meta 到达前积压有界视频队列；任何 meta（尤其分辨率/编码变化）
+    // 都必须等到该 meta 下的第一个关键帧才放行，绝不把旧 GOP 的残帧配新 meta 发出。
     let gateOpen = false;
+    let sawMeta = false;
+    let awaitingKeyframe = true;
     const queuedVideo: PhoneConnectVideoChunk[] = [];
     let queuedBytes = 0;
     const enqueueVideo = (chunk: PhoneConnectVideoChunk): void => {
@@ -175,7 +178,13 @@ export function createPhoneConnectStream(
       gateOpen = true;
       const pending = queuedVideo.splice(0);
       queuedBytes = 0;
-      for (const chunk of pending) options.onVideo(chunk);
+      const keyIndex = pending.findIndex((chunk) => chunk[1]);
+      if (keyIndex < 0) {
+        awaitingKeyframe = true;
+        return;
+      }
+      awaitingKeyframe = false;
+      for (const chunk of pending.slice(keyIndex)) options.onVideo(chunk);
     };
     socket.on("data", (chunk) => {
       if (options.isDisposed() || streamSocket !== socket) return;
@@ -189,9 +198,19 @@ export function createPhoneConnectStream(
             queuedVideo.length = 0;
             queuedBytes = 0;
             gateOpen = false;
+            sawMeta = true;
+            awaitingKeyframe = true;
             options.onMeta(null, () => undefined);
             return;
           }
+          // 同一连接上第二次 meta 代表参数/编码代次切换：此前排队的帧属于旧参数。
+          if (sawMeta) {
+            queuedVideo.length = 0;
+            queuedBytes = 0;
+            gateOpen = false;
+            awaitingKeyframe = true;
+          }
+          sawMeta = true;
           options.onMeta(meta, flushQueuedVideo);
           return;
         }
@@ -202,8 +221,16 @@ export function createPhoneConnectStream(
             (frame.flags & 0b1) !== 0,
             frame.payload,
           ];
-          if (gateOpen) options.onVideo(video);
-          else enqueueVideo(video);
+          if (!gateOpen) {
+            enqueueVideo(video);
+          } else if (awaitingKeyframe) {
+            if (video[1]) {
+              awaitingKeyframe = false;
+              options.onVideo(video);
+            }
+          } else {
+            options.onVideo(video);
+          }
         }
       });
     });
@@ -211,7 +238,7 @@ export function createPhoneConnectStream(
       if (streamSocket !== socket) return;
       streamSocket = null;
       streamAssembler.reset();
-      if (options.isDaemonRunning() && streamRefCount > 0) scheduleStreamReconnect();
+      if (options.isDaemonRunning() && hasSubscribers()) scheduleStreamReconnect();
     });
     socket.on("error", (cause) => {
       logger.warn("stream watcher 连接错误", { message: cause.message });
@@ -226,7 +253,7 @@ export function createPhoneConnectStream(
   const tryOpenStreamSocket = (): Promise<void> => {
     if (
       options.isDisposed() ||
-      streamRefCount === 0 ||
+      !hasSubscribers() ||
       streamSocket !== null ||
       openingStream ||
       !options.isDaemonRunning()
@@ -247,15 +274,28 @@ export function createPhoneConnectStream(
   };
 
   return {
-    async open() {
-      if (streamRefCount === 0) streamReconnectAttempt = 0;
-      streamRefCount += 1;
-      // 失败不抛也不回滚计数：订阅意愿已表达，daemon 就绪后由状态刷新补连。
+    async open(subscriptionId?: string) {
+      const hadSubscribers = hasSubscribers();
+      if (subscriptionId === undefined) {
+        anonymousSubscriptions += 1;
+      } else if (subscriptions.has(subscriptionId)) {
+        // 同一预览重复登记幂等：不能把一次可见误算成两份订阅。
+        await tryOpenStreamSocket();
+        return;
+      } else {
+        subscriptions.add(subscriptionId);
+      }
+      if (!hadSubscribers) streamReconnectAttempt = 0;
+      // 失败不抛也不回滚订阅：订阅意愿已表达，daemon 就绪后由状态刷新补连。
       await tryOpenStreamSocket();
     },
-    async close() {
-      streamRefCount = Math.max(0, streamRefCount - 1);
-      if (streamRefCount === 0) await closeSocket();
+    async close(subscriptionId?: string) {
+      if (subscriptionId === undefined) {
+        anonymousSubscriptions = Math.max(0, anonymousSubscriptions - 1);
+      } else if (!subscriptions.delete(subscriptionId)) {
+        return;
+      }
+      if (!hasSubscribers()) await closeSocket();
     },
     retry() {
       void tryOpenStreamSocket();

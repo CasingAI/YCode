@@ -153,11 +153,13 @@ pub mod platform {
         MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_SYNCMFT,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_REGISTER_TYPE_INFO, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_COMPRESSED,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-        MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFTEnumEx, MF_VERSION,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+        MF_TRANSFORM_ASYNC_UNLOCK, MFTEnumEx, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -256,6 +258,62 @@ pub mod platform {
         Ok((png, picture_width, picture_height))
     }
 
+    /// 从 Annex-B 帧里提取第一组 SPS/PPS，作为解码器输入类型的序列头。
+    /// Media Foundation 的 H.264 解码器只靠带内参数集时可能不产出图像，
+    /// 需要在 SetInputType 前通过 `MF_MT_MPEG_SEQUENCE_HEADER` 声明。
+    fn h264_sequence_header(frames: &[AuFrame]) -> Option<Vec<u8>> {
+        let mut sps: Option<&[u8]> = None;
+        let mut pps: Option<&[u8]> = None;
+        'frames: for frame in frames {
+            let data = &frame.data;
+            let mut index = 0;
+            while index + 3 <= data.len() {
+                let (start, prefix) =
+                    if index + 4 <= data.len() && data[index..index + 4] == [0, 0, 0, 1] {
+                        (index, 4)
+                    } else if data[index..index + 3] == [0, 0, 1] {
+                        (index, 3)
+                    } else {
+                        index += 1;
+                        continue;
+                    };
+                let nal_start = start + prefix;
+                let mut next = nal_start;
+                while next + 3 <= data.len() {
+                    if (next + 4 <= data.len() && data[next..next + 4] == [0, 0, 0, 1])
+                        || data[next..next + 3] == [0, 0, 1]
+                    {
+                        break;
+                    }
+                    next += 1;
+                }
+                let end = if next + 3 <= data.len() {
+                    next
+                } else {
+                    data.len()
+                };
+                if let Some(&header) = data.get(nal_start) {
+                    match header & 0x1f {
+                        7 if sps.is_none() => sps = Some(&data[nal_start..end]),
+                        8 if pps.is_none() => pps = Some(&data[nal_start..end]),
+                        _ => {}
+                    }
+                }
+                if sps.is_some() && pps.is_some() {
+                    break 'frames;
+                }
+                index = if end > start { end } else { nal_start };
+            }
+        }
+        let (sps, pps) = (sps?, pps?);
+        let mut header = Vec::with_capacity(sps.len() + pps.len() + 8);
+        for nal in [sps, pps] {
+            header.extend_from_slice(&[0, 0, 0, 1]);
+            header.extend_from_slice(nal);
+        }
+        Some(header)
+    }
+
     /// Decodes an H.264 GOP through the inbox Media Foundation decoder MFT.
     fn decode_h264_gop_to_nv12(
         frames: &[AuFrame],
@@ -263,7 +321,8 @@ pub mod platform {
         height: u32,
     ) -> Result<Nv12Frame, String> {
         mf_runtime();
-        let mut decoder = MftDecoder::new(true, width, height)
+        let sequence_header = h264_sequence_header(frames);
+        let mut decoder = MftDecoder::new(true, width, height, sequence_header.as_deref())
             .map_err(|error| format!("cannot create the screenshot decoder: {error}"))?;
         let mut newest: Option<Nv12Frame> = None;
         for frame in frames {
@@ -279,6 +338,14 @@ pub mod platform {
             for picture in pictures {
                 newest = Some(picture);
             }
+        }
+        // 截图用的 GOP 是完整的一批帧，必须发结束流并抽出解码器缓存的画面；
+        // 只逐帧 ProcessOutput 时，系统 H.264 解码器会把画面攒到结束标记才给出。
+        for picture in decoder
+            .finish()
+            .map_err(|error| format!("the screenshot decoder failed: {error}"))?
+        {
+            newest = Some(picture);
         }
         newest.ok_or_else(|| {
             "the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay"
@@ -442,7 +509,12 @@ pub mod platform {
 
     impl MftDecoder {
         /// Creates a system-memory decoder MFT for `codec` at the given size.
-        fn new(is_h264: bool, width: u32, height: u32) -> MfResult<Self> {
+        fn new(
+            is_h264: bool,
+            width: u32,
+            height: u32,
+            sequence_header: Option<&[u8]>,
+        ) -> MfResult<Self> {
             // SAFETY: Media Foundation COM calls only; the MFT is used from
             // this single thread after creation.
             unsafe {
@@ -470,6 +542,9 @@ pub mod platform {
                 )?;
                 input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 input.SetUINT32(&MF_MT_COMPRESSED, 1)?;
+                if let Some(header) = sequence_header {
+                    input.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, header)?;
+                }
                 transform.SetInputType(0, &input, 0)?;
                 Self::negotiate_output(&transform)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -582,6 +657,18 @@ pub mod platform {
             }
         }
 
+        /// 标记输入结束并抽出解码器内部缓存的全部画面。
+        fn finish(&mut self) -> MfResult<Vec<Nv12Frame>> {
+            // SAFETY: 同步 MFT 的流结束通知；之后 drain 只做输出搬运。
+            unsafe {
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            }
+            self.drain()
+        }
+
         /// Collects finished pictures until the decoder wants more input.
         fn drain(&mut self) -> MfResult<Vec<Nv12Frame>> {
             // SAFETY: MFT output plumbing; `ManuallyDrop` mirrors the upstream
@@ -646,18 +733,49 @@ pub mod platform {
                 };
                 let output = self.transform.GetOutputCurrentType(0)?;
                 let size = output.GetUINT64(&MF_MT_FRAME_SIZE)?;
-                let width = (size >> 32) as u32;
-                let height = (size & 0xFFFF_FFFF) as u32;
+                let coded_width = (size >> 32) as usize;
+                let coded_height = (size & 0xFFFF_FFFF) as usize;
                 let stride = output
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                    .map_or(width.cast_signed(), u32::cast_signed);
+                    .map_or(coded_width as i32, |value| value as i32);
                 let stride_y = stride.unsigned_abs() as usize;
                 let stride_uv = stride_y;
                 let mut source: *mut u8 = std::ptr::null_mut();
                 let mut length = 0_u32;
                 buffer.Lock(&raw mut source, None, Some(&raw mut length))?;
-                let width_px = width as usize;
-                let height_px = height as usize;
+                // 系统 H.264 解码器按编码对齐宽度输出（如 544），并用
+                // 最小显示区域标出裁剪后的实际画面（如 540）；不裁剪会和
+                // 串流元数据尺寸不一致，触控换算也会偏。
+                let mut crop_x = 0_usize;
+                let mut crop_y = 0_usize;
+                let mut width_px = coded_width;
+                let mut height_px = coded_height;
+                let mut aperture = [0_u8; 16];
+                if output
+                    .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut aperture, None)
+                    .is_ok()
+                {
+                    let offset_x =
+                        i16::from_le_bytes([aperture[2], aperture[3]]).max(0) as usize;
+                    let offset_y =
+                        i16::from_le_bytes([aperture[6], aperture[7]]).max(0) as usize;
+                    let area_width =
+                        i32::from_le_bytes(aperture[8..12].try_into().expect("slice length"));
+                    let area_height =
+                        i32::from_le_bytes(aperture[12..16].try_into().expect("slice length"));
+                    if area_width > 0
+                        && area_height > 0
+                        && offset_x + area_width as usize <= coded_width
+                        && offset_y + area_height as usize <= coded_height
+                    {
+                        crop_x = offset_x & !1;
+                        crop_y = offset_y & !1;
+                        width_px = area_width as usize;
+                        height_px = area_height as usize;
+                    }
+                }
+                let width = u32::try_from(width_px).unwrap_or(u32::MAX);
+                let height = u32::try_from(height_px).unwrap_or(u32::MAX);
                 let mut frame = Nv12Frame {
                     width,
                     height,
@@ -667,17 +785,29 @@ pub mod platform {
                     stride_uv: width_px,
                 };
                 if !source.is_null()
-                    && length as usize >= stride_y * height_px + stride_uv * (height_px / 2)
+                    && length as usize
+                        >= stride_y * coded_height + stride_uv * (coded_height / 2)
                 {
                     let bytes = std::slice::from_raw_parts(source, length as usize);
                     let bottom_up = stride < 0;
                     for row in 0..height_px {
-                        let source_row = if bottom_up { height_px - 1 - row } else { row };
-                        let y_src = source_row * stride_y;
+                        let logical_row = crop_y + row;
+                        let source_row = if bottom_up {
+                            coded_height - 1 - logical_row
+                        } else {
+                            logical_row
+                        };
+                        let y_src = source_row * stride_y + crop_x;
                         frame.y[row * width_px..(row + 1) * width_px]
                             .copy_from_slice(&bytes[y_src..y_src + width_px]);
                         if row % 2 == 0 {
-                            let uv_src = stride_y * height_px + (source_row / 2) * stride_uv;
+                            let logical_uv_row = (crop_y + row) / 2;
+                            let uv_row = if bottom_up {
+                                (coded_height / 2).saturating_sub(1) - logical_uv_row
+                            } else {
+                                logical_uv_row
+                            };
+                            let uv_src = stride_y * coded_height + uv_row * stride_uv + crop_x;
                             let uv_dst = (row / 2) * width_px;
                             frame.uv[uv_dst..uv_dst + width_px]
                                 .copy_from_slice(&bytes[uv_src..uv_src + width_px]);
@@ -877,6 +1007,34 @@ pub mod platform {
         assert_eq!(decoded.dimensions(), (width, height));
         assert_eq!(decoded.get_pixel(45, 50).0, [0, 0, 0, 255]);
         assert_eq!(decoded.get_pixel(100, 100).0, [10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn h264_sequence_header_uses_annex_b_sps_and_pps() {
+        let sps = [
+            0x67, 0x64, 0x00, 0x1f, 0xac, 0xb4, 0x04, 0x40, 0x4b, 0xf7, 0xcd, 0xc1, 0x41,
+            0x81, 0x41, 0xb4, 0x28, 0x4d, 0x40,
+        ];
+        let pps = [0x68, 0xee, 0x06, 0xf2, 0xc0];
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(&sps);
+        data.extend_from_slice(&[0, 0, 1]);
+        data.extend_from_slice(&pps);
+        let frames = vec![AuFrame {
+            seq: 1,
+            is_h264: true,
+            keyframe: true,
+            data,
+            pts_90khz: None,
+            recv_mono_ms: 0,
+        }];
+        let header = h264_sequence_header(&frames).expect("SPS/PPS header");
+        let mut expected = vec![0, 0, 0, 1];
+        expected.extend_from_slice(&sps);
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(&pps);
+        assert_eq!(header, expected);
     }
 }
 }

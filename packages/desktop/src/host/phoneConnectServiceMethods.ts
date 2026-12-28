@@ -7,6 +7,7 @@ import {
   type PhoneConnectErrorCode,
   type PhoneConnectInputAction,
   type PhoneConnectStatus,
+  type PhoneConnectStreamTargetConfig,
 } from "@zcode/services";
 import {
   PHONE_CONNECT_HOST_CLIENT,
@@ -19,6 +20,8 @@ import type { PhoneConnectDaemonPorts } from "./phoneConnectPorts.js";
 
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
+/** 应用画面参数可能包含新连接协商和回滚重试，给足等待时间。 */
+const APPLY_STREAM_CONFIG_TIMEOUT_MS = 25_000;
 
 /** 所有发往 daemon 的控制命令都带固定客户端 id（控制权租约归属桌面 Host）。 */
 export function hostCommand(command: string, fields: Record<string, unknown> = {}): string {
@@ -41,8 +44,8 @@ export interface PhoneConnectServiceMethodsDeps {
   isDisposed(): boolean;
   getCachedUidHash(): string | undefined;
   stream: {
-    open(): Promise<void>;
-    close(): Promise<void>;
+    open(subscriptionId?: string): Promise<void>;
+    close(subscriptionId?: string): Promise<void>;
   };
 }
 
@@ -52,6 +55,8 @@ export type PhoneConnectServiceMethods = Pick<
   | "ensureDaemon"
   | "listDevices"
   | "startMirror"
+  | "applyStreamConfig"
+  | "resetStreamConfig"
   | "input"
   | "releaseControl"
   | "revokeSandboxControl"
@@ -91,6 +96,73 @@ export function createPhoneConnectServiceMethods(
       await deps.runCommand(hostCommand("mirror-start", { peer: target }));
       // 会话协商需要几百毫秒到数秒；立即刷新一次，后续 meta 事件继续推进 streaming。
       return deps.getStatus();
+    },
+    async applyStreamConfig(config: PhoneConnectStreamTargetConfig) {
+      if (deps.isDisposed()) return deps.getStatus();
+      const ensured = await deps.ensureDaemon();
+      if (ensured.state !== "running") {
+        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
+      }
+      deps.bumpStateEpoch();
+      let reply: ControlReply;
+      try {
+        reply = await ports.sendCommand(
+          hostCommand("apply-stream-config", {
+            width: config.width,
+            height: config.height,
+            bitrate_kbps: config.bitrateKbps,
+            codec: config.codec,
+            fps: config.fps,
+          }),
+          APPLY_STREAM_CONFIG_TIMEOUT_MS,
+        );
+      } catch (cause: unknown) {
+        await deps.refreshFromDaemon();
+        throw new Error(cause instanceof Error ? cause.message : String(cause));
+      }
+      if (reply.ok !== true) {
+        // 应用失败时 daemon 已恢复旧参数；先刷新让界面看到恢复后的状态，
+        // 不把整个会话投影成错误态（投屏画面和 AI 控制都不应因调试参数失败中断）。
+        const next = await deps.refreshFromDaemon();
+        const restoredError = next.streamConfig?.error;
+        throw new Error(
+          restoredError && restoredError !== ""
+            ? restoredError
+            : typeof reply.error === "string" && reply.error !== ""
+              ? reply.error
+              : "daemon 拒绝了画面参数",
+        );
+      }
+      return deps.refreshFromDaemon();
+    },
+    async resetStreamConfig() {
+      if (deps.isDisposed()) return deps.getStatus();
+      const ensured = await deps.ensureDaemon();
+      if (ensured.state !== "running") {
+        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
+      }
+      deps.bumpStateEpoch();
+      let reply: ControlReply;
+      try {
+        reply = await ports.sendCommand(hostCommand("reset-stream-config"), COMMAND_TIMEOUT_MS);
+      } catch (cause: unknown) {
+        await deps.refreshFromDaemon();
+        throw new Error(cause instanceof Error ? cause.message : String(cause));
+      }
+      if (reply.ok !== true) {
+        // 恢复默认失败同样不改写会话投影：投屏和 AI 控制不能被调试参数操作打断，
+        // 先刷新获取 daemon 恢复后的状态，再把明确错误抛给调用方。
+        const next = await deps.refreshFromDaemon();
+        const detail = typeof reply.error === "string" ? reply.error : "";
+        throw new Error(
+          detail !== ""
+            ? detail
+            : next.streamConfig?.error !== undefined && next.streamConfig.error !== null
+              ? next.streamConfig.error
+              : "daemon 拒绝了恢复默认画面参数",
+        );
+      }
+      return deps.refreshFromDaemon();
     },
     async input(action: PhoneConnectInputAction) {
       // 注入是高频操作（每次 tap/swipe 一条命令）：不 ensureDaemon（投屏中
@@ -178,7 +250,7 @@ export function createPhoneConnectServiceMethods(
         // 解码器重同步用的兜底请求：失败不抛错也不改写状态。
       }
     },
-    openStream: () => deps.stream.open(),
-    closeStream: () => deps.stream.close(),
+    openStream: (subscriptionId?: string) => deps.stream.open(subscriptionId),
+    closeStream: (subscriptionId?: string) => deps.stream.close(subscriptionId),
   };
 }

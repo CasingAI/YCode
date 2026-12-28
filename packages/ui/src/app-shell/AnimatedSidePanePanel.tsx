@@ -1292,9 +1292,11 @@ export function AnimatedSidePanePanel({
                             />
                           </ServiceProvider>
                         ) : tab.type === "phone-use" ? (
-                          // AI 正在操作手机的只读画面：内容自订阅手机互联服务，
-                          // 不需要宿主透传回调；保活策略走 shouldMountSidePaneContent。
-                          <PhoneUseSidePaneContent />
+                          // AI 正在操作手机的只读画面：只在侧栏展开且当前选中时
+                          // 可见；隐藏时内部释放订阅/解码并清空画布。
+                          <PhoneUseSidePaneContent
+                            visible={isVisible && tab.id === visibleActiveTabId}
+                          />
                         ) : tab.type === "terminal" ? (
                           <SidePaneTerminalPane
                             services={services}

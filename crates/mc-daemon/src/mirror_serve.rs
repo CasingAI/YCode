@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,10 +30,14 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use mc_discovery::browser::Browser;
-use mc_mirror::ts_demux::VideoAccessUnit;
+use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
 
+use crate::companion_capture::{
+    CaptureConnection, CaptureEvent, CaptureMeta, CaptureRequest, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT,
+};
 use crate::native_mirror::{
     MirrorController, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp, query_recent,
+    store_stream_size,
 };
 
 /// How long a control client waits for an answer.
@@ -262,6 +266,49 @@ pub struct StreamMeta {
     pub height: u32,
 }
 
+/// Rolling 3-second sample window for measured bitrate / frame rate.
+#[derive(Debug, Default)]
+struct StreamTelemetry {
+    events: VecDeque<(Instant, usize)>,
+}
+
+impl StreamTelemetry {
+    const WINDOW: Duration = Duration::from_secs(3);
+
+    fn record(&mut self, bytes: usize) {
+        let now = Instant::now();
+        self.events.push_back((now, bytes));
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self
+            .events
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > Self::WINDOW)
+        {
+            self.events.pop_front();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.events.clear();
+    }
+
+    fn measured(&mut self) -> (f64, f64) {
+        let now = Instant::now();
+        self.prune(now);
+        let Some((first, _)) = self.events.front() else {
+            return (0.0, 0.0);
+        };
+        let elapsed = now.saturating_duration_since(*first).as_secs_f64().max(1.0);
+        let bytes: usize = self.events.iter().map(|(_, size)| *size).sum();
+        let fps = self.events.len() as f64 / elapsed;
+        let kbps = bytes as f64 * 8.0 / elapsed / 1000.0;
+        (fps, kbps)
+    }
+}
+
 /// State shared between the mirror callbacks, the stream server and the
 /// control handler.
 pub struct StreamShared {
@@ -270,6 +317,9 @@ pub struct StreamShared {
     meta: Mutex<(StreamMeta, u64)>,
     /// 最近 10 秒 / 240 帧的「接收时刻 - PTS」偏移样本，用于真新帧屏障。
     offsets: Mutex<VecDeque<OffsetSample>>,
+    telemetry: Mutex<StreamTelemetry>,
+    /// Watcher 在缺少关键帧时请求控制循环向手机要一个 IDR。
+    keyframe_requested: AtomicBool,
     settle_margin_ms: i64,
 }
 
@@ -295,6 +345,8 @@ impl StreamShared {
                 0,
             )),
             offsets: Mutex::new(VecDeque::new()),
+            telemetry: Mutex::new(StreamTelemetry::default()),
+            keyframe_requested: AtomicBool::new(false),
             settle_margin_ms: SETTLE_MARGIN_MS,
         }
     }
@@ -354,23 +406,63 @@ impl StreamShared {
             let mut ring = self.ring.lock().expect("ring mutex");
             ring.push(au, recv);
         }
+        self.telemetry
+            .lock()
+            .expect("telemetry mutex")
+            .record(au.annex_b.len());
         self.cond.notify_all();
     }
 
     /// Updates the advertised header and wakes consumers so they re-send it.
+    /// A resolution or codec change invalidates the buffered GOP: old frames
+    /// must never be paired with the new meta header.
     fn set_streaming(&self, width: u32, height: u32, codec: &str) {
+        let guard = self.meta.lock().expect("meta mutex");
+        let next = StreamMeta {
+            codec: codec.to_owned(),
+            width,
+            height,
+        };
+        if guard.0 == next && next.width > 0 && next.height > 0 && !next.codec.is_empty() {
+            return;
+        }
+        drop(guard);
+        self.replace_streaming(width, height, codec);
+    }
+
+    /// Forces a stream generation switch even when width/height/codec stay the same
+    /// (bitrate/fps changes still reconnect and must deliver a fresh keyframe).
+    fn replace_streaming(&self, width: u32, height: u32, codec: &str) {
+        let next = StreamMeta {
+            codec: codec.to_owned(),
+            width,
+            height,
+        };
         let mut guard = self.meta.lock().expect("meta mutex");
         let generation = guard.1 + 1;
-        *guard = (
-            StreamMeta {
-                codec: codec.to_owned(),
-                width,
-                height,
-            },
-            generation,
-        );
+        *guard = (next, generation);
         drop(guard);
+        {
+            let mut ring = self.ring.lock().expect("ring mutex");
+            ring.entries.clear();
+            ring.bytes = 0;
+        }
+        self.offsets.lock().expect("offsets mutex").clear();
+        self.telemetry
+            .lock()
+            .expect("telemetry mutex")
+            .reset();
+        self.keyframe_requested.store(true, Ordering::SeqCst);
         self.cond.notify_all();
+    }
+
+    /// Requests a fresh IDR from the active session (consumed by the control loop).
+    fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::SeqCst);
+    }
+
+    fn take_keyframe_request(&self) -> bool {
+        self.keyframe_requested.swap(false, Ordering::SeqCst)
     }
 
     /// Clears the advertised header plus all per-session video state when the
@@ -380,6 +472,11 @@ impl StreamShared {
     /// keeps the old GOP from leaking into a new session or a late watcher.
     fn clear_streaming(&self) {
         self.offsets.lock().expect("offsets mutex").clear();
+        self.telemetry
+            .lock()
+            .expect("telemetry mutex")
+            .reset();
+        self.keyframe_requested.store(false, Ordering::SeqCst);
         {
             let mut ring = self.ring.lock().expect("ring mutex");
             ring.entries.clear();
@@ -428,6 +525,15 @@ impl StreamShared {
     #[must_use]
     pub fn newest_seq(&self) -> u64 {
         self.ring.lock().expect("ring mutex").newest_seq()
+    }
+
+    /// Measured frame rate and bitrate over the recent sample window.
+    #[must_use]
+    pub fn measured_rate(&self) -> (f64, f64) {
+        self.telemetry
+            .lock()
+            .expect("telemetry mutex")
+            .measured()
     }
 
     /// Waits until a frame with `pts_90khz >= barrier_90k` arrives; returns
@@ -653,41 +759,94 @@ fn write_message(
     Ok(())
 }
 
+/// Returns true when the peer has closed the watcher connection (or sent
+/// data, which this one-way protocol never expects). A read timeout of 1 ms
+/// lets us poll liveness while the stream is idle/static.
+fn watcher_gone(stream: &mut TcpStream) -> bool {
+    let mut probe = [0_u8; 1];
+    match stream.peek(&mut probe) {
+        Ok(0) | Ok(_) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// Serves one watcher until it disconnects.
 fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
     stream.set_nodelay(true).ok();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .ok();
     let mut last_meta_gen: Option<u64> = None;
     let mut last_seq = 0_u64;
+    let mut awaiting_keyframe = true;
+    let mut last_keyframe_request: Option<Instant> = None;
     loop {
+        if watcher_gone(&mut stream) {
+            return;
+        }
+        let mut want_keyframe = false;
         let (meta, frames, video_active) = {
             let ring = shared.ring.lock().expect("ring mutex");
             let (meta, meta_gen) = shared.meta.lock().expect("meta mutex").clone();
             let has_video = !meta.codec.is_empty() && meta.width > 0 && meta.height > 0;
             if last_meta_gen != Some(meta_gen) {
-                // 新连接或 meta 变化：必须先发 meta，再从当前 GOP 的关键帧起发 AU。
+                // 新连接或 meta 变化：先发 meta，再严格从该参数下的关键帧开始。
                 last_meta_gen = Some(meta_gen);
                 last_seq = 0;
-                let frames = if has_video {
-                    ring.gop_frames()
-                } else {
-                    Vec::new()
-                };
+                awaiting_keyframe = true;
+                let frames = if has_video { ring.gop_frames() } else { Vec::new() };
+                if has_video && frames.is_empty() {
+                    last_seq = ring.newest_seq();
+                    want_keyframe = true;
+                } else if has_video {
+                    awaiting_keyframe = false;
+                }
                 (Some(meta), frames, has_video)
             } else if !has_video {
                 (None, Vec::new(), false)
+            } else if awaiting_keyframe {
+                let frames = ring.gop_frames();
+                if frames.is_empty() {
+                    last_seq = ring.newest_seq();
+                    want_keyframe = true;
+                    (None, Vec::new(), true)
+                } else {
+                    awaiting_keyframe = false;
+                    (None, frames, true)
+                }
             } else {
                 let (behind, mut frames) = ring.collect_after(last_seq);
                 if behind {
-                    // 消费端错过了被丢弃的范围：从当前 GOP 的关键帧重同步。
                     frames = ring.gop_frames();
                     if frames.is_empty() {
-                        // 被逐出后头部已无关键帧，跳过不可解码片段等下一个 IDR。
+                        // 被逐出后头部已无关键帧：绝不转发剩余 delta，等新 IDR。
+                        awaiting_keyframe = true;
                         last_seq = ring.newest_seq();
+                        want_keyframe = true;
                     }
                 }
                 (None, frames, true)
             }
         };
+        if want_keyframe {
+            let now = Instant::now();
+            if last_keyframe_request
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(500))
+            {
+                last_keyframe_request = Some(now);
+                shared.request_keyframe();
+            }
+        }
         if let Some(meta) = meta {
             let payload = serde_json::to_vec(&meta).unwrap_or_default();
             if write_message(&mut stream, 2, 0, 0, &payload).is_err() {
@@ -704,25 +863,15 @@ fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
             }
             last_seq = frame.seq;
         }
-        // Sleep until the next AU or meta change; a slow watcher blocks on its
-        // own TCP backpressure inside write_message, never on the ring.
+        // Poll readiness/liveness every 200 ms: a static picture produces no
+        // frames, but a disconnected watcher must still end its thread promptly.
         let guard = shared.ring.lock().expect("ring mutex");
         if video_active && guard.newest_seq() > last_seq {
             continue;
         }
-        let sent_meta_gen = last_meta_gen;
         let _ = shared
             .cond
-            .wait_timeout_while(guard, Duration::from_millis(500), |ring| {
-                if !shared
-                    .meta
-                    .lock()
-                    .is_ok_and(|meta| Some(meta.1) == sent_meta_gen)
-                {
-                    return false;
-                }
-                !video_active || ring.newest_seq() <= last_seq
-            })
+            .wait_timeout(guard, Duration::from_millis(200))
             .expect("ring condvar");
     }
 }
@@ -928,9 +1077,724 @@ impl ControlState {
         Ok(())
     }
 
+    /// 分辨率变化后丢弃旧指针位置，但保留当前控制权租约。
+    fn invalidate_pointer(&mut self) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.pointer = None;
+            lease.pointer_resolution = None;
+        }
+    }
+
     /// Unconditionally clears the lease (session stop / session end).
     fn clear(&mut self) {
         self.lease = None;
+    }
+}
+
+/// 默认画面分辨率宽度。
+pub const STREAM_DEFAULT_WIDTH: u32 = 1080;
+/// 默认画面分辨率高度。
+pub const STREAM_DEFAULT_HEIGHT: u32 = 2400;
+/// 默认帧率。
+pub const STREAM_DEFAULT_FPS: u32 = 60;
+/// 应用新画面参数时等待手机采集就绪的超时。
+const STREAM_APPLY_TIMEOUT: Duration = Duration::from_secs(8);
+/// 应用失败后尝试恢复旧参数的超时。
+const STREAM_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 界面调试区设置的画面参数，只保存在运行中的手机服务内存里。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StreamConfig {
+    /// 目标宽度（像素）。
+    pub width: u32,
+    /// 目标高度（像素）。
+    pub height: u32,
+    /// 目标码率（kbps），`0` 表示自动。
+    pub bitrate_kbps: u32,
+    /// 目标编码：`auto`、`h264` 或 `hevc`。
+    pub codec: String,
+    /// 目标帧率。
+    pub fps: u32,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            width: STREAM_DEFAULT_WIDTH,
+            height: STREAM_DEFAULT_HEIGHT,
+            bitrate_kbps: 0,
+            codec: "auto".to_owned(),
+            fps: STREAM_DEFAULT_FPS,
+        }
+    }
+}
+
+impl StreamConfig {
+    /// 是否与默认参数完全一致（默认走系统投屏）。
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 校验参数范围，返回可直接展示给用户的中文原因。
+    pub fn validate(&self) -> Result<(), String> {
+        if !(240..=2400).contains(&self.width) {
+            return Err("宽度需在 240 到 2400 之间".to_owned());
+        }
+        if !(240..=3200).contains(&self.height) {
+            return Err("高度需在 240 到 3200 之间".to_owned());
+        }
+        if self.width % 2 != 0 || self.height % 2 != 0 {
+            return Err("宽度和高度必须为偶数".to_owned());
+        }
+        if u64::from(self.width) * u64::from(self.height) > 4_000_000 {
+            return Err("分辨率像素总数不能超过 400 万".to_owned());
+        }
+        if self.bitrate_kbps != 0 && !(200..=20_000).contains(&self.bitrate_kbps) {
+            return Err("码率需在 200 到 20000 kbps 之间（自动请留空）".to_owned());
+        }
+        if self.codec != "auto" && self.codec != "h264" && self.codec != "hevc" {
+            return Err("编码格式只支持自动、H.264 或 HEVC".to_owned());
+        }
+        if !(10..=60).contains(&self.fps) {
+            return Err("帧率需在 10 到 60 之间".to_owned());
+        }
+        Ok(())
+    }
+
+    fn resolved_codec(&self) -> &'static str {
+        if self.codec == "hevc" { "hevc" } else { "h264" }
+    }
+
+    /// 自动码率按分辨率和帧率估算（kbps）：像素数 × 帧率 ÷ 20000，限制在 1000～12000。
+    fn resolved_bitrate_kbps(&self) -> u32 {
+        if self.bitrate_kbps > 0 {
+            return self.bitrate_kbps;
+        }
+        let auto = u64::from(self.width) * u64::from(self.height) * u64::from(self.fps) / 20_000;
+        u32::try_from(auto.clamp(1_000, 12_000)).unwrap_or(12_000)
+    }
+
+    fn capture_request(&self) -> CaptureRequest {
+        CaptureRequest {
+            width: self.width,
+            height: self.height,
+            bitrate_bps: self.resolved_bitrate_kbps().saturating_mul(1000),
+            fps: self.fps,
+            codec: self.resolved_codec().to_owned(),
+        }
+    }
+
+    fn matches_meta(&self, meta: &CaptureMeta) -> bool {
+        meta.width == self.width
+            && meta.height == self.height
+            && meta.codec.eq_ignore_ascii_case(self.resolved_codec())
+            && meta.fps == self.fps
+            && u64::from(meta.bitrate_bps) == u64::from(self.resolved_bitrate_kbps()) * 1000
+    }
+}
+
+/// 当前实际输出画面的参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamActual {
+    width: u32,
+    height: u32,
+    codec: String,
+    /// 手机端确认的目标帧率；系统投屏不返回时为 `None`。
+    fps: Option<u32>,
+    /// 手机端确认的目标码率（kbps）；自动码率或系统投屏时为 `None`。
+    bitrate_kbps: Option<u32>,
+}
+
+impl StreamActual {
+    fn from_meta(meta: &CaptureMeta) -> Self {
+        Self {
+            width: meta.width,
+            height: meta.height,
+            codec: meta.codec.clone(),
+            fps: Some(meta.fps),
+            bitrate_kbps: u32::try_from(meta.bitrate_bps / 1000).ok(),
+        }
+    }
+
+    fn from_wfd(meta: &StreamMeta) -> Self {
+        Self {
+            width: meta.width,
+            height: meta.height,
+            codec: meta.codec.clone(),
+            fps: None,
+            bitrate_kbps: None,
+        }
+    }
+}
+
+/// 当前画面来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSource {
+    /// 系统投屏协议（默认参数）。
+    Wfd,
+    /// 手机配套软件自采集编码（自定义参数）。
+    Companion,
+}
+
+impl StreamSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Wfd => "wfd",
+            Self::Companion => "companion",
+        }
+    }
+}
+
+/// 运行中的画面参数状态；由控制主循环与配套软件帧泵线程经参数锁串行修改，
+/// 系统投屏回调只补写系统元数据。
+struct StreamConfigRuntime {
+    target: StreamConfig,
+    actual: Option<StreamActual>,
+    effective: bool,
+    applying: bool,
+    error: Option<String>,
+    source: StreamSource,
+    companion: Option<CaptureConnection>,
+    /// 配套软件已回报 META，帧可以进入共享流。
+    ready: bool,
+    /// 最近一次系统投屏上报的分辨率/编码，用于回退与恢复默认。
+    wfd_meta: Option<StreamMeta>,
+}
+
+impl Default for StreamConfigRuntime {
+    fn default() -> Self {
+        Self {
+            target: StreamConfig::default(),
+            actual: None,
+            effective: false,
+            applying: false,
+            error: None,
+            source: StreamSource::Wfd,
+            companion: None,
+            ready: false,
+            wfd_meta: None,
+        }
+    }
+}
+
+fn codec_matches_target(target: &StreamConfig, codec: &str) -> bool {
+    target.codec == "auto" || target.codec.eq_ignore_ascii_case(codec)
+}
+
+fn wfd_effective(target: &StreamConfig, meta: &StreamMeta) -> bool {
+    target.is_default()
+        && meta.width == target.width
+        && meta.height == target.height
+        && codec_matches_target(target, &meta.codec)
+}
+
+/// 组装状态回复里的 `stream_config` 字段（通用脚本/调试面板共用）。
+fn stream_config_status_json(cfg: &StreamConfigRuntime, shared: &StreamShared) -> Value {
+    let (measured_fps, measured_kbps) = shared.measured_rate();
+    let measured = if cfg.actual.is_some() && (measured_fps > 0.0 || measured_kbps > 0.0) {
+        Some(json!({
+            "fps": (measured_fps * 10.0).round() / 10.0,
+            "bitrate_kbps": (measured_kbps * 10.0).round() / 10.0,
+        }))
+    } else {
+        None
+    };
+    let actual = cfg.actual.as_ref().map(|actual| {
+        json!({
+            "width": actual.width,
+            "height": actual.height,
+            "codec": actual.codec,
+            "fps": actual.fps,
+            "bitrate_kbps": actual.bitrate_kbps,
+        })
+    });
+    json!({
+        "target": {
+            "width": cfg.target.width,
+            "height": cfg.target.height,
+            "bitrate_kbps": cfg.target.bitrate_kbps,
+            "codec": cfg.target.codec,
+            "fps": cfg.target.fps,
+        },
+        "actual": actual,
+        "measured": measured,
+        "effective": cfg.effective,
+        "applying": cfg.applying,
+        "error": cfg.error,
+        "source": cfg.source.as_str(),
+    })
+}
+
+/// 会话结束/新会话开始时把画面参数恢复默认并停止配套软件采集连接。
+fn reset_stream_config_for_session_end(
+    config: &Mutex<StreamConfigRuntime>,
+    suppress_wfd: &AtomicBool,
+    stream_size: &AtomicU64,
+) {
+    let companion = {
+        let mut cfg = config.lock().expect("config mutex");
+        cfg.target = StreamConfig::default();
+        cfg.actual = None;
+        cfg.effective = false;
+        cfg.applying = false;
+        cfg.error = None;
+        cfg.source = StreamSource::Wfd;
+        cfg.ready = false;
+        cfg.wfd_meta = None;
+        suppress_wfd.store(false, Ordering::SeqCst);
+        cfg.companion.take()
+    };
+    store_stream_size(stream_size, 0, 0);
+    if let Some(conn) = companion {
+        conn.stop();
+    }
+}
+
+/// 把共享流切回系统投屏（默认参数或配套软件失败回退），返回流分辨率是否变化。
+fn restore_wfd_stream(
+    cfg: &mut StreamConfigRuntime,
+    shared: &StreamShared,
+    stream_size: &AtomicU64,
+    error: Option<String>,
+    previous: (u32, u32),
+) -> bool {
+    cfg.ready = false;
+    cfg.source = StreamSource::Wfd;
+    cfg.applying = false;
+    cfg.error = error;
+    if let Some(wfd) = cfg.wfd_meta.clone() {
+        shared.replace_streaming(wfd.width, wfd.height, &wfd.codec);
+        store_stream_size(stream_size, wfd.width, wfd.height);
+        cfg.actual = Some(StreamActual::from_wfd(&wfd));
+        cfg.effective = wfd_effective(&cfg.target, &wfd);
+        previous != (wfd.width, wfd.height)
+    } else {
+        shared.clear_streaming();
+        cfg.actual = None;
+        cfg.effective = false;
+        store_stream_size(stream_size, 0, 0);
+        previous.0 != 0 || previous.1 != 0
+    }
+}
+
+/// 启动一条配套软件采集连接并等待 META；失败时自行停止连接。
+fn start_companion_and_wait(
+    ip: IpAddr,
+    key: &[u8],
+    target: &StreamConfig,
+    timeout: Duration,
+) -> Result<(CaptureConnection, CaptureMeta), String> {
+    let connection = CaptureConnection::spawn(
+        ip,
+        key.to_vec(),
+        target.capture_request(),
+        CONNECT_TIMEOUT,
+        HANDSHAKE_TIMEOUT,
+    )?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match connection.try_recv() {
+            Ok(CaptureEvent::Meta(meta)) => return Ok((connection, meta)),
+            Ok(CaptureEvent::Frame { .. }) => {}
+            Ok(CaptureEvent::Error(message)) => {
+                connection.stop();
+                return Err(message);
+            }
+            Err(TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    connection.stop();
+                    return Err(format!("等待手机采集就绪超时（{} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryRecvError::Disconnected) => {
+                connection.stop();
+                return Err("手机采集连接已断开".to_owned());
+            }
+        }
+    }
+}
+
+/// 把配套软件 META 应用到共享流与状态，返回分辨率是否变化。
+fn commit_companion_meta(
+    cfg: &mut StreamConfigRuntime,
+    target: &StreamConfig,
+    meta: &CaptureMeta,
+    connection: CaptureConnection,
+    shared: &StreamShared,
+    stream_size: &AtomicU64,
+    previous: (u32, u32),
+) -> bool {
+    cfg.companion = Some(connection);
+    cfg.ready = true;
+    cfg.actual = Some(StreamActual::from_meta(meta));
+    cfg.effective = target.matches_meta(meta);
+    cfg.error = if cfg.effective {
+        None
+    } else {
+        Some("手机未按目标参数输出画面".to_owned())
+    };
+    cfg.source = StreamSource::Companion;
+    cfg.applying = false;
+    shared.replace_streaming(meta.width, meta.height, &meta.codec);
+    store_stream_size(stream_size, meta.width, meta.height);
+    previous != (meta.width, meta.height)
+}
+
+/// 恢复默认画面参数（回到系统投屏）。
+fn reset_stream_config(
+    session: &Mutex<Option<MirrorController>>,
+    shared: &StreamShared,
+    config: &Mutex<StreamConfigRuntime>,
+    control: &Mutex<ControlState>,
+    stream_size: &AtomicU64,
+    suppress_wfd: &AtomicBool,
+) {
+    let companion = {
+        let mut cfg = config.lock().expect("config mutex");
+        // 切换来源期间先挡住系统投屏帧和元数据，避免回退窗口混入旧内容；
+        // 等共享流代次切回系统投屏后再解除抑制。
+        suppress_wfd.store(true, Ordering::SeqCst);
+        cfg.target = StreamConfig::default();
+        cfg.applying = false;
+        cfg.companion.take()
+    };
+    if let Some(conn) = companion {
+        conn.stop();
+    }
+    let changed = {
+        let mut cfg = config.lock().expect("config mutex");
+        let previous = {
+            let meta = shared.stats().0;
+            (meta.width, meta.height)
+        };
+        let changed = restore_wfd_stream(&mut cfg, shared, stream_size, None, previous);
+        suppress_wfd.store(false, Ordering::SeqCst);
+        changed
+    };
+    if changed {
+        control.lock().expect("control mutex").invalidate_pointer();
+    }
+    if let Some(controller) = session.lock().expect("session mutex").as_ref() {
+        controller.request_keyframe();
+    }
+}
+
+/// 应用新的画面参数；失败时恢复旧参数并返回明确错误。
+fn apply_stream_config(
+    requested: StreamConfig,
+    session: &Mutex<Option<MirrorController>>,
+    shared: &StreamShared,
+    config: &Mutex<StreamConfigRuntime>,
+    control: &Mutex<ControlState>,
+    stream_size: &AtomicU64,
+    suppress_wfd: &AtomicBool,
+) -> Result<(), String> {
+    requested.validate()?;
+    if requested.is_default() {
+        reset_stream_config(session, shared, config, control, stream_size, suppress_wfd);
+        return Ok(());
+    }
+    let (peer_ip, key) = {
+        let guard = session.lock().expect("session mutex");
+        let Some(controller) = guard.as_ref() else {
+            return Err("当前未连接手机，无法应用画面参数".to_owned());
+        };
+        let key = crate::companion::pairing_key()?;
+        (controller.peer().ip(), key)
+    };
+    let (old_companion, previous_target) = {
+        let mut cfg = config.lock().expect("config mutex");
+        // 先挡住系统投屏帧和元数据，再切换来源；否则切换窗口里 WFD 内容
+        // 可能混进新参数对应的共享流。
+        suppress_wfd.store(true, Ordering::SeqCst);
+        let old_companion = cfg.companion.take();
+        let previous_target = cfg.target.clone();
+        cfg.target = requested.clone();
+        cfg.actual = None;
+        cfg.effective = false;
+        cfg.applying = true;
+        cfg.error = None;
+        cfg.source = StreamSource::Companion;
+        cfg.ready = false;
+        (old_companion, previous_target)
+    };
+    if let Some(conn) = old_companion {
+        conn.stop();
+    }
+    let previous = {
+        let meta = shared.stats().0;
+        (meta.width, meta.height)
+    };
+    // 重协商期间保留旧 meta 直到新参数或回退就绪：不让界面把短暂重连误判成会话结束。
+    match start_companion_and_wait(peer_ip, &key, &requested, STREAM_APPLY_TIMEOUT) {
+        Ok((conn, meta)) => {
+            let changed = {
+                let mut cfg = config.lock().expect("config mutex");
+                commit_companion_meta(
+                    &mut cfg,
+                    &requested,
+                    &meta,
+                    conn,
+                    shared,
+                    stream_size,
+                    previous,
+                )
+            };
+            if changed {
+                control.lock().expect("control mutex").invalidate_pointer();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if previous_target.is_default() {
+                let changed = {
+                    let mut cfg = config.lock().expect("config mutex");
+                    cfg.target = previous_target;
+                    // 等共享流切回系统投屏后再放开 WFD 写入，避免回退瞬间混帧。
+                    let changed = restore_wfd_stream(
+                        &mut cfg,
+                        shared,
+                        stream_size,
+                        Some(format!("应用画面参数失败，已恢复默认参数：{error}")),
+                        previous,
+                    );
+                    suppress_wfd.store(false, Ordering::SeqCst);
+                    changed
+                };
+                if changed {
+                    control.lock().expect("control mutex").invalidate_pointer();
+                }
+                if let Some(controller) = session.lock().expect("session mutex").as_ref() {
+                    controller.request_keyframe();
+                }
+                Err(error)
+            } else {
+                match start_companion_and_wait(
+                    peer_ip,
+                    &key,
+                    &previous_target,
+                    STREAM_ROLLBACK_TIMEOUT,
+                ) {
+                    Ok((conn, meta)) => {
+                        let changed = {
+                            let mut cfg = config.lock().expect("config mutex");
+                            let changed = commit_companion_meta(
+                                &mut cfg,
+                                &previous_target,
+                                &meta,
+                                conn,
+                                shared,
+                                stream_size,
+                                previous,
+                            );
+                            cfg.error = Some(format!("应用画面参数失败，已恢复原参数：{error}"));
+                            changed
+                        };
+                        if changed {
+                            control.lock().expect("control mutex").invalidate_pointer();
+                        }
+                        Err(error)
+                    }
+                    Err(rollback_error) => {
+                        let changed = {
+                            let mut cfg = config.lock().expect("config mutex");
+                            cfg.target = previous_target;
+                            // 回退系统投屏期间保持抑制，代次切换完成后再解除。
+                            let changed = restore_wfd_stream(
+                                &mut cfg,
+                                shared,
+                                stream_size,
+                                Some(format!(
+                                    "应用画面参数失败：{error}；恢复原参数也失败：{rollback_error}，已回退系统投屏"
+                                )),
+                                previous,
+                            );
+                            suppress_wfd.store(false, Ordering::SeqCst);
+                            changed
+                        };
+                        if changed {
+                            control.lock().expect("control mutex").invalidate_pointer();
+                        }
+                        if let Some(controller) = session.lock().expect("session mutex").as_ref() {
+                            controller.request_keyframe();
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 请求当前生效来源（配套软件或系统投屏）产生关键帧。
+fn request_active_keyframe(controller: &MirrorController, config: &Mutex<StreamConfigRuntime>) {
+    let requested = {
+        let cfg = config.lock().expect("config mutex");
+        if cfg.source == StreamSource::Companion {
+            if let Some(conn) = &cfg.companion {
+                conn.request_keyframe();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !requested {
+        controller.request_keyframe();
+    }
+}
+
+/// 消费 watcher 提出的关键帧请求；配套软件按当前连接请求 IDR，系统投屏走 controller。
+fn service_keyframe_request(
+    shared: &StreamShared,
+    config: &Mutex<StreamConfigRuntime>,
+    session: &Mutex<Option<MirrorController>>,
+) {
+    if !shared.take_keyframe_request() {
+        return;
+    }
+    let handled = {
+        let cfg = config.lock().expect("config mutex");
+        if cfg.source == StreamSource::Companion {
+            if let Some(conn) = &cfg.companion {
+                conn.request_keyframe();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !handled
+        && let Some(controller) = session.lock().expect("session mutex").as_ref()
+    {
+        controller.request_keyframe();
+    }
+}
+
+/// 独立线程消费配套软件事件：帧写入共享流，异常时回退系统投屏并保留目标参数。
+fn pump_companion(
+    config: &Mutex<StreamConfigRuntime>,
+    shared: &StreamShared,
+    session: &Mutex<Option<MirrorController>>,
+    control: &Mutex<ControlState>,
+    stream_size: &AtomicU64,
+    suppress_wfd: &AtomicBool,
+) {
+    let mut stale: Option<CaptureConnection> = None;
+    let mut invalidate = false;
+    let mut request_wfd = false;
+    {
+        let mut cfg = config.lock().expect("config mutex");
+        let Some(conn) = cfg.companion.take() else {
+            return;
+        };
+        let mut frames: Vec<VideoAccessUnit> = Vec::new();
+        let mut failure: Option<String> = None;
+        for _ in 0..256 {
+            match conn.try_recv() {
+                Ok(CaptureEvent::Meta(meta)) => {
+                    // 同批次里此前收到的帧属于旧参数代次，不能配着新 META 发送。
+                    frames.clear();
+                    let target = cfg.target.clone();
+                    cfg.ready = true;
+                    cfg.actual = Some(StreamActual::from_meta(&meta));
+                    cfg.effective = target.matches_meta(&meta);
+                    cfg.error = if cfg.effective {
+                        None
+                    } else {
+                        Some("手机未按目标参数输出画面".to_owned())
+                    };
+                    cfg.source = StreamSource::Companion;
+                    cfg.applying = false;
+                    let previous = {
+                        let current = shared.stats().0;
+                        (current.width, current.height)
+                    };
+                    // 同一连接收到新的 META 时强制代次切换：旧 GOP 不能配着新参数继续转发。
+                    shared.replace_streaming(meta.width, meta.height, &meta.codec);
+                    store_stream_size(stream_size, meta.width, meta.height);
+                    if previous != (meta.width, meta.height) {
+                        invalidate = true;
+                    }
+                }
+                Ok(CaptureEvent::Frame {
+                    keyframe,
+                    pts_us,
+                    data,
+                }) => {
+                    if cfg.ready {
+                        let hevc = cfg
+                            .actual
+                            .as_ref()
+                            .is_some_and(|a| a.codec.eq_ignore_ascii_case("hevc"));
+                        frames.push(VideoAccessUnit {
+                            codec: if hevc {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            },
+                            pts_90khz: Some(pts_us.saturating_mul(9) / 100),
+                            is_keyframe: keyframe,
+                            annex_b: data,
+                        });
+                    }
+                }
+                Ok(CaptureEvent::Error(message)) => {
+                    failure = Some(message);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    failure = Some("手机采集连接已断开".to_owned());
+                    break;
+                }
+            }
+        }
+        if let Some(message) = failure {
+            // 采集连接异常后的回退帧批次全部丢弃，避免旧参数画面流入系统投屏流。
+            frames.clear();
+            stale = Some(conn);
+            cfg.ready = false;
+            cfg.effective = false;
+            cfg.source = StreamSource::Wfd;
+            cfg.applying = false;
+            let previous = {
+                let meta = shared.stats().0;
+                (meta.width, meta.height)
+            };
+            // 先切回系统投屏的参数与代次，再放开 WFD 帧写入，避免回退窗口混流。
+            invalidate = restore_wfd_stream(
+                &mut cfg,
+                shared,
+                stream_size,
+                Some(format!("{message}，已回退系统投屏")),
+                previous,
+            );
+            suppress_wfd.store(false, Ordering::SeqCst);
+            request_wfd = cfg.wfd_meta.is_some();
+        } else {
+            cfg.companion = Some(conn);
+        }
+        for frame in frames {
+            shared.push_video(&frame);
+        }
+    }
+    if invalidate {
+        control.lock().expect("control mutex").invalidate_pointer();
+    }
+    if let Some(conn) = stale {
+        conn.stop();
+    }
+    if request_wfd
+        && let Some(controller) = session.lock().expect("session mutex").as_ref()
+    {
+        controller.request_keyframe();
     }
 }
 
@@ -974,6 +1838,10 @@ pub enum MirrorCommand {
     RecentApps,
     /// Ask the phone for a fresh IDR on the primary screen.
     RequestIdr,
+    /// 应用新的画面参数；只保存在运行中的服务内存里，失败恢复旧参数。
+    ApplyStreamConfig(StreamConfig),
+    /// 恢复默认画面参数。
+    ResetStreamConfig,
     /// Stop the daemon.
     Shutdown,
 }
@@ -1381,6 +2249,35 @@ impl MirrorCommand {
             }
             "recent-apps" => Ok(Self::RecentApps),
             "request-idr" => Ok(Self::RequestIdr),
+            "apply-stream-config" => {
+                let field_u32 = |key: &str| -> Result<u32, String> {
+                    value
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .and_then(|raw| u32::try_from(raw).ok())
+                        .ok_or_else(|| format!("missing or invalid {key}"))
+                };
+                let bitrate_kbps = match value.get("bitrate_kbps") {
+                    None | Some(Value::Null) => 0,
+                    Some(raw) => raw
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| "missing or invalid bitrate_kbps".to_owned())?,
+                };
+                let codec = value
+                    .get("codec")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing or invalid codec".to_owned())?
+                    .to_owned();
+                Ok(Self::ApplyStreamConfig(StreamConfig {
+                    width: field_u32("width")?,
+                    height: field_u32("height")?,
+                    bitrate_kbps,
+                    codec,
+                    fps: field_u32("fps")?,
+                }))
+            }
+            "reset-stream-config" => Ok(Self::ResetStreamConfig),
             "shutdown" => Ok(Self::Shutdown),
             other => Err(format!("unknown command `{other}`")),
         }
@@ -1474,6 +2371,16 @@ impl MirrorCommand {
             }
             Self::RecentApps => json!({"command": "recent-apps"}).to_string(),
             Self::RequestIdr => json!({"command": "request-idr"}).to_string(),
+            Self::ApplyStreamConfig(config) => json!({
+                "command": "apply-stream-config",
+                "width": config.width,
+                "height": config.height,
+                "bitrate_kbps": config.bitrate_kbps,
+                "codec": config.codec,
+                "fps": config.fps,
+            })
+            .to_string(),
+            Self::ResetStreamConfig => json!({"command": "reset-stream-config"}).to_string(),
             Self::Shutdown => json!({"command": "shutdown"}).to_string(),
         }
     }
@@ -1684,6 +2591,13 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     let start_seq = Arc::clone(&state_seq);
     let control: Arc<Mutex<ControlState>> = Arc::new(Mutex::new(ControlState::default()));
     let start_control = Arc::clone(&control);
+    let stream_config: Arc<Mutex<StreamConfigRuntime>> =
+        Arc::new(Mutex::new(StreamConfigRuntime::default()));
+    let stream_size = Arc::new(AtomicU64::new(0));
+    let suppress_wfd = Arc::new(AtomicBool::new(false));
+    let start_config = Arc::clone(&stream_config);
+    let start_suppress = Arc::clone(&suppress_wfd);
+    let start_stream_size = Arc::clone(&stream_size);
     // 最近一次 TrustStatus 的锁屏投影；会话重启时先重置为 false，直到新事件到达。
     let locked = Arc::new(AtomicBool::new(false));
     let start_locked = Arc::clone(&locked);
@@ -1703,9 +2617,10 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
             // stop() 会 join worker，旧会话的 Stopped 回调在返回前执行并清理租约与流状态。
             current.stop();
         }
-        // 旧会话清理后显式重置流状态与锁屏投影，再为新会话获取租约：
+        // 旧会话清理后显式重置流状态、画面参数与锁屏投影，再为新会话获取租约：
         // 旧 Stopped 回调不会清掉新租约。
         control_shared.clear_streaming();
+        reset_stream_config_for_session_end(&start_config, &start_suppress, &start_stream_size);
         start_locked.store(false, Ordering::SeqCst);
         if let Err(busy) = start_control
             .lock()
@@ -1723,9 +2638,23 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         let seq_slot = Arc::clone(&start_seq);
         let stop_control = Arc::clone(&start_control);
         let locked_slot = Arc::clone(&start_locked);
-        let controller = MirrorController::start_with_audio(
+        let suppress_video = Arc::clone(&start_suppress);
+        let config_video = Arc::clone(&start_config);
+        let config_state = Arc::clone(&start_config);
+        let suppress_state = Arc::clone(&start_suppress);
+        let stream_size_state = Arc::clone(&start_stream_size);
+        let controller = MirrorController::start_with_audio_and_stream_size(
             build_options(peer),
-            move |au| video_shared.push_video(&au),
+            Arc::clone(&start_stream_size),
+            move |au| {
+                // 与来源切换共用参数锁：切换时先置抑制并完成共享流代次切换，
+                // 已进入回调的系统投屏帧不会在这次切换后混进新流。
+                let _guard = config_video.lock().expect("config mutex");
+                // 配套软件按自定义参数采集时，系统镜像帧不进入共享流。
+                if !suppress_video.load(Ordering::SeqCst) {
+                    video_shared.push_video(&au);
+                }
+            },
             |_| {},
             move |event| {
                 match &event {
@@ -1733,7 +2662,45 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                         width,
                         height,
                         codec,
-                    } => state_shared.set_streaming(*width, *height, codec),
+                    } => {
+                        let meta = StreamMeta {
+                            codec: codec.clone(),
+                            width: *width,
+                            height: *height,
+                        };
+                        let mut cfg = config_state.lock().expect("config mutex");
+                        cfg.wfd_meta = Some(meta.clone());
+                        let suppressed = suppress_state.load(Ordering::SeqCst)
+                            || cfg.companion.is_some();
+                        if !suppressed {
+                            let previous = {
+                                let current = state_shared.stats().0;
+                                (current.width, current.height)
+                            };
+                            state_shared.set_streaming(*width, *height, codec);
+                            store_stream_size(&stream_size_state, *width, *height);
+                            cfg.actual = Some(StreamActual::from_wfd(&meta));
+                            cfg.source = StreamSource::Wfd;
+                            if cfg.target.is_default() {
+                                cfg.effective = wfd_effective(&cfg.target, &meta);
+                                cfg.error = None;
+                            } else {
+                                cfg.effective = false;
+                                if cfg.error.is_none() {
+                                    cfg.error =
+                                        Some("当前参数未生效，画面来自系统投屏".to_owned());
+                                }
+                            }
+                            let changed = previous != (0, 0) && previous != (*width, *height);
+                            drop(cfg);
+                            if changed {
+                                stop_control
+                                    .lock()
+                                    .expect("control mutex")
+                                    .invalidate_pointer();
+                            }
+                        }
+                    }
                     MirrorStateEvent::TrustStatus { locked, .. } => {
                         locked_slot.store(*locked, Ordering::SeqCst);
                     }
@@ -1746,6 +2713,11 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                         state_shared.clear_streaming();
                         stop_control.lock().expect("control mutex").clear();
                         locked_slot.store(false, Ordering::SeqCst);
+                        reset_stream_config_for_session_end(
+                            &config_state,
+                            &suppress_state,
+                            &stream_size_state,
+                        );
                     }
                     _ => {}
                 }
@@ -1777,8 +2749,38 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         stream.port
     );
 
+    // 配套软件帧必须独立于控制主循环持续灌入：主循环在等待截图屏障/解码或处理
+    // 其他命令时会阻塞，若仍由主循环轮询，截图会等不到新帧，预览也会按 100ms 成批卡顿。
+    // 单独线程定时消费事件，并处理 watcher 提出的关键帧请求。
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let pump_handle = {
+        let pump_stop = Arc::clone(&pump_stop);
+        let pump_config = Arc::clone(&stream_config);
+        let pump_shared = Arc::clone(&stream_shared);
+        let pump_session = Arc::clone(&session);
+        let pump_control = Arc::clone(&control);
+        let pump_stream_size = Arc::clone(&stream_size);
+        let pump_suppress = Arc::clone(&suppress_wfd);
+        std::thread::Builder::new()
+            .name("mcl-companion-pump".to_owned())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::SeqCst) {
+                    pump_companion(
+                        &pump_config,
+                        &pump_shared,
+                        &pump_session,
+                        &pump_control,
+                        &pump_stream_size,
+                        &pump_suppress,
+                    );
+                    service_keyframe_request(&pump_shared, &pump_config, &pump_session);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .map_err(|error| format!("cannot start companion pump thread: {error}"))?
+    };
     while !stop.load(Ordering::SeqCst) {
-        let (request, answer) = match command_rx.recv_timeout(Duration::from_millis(300)) {
+        let (request, answer) = match command_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1793,6 +2795,9 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                 &stream_shared,
                 &control,
                 &locked,
+                &stream_config,
+                &stream_size,
+                &suppress_wfd,
                 stop,
                 &mirror_start,
                 &devices,
@@ -1802,10 +2807,13 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         let _ = answer.send(reply);
     }
 
+    pump_stop.store(true, Ordering::SeqCst);
+    let _ = pump_handle.join();
     if let Some(mut controller) = session.lock().expect("session mutex").take() {
         controller.stop();
     }
     control.lock().expect("control mutex").clear();
+    reset_stream_config_for_session_end(&stream_config, &suppress_wfd, &stream_size);
     discovery_stop.store(true, Ordering::SeqCst);
     accept_stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&control_path);
@@ -1814,6 +2822,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     request: MirrorRequest,
     session: &Arc<Mutex<Option<MirrorController>>>,
@@ -1823,6 +2832,9 @@ fn handle_command(
     shared: &Arc<StreamShared>,
     control: &Arc<Mutex<ControlState>>,
     locked: &Arc<AtomicBool>,
+    stream_config: &Arc<Mutex<StreamConfigRuntime>>,
+    stream_size: &Arc<AtomicU64>,
+    suppress_wfd: &Arc<AtomicBool>,
     stop: &AtomicBool,
     mirror_start: &dyn Fn(SocketAddr, Option<&str>) -> Value,
     devices: &Mutex<Vec<DiscoveredDevice>>,
@@ -1845,6 +2857,10 @@ fn handle_command(
                 .map(|(client, last_seen_ms)| {
                     json!({"client": client, "last_seen_ms": last_seen_ms})
                 });
+            let stream_config_json = {
+                let cfg = stream_config.lock().expect("config mutex");
+                stream_config_status_json(&cfg, shared)
+            };
             json!({
                 "ok": true,
                 "running": running,
@@ -1855,6 +2871,7 @@ fn handle_command(
                     "frames": frames,
                     "bytes": bytes,
                 },
+                "stream_config": stream_config_json,
                 "state": status.lock().expect("status mutex").as_ref(),
                 "state_seq": state_seq.load(Ordering::SeqCst),
                 "control": owner,
@@ -1887,6 +2904,7 @@ fn handle_command(
                 }
             };
             shared.clear_streaming();
+            reset_stream_config_for_session_end(stream_config, suppress_wfd, stream_size);
             locked.store(false, Ordering::SeqCst);
             json!({"ok": true, "stopped": stopped})
         }
@@ -1979,6 +2997,7 @@ fn handle_command(
             capture_reply(
                 shared,
                 controller,
+                stream_config,
                 barrier_90k,
                 timeout_ms,
                 pointer_position,
@@ -2093,8 +3112,44 @@ fn handle_command(
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
-            controller.request_keyframe();
+            request_active_keyframe(controller, stream_config);
             json!({"ok": true})
+        }
+        MirrorCommand::ApplyStreamConfig(config) => {
+            let reply = apply_stream_config(
+                config,
+                session,
+                shared,
+                stream_config,
+                control,
+                stream_size,
+                suppress_wfd,
+            );
+            let status_json = {
+                let cfg = stream_config.lock().expect("config mutex");
+                stream_config_status_json(&cfg, shared)
+            };
+            match reply {
+                Ok(()) => json!({"ok": true, "stream_config": status_json}),
+                Err(error) => {
+                    json!({"ok": false, "error": error, "stream_config": status_json})
+                }
+            }
+        }
+        MirrorCommand::ResetStreamConfig => {
+            reset_stream_config(
+                session,
+                shared,
+                stream_config,
+                control,
+                stream_size,
+                suppress_wfd,
+            );
+            let status_json = {
+                let cfg = stream_config.lock().expect("config mutex");
+                stream_config_status_json(&cfg, shared)
+            };
+            json!({"ok": true, "stream_config": status_json})
         }
         MirrorCommand::Shutdown => {
             stop.store(true, Ordering::SeqCst);
@@ -2108,6 +3163,7 @@ fn handle_command(
 fn capture_reply(
     shared: &StreamShared,
     controller: &MirrorController,
+    config: &Mutex<StreamConfigRuntime>,
     barrier_90k: Option<u64>,
     timeout_ms: u64,
     pointer: Option<(u32, u32)>,
@@ -2119,7 +3175,7 @@ fn capture_reply(
         }
         _ => {
             let baseline = shared.newest_seq();
-            controller.request_keyframe();
+            request_active_keyframe(controller, config);
             shared.wait_degraded_capture(baseline, timeout_ms)
         }
     };
@@ -2446,6 +3502,7 @@ fn serve_control<R: Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_mirror::pack_stream_size;
 
     fn au(keyframe: bool, len: usize) -> VideoAccessUnit {
         VideoAccessUnit {
@@ -2559,6 +3616,14 @@ mod tests {
             MirrorCommand::StartApp("com.tencent.mm".to_owned()),
             MirrorCommand::RecentApps,
             MirrorCommand::RequestIdr,
+            MirrorCommand::ApplyStreamConfig(StreamConfig {
+                width: 720,
+                height: 1600,
+                bitrate_kbps: 2000,
+                codec: "hevc".to_owned(),
+                fps: 30,
+            }),
+            MirrorCommand::ResetStreamConfig,
             MirrorCommand::Shutdown,
         ] {
             assert_eq!(MirrorCommand::decode(&command.encode()).unwrap(), command);
@@ -3057,5 +4122,118 @@ mod tests {
         let (kind, flags, _, _) = read_frame(&mut watcher);
         assert_eq!(kind, 1);
         assert_eq!(flags & 1, 1);
+    }
+
+    #[test]
+    fn stream_config_validation_reports_specific_reasons_and_auto_bitrate() {
+        assert!(StreamConfig::default().validate().is_ok());
+        let bad_width = StreamConfig { width: 239, ..StreamConfig::default() };
+        assert_eq!(bad_width.validate().unwrap_err(), "宽度需在 240 到 2400 之间");
+        let odd = StreamConfig { width: 841, ..StreamConfig::default() };
+        assert_eq!(odd.validate().unwrap_err(), "宽度和高度必须为偶数");
+        let too_many = StreamConfig { width: 2400, height: 2000, ..StreamConfig::default() };
+        assert_eq!(too_many.validate().unwrap_err(), "分辨率像素总数不能超过 400 万");
+        let bad_rate = StreamConfig { bitrate_kbps: 100, ..StreamConfig::default() };
+        assert_eq!(bad_rate.validate().unwrap_err(), "码率需在 200 到 20000 kbps 之间（自动请留空）");
+        let bad_codec = StreamConfig { codec: "vp9".to_owned(), ..StreamConfig::default() };
+        assert_eq!(bad_codec.validate().unwrap_err(), "编码格式只支持自动、H.264 或 HEVC");
+        let bad_fps = StreamConfig { fps: 9, ..StreamConfig::default() };
+        assert_eq!(bad_fps.validate().unwrap_err(), "帧率需在 10 到 60 之间");
+
+        assert_eq!(StreamConfig::default().resolved_bitrate_kbps(), 7776);
+        assert_eq!(StreamConfig { width: 240, height: 240, fps: 10, ..StreamConfig::default() }.resolved_bitrate_kbps(), 1000);
+        assert_eq!(StreamConfig { width: 2000, height: 2000, fps: 60, ..StreamConfig::default() }.resolved_bitrate_kbps(), 12000);
+        assert_eq!(StreamConfig { bitrate_kbps: 2000, ..StreamConfig::default() }.resolved_bitrate_kbps(), 2000);
+        assert_eq!(StreamConfig { codec: "auto".to_owned(), ..StreamConfig::default() }.resolved_codec(), "h264");
+        assert_eq!(StreamConfig { codec: "hevc".to_owned(), ..StreamConfig::default() }.resolved_codec(), "hevc");
+    }
+
+    #[test]
+    fn stream_config_status_exposes_target_actual_and_effective_flags() {
+        let shared = StreamShared::new();
+        let mut cfg = StreamConfigRuntime::default();
+        let status: Value = serde_json::from_str(&stream_config_status_json(&cfg, &shared).to_string()).unwrap();
+        assert_eq!(status["target"]["width"], 1080);
+        assert_eq!(status["target"]["codec"], "auto");
+        assert!(status["actual"].is_null());
+        assert_eq!(status["effective"], false);
+        assert_eq!(status["source"], "wfd");
+
+        let wfd = StreamMeta { width: 1080, height: 2400, codec: "h264".to_owned() };
+        cfg.wfd_meta = Some(wfd.clone());
+        cfg.actual = Some(StreamActual::from_wfd(&wfd));
+        cfg.effective = wfd_effective(&cfg.target, &wfd);
+        let status: Value = serde_json::from_str(&stream_config_status_json(&cfg, &shared).to_string()).unwrap();
+        assert_eq!(status["actual"]["width"], 1080);
+        assert_eq!(status["actual"]["height"], 2400);
+        assert_eq!(status["actual"]["codec"], "h264");
+        assert_eq!(status["actual"]["fps"], Value::Null);
+        assert_eq!(status["effective"], true);
+        assert!(status["measured"].is_null());
+        assert_eq!(wfd_effective(&StreamConfig { codec: "hevc".to_owned(), ..StreamConfig::default() }, &wfd), false);
+    }
+
+    #[test]
+    fn invalidate_pointer_keeps_control_lease() {
+        let mut control = ControlState { lease: None };
+        control.acquire(Some("sandbox"), 1_000).unwrap();
+        control.set_pointer(Some("sandbox"), 1_000, 10, 20, (1080, 2400)).unwrap();
+        assert_eq!(control.capture_pointer(1_000, (1080, 2400)), Some((10, 20)));
+        control.invalidate_pointer();
+        assert_eq!(control.capture_pointer(1_000, (1080, 2400)), None);
+        let lease = control.active_lease(1_000).expect("lease kept");
+        assert_eq!(lease.client, "sandbox");
+        assert_eq!(lease.pointer, None);
+        assert_eq!(lease.pointer_resolution, None);
+    }
+
+    #[test]
+    fn restore_wfd_stream_switches_shared_meta_and_reports_resolution_change() {
+        let shared = StreamShared::new();
+        let stream_size = AtomicU64::new(0);
+        let mut cfg = StreamConfigRuntime::default();
+        let wfd = StreamMeta { width: 1080, height: 2400, codec: "h264".to_owned() };
+        cfg.wfd_meta = Some(wfd.clone());
+        shared.set_streaming(720, 1600, "hevc");
+        let changed = restore_wfd_stream(&mut cfg, &shared, &stream_size, None, (720, 1600));
+        assert!(changed);
+        let (meta, _, _) = shared.stats();
+        assert_eq!((meta.width, meta.height, meta.codec.as_str()), (1080, 2400, "h264"));
+        assert_eq!(cfg.actual, Some(StreamActual::from_wfd(&wfd)));
+        assert!(cfg.effective);
+        assert_eq!(stream_size.load(Ordering::Relaxed), pack_stream_size(1080, 2400));
+
+        let mut custom = StreamConfigRuntime::default();
+        custom.target = StreamConfig { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc".to_owned(), fps: 30 };
+        custom.wfd_meta = Some(wfd.clone());
+        let changed = restore_wfd_stream(&mut custom, &shared, &stream_size, Some("失败".to_owned()), (1080, 2400));
+        assert!(!changed);
+        assert!(!custom.effective);
+        assert_eq!(custom.error.as_deref(), Some("失败"));
+    }
+
+    #[test]
+    fn apply_stream_config_rejects_invalid_target_before_touching_session() {
+        let session = Mutex::new(None);
+        let shared = StreamShared::new();
+        let config = Mutex::new(StreamConfigRuntime::default());
+        let control = Mutex::new(ControlState { lease: None });
+        let stream_size = AtomicU64::new(0);
+        let suppress_wfd = AtomicBool::new(false);
+        let err = apply_stream_config(
+            StreamConfig { fps: 120, ..StreamConfig::default() },
+            &session,
+            &shared,
+            &config,
+            &control,
+            &stream_size,
+            &suppress_wfd,
+        )
+        .unwrap_err();
+        assert_eq!(err, "帧率需在 10 到 60 之间");
+        let cfg = config.lock().unwrap();
+        assert_eq!(cfg.target, StreamConfig::default());
+        assert!(!cfg.applying);
+        assert!(!suppress_wfd.load(Ordering::SeqCst));
     }
 }

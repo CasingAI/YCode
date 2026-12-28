@@ -3,6 +3,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.pm.ServiceInfo;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.net.wifi.WifiManager;
@@ -16,8 +17,11 @@ import android.util.Log;
 
 public class KeepAwakeService extends Service {
   public static volatile boolean running = false;
+  private static volatile KeepAwakeService instance;
   private Handler handler = new Handler();
   private CompanionServer companion;
+  private ScreenCaptureEngine captureEngine;
+  private CaptureStreamServer captureServer;
   private PowerManager.WakeLock wakeLock;
   private PowerManager.WakeLock screenLock;
   private WifiManager.WifiLock wifiLock;
@@ -124,8 +128,32 @@ public class KeepAwakeService extends Service {
     }
   }
 
+  /** 由采集引擎调用：拉起系统屏幕录制授权界面。 */
+  void requestCaptureConsent() {
+    handler.post(new Runnable() {
+      @Override public void run() {
+        try {
+          Intent intent = new Intent(KeepAwakeService.this, CaptureConsentActivity.class);
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+          startActivity(intent);
+        } catch (Throwable t) {
+          Log.e("YCodeKeepAwake", "capture consent start error", t);
+          deliverCaptureConsent(android.app.Activity.RESULT_CANCELED, null);
+        }
+      }
+    });
+  }
+
+  static void deliverCaptureConsent(int resultCode, Intent data) {
+    KeepAwakeService current = instance;
+    if (current != null && current.captureEngine != null) {
+      current.captureEngine.deliverConsent(resultCode, data);
+    }
+  }
+
   @Override public void onCreate() {
     super.onCreate();
+    instance = this;
     running = true;
     String channelId = "ycode_keep_awake";
     if (Build.VERSION.SDK_INT >= 26) {
@@ -139,7 +167,11 @@ public class KeepAwakeService extends Service {
       .setContentText("插电息屏自动进入屏保，轻触即可退出")
       .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
       .setOngoing(true);
-    startForeground(1, nb.build());
+    if (Build.VERSION.SDK_INT >= 29) {
+      startForeground(1, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+    } else {
+      startForeground(1, nb.build());
+    }
 
     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
     wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ycode:partial");
@@ -155,6 +187,9 @@ public class KeepAwakeService extends Service {
     } catch (Throwable t) { Log.e("YCodeKeepAwake", "wifi lock error", t); }
     companion = new CompanionServer(this);
     companion.start();
+    captureEngine = new ScreenCaptureEngine(this);
+    captureServer = new CaptureStreamServer(this, captureEngine);
+    captureServer.start();
     handler.post(loop);
   }
 
@@ -173,7 +208,16 @@ public class KeepAwakeService extends Service {
 
   @Override public void onDestroy() {
     running = false;
+    instance = null;
     handler.removeCallbacks(loop);
+    if (captureServer != null) {
+      captureServer.stop();
+      captureServer = null;
+    }
+    if (captureEngine != null) {
+      captureEngine.shutdown();
+      captureEngine = null;
+    }
     if (companion != null) {
       companion.stop();
       companion = null;

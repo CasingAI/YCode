@@ -11,6 +11,8 @@ import type {
 import { createPhoneConnectRuntime } from "../src/host/phoneConnectService.js";
 import type { PhoneConnectDaemonPorts } from "../src/host/phoneConnectService.js";
 import { projectDaemonReply } from "../src/host/phoneConnectProjection.js";
+import { scopePhoneConnectServiceForAttachment } from "../src/host/phoneConnectAttachmentService.js";
+import type { IPhoneConnectService } from "@zcode/services";
 
 /**
  * 纯离线替身：默认模拟"端点文件不存在、没有 daemon 在跑"，任何用例都不碰真实
@@ -215,9 +217,9 @@ describe("createPhoneConnectRuntime 失败语义", () => {
         { did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000, sameAccount: "unknown" },
       ]);
       assert.ok(
-        commands.filter((c) => c.includes("devices")).every((c) =>
-          c.includes('"client":"desktop-host"'),
-        ),
+        commands
+          .filter((c) => c.includes("devices"))
+          .every((c) => c.includes('"client":"desktop-host"')),
         "devices 命令必须携带 client=desktop-host",
       );
       assert.equal((await runtime.service.getStatus()).state, "running");
@@ -757,9 +759,7 @@ describe("createPhoneConnectRuntime 注入与流投影稳定性", () => {
               return {
                 ok: true,
                 running: sessionActive,
-                stream: sessionActive
-                  ? { codec: "h264", width: 1080, height: 2400 }
-                  : undefined,
+                stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
               } as ControlReply;
             }
             if (commandLine.includes('"mirror-start"')) {
@@ -781,7 +781,11 @@ describe("createPhoneConnectRuntime 注入与流投影稳定性", () => {
       runtime.service.onDidChangeStatus((next) => statusEvents.push(next));
       commands.length = 0;
       await runtime.service.input({ kind: "tap", x: 10, y: 20 });
-      assert.equal(statusEvents.length, 0, "注入不得 publish 状态事件（否则 UI 反复 reconfigure 丢帧）");
+      assert.equal(
+        statusEvents.length,
+        0,
+        "注入不得 publish 状态事件（否则 UI 反复 reconfigure 丢帧）",
+      );
       assert.equal(
         commands.filter((c) => c.includes('"status"')).length,
         0,
@@ -1120,9 +1124,9 @@ describe("createPhoneConnectRuntime 控制权租约", () => {
       assert.equal(status.state, "error");
       assert.equal(status.errorCode, "busy");
       assert.ok(
-        commands.filter((c) => c.includes("mirror-start")).every((c) =>
-          c.includes('"client":"desktop-host"'),
-        ),
+        commands
+          .filter((c) => c.includes("mirror-start"))
+          .every((c) => c.includes('"client":"desktop-host"')),
         "mirror-start 必须携带 client=desktop-host",
       );
     } finally {
@@ -1208,7 +1212,7 @@ describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
     };
   }
 
-  it("首帧闸门：meta 前积压有界视频，空 meta 清队列，非空 meta 同步投影并 flush", async () => {
+  it("首帧闸门：meta 前积压有界视频，空 meta 清队列，非空 meta 仍须等关键帧", async () => {
     const shared = createStreamingPorts({});
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
@@ -1228,21 +1232,105 @@ describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
       assert.equal(videos.length, 0, "空 meta 必须清空已排队视频");
       assert.equal((await runtime.service.getStatus()).streaming, false);
 
+      // 队列上限 240 帧会挤掉 seq0 关键帧；meta 到达时缓存里只有残帧，不得放行。
       for (let seq = 0; seq < 245; seq += 1) {
         socket.emitData(videoFrame(seq, seq === 0, new Uint8Array([seq % 256])));
       }
       assert.equal(videos.length, 0, "闸门关闭时不得转发视频");
       socket.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
-      assert.equal(videos.length, 240, "待放行队列上限 240 帧，溢出丢最旧");
-      assert.equal(videos[0]?.[0], 5);
-      assert.equal(videos.at(-1)?.[0], 244);
+      assert.equal(videos.length, 0, "无关键帧的旧残帧不得配新 meta 放行");
       const status = await runtime.service.getStatus();
       assert.equal(status.streaming, true);
       assert.deepEqual(status.stream, { codec: "h264", width: 1080, height: 2400 });
 
       socket.emitData(videoFrame(245, false, new Uint8Array([9])));
-      assert.equal(videos.length, 241);
-      assert.equal(videos.at(-1)?.[0], 245);
+      assert.equal(videos.length, 0, "关键帧到达前的 delta 仍不得转发");
+      socket.emitData(videoFrame(246, true, new Uint8Array([10])));
+      socket.emitData(videoFrame(247, false, new Uint8Array([11])));
+      assert.deepEqual(
+        videos.map((chunk) => chunk[0]),
+        [246, 247],
+        "从首个新关键帧开始才允许转发",
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("meta 切换代次：丢弃旧 GOP，等待新参数下的关键帧后再转发", async () => {
+    const shared = createStreamingPorts({});
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: shared.ports,
+    });
+    try {
+      const videos: Array<[number, boolean, Uint8Array]> = [];
+      runtime.service.onVideo((chunk) => videos.push(chunk));
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream();
+      await runtime.service.startMirror("did:ab12");
+      await waitUntil(() => shared.sockets.length === 1);
+      const socket = shared.sockets[0]!;
+
+      socket.emitData(metaFrame({ codec: "h264", width: 1080, height: 2400 }));
+      socket.emitData(videoFrame(1, true, new Uint8Array([1])));
+      socket.emitData(videoFrame(2, false, new Uint8Array([2])));
+      assert.deepEqual(
+        videos.map((chunk) => chunk[0]),
+        [1, 2],
+      );
+
+      socket.emitData(metaFrame({ codec: "hevc", width: 720, height: 1600 }));
+      socket.emitData(videoFrame(3, false, new Uint8Array([3])));
+      assert.deepEqual(
+        videos.map((chunk) => chunk[0]),
+        [1, 2],
+        "分辨率/编码切换后的旧 delta 不得转发",
+      );
+      const status = await runtime.service.getStatus();
+      assert.deepEqual(status.stream, { codec: "hevc", width: 720, height: 1600 });
+
+      socket.emitData(videoFrame(4, true, new Uint8Array([4])));
+      socket.emitData(videoFrame(5, false, new Uint8Array([5])));
+      assert.deepEqual(
+        videos.map((chunk) => chunk[0]),
+        [1, 2, 4, 5],
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("多预览独立订阅共用连接，最后一个关闭即断开且零订阅不重连", async () => {
+    const shared = createStreamingPorts({});
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: shared.ports,
+      streamReconnectInitialMs: 5,
+      streamReconnectMaxMs: 10,
+    });
+    try {
+      await runtime.service.ensureDaemon();
+      await runtime.service.openStream("preview-a");
+      await runtime.service.openStream("preview-b");
+      await runtime.service.openStream("preview-a");
+      await waitUntil(() => shared.sockets.length === 1);
+      await delay(20);
+      assert.equal(shared.sockets.length, 1, "多个订阅共用同一条 watcher 连接");
+
+      await runtime.service.closeStream("preview-a");
+      await delay(20);
+      assert.equal(shared.sockets[0]?.destroyed(), false, "还有其他预览时保持连接");
+      assert.equal(shared.sockets.length, 1);
+
+      await runtime.service.closeStream("preview-b");
+      assert.equal(shared.sockets[0]?.destroyed(), true, "最后一个订阅关闭必须断开");
+      await delay(40);
+      assert.equal(shared.sockets.length, 1, "零订阅时不得自动重连");
+
+      await runtime.service.openStream("preview-c");
+      await waitUntil(() => shared.sockets.length === 2);
+      assert.equal(shared.sockets.length, 2, "重新订阅按需建立新连接");
     } finally {
       await runtime.dispose();
     }
@@ -1339,9 +1427,7 @@ describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
         return Promise.resolve({
           ok: true,
           running: true,
-          stream: sessionActive
-            ? { codec: "h264", width: 1080, height: 2400 }
-            : undefined,
+          stream: sessionActive ? { codec: "h264", width: 1080, height: 2400 } : undefined,
         } as ControlReply);
       }
       if (line.includes('"mirror-start"')) {
@@ -1419,7 +1505,10 @@ describe("createPhoneConnectRuntime 桌面 Host 修正", () => {
       });
       await delay(60);
       const heartbeats = commands.filter((line) => line.includes('"status"'));
-      assert.ok(heartbeats.length >= 2, `expected heartbeat status calls, got ${heartbeats.length}`);
+      assert.ok(
+        heartbeats.length >= 2,
+        `expected heartbeat status calls, got ${heartbeats.length}`,
+      );
       assert.ok(
         heartbeats.every((line) => line.includes('"client":"desktop-host"')),
         "心跳 status 必须携带 client=desktop-host",
@@ -1751,10 +1840,7 @@ describe("createPhoneConnectRuntime 外部 daemon 守望与 AI 归属感知", ()
       await delay(60);
       assert.equal(statusEvents.length, 0, "归属未变化时心跳不得发布");
       ownerClient = "sandbox-s1";
-      await waitUntil(
-        () => statusEvents.some((next) => next.controlOwner === "sandbox-s1"),
-        2_000,
-      );
+      await waitUntil(() => statusEvents.some((next) => next.controlOwner === "sandbox-s1"), 2_000);
       assert.ok(
         statusEvents.some((next) => next.controlOwner === "sandbox-s1"),
         "心跳应在归属变化后触发一次刷新发布",
@@ -1861,6 +1947,364 @@ describe("createPhoneConnectRuntime 外部 daemon 守望与 AI 归属感知", ()
         commands.some((line) => line.includes('"lease-release"')),
         true,
       );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+describe("scopePhoneConnectServiceForAttachment 预览订阅回收", () => {
+  it("断连释放该连接全部订阅并按连接隔离标识，已关闭的不重复释放", async () => {
+    const openCalls: string[] = [];
+    const closeCalls: string[] = [];
+    const base = {
+      openStream: (subscriptionId?: string) => {
+        openCalls.push(subscriptionId ?? "<anonymous>");
+        return Promise.resolve();
+      },
+      closeStream: (subscriptionId?: string) => {
+        closeCalls.push(subscriptionId ?? "<anonymous>");
+        return Promise.resolve();
+      },
+    } as unknown as IPhoneConnectService;
+
+    const a = scopePhoneConnectServiceForAttachment(base);
+    const b = scopePhoneConnectServiceForAttachment(base);
+    await a.service.openStream("same");
+    await a.service.openStream();
+    await b.service.openStream("same");
+
+    assert.equal(openCalls.length, 3);
+    assert.notEqual(openCalls[0], openCalls[1], "不同连接的本地标识不得冲突");
+    assert.notEqual(openCalls[0], openCalls[2], "不同连接的本地标识不得冲突");
+    assert.notEqual(openCalls[1], openCalls[2], "匿名订阅也要独立标识");
+
+    await a.service.closeStream("same");
+    assert.deepEqual(closeCalls, [openCalls[0]]);
+
+    await a.dispose();
+    await a.dispose();
+    assert.deepEqual(
+      closeCalls.slice().sort(),
+      [openCalls[0], openCalls[1]].sort(),
+      "断连必须释放剩余订阅，且不重复关闭已释放订阅、不碰其他连接",
+    );
+    assert.equal(closeCalls.includes(openCalls[2]!), false, "释放当前连接不得关闭另一连接的订阅");
+
+    await b.dispose();
+    assert.equal(closeCalls.includes(openCalls[2]!), true);
+  });
+});
+
+describe("画面参数调试", () => {
+  function streamConfig(overrides: Record<string, unknown> = {}) {
+    return {
+      target: { width: 1080, height: 2400, bitrate_kbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 1080, height: 2400, codec: "hevc", fps: null, bitrate_kbps: null },
+      measured: { fps: 60.6, bitrate_kbps: 2881.5 },
+      effective: true,
+      applying: false,
+      error: null,
+      source: "wfd",
+      ...overrides,
+    };
+  }
+
+  it("projectDaemonReply 解析 streamConfig 并在值未变时复用引用", () => {
+    const reply: ControlReply = {
+      ok: true,
+      running: true,
+      stream: { codec: "h264", width: 1080, height: 2400 },
+      stream_config: streamConfig(),
+    };
+    const first = projectDaemonReply(reply);
+    assert.deepEqual(first.streamConfig, {
+      target: { width: 1080, height: 2400, bitrateKbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 1080, height: 2400, codec: "hevc", fps: null, bitrateKbps: null },
+      measured: { fps: 60.6, bitrateKbps: 2881.5 },
+      effective: true,
+      applying: false,
+      error: null,
+      source: "wfd",
+    });
+    const reused = projectDaemonReply(reply, first.stream, first.streamConfig);
+    assert.equal(reused.streamConfig, first.streamConfig);
+
+    const changed = projectDaemonReply(
+      {
+        ...reply,
+        stream_config: streamConfig({
+          target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
+          actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+          effective: false,
+          error: "手机未按目标参数输出画面",
+          source: "companion",
+        }),
+      },
+      first.stream,
+      first.streamConfig,
+    );
+    assert.notEqual(changed.streamConfig, first.streamConfig);
+    assert.equal(changed.streamConfig?.target.width, 720);
+    assert.equal(changed.streamConfig?.effective, false);
+    assert.equal(changed.streamConfig?.error, "手机未按目标参数输出画面");
+    assert.equal(changed.streamConfig?.source, "companion");
+
+    const missing = projectDaemonReply({
+      ok: true,
+      running: true,
+      stream: { codec: "h264", width: 1080, height: 2400 },
+    });
+    assert.equal(missing.streamConfig, undefined);
+  });
+
+  it("applyStreamConfig 发送目标参数并刷新实际值与实测值，保留控制权", async () => {
+    const commands: string[] = [];
+    let config = streamConfig();
+    let stream = { codec: "hevc", width: 1080, height: 2400 };
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(),
+        sendCommand: (line) => {
+          commands.push(line);
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: true,
+              stream,
+              stream_config: config,
+              control: { client: "desktop-host", last_seen_ms: 1 },
+            } as ControlReply);
+          }
+          if (line.includes('"apply-stream-config"')) {
+            const parsed = JSON.parse(line) as {
+              width: number;
+              height: number;
+              bitrate_kbps: number;
+              codec: string;
+              fps: number;
+            };
+            stream = { codec: parsed.codec, width: parsed.width, height: parsed.height };
+            config = streamConfig({
+              target: {
+                width: parsed.width,
+                height: parsed.height,
+                bitrate_kbps: parsed.bitrate_kbps,
+                codec: parsed.codec,
+                fps: parsed.fps,
+              },
+              actual: {
+                width: parsed.width,
+                height: parsed.height,
+                codec: parsed.codec,
+                fps: parsed.fps,
+                bitrate_kbps: parsed.bitrate_kbps,
+              },
+              measured: { fps: 29.7, bitrate_kbps: 1985.4 },
+              effective: true,
+              source: "companion",
+            });
+            return Promise.resolve({ ok: true } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      const result = await runtime.service.applyStreamConfig({
+        width: 720,
+        height: 1600,
+        bitrateKbps: 2000,
+        codec: "hevc",
+        fps: 30,
+      });
+      const applyLine = commands.find((line) => line.includes('"apply-stream-config"'));
+      assert.ok(applyLine, "必须发送 apply-stream-config 命令");
+      assert.deepEqual(JSON.parse(applyLine), {
+        command: "apply-stream-config",
+        client: "desktop-host",
+        width: 720,
+        height: 1600,
+        bitrate_kbps: 2000,
+        codec: "hevc",
+        fps: 30,
+      });
+      assert.equal(result.state, "running");
+      assert.equal(result.streaming, true);
+      assert.equal(result.controlOwner, "desktop-host");
+      assert.deepEqual(result.streamConfig?.target, {
+        width: 720,
+        height: 1600,
+        bitrateKbps: 2000,
+        codec: "hevc",
+        fps: 30,
+      });
+      assert.equal(result.streamConfig?.actual?.width, 720);
+      assert.equal(result.streamConfig?.actual?.codec, "hevc");
+      assert.equal(result.streamConfig?.measured?.fps, 29.7);
+      assert.equal(result.streamConfig?.measured?.bitrateKbps, 1985.4);
+      assert.equal(result.streamConfig?.effective, true);
+      assert.equal(result.streamConfig?.source, "companion");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("applyStreamConfig 失败时恢复服务端旧参数、不破坏投屏与控制权并抛出明确错误", async () => {
+    const restoredError = "应用画面参数失败，已恢复原参数：手机未响应";
+    const oldConfig = streamConfig({
+      target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
+      actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+      effective: true,
+      source: "companion",
+    });
+    let config = oldConfig;
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts(),
+        sendCommand: (line) => {
+          if (line.includes('"status"')) {
+            return Promise.resolve({
+              ok: true,
+              running: true,
+              stream: { codec: "hevc", width: 720, height: 1600 },
+              stream_config: config,
+              control: { client: "sandbox-s1", last_seen_ms: 1 },
+            } as ControlReply);
+          }
+          if (line.includes('"apply-stream-config"')) {
+            config = { ...oldConfig, error: restoredError };
+            return Promise.resolve({ ok: false, error: "手机未响应" } as ControlReply);
+          }
+          return Promise.resolve({ ok: true } as ControlReply);
+        },
+      },
+    });
+    try {
+      await assert.rejects(
+        runtime.service.applyStreamConfig({
+          width: 540,
+          height: 1200,
+          bitrateKbps: 1000,
+          codec: "h264",
+          fps: 15,
+        }),
+        new RegExp(restoredError),
+      );
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "running");
+      assert.equal(status.streaming, true);
+      assert.equal(status.stream?.width, 720);
+      assert.equal(status.controlOwner, "sandbox-s1");
+      assert.deepEqual(status.streamConfig?.target, {
+        width: 720,
+        height: 1600,
+        bitrateKbps: 2000,
+        codec: "hevc",
+        fps: 30,
+      });
+      assert.equal(status.streamConfig?.effective, true);
+      assert.equal(status.streamConfig?.error, restoredError);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("resetStreamConfig 转发恢复默认命令并发布默认参数", async () => {
+    const commands: string[] = [];
+    let config = streamConfig({
+      target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
+      actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+      effective: true,
+      source: "companion",
+    });
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((line) => {
+          commands.push(line);
+          if (line.includes('"status"')) {
+            return {
+              ok: true,
+              running: true,
+              stream: { codec: "h264", width: 1080, height: 2400 },
+              stream_config: config,
+              control: { client: "sandbox-s1", last_seen_ms: 1 },
+            } as ControlReply;
+          }
+          if (line.includes('"reset-stream-config"')) {
+            config = streamConfig();
+            return { ok: true, stream_config: config } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+      },
+    });
+    try {
+      const result = await runtime.service.resetStreamConfig();
+      const resetLine = commands.find((line) => line.includes('"reset-stream-config"'));
+      assert.ok(resetLine, "必须发送 reset-stream-config 命令");
+      assert.deepEqual(JSON.parse(resetLine), {
+        command: "reset-stream-config",
+        client: "desktop-host",
+      });
+      assert.equal(result.state, "running");
+      assert.equal(result.streaming, true);
+      assert.equal(result.controlOwner, "sandbox-s1");
+      assert.deepEqual(result.streamConfig?.target, {
+        width: 1080,
+        height: 2400,
+        bitrateKbps: 0,
+        codec: "auto",
+        fps: 60,
+      });
+      assert.equal(result.streamConfig?.source, "wfd");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+  it("resetStreamConfig 失败时保留投屏与控制权并抛出明确错误", async () => {
+    const custom = streamConfig({
+      target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
+      actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+      effective: true,
+      source: "companion",
+    });
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((line) => {
+          if (line.includes('"status"')) {
+            return {
+              ok: true,
+              running: true,
+              stream: { codec: "hevc", width: 720, height: 1600 },
+              stream_config: custom,
+              control: { client: "sandbox-s1", last_seen_ms: 1 },
+            } as ControlReply;
+          }
+          if (line.includes('"reset-stream-config"')) {
+            return { ok: false, error: "恢复默认参数失败" } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+      },
+    });
+    try {
+      await assert.rejects(() => runtime.service.resetStreamConfig(), /恢复默认参数失败/);
+      const status = await runtime.service.getStatus();
+      assert.equal(status.state, "running");
+      assert.equal(status.streaming, true);
+      assert.equal(status.controlOwner, "sandbox-s1");
+      assert.deepEqual(status.streamConfig?.target, {
+        width: 720,
+        height: 1600,
+        bitrateKbps: 2000,
+        codec: "hevc",
+        fps: 30,
+      });
     } finally {
       await runtime.dispose();
     }
