@@ -183,10 +183,10 @@ export interface PhoneConnectStatus {
 export type PhoneConnectNavKey = "home" | "back" | "recents";
 
 /**
- * 局域网自动发现的一台手机（daemon `devices` 命令的透传 + Host 侧账号比对）。
+ * 局域网自动发现或记住的一台手机（daemon `devices` 命令的透传 + Host 侧账号比对）。
  *
- * 来源是 mDNS `_lyra-mdns._udp` 广播；`sameAccount` 由 Host 把设备的广播
- * `account_hash` 与本地账号哈希（`mcl cert-status` 的 uid hash）比对得出。
+ * 来源是 mDNS `_lyra-mdns._udp` 广播与 daemon 记住的设备；`sameAccount` 由 Host
+ * 把设备的广播 `account_hash` 与本地账号哈希（`mcl cert-status` 的 uid hash）比对得出。
  */
 export interface PhoneConnectDevice {
   /** 手机短 DID（mDNS 实例名解码）。 */
@@ -202,6 +202,11 @@ export interface PhoneConnectDevice {
    * （仍允许尝试，UI 排后并标记），`unknown` = 本地未登录或广播缺失。
    */
   sameAccount: "yes" | "no" | "unknown";
+  /**
+   * 在线状态：`online` 正在广播且可达；`standby` 已记住但当前未广播（通常
+   * 熄屏待机，连接时会显式唤醒）；`offline` 已确认连不上（不可连接）。
+   */
+  status: "online" | "standby" | "offline";
 }
 
 /**
@@ -253,18 +258,18 @@ export interface IPhoneConnectService {
    */
   ensureDaemon(): Promise<PhoneConnectStatus>;
   /**
-   * 列出局域网自动发现的手机（daemon `devices` 命令透传）。
+   * 列出实时发现与 daemon 记住的手机（`devices` 命令透传，含在线状态）。
    *
-   * 空数组 = 尚未发现（刚入网或 discovery socket 失败），UI 提示刷新重试；
+   * 空数组 = 从未发现且没有记忆（UI 展示排查清单）；
    * daemon 未运行时先走 ensureDaemon 的等价路径（缺失端点时报错）。
    */
   listDevices(): Promise<PhoneConnectDevice[]>;
   /**
    * 打开投屏会话。
    *
-   * `target` 是 `did:xxx` / `name:xxx` / `ip:port`；前两者由 daemon 在
-   * 发现快照里解析（最长等 4s），UI 正常只传 `did:` 前缀。手动输 IP 的
-   * 兼容路径保留给绕过发现的调试场景。
+   * `target` 是 `did:xxx` / `name:xxx` / `ip:port`；前两者由 daemon 优先
+   * 在实时发现里解析，未广播但记住的设备经配套软件显式唤醒后再启动，
+   * 两者都没有时等待最长 4s。UI 正常只传 `did:` 前缀。
    */
   startMirror(target: string): Promise<PhoneConnectStatus>;
   /** 关闭投屏会话（daemon 保留在跑）。 */

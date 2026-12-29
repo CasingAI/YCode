@@ -9,10 +9,13 @@ import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
 /**
- * 设备列表：daemon 的 mDNS 发现快照，由面板轮询保持新鲜（列表页打开且未
- * 投屏时每 2 秒刷新，空列表即「正在搜索」）。点选即 `mirror-start`（`did:`
- * 目标由 daemon 在快照里解析地址），不要求手动输 IP——设备行不展示
+ * 设备列表：daemon 的实时发现与记住设备合并结果，由面板轮询保持新鲜（列表页
+ * 打开且未投屏时每 2 秒刷新，空列表即「正在搜索」）。点选即 `mirror-start`
+ * （`did:` 目标由 daemon 解析地址/显式唤醒），不要求手动输 IP——设备行不展示
  * ip:port，地址由 daemon 解析，排查信息归错误详情。
+ *
+ * 在线状态：`online` 不加班标；`standby`（熄屏待机）允许点击，由 daemon 显式
+ * 唤醒；`offline`（已离线）禁用点击，探测恢复在线后自动重新可点。
  *
  * 同账号标记：`sameAccount` 由 Host 比对本地账号哈希得出——yes 带「同一
  * 账号」标记（已排前），no 标「其他账号」排后但不禁用点击（账号迁移等
@@ -61,13 +64,29 @@ export function PhoneConnectDeviceList({
               key={device.did}
               type="button"
               data-testid={TID_PHONE_CONNECT_DEVICE_ITEM}
-              disabled={pending}
+              disabled={pending || device.status === "offline"}
               onClick={() => onSelect(device)}
               className="flex items-center gap-2.5 px-3 py-2.5 text-left outline-none transition-colors hover:bg-surface focus-visible:bg-surface disabled:opacity-60"
             >
               <Smartphone className="size-4 shrink-0 text-foreground-subtle" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate text-ui-sm text-foreground">
-                {device.name}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-ui-sm text-foreground">{device.name}</span>
+                {device.status !== "online" ? (
+                  <span
+                    className={
+                      device.status === "offline"
+                        ? "block text-ui-xs text-foreground-subtlest"
+                        : "block text-ui-xs text-foreground-subtle"
+                    }
+                  >
+                    {intl.formatMessage({
+                      id:
+                        device.status === "offline"
+                          ? "phoneConnect.devices.offline"
+                          : "phoneConnect.devices.standby",
+                    })}
+                  </span>
+                ) : null}
               </span>
               {device.sameAccount === "yes" ? (
                 <span className="flex shrink-0 items-center gap-1 text-ui-xs text-success">

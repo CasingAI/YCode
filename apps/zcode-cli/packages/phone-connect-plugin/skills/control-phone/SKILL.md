@@ -15,13 +15,16 @@ Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discove
 
 ```js
 const list = await devices();
-return list; // [{ hash, name }]
+return list; // [{ hash, name, status }]
 ```
+
+`status` is `online` (currently broadcasting and online), `standby` (remembered but not broadcasting, usually asleep; connecting wakes it explicitly), or `offline` (confirmed unreachable; do not try to connect). If several devices are returned, prefer `online` first and do not pick an `offline` device.
 
 The phone-connect daemon starts automatically: when it is not running, the host launches the bundled `mcl mirror-serve` and retries, so a `devices()` call normally just works without opening the desktop panel first.
 
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after a retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel and connect the phone there.
-- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 唤醒」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
+- If `devices()` succeeds but the list is empty, the daemon is up but has no discovered or remembered phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 唤醒」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
+- Calling `devices()` never wakes the phone. A remembered phone stays listed as `standby` while the screen is off and after the daemon restarts; only an explicit `new Phone(hash)` connection asks the companion app to wake it.
 
 ## Basic flow
 
@@ -45,7 +48,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 
 | Call | Purpose |
 | --- | --- |
-| `await devices()` | List discovered phones as `{ hash, name }` (no `did`) |
+| `await devices()` | List discovered and remembered phones as `{ hash, name, status }` (no `did`; `status`: `online` / `standby` / `offline`) |
 | `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
 | `await phone.movePointer(x, y)` | Validate phone native-display pixel coordinates, move the pointer, return `{ image, position }` |
 | `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |
@@ -78,6 +81,8 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 - Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
 - Coordinates are phone native-display pixels. Use the returned image's `width` and `height` to scale from a normalized position.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
+- If `new Phone(hash)` fails with `PHONE_DEVICE_OFFLINE`, the remembered phone is unreachable; surface the error and ask the user to check that the phone is powered on and on the same Wi-Fi. Do not automatically retry waking it.
+- If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 唤醒」and confirm it is enabled. Do not automatically retry in a loop.
 - If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone tab in the side pane). Explain what happened and ask before continuing phone operations.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
 - This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.

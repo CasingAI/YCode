@@ -19,6 +19,7 @@ pub mod companion;
 pub mod companion_capture;
 pub mod config;
 pub mod control;
+pub mod known_devices;
 mod mesh_initiator;
 pub mod native_camera;
 pub mod mirror_serve;

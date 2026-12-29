@@ -107,29 +107,42 @@ final class CompanionServer {
       String request = readLine(in);
       if (request == null) return;
       String[] parts = request.split(" ", 3);
-      if (parts.length != 3 || !"LAUNCH".equals(parts[0]) || !isHex(parts[1], 64)) {
+      boolean wake = parts.length == 2 && "WAKE".equals(parts[0]) && isHex(parts[1], 64);
+      boolean isLaunch = parts.length == 3 && "LAUNCH".equals(parts[0]) && isHex(parts[1], 64);
+      if (!wake && !isLaunch) {
+        reply(out, "ERR invalid");
+        return;
+      }
+      if (isLaunch && !parts[2].matches("[A-Za-z][A-Za-z0-9_.]{0,254}")) {
         reply(out, "ERR invalid");
         return;
       }
       String macHex = parts[1].toLowerCase(Locale.US);
-      String pkg = parts[2];
-      if (!pkg.matches("[A-Za-z][A-Za-z0-9_.]{0,254}")) {
-        reply(out, "ERR invalid");
-        return;
-      }
 
       String keyHex = pairKey();
       if (keyHex == null || !isHex(keyHex, 64)) {
         reply(out, "ERR unpaired");
         return;
       }
-      byte[] expected = hmac(keyHex, "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nlaunch\n" + pkg);
+      String signed = wake
+          ? "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nwake"
+          : "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nlaunch\n" + parts[2];
+      byte[] expected = hmac(keyHex, signed);
       byte[] actual = hexToBytes(macHex);
       if (actual == null || !MessageDigest.isEqual(expected, actual)) {
         reply(out, "ERR denied");
         return;
       }
+      if (wake) {
+        if (!service.wakeFromCompanion()) {
+          reply(out, "ERR wake_failed");
+          return;
+        }
+        reply(out, "OK");
+        return;
+      }
 
+      String pkg = parts[2];
       PackageManager pm = service.getPackageManager();
       try {
         pm.getPackageInfo(pkg, 0);

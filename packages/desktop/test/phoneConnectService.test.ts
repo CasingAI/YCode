@@ -214,7 +214,14 @@ describe("createPhoneConnectRuntime 失败语义", () => {
       const devices = await runtime.service.listDevices();
       // 未查询账号（无 uidHash 缓存）→ 全部 unknown，不猜测归属。
       assert.deepEqual(devices, [
-        { did: "d1", name: "小米手机", ip: "192.168.1.2", port: 6000, sameAccount: "unknown" },
+        {
+          did: "d1",
+          name: "小米手机",
+          ip: "192.168.1.2",
+          port: 6000,
+          sameAccount: "unknown",
+          status: "online",
+        },
       ]);
       assert.ok(
         commands
@@ -503,10 +510,116 @@ describe("createPhoneConnectRuntime 设备账号比对", () => {
       await runtime.service.getAccount();
       const devices = await runtime.service.listDevices();
       assert.deepEqual(devices, [
-        { did: "d-same", name: "我的手机", ip: "192.168.1.2", port: 6000, sameAccount: "yes" },
-        { did: "d-unknown", name: "无广播", ip: "192.168.1.4", port: 6000, sameAccount: "unknown" },
-        { did: "d-other", name: "别人手机", ip: "192.168.1.3", port: 6000, sameAccount: "no" },
+        {
+          did: "d-same",
+          name: "我的手机",
+          ip: "192.168.1.2",
+          port: 6000,
+          sameAccount: "yes",
+          status: "online",
+        },
+        {
+          did: "d-unknown",
+          name: "无广播",
+          ip: "192.168.1.4",
+          port: 6000,
+          sameAccount: "unknown",
+          status: "online",
+        },
+        {
+          did: "d-other",
+          name: "别人手机",
+          ip: "192.168.1.3",
+          port: 6000,
+          sameAccount: "no",
+          status: "online",
+        },
       ]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("listDevices 投影在线状态，并在同账号组内按在线→待机→离线排序", async () => {
+    const runtime = createPhoneConnectRuntime({
+      resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
+      ports: {
+        ...createPorts((commandLine) => {
+          if (commandLine.includes('"devices"')) {
+            return {
+              ok: true,
+              devices: [
+                {
+                  did: "d-same-offline",
+                  name: "离线同账号",
+                  ip: "192.168.1.2",
+                  port: 6000,
+                  account_hash: "A1B2",
+                  online: false,
+                  discovered: true,
+                },
+                {
+                  did: "d-same-standby",
+                  name: "待机同账号",
+                  ip: "192.168.1.3",
+                  port: 6000,
+                  account_hash: "A1B2",
+                  online: true,
+                  discovered: false,
+                },
+                {
+                  did: "d-same-online-a",
+                  name: "在线同账号甲",
+                  ip: "192.168.1.4",
+                  port: 6000,
+                  account_hash: "A1B2",
+                  online: true,
+                  discovered: true,
+                },
+                {
+                  did: "d-same-online-b",
+                  name: "在线同账号乙",
+                  ip: "192.168.1.5",
+                  port: 6000,
+                  account_hash: "A1B2",
+                  online: true,
+                  discovered: true,
+                },
+                {
+                  did: "d-other-standby",
+                  name: "待机其他账号",
+                  ip: "192.168.1.6",
+                  port: 6000,
+                  account_hash: "FFFF",
+                  online: true,
+                  discovered: false,
+                },
+              ],
+            } as ControlReply;
+          }
+          return { ok: true } as ControlReply;
+        }),
+        runMclCommand: (binaryPath, args) =>
+          Promise.resolve({
+            exitCode: args.includes("account") || args.includes("cert-status") ? 0 : 1,
+            stdout: args.includes("cert-status") ? "uid hash    A1B2" : "",
+            stderr: "",
+          } satisfies MclCommandResult),
+      },
+    });
+    try {
+      await runtime.service.getAccount();
+      const devices = await runtime.service.listDevices();
+      assert.deepEqual(
+        devices.map((device) => [device.did, device.sameAccount, device.status]),
+        [
+          ["d-same-online-a", "yes", "online"],
+          ["d-same-online-b", "yes", "online"],
+          ["d-same-standby", "yes", "standby"],
+          ["d-same-offline", "yes", "offline"],
+          ["d-other-standby", "no", "standby"],
+        ],
+      );
     } finally {
       await runtime.dispose();
     }

@@ -7445,6 +7445,8 @@ const enUS: Record<string, string> = {
   "phoneConnect.devices.searching": "Searching for devices…",
   "phoneConnect.devices.sameAccount": "Same account",
   "phoneConnect.devices.otherAccount": "Other account",
+  "phoneConnect.devices.standby": "Standby",
+  "phoneConnect.devices.offline": "Offline",
   "phoneConnect.devices.check.wifi": "Computer and phone are on the same Wi-Fi network",
   "phoneConnect.devices.check.service": "The phone's mirroring/connectivity service is on",
   "phoneConnect.devices.check.account": "The phone is signed in to the same Xiaomi account",

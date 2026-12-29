@@ -7085,6 +7085,8 @@ const zhCN: Record<string, string> = {
   "phoneConnect.devices.searching": "正在搜索设备…",
   "phoneConnect.devices.sameAccount": "同一账号",
   "phoneConnect.devices.otherAccount": "其他账号",
+  "phoneConnect.devices.standby": "熄屏待机",
+  "phoneConnect.devices.offline": "已离线",
   "phoneConnect.devices.check.wifi": "电脑与手机接入同一 Wi-Fi 网络",
   "phoneConnect.devices.check.service": "手机的投屏/互联服务已开启",
   "phoneConnect.devices.check.account": "手机已登录同一小米账号",

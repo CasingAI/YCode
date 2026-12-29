@@ -286,6 +286,10 @@ export interface DaemonDiscoveredDevice {
   accountHash?: string;
   /** 设备指纹：daemon 对 did 的 SHA-256 裁剪（16 位小写 hex）；缺失时 undefined。 */
   hash?: string;
+  /** 是否可达；旧版 daemon 缺省按 true 兼容。 */
+  online?: boolean;
+  /** 是否正在 mDNS 广播；旧版 daemon 缺省按 true 兼容。 */
+  discovered?: boolean;
 }
 
 /** 解析 daemon `devices` 命令回复；类型不完整的条目逐条丢弃而不是整表拒绝。 */
@@ -302,6 +306,8 @@ export function decodeDevicesReply(reply: ControlReply): DaemonDiscoveredDevice[
       port?: unknown;
       account_hash?: unknown;
       hash?: unknown;
+      online?: unknown;
+      discovered?: unknown;
     };
     if (
       typeof record.did !== "string" ||
@@ -329,6 +335,8 @@ export function decodeDevicesReply(reply: ControlReply): DaemonDiscoveredDevice[
     // 可选字段只在有效时挂上，避免 undefined 自有属性污染调用方 deepEqual。
     if (accountHash !== undefined) device.accountHash = accountHash;
     if (hash !== undefined) device.hash = hash;
+    if (typeof record.online === "boolean") device.online = record.online;
+    if (typeof record.discovered === "boolean") device.discovered = record.discovered;
     devices.push(device);
   }
   return devices;

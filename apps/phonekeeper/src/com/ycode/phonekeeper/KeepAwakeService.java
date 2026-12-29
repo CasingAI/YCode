@@ -325,6 +325,21 @@ public class KeepAwakeService extends Service {
     if (captureEngine != null) captureEngine.onExpectedScreenChange(reason);
   }
 
+  /** 由伴生命令服务调用：只退出屏保、刷新活动并仅熄屏时显式亮屏，不启动或切换应用。 */
+  boolean wakeFromCompanion() {
+    try {
+      noteUserActivity();
+      if (ScreensaverActivity.hasInstance()) ScreensaverActivity.finishIfShowing();
+      if (!isScreenOn()) wakeScreen((PowerManager) getSystemService(POWER_SERVICE));
+      onExpectedScreenChange("wake");
+      Log.i(TAG, "companion wake");
+      return true;
+    } catch (Throwable t) {
+      Log.e(TAG, "companion wake error", t);
+      return false;
+    }
+  }
+
   /** 由伴生命令服务调用：显式唤醒屏幕、退出屏保并通过系统启动入口把目标应用带到主画面。 */
   boolean startFromCompanion(Intent launch) {
     try {

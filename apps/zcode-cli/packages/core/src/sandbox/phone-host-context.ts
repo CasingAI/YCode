@@ -55,7 +55,7 @@ export interface SandboxPhoneMoveResult {
 }
 
 export interface SandboxPhoneHost {
-  devices(): Promise<Array<{ hash: string; name: string }>>;
+  devices(): Promise<Array<{ hash: string; name: string; status: SandboxPhoneDeviceStatus }>>;
   open(hash: string): Promise<{ token: string; hash: string; name: string }>;
   action(token: string, method: string, args: unknown[]): Promise<Record<string, unknown>>;
   stop(token?: string): Promise<void>;
@@ -79,10 +79,13 @@ export interface CreateSandboxPhoneHostOptions {
   resolutionPollMs?: number;
 }
 
+export type SandboxPhoneDeviceStatus = "online" | "standby" | "offline";
+
 interface DeviceInfo {
   hash: string;
   did: string;
   name: string;
+  status: SandboxPhoneDeviceStatus;
 }
 
 interface Resolution {
@@ -224,11 +227,31 @@ export function createSandboxPhoneHost(
     if (command === "mirror-start" && /device not found/i.test(detail)) {
       return deviceNotFoundError();
     }
+    if (command === "mirror-start" && /device offline/i.test(detail)) {
+      return deviceOfflineError();
+    }
+    if (command === "mirror-start" && /wake failed/i.test(detail)) {
+      return wakeFailedError(detail);
+    }
     return hostError("PHONE_COMMAND_FAILED", `手机互联命令 ${command} 失败：${detail}`);
   }
 
   function deviceNotFoundError(): SandboxHostError {
-    return hostError("PHONE_DEVICE_NOT_FOUND", "未找到手机（设备哈希不存在或不在局域网发现列表中）。");
+    return hostError("PHONE_DEVICE_NOT_FOUND", "未找到手机（设备哈希不存在且没有连接记录）。");
+  }
+
+  function deviceOfflineError(): SandboxHostError {
+    return hostError(
+      "PHONE_DEVICE_OFFLINE",
+      "手机已离线，无法连接。请确认手机已开机、连接同一 Wi-Fi 并保持配套软件可用；不要自动重试唤醒。",
+    );
+  }
+
+  function wakeFailedError(detail: string): SandboxHostError {
+    return hostError(
+      "PHONE_WAKE_FAILED",
+      `唤醒手机失败（${detail}）。请确认手机配套软件已开启并允许唤醒；不要自动反复重试。`,
+    );
   }
 
   function resolutionChangedError(): SandboxHostError {
@@ -331,10 +354,19 @@ export function createSandboxPhoneHost(
       const name = record.name;
       if (typeof hash !== "string" || !/^[0-9a-f]{16}$/.test(hash)) continue;
       if (typeof did !== "string" || did.length === 0) continue;
+      // 旧版 daemon 没有 online/discovered 字段，按在线发现兼容。
+      const online = record.online !== false;
+      const discovered = record.discovered !== false;
+      const status: SandboxPhoneDeviceStatus = !online
+        ? "offline"
+        : discovered
+          ? "online"
+          : "standby";
       devices.push({
         hash,
         did,
         name: typeof name === "string" ? name : "",
+        status,
       });
     }
     return devices;
@@ -493,6 +525,8 @@ export function createSandboxPhoneHost(
     assertAttempt();
     const device = devices.find((item) => item.hash === hash);
     if (!device) throw deviceNotFoundError();
+    // 已确认连不上的设备不进入 mirror-start，也不先释放当前控制权。
+    if (device.status === "offline") throw deviceOfflineError();
     await releaseLeaseBestEffort();
     assertAttempt();
     const reply = await send({ command: "mirror-start", peer: `did:${device.did}` });
@@ -761,7 +795,11 @@ export function createSandboxPhoneHost(
   return {
     devices: async () => {
       ensureUsable();
-      return (await queryDevices()).map((device) => ({ hash: device.hash, name: device.name }));
+      return (await queryDevices()).map((device) => ({
+        hash: device.hash,
+        name: device.name,
+        status: device.status,
+      }));
     },
     open: async (hash: string) => open(hash),
     action: async (token: string, method: string, args: unknown[]) => action(token, method, args),

@@ -61,6 +61,57 @@ test("decodeDevicesReply：保留设备哈希，invalid 哈希忽略", () => {
   assert.equal(devices[1].hash, undefined);
 });
 
+test("decodeDevicesReply：解析在线与发现标记，非布尔值忽略", () => {
+  const reply: ControlReply = {
+    ok: true,
+    devices: [
+      {
+        did: "ab12cd34",
+        name: "Xiaomi 15",
+        ip: "192.168.1.23",
+        port: 49253,
+        online: false,
+        discovered: false,
+      },
+      {
+        did: "cd34ef56",
+        name: "Xiaomi 14",
+        ip: "192.168.1.24",
+        port: 49254,
+        online: true,
+        discovered: false,
+      },
+      {
+        did: "ef56gh78",
+        name: "Redmi K80",
+        ip: "192.168.1.25",
+        port: 49255,
+        online: "yes",
+        discovered: 1,
+      },
+    ],
+  };
+  assert.deepEqual(decodeDevicesReply(reply), [
+    {
+      did: "ab12cd34",
+      name: "Xiaomi 15",
+      ip: "192.168.1.23",
+      port: 49253,
+      online: false,
+      discovered: false,
+    },
+    {
+      did: "cd34ef56",
+      name: "Xiaomi 14",
+      ip: "192.168.1.24",
+      port: 49254,
+      online: true,
+      discovered: false,
+    },
+    { did: "ef56gh78", name: "Redmi K80", ip: "192.168.1.25", port: 49255 },
+  ]);
+});
+
 test("decodeDevicesReply：devices 缺失或非数组时返回空列表", () => {
   assert.deepEqual(decodeDevicesReply({ ok: true }), []);
   assert.deepEqual(decodeDevicesReply({ ok: true, devices: "nope" }), []);
@@ -72,14 +123,20 @@ test("encodeInputCommand：ms 只在 0..=2000 整数范围内编码，缺省省�
     JSON.parse(encodeInputCommand({ kind: "swipe", x1: 0, y1: 0, x2: 100, y2: 200 }, "client")),
     { command: "input", kind: "swipe", client: "client", x1: 0, y1: 0, x2: 100, y2: 200 },
   );
-  assert.deepEqual(
-    JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 0 })),
-    { command: "input", kind: "long-press", x: 1, y: 2, ms: 0 },
-  );
-  assert.deepEqual(
-    JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 2_000 })),
-    { command: "input", kind: "long-press", x: 1, y: 2, ms: 2_000 },
-  );
+  assert.deepEqual(JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 0 })), {
+    command: "input",
+    kind: "long-press",
+    x: 1,
+    y: 2,
+    ms: 0,
+  });
+  assert.deepEqual(JSON.parse(encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: 2_000 })), {
+    command: "input",
+    kind: "long-press",
+    x: 1,
+    y: 2,
+    ms: 2_000,
+  });
   for (const invalid of [2_001, -1, 1.5, Number.NaN]) {
     assert.throws(
       () => encodeInputCommand({ kind: "long-press", x: 1, y: 2, ms: invalid }),

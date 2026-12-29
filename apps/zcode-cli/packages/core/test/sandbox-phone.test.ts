@@ -99,6 +99,8 @@ interface FakePhoneDaemonOptions {
   height?: number;
   streamWidth?: number;
   streamHeight?: number;
+  deviceStatus?: "online" | "standby" | "offline";
+  mirrorStartError?: string;
 }
 
 function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
@@ -112,6 +114,12 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
       ip: "192.168.1.2",
       port: 1234,
       account_hash: "A1B2",
+      ...(options.deviceStatus === undefined
+        ? {}
+        : {
+            online: options.deviceStatus !== "offline",
+            discovered: options.deviceStatus === "online",
+          }),
     },
   ];
   let owner: string | undefined;
@@ -145,6 +153,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         }
         if (owner && owner !== client) {
           return { ok: false, error: "busy", owner: { client: owner, last_seen_ms: 1 } };
+        }
+        if (options.mirrorStartError) {
+          return { ok: false, error: options.mirrorStartError };
         }
         owner = client;
         pointer = undefined;
@@ -357,7 +368,7 @@ test("SandboxPhoneHost：open 获取租约、busy 拒绝、心跳刷新、stop �
   });
   try {
     const list = await hostA.devices();
-    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15", status: "online" }]);
     const opened = await hostA.open("0123456789abcdef");
     assert.match(opened.token, /^[0-9a-f]{32}$/);
     assert.equal(daemon.owner, `sandbox-${sessionA}`);
@@ -411,6 +422,84 @@ test("SandboxPhoneHost：open 获取租约、busy 拒绝、心跳刷新、stop �
   } finally {
     hostA.dispose();
     hostB.dispose();
+  }
+});
+
+test("SandboxPhoneHost：devices 透出在线状态，待机设备经 mirror-start 显式唤醒后可连接", async () => {
+  const daemon = createFakePhoneDaemon({ deviceStatus: "standby" });
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_standby"),
+    sendCommand: daemon.sendCommand,
+  });
+  try {
+    assert.deepEqual(await host.devices(), [
+      { hash: "0123456789abcdef", name: "Xiaomi 15", status: "standby" },
+    ]);
+    const opened = await host.open("0123456789abcdef");
+    assert.match(opened.token, /^[0-9a-f]{32}$/);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "mirror-start").length,
+      1,
+    );
+    await host.stop(opened.token);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：离线设备直接拒绝，不发 mirror-start 也不释放租约", async () => {
+  const daemon = createFakePhoneDaemon({ deviceStatus: "offline" });
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_offline"),
+    sendCommand: daemon.sendCommand,
+  });
+  try {
+    assert.deepEqual(await host.devices(), [
+      { hash: "0123456789abcdef", name: "Xiaomi 15", status: "offline" },
+    ]);
+    await assert.rejects(host.open("0123456789abcdef"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: string }).code, "PHONE_DEVICE_OFFLINE");
+      assert.match(error.message, /已离线/);
+      return true;
+    });
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "mirror-start").length,
+      0,
+    );
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "lease-release").length,
+      0,
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：daemon 离线与唤醒失败回复映射为独立错误码", async () => {
+  const offlineDaemon = createFakePhoneDaemon({ mirrorStartError: "device offline: did:ab12cd34" });
+  const offlineHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_offline_reply"),
+    sendCommand: offlineDaemon.sendCommand,
+  });
+  const wakeDaemon = createFakePhoneDaemon({ mirrorStartError: "wake failed: 配套软件拒绝唤醒" });
+  const wakeHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_wake_failed"),
+    sendCommand: wakeDaemon.sendCommand,
+  });
+  try {
+    await assert.rejects(offlineHost.open("0123456789abcdef"), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_DEVICE_OFFLINE");
+      return true;
+    });
+    await assert.rejects(wakeHost.open("0123456789abcdef"), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_WAKE_FAILED");
+      assert.match((error as Error).message, /唤醒手机失败/);
+      return true;
+    });
+  } finally {
+    offlineHost.dispose();
+    wakeHost.dispose();
   }
 });
 
@@ -695,7 +784,9 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
     assert.equal(outcome.result.kind, "completed");
     if (outcome.result.kind !== "completed") return;
     const payload = JSON.parse(outcome.result.returnText ?? "{}") as Record<string, unknown>;
-    assert.deepEqual(payload.list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    assert.deepEqual(payload.list, [
+      { hash: "0123456789abcdef", name: "Xiaomi 15", status: "online" },
+    ]);
     assert.equal(payload.isPhone, true);
     assert.match(String(payload.position), /^[0-9a-f]{32}$/);
     assert.deepEqual(payload.movedKeys, ["image", "position"]);
@@ -1369,7 +1460,7 @@ test("SandboxPhoneHost：服务未运行时自动拉起并重试原命令", asyn
   });
   try {
     const list = await host.devices();
-    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15" }]);
+    assert.deepEqual(list, [{ hash: "0123456789abcdef", name: "Xiaomi 15", status: "online" }]);
     assert.equal(ensureCalls, 1);
     // daemon 命令收到原始 devices 命令（带 client），重试成功。
     assert.equal(daemon.commands[0]?.command, "devices");

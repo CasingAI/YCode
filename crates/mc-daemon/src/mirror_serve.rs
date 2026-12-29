@@ -17,7 +17,7 @@
 //! The video ring only ever holds the current GOP, so a consumer that joins
 //! late (or falls far behind) simply resumes at the newest IDR.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -32,9 +32,11 @@ use sha2::{Digest, Sha256};
 use mc_discovery::browser::Browser;
 use mc_mirror::ts_demux::{VideoAccessUnit, VideoCodec};
 
+use crate::companion::{self, WakeScreenError};
 use crate::companion_capture::{
     CaptureConnection, CaptureEvent, CaptureMeta, CaptureRequest, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT,
 };
+use crate::known_devices::{KnownDevice, KnownDevices};
 use crate::native_mirror::{
     MirrorController, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp, query_recent,
 };
@@ -1948,7 +1950,15 @@ fn device_hash(did: &str) -> String {
 }
 
 /// JSON shape of one `devices` reply entry (kept testable in isolation).
+#[cfg(test)]
 fn device_json(device: &DiscoveredDevice) -> Value {
+    device_json_with_status(device, true, true)
+}
+
+/// JSON shape with reachability flags: `online=false` only after a confirmed
+/// failed probe or explicit connect; `discovered=false` for remembered-only
+/// devices that stopped advertising over mDNS (e.g. screen off).
+fn device_json_with_status(device: &DiscoveredDevice, online: bool, discovered: bool) -> Value {
     json!({
         "did": device.did,
         "hash": device_hash(&device.did),
@@ -1956,7 +1966,224 @@ fn device_json(device: &DiscoveredDevice) -> Value {
         "ip": device.ip,
         "port": device.port,
         "account_hash": device.account_hash,
+        "online": online,
+        "discovered": discovered,
     })
+}
+
+/// How often remembered-but-not-advertised devices are probed.
+const DEVICE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// TCP connect timeout for one reachability probe (companion port only).
+const DEVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Pause after a successful explicit wake before starting the mirror session.
+const WAKE_SETTLE_DELAY: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone)]
+struct ProbeEntry {
+    ip: String,
+    online: bool,
+}
+
+/// One device projected for `devices` replies.
+#[derive(Debug, Clone)]
+struct MergedDevice {
+    device: DiscoveredDevice,
+    online: bool,
+    discovered: bool,
+}
+
+/// Single owner of live discovery plus remembered devices and their probe
+/// state. The daemon writes `known-devices.json`; clients never persist it.
+struct DeviceRegistry {
+    live: Mutex<Vec<DiscoveredDevice>>,
+    known: KnownDevices,
+    probes: Mutex<HashMap<String, ProbeEntry>>,
+}
+
+impl DeviceRegistry {
+    fn new(known_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            live: Mutex::new(Vec::new()),
+            known: KnownDevices::load(known_path),
+            probes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Replaces the live mDNS snapshot, remembers every discovered device
+    /// (without rewriting unchanged periodic snapshots), and clears probe
+    /// results once a device is visible again.
+    fn update_live(&self, live: Vec<DiscoveredDevice>, now_ms: u64) {
+        let live_dids: HashSet<String> = live.iter().map(|device| device.did.clone()).collect();
+        for device in &live {
+            self.known.upsert(known_from_discovered(device, now_ms), false);
+        }
+        self.probes
+            .lock()
+            .expect("probe mutex")
+            .retain(|did, _| !live_dids.contains(did));
+        *self.live.lock().expect("discovery mutex") = live;
+    }
+
+    /// Records a device after an explicit connect succeeded, moving it to the
+    /// front of the remembered list and persisting the timestamp.
+    fn remember(&self, device: &DiscoveredDevice, now_ms: u64) {
+        self.known
+            .upsert(known_from_discovered(device, now_ms), true);
+    }
+
+    fn live_snapshot(&self) -> Vec<DiscoveredDevice> {
+        self.live.lock().expect("discovery mutex").clone()
+    }
+
+    fn resolve_live(&self, target: &str) -> Option<DiscoveredDevice> {
+        let live = self.live.lock().expect("discovery mutex");
+        resolve_device(target, &live).cloned()
+    }
+
+    fn resolve_known(&self, target: &str) -> Option<DiscoveredDevice> {
+        let remembered: Vec<DiscoveredDevice> = self
+            .known
+            .snapshot()
+            .iter()
+            .map(discovered_from_known)
+            .collect();
+        resolve_device(target, &remembered).cloned()
+    }
+
+    fn probe_targets(&self) -> Vec<KnownDevice> {
+        let live: HashSet<String> = self
+            .live
+            .lock()
+            .expect("discovery mutex")
+            .iter()
+            .map(|device| device.did.clone())
+            .collect();
+        self.known
+            .snapshot()
+            .into_iter()
+            .filter(|device| !live.contains(&device.did))
+            .collect()
+    }
+
+    fn set_probe(&self, did: &str, ip: &str, online: bool) {
+        self.probes.lock().expect("probe mutex").insert(
+            did.to_owned(),
+            ProbeEntry {
+                ip: ip.to_owned(),
+                online,
+            },
+        );
+    }
+
+    /// Live devices (latest mDNS address/name) first, then remembered devices
+    /// not currently advertised. Until the first probe result arrives a
+    /// remembered device stays optimistically online.
+    fn merged(&self) -> Vec<MergedDevice> {
+        let live = self.live_snapshot();
+        let mut seen: HashSet<String> = live.iter().map(|device| device.did.clone()).collect();
+        let probes = self.probes.lock().expect("probe mutex").clone();
+        let mut out: Vec<MergedDevice> = live
+            .into_iter()
+            .map(|device| MergedDevice {
+                device,
+                online: true,
+                discovered: true,
+            })
+            .collect();
+        for remembered in self.known.snapshot() {
+            if !seen.insert(remembered.did.clone()) {
+                continue;
+            }
+            let online = probes
+                .get(&remembered.did)
+                .filter(|probe| probe.ip == remembered.ip)
+                .is_none_or(|probe| probe.online);
+            out.push(MergedDevice {
+                device: discovered_from_known(&remembered),
+                online,
+                discovered: false,
+            });
+        }
+        out
+    }
+}
+
+fn known_from_discovered(device: &DiscoveredDevice, now_ms: u64) -> KnownDevice {
+    KnownDevice {
+        did: device.did.clone(),
+        name: device.name.clone(),
+        ip: device.ip.clone(),
+        port: device.port,
+        account_hash: device.account_hash.clone(),
+        last_seen_ms: now_ms,
+    }
+}
+
+fn discovered_from_known(device: &KnownDevice) -> DiscoveredDevice {
+    DiscoveredDevice {
+        did: device.did.clone(),
+        name: device.name.clone(),
+        ip: device.ip.clone(),
+        port: device.port,
+        account_hash: device.account_hash.clone(),
+    }
+}
+
+fn device_address(device: &DiscoveredDevice) -> Option<SocketAddr> {
+    device
+        .ip
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::from((ip, device.port)))
+}
+
+/// Reachability probe: opens a TCP connection to the companion port and closes
+/// it immediately without sending any bytes. This wakes nothing.
+fn probe_companion_port(ip: &str) -> bool {
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    let address = SocketAddr::from((ip, companion::COMPANION_PORT));
+    TcpStream::connect_timeout(&address, DEVICE_PROBE_TIMEOUT).is_ok()
+}
+
+fn spawn_device_probe(registry: Arc<DeviceRegistry>, stop: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("mirror-device-probe".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let targets = registry.probe_targets();
+                if !targets.is_empty() {
+                    let results: Vec<(String, String, bool)> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = targets
+                            .iter()
+                            .map(|device| {
+                                let did = device.did.clone();
+                                let ip = device.ip.clone();
+                                scope.spawn(move || {
+                                    let online = probe_companion_port(&ip);
+                                    (did, ip, online)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|handle| handle.join().ok())
+                            .collect()
+                    });
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    for (did, ip, online) in results {
+                        registry.set_probe(&did, &ip, online);
+                    }
+                }
+                let deadline = Instant::now() + DEVICE_PROBE_INTERVAL;
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
 }
 
 /// 连接线程可直接读取的共享快照：`status` 与 `devices` 不排队等待主循环，
@@ -1971,7 +2198,7 @@ struct FastControl {
     stream_config: Arc<Mutex<StreamConfigRuntime>>,
     raw: Arc<RawCapture>,
     session_alive: Arc<AtomicBool>,
-    devices: Arc<Mutex<Vec<DiscoveredDevice>>>,
+    devices: Arc<DeviceRegistry>,
 }
 
 impl FastControl {
@@ -2020,8 +2247,12 @@ impl FastControl {
             .lock()
             .expect("control mutex")
             .touch_owner(client, now);
-        let snapshot = self.devices.lock().expect("discovery mutex");
-        let devices: Vec<Value> = snapshot.iter().map(device_json).collect();
+        let devices: Vec<Value> = self
+            .devices
+            .merged()
+            .into_iter()
+            .map(|entry| device_json_with_status(&entry.device, entry.online, entry.discovered))
+            .collect();
         json!({"ok": true, "devices": devices})
     }
 }
@@ -2032,11 +2263,11 @@ impl FastControl {
 fn spawn_discovery(
     identity: mc_proto::did::DidShort,
     stop: Arc<AtomicBool>,
-) -> Arc<Mutex<Vec<DiscoveredDevice>>> {
-    let devices = Arc::new(Mutex::new(Vec::new()));
-    let snapshot = Arc::clone(&devices);
-    // Thread creation failure leaves an empty snapshot; the daemon keeps
-    // serving commands and `mirror-start` still accepts literal addresses.
+    registry: Arc<DeviceRegistry>,
+) {
+    // Thread creation failure leaves an empty live snapshot; the daemon keeps
+    // serving commands, remembered devices remain available, and
+    // `mirror-start` still accepts literal addresses.
     let _ = std::thread::Builder::new()
         .name("mirror-discovery".to_owned())
         .spawn(move || {
@@ -2052,20 +2283,24 @@ fn spawn_discovery(
                     Some(active) => {
                         let _ = active.query_if_due();
                         let _ = active.poll();
-                        *snapshot.lock().expect("discovery mutex") =
-                            discovery_snapshot(active, identity);
+                        registry.update_live(
+                            discovery_snapshot(active, identity),
+                            crate::now_millis(),
+                        );
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
             }
         });
-    devices
 }
 
 /// Resolves `did:xxx` / `name:xxx` / a bare did-or-name substring against a
 /// discovery snapshot. Matching is case-insensitive `contains`, mirroring
 /// `native_send::discover_peer`.
-fn resolve_peer(target: &str, snapshot: &[DiscoveredDevice]) -> Option<SocketAddr> {
+fn resolve_device<'a>(
+    target: &str,
+    snapshot: &'a [DiscoveredDevice],
+) -> Option<&'a DiscoveredDevice> {
     let needle = target.trim();
     if needle.is_empty() {
         return None;
@@ -2094,33 +2329,101 @@ fn resolve_peer(target: &str, snapshot: &[DiscoveredDevice]) -> Option<SocketAdd
     snapshot
         .iter()
         .find(|device| matched(device, needle, did_only, name_only))
-        .and_then(|device| {
-            device
-                .ip
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::from((ip, device.port)))
-        })
+}
+
+#[cfg(test)]
+fn resolve_peer(target: &str, snapshot: &[DiscoveredDevice]) -> Option<SocketAddr> {
+    resolve_device(target, snapshot).and_then(device_address)
 }
 
 /// Resolves a query target against the live discovery snapshot, polling up
 /// to [`DISCOVERY_RESOLVE_TIMEOUT`] while adverts arrive.
-fn wait_discovered_peer(
+fn wait_discovered_device(
     target: &str,
-    devices: &Mutex<Vec<DiscoveredDevice>>,
-) -> Result<SocketAddr, String> {
+    registry: &DeviceRegistry,
+) -> Result<DiscoveredDevice, String> {
     let deadline = std::time::Instant::now() + DISCOVERY_RESOLVE_TIMEOUT;
     loop {
-        {
-            let snapshot = devices.lock().expect("discovery mutex");
-            if let Some(address) = resolve_peer(target, &snapshot) {
-                return Ok(address);
-            }
+        if let Some(device) = registry.resolve_live(target) {
+            return Ok(device);
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!("device not found: {target}"));
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Handles `mirror-start` with a query target: live mDNS first, then a
+/// remembered device (explicit wake only after a lease check), and finally a
+/// bounded discovery wait. Only this explicit connect path may wake the phone.
+fn start_query(
+    target: &str,
+    client: Option<&str>,
+    control: &Arc<Mutex<ControlState>>,
+    registry: &DeviceRegistry,
+    mirror_start: &dyn Fn(SocketAddr, Option<&str>) -> Value,
+) -> Value {
+    if let Some(device) = registry.resolve_live(target) {
+        let Some(address) = device_address(&device) else {
+            return json!({"ok": false, "error": format!("device not found: {target}")});
+        };
+        let reply = mirror_start(address, client);
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            registry.remember(&device, crate::now_millis());
+            registry.set_probe(&device.did, &device.ip, true);
+        }
+        return reply;
+    }
+    if let Some(device) = registry.resolve_known(target) {
+        if let Err(busy) = control
+            .lock()
+            .expect("control mutex")
+            .ensure_acquirable(client, monotonic_ms())
+        {
+            return busy;
+        }
+        let Some(address) = device_address(&device) else {
+            return json!({"ok": false, "error": format!("device not found: {target}")});
+        };
+        let key = match companion::pairing_key() {
+            Ok(key) => key,
+            Err(error) => {
+                return json!({"ok": false, "error": format!("wake failed: {error}")});
+            }
+        };
+        match companion::wake_screen(address.ip(), &key) {
+            Ok(()) => std::thread::sleep(WAKE_SETTLE_DELAY),
+            // 旧版配套软件不认识 WAKE，按记忆地址直接尝试连接即可。
+            Err(WakeScreenError::Unsupported) => {}
+            Err(WakeScreenError::Offline(_)) => {
+                registry.set_probe(&device.did, &device.ip, false);
+                return json!({"ok": false, "error": format!("device offline: {target}")});
+            }
+            Err(WakeScreenError::Rejected(reason)) => {
+                return json!({"ok": false, "error": format!("wake failed: {reason}")});
+            }
+        }
+        let reply = mirror_start(address, client);
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            registry.remember(&device, crate::now_millis());
+            registry.set_probe(&device.did, &device.ip, true);
+        }
+        return reply;
+    }
+    match wait_discovered_device(target, registry) {
+        Ok(device) => {
+            let Some(address) = device_address(&device) else {
+                return json!({"ok": false, "error": format!("device not found: {target}")});
+            };
+            let reply = mirror_start(address, client);
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                registry.remember(&device, crate::now_millis());
+                registry.set_probe(&device.did, &device.ip, true);
+            }
+            reply
+        }
+        Err(error) => json!({"ok": false, "error": error}),
     }
 }
 
@@ -2863,7 +3166,13 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     // Background mDNS discovery backs the `devices` command and query targets
     // of `mirror-start`; the thread exits with the daemon via its stop flag.
     let discovery_stop = Arc::new(AtomicBool::new(false));
-    let devices = spawn_discovery(options.identity, Arc::clone(&discovery_stop));
+    let devices = DeviceRegistry::new(dir.join("known-devices.json"));
+    spawn_discovery(
+        options.identity,
+        Arc::clone(&discovery_stop),
+        Arc::clone(&devices),
+    );
+    spawn_device_probe(Arc::clone(&devices), Arc::clone(&discovery_stop));
 
     let fast = FastControl {
         status: Arc::clone(&status),
@@ -2968,7 +3277,7 @@ fn handle_command(
     suppress_wfd: &Arc<AtomicBool>,
     stop: &AtomicBool,
     mirror_start: &dyn Fn(SocketAddr, Option<&str>) -> Value,
-    devices: &Arc<Mutex<Vec<DiscoveredDevice>>>,
+    devices: &Arc<DeviceRegistry>,
 ) -> Value {
     let now = monotonic_ms();
     let client = request.client.as_deref();
@@ -2982,10 +3291,9 @@ fn handle_command(
         MirrorCommand::Devices => fast.devices_reply(client, now),
         MirrorCommand::MirrorStart(peer) => match peer {
             MirrorPeer::Address(address) => mirror_start(address, client),
-            MirrorPeer::Query(target) => match wait_discovered_peer(&target, devices) {
-                Ok(address) => mirror_start(address, client),
-                Err(error) => json!({"ok": false, "error": error}),
-            },
+            MirrorPeer::Query(target) => {
+                start_query(&target, client, control, devices, mirror_start)
+            }
         },
         MirrorCommand::MirrorStop => {
             // 关闭会话无条件释放租约并清指针；stop() join worker 后显式清空
@@ -3864,6 +4172,71 @@ mod tests {
         assert_eq!(expected.len(), 16);
         assert_eq!(device_hash(did), expected);
         assert_ne!(device_hash(did), device_hash("ef56gh78"));
+    }
+
+    #[test]
+    fn device_registry_merges_live_and_remembered_with_optimistic_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("known-devices.json");
+        let live = DiscoveredDevice {
+            did: "ab12cd34".to_owned(),
+            name: "Xiaomi 15 Pro".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 7788,
+            account_hash: Some("A1B2".to_owned()),
+        };
+        let registry = DeviceRegistry::new(path.clone());
+        registry.update_live(vec![live.clone()], 100);
+        let merged = registry.merged();
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].online);
+        assert!(merged[0].discovered);
+
+        // 重启后的新实例没有实时发现，也能从持久化文件恢复设备，首次探测
+        // 结果出来前保持 online=true，避免把尚未探测的设备误报离线。
+        let restarted = DeviceRegistry::new(path);
+        let merged = restarted.merged();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].device.did, "ab12cd34");
+        assert!(merged[0].online);
+        assert!(!merged[0].discovered);
+        assert_eq!(restarted.probe_targets().len(), 1);
+
+        restarted.set_probe("ab12cd34", "192.168.1.8", false);
+        let merged = restarted.merged();
+        assert!(!merged[0].online);
+        assert!(!merged[0].discovered);
+
+        restarted.set_probe("ab12cd34", "192.168.1.8", true);
+        let merged = restarted.merged();
+        assert!(merged[0].online);
+        assert!(!merged[0].discovered);
+
+        restarted.update_live(vec![live], 200);
+        let merged = restarted.merged();
+        assert!(merged[0].online);
+        assert!(merged[0].discovered);
+        assert!(restarted.probe_targets().is_empty());
+    }
+
+    #[test]
+    fn devices_json_reports_reachability_flags() {
+        let device = DiscoveredDevice {
+            did: "ab12cd34".to_owned(),
+            name: "Xiaomi 15 Pro".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 7788,
+            account_hash: None,
+        };
+        let standby = device_json_with_status(&device, true, false);
+        assert_eq!(standby["online"], json!(true));
+        assert_eq!(standby["discovered"], json!(false));
+        let offline = device_json_with_status(&device, false, false);
+        assert_eq!(offline["online"], json!(false));
+        assert_eq!(offline["discovered"], json!(false));
+        let online = device_json(&device);
+        assert_eq!(online["online"], json!(true));
+        assert_eq!(online["discovered"], json!(true));
     }
 
     #[test]
