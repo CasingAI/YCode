@@ -76,7 +76,9 @@ import {
   type MarkdownImageProps,
 } from "@/components/ai-elements/markdown-image.js";
 import { STREAMDOWN_CONTROLS } from "@/components/ai-elements/streamdown-controls.js";
+import { toast } from "@/components/ui/toast.js";
 import { resolveMessageLinkOpenTarget } from "@/embeddedBrowserHelpers.js";
+import { copyTextToClipboard } from "@/lib/clipboardFeedback.js";
 import type { CodeViewerSource } from "@/lib/codeViewer.js";
 import { persistLastSelectedEditorId, readLastSelectedEditorId } from "@/lib/editorPreference.js";
 import {
@@ -1168,6 +1170,18 @@ function MessageExternalLink({
     },
     [handleOpen, onClick],
   );
+  const handleCopyLink = useCallback(() => {
+    // 手机远控是 http 非安全上下文，复制必须经统一兜底入口；失败提示由该入口统一给出。
+    void copyTextToClipboard(
+      href,
+      intl.formatMessage,
+      "[MessageExternalLink] 复制链接失败",
+    ).then((copied) => {
+      if (copied) {
+        toast(intl.formatMessage({ id: "chat.message.copyLink.copied" }));
+      }
+    });
+  }, [href, intl]);
 
   return (
     <ContextMenu>
@@ -1196,6 +1210,11 @@ function MessageExternalLink({
         <ContextMenuItem onSelect={() => handleOpen({ forceExternal: true })}>
           <ExternalLinkIcon className="size-4" />
           <span>{intl.formatMessage({ id: "chat.previewCards.openExternal" })}</span>
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={handleCopyLink}>
+          <CopyIcon className="size-4" />
+          <span>{intl.formatMessage({ id: "chat.message.copyLink" })}</span>
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
