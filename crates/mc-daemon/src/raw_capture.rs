@@ -41,7 +41,8 @@ pub struct RawFrame {
     pub rgba: Vec<u8>,
     /// 手机单调时钟微秒时间戳。
     pub ts_us: u64,
-    /// 是否达到请求的屏障（无屏障立即取帧时为 true）。
+    /// 是否达到请求的屏障；无屏障取帧为 true 表示采集管线经自检确认处于实时状态
+    /// （静屏没有新帧也算实时），false 表示带屏障等待超时、未达到请求的屏障。
     pub fresh: bool,
 }
 

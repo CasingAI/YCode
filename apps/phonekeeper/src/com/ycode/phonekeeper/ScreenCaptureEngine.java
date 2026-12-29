@@ -23,6 +23,7 @@ import android.opengl.Matrix;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
@@ -111,11 +112,56 @@ final class ScreenCaptureEngine {
   private int consentResultCode = 0;
   private Intent consentResultData = null;
   private boolean consentDone = false;
+  private int lastSynergyMode = -1;
 
   ScreenCaptureEngine(KeepAwakeService service) {
     this.service = service;
     this.projectionManager =
         (MediaProjectionManager) service.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+    this.lastSynergyMode = readSynergyMode();
+  }
+
+  private int readSynergyMode() {
+    try {
+      return Settings.Secure.getInt(service.getContentResolver(), "synergy_mode", 0);
+    } catch (Throwable ignored) {
+      return 0;
+    }
+  }
+
+  /**
+   * 小米互联/协同会话开始或结束时，系统会重建虚拟显示的镜像层；
+   * 已存在的采集显示可能收不到新帧，且不会收到 MediaProjection.onStop。
+   * 检测到切换后主动重建采集显示，不要求用户重新授权。
+   */
+  void refreshSynergyMode() {
+    int current = readSynergyMode();
+    Core target;
+    synchronized (lock) {
+      if (current == lastSynergyMode) return;
+      int previous = lastSynergyMode;
+      lastSynergyMode = current;
+      target = core;
+      // 小米互联开始投屏时已有采集显示仍能继续出帧，主动重建反而会在授权令牌
+      // 切换瞬间破坏可用显示；只有投屏结束会移除镜像输出，需要延时等系统拆除完成。
+      if (target != null && previous == 1 && current == 0) {
+        target.requestHealthRebuild("synergy_mode 1->0", 500);
+      }
+    }
+  }
+
+  /** 屏幕由灭变亮时预期会产生新画面；迟迟收不到则重建采集显示。 */
+  void onScreenTurnedOn() {
+    Core target;
+    synchronized (lock) { target = core; }
+    if (target != null) target.expectFrameSoon("screen_on");
+  }
+
+  /** 启动应用等明确会改变屏幕的操作，确保随后的截图拿到操作后的真实画面。 */
+  void onExpectedScreenChange(String reason) {
+    Core target;
+    synchronized (lock) { target = core; }
+    if (target != null) target.expectFrameSoon(reason);
   }
 
   /** 由授权 Activity 回调。 */
@@ -231,6 +277,7 @@ final class ScreenCaptureEngine {
 
   /** 开始编码配置指定的画面；只替换编码器，采集核心保持存活。 */
   Session start(Config config, Listener listener) throws Exception {
+    refreshSynergyMode();
     synchronized (lock) {
       if (active != null) stopSessionLocked(active);
       Core c = ensureCoreLocked();
@@ -262,6 +309,7 @@ final class ScreenCaptureEngine {
 
   /** 从共享采集核心取一帧原始 RGBA 画面，与编码连接/参数完全无关。 */
   RawFrame captureRaw(long barrierUs, int timeoutMs) throws Exception {
+    refreshSynergyMode();
     Core c;
     synchronized (lock) {
       c = ensureCoreLocked();
@@ -302,6 +350,7 @@ final class ScreenCaptureEngine {
     private final MediaProjection projection;
     private final int width;
     private final int height;
+    private final int dpi;
     private final Object monitor = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean frameAvailable = new AtomicBoolean(false);
@@ -333,11 +382,160 @@ final class ScreenCaptureEngine {
 
     private boolean hasTexture = false;
     private long latestTsUs = 0;
+    private long frameSeq = 0;
+
+    // 采集管线健康状态：系统（如小米互联会话切换）会移除已存在虚拟显示的镜像输出，
+    // 此时 VirtualDisplay 对象仍在、MediaProjection 也不会回调 onStop，但纹理不再更新。
+    // 通过重建 VirtualDisplay 让系统重新建立镜像输出，不要求用户重新授权。
+    private static final int PIPELINE_LIVE = 0;
+    private static final int PIPELINE_REBUILD_PENDING = 1;
+    private static final int PIPELINE_REBUILD_WAIT = 2;
+    private static final int PIPELINE_RECOVERY_FAILED = 3;
+    private static final int MAX_REBUILD_ATTEMPTS = 3;
+    private volatile int pipelineState = PIPELINE_LIVE;
+    private int rebuildAttempts = 0;
+    private long rebuildDueNs = 0;
+    private String rebuildReason = "";
+    private long rebuildBaselineSeq = 0;
+    private long rebuildStartUs = 0;
+    private long rebuildDeadlineNs = 0;
+    private long lastRebuildNs = 0;
+    private long lastDisplayCheckNs = 0;
+    private final String recoveryError = "手机画面采集未恢复，请点亮手机后重试";
+
+    // 预期会产生新画面的活动（亮屏、启动应用）：到点仍没有新帧就重建采集显示。
+    private boolean expectingFrame = false;
+    private long expectBaselineSeq = 0;
+    private long expectDeadlineNs = 0;
+    private String expectReason = "";
+
+    void requestHealthRebuild(String reason, long delayMs) {
+      synchronized (monitor) {
+        if (!running.get()) return;
+        if (pipelineState == PIPELINE_REBUILD_WAIT) return;
+        long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, delayMs));
+        if (pipelineState == PIPELINE_REBUILD_PENDING) {
+          if (rebuildDueNs == 0 || due < rebuildDueNs) rebuildDueNs = due;
+          rebuildReason = reason;
+        } else {
+          rebuildAttempts = 0;
+          rebuildDueNs = due;
+          rebuildReason = reason;
+          pipelineState = PIPELINE_REBUILD_PENDING;
+        }
+        monitor.notifyAll();
+      }
+    }
+
+    void expectFrameSoon(String reason) {
+      synchronized (monitor) {
+        if (!running.get()) return;
+        if (pipelineState == PIPELINE_REBUILD_PENDING || pipelineState == PIPELINE_REBUILD_WAIT) return;
+        expectBaselineSeq = frameSeq;
+        expectDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+        expectReason = reason;
+        expectingFrame = true;
+        monitor.notifyAll();
+      }
+    }
+
+    private void performRebuildLocked(String reason) {
+      rebuildDueNs = 0;
+      if (!running.get()) return;
+      rebuildAttempts++;
+      try {
+        // 先清掉可能排队的旧帧信号，再释放旧显示并重建；重建后只接受重建时刻之后的新帧，
+        // 避免旧纹理被当成当前画面。
+        frameAvailable.set(false);
+        VirtualDisplay old = virtualDisplay;
+        virtualDisplay = null;
+        if (old != null) {
+          try { old.setSurface(null); } catch (Throwable ignored) {}
+          try { old.release(); } catch (Throwable ignored) {}
+        }
+        virtualDisplay = projection.createVirtualDisplay(
+            "YCodeCapture", width, height, dpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            virtualSurface, null, new Handler(Looper.getMainLooper()));
+        if (virtualDisplay == null) throw new IllegalStateException("createVirtualDisplay returned null");
+        long now = System.nanoTime();
+        rebuildBaselineSeq = frameSeq;
+        rebuildStartUs = now / 1000L;
+        rebuildDeadlineNs = now + TimeUnit.MILLISECONDS.toNanos(1000);
+        lastRebuildNs = now;
+        pipelineState = PIPELINE_REBUILD_WAIT;
+        Log.i(TAG, "capture display rebuilt (" + reason + ")");
+      } catch (Throwable t) {
+        Log.e(TAG, "capture display rebuild failed (" + reason + ")", t);
+        pipelineState = PIPELINE_RECOVERY_FAILED;
+        rebuildDeadlineNs = 0;
+        lastRebuildNs = System.nanoTime();
+      }
+    }
+
+    /** 系统移除虚拟显示后 Display 会失效，但旧纹理仍留在 GL 中，必须据此排除陈旧帧。 */
+    private boolean isDisplayAlive() {
+      try {
+        VirtualDisplay vd = virtualDisplay;
+        if (vd == null) return false;
+        Display display = vd.getDisplay();
+        return display != null && display.isValid();
+      } catch (Throwable ignored) {
+        return false;
+      }
+    }
+
+    private void updatePipeline(long nowNs) {
+      synchronized (monitor) {
+        if (pipelineState == PIPELINE_LIVE && hasTexture
+            && nowNs - lastDisplayCheckNs >= TimeUnit.MILLISECONDS.toNanos(250)) {
+          lastDisplayCheckNs = nowNs;
+          if (!isDisplayAlive()) {
+            // 小米互联切换等场景会直接移除系统侧的镜像显示；此时对象还在但已无输出，
+            // 主动重建采集显示，避免后续无屏障取帧把冻结纹理误报成实时画面。
+            rebuildAttempts = 0;
+            rebuildDueNs = nowNs;
+            rebuildReason = "display_lost";
+            pipelineState = PIPELINE_REBUILD_PENDING;
+            Log.i(TAG, "capture display lost, rebuilding");
+          }
+        }
+        if (expectingFrame) {
+          if (frameSeq > expectBaselineSeq) {
+            expectingFrame = false;
+          } else if (pipelineState == PIPELINE_REBUILD_PENDING || pipelineState == PIPELINE_REBUILD_WAIT) {
+            // 已有重建在推进，由重建后的首帧满足预期。
+            expectingFrame = false;
+          } else if (nowNs >= expectDeadlineNs) {
+            expectingFrame = false;
+            rebuildDueNs = nowNs;
+            rebuildReason = expectReason + "_no_frame";
+            pipelineState = PIPELINE_REBUILD_PENDING;
+          }
+        }
+        if (pipelineState == PIPELINE_REBUILD_PENDING && rebuildDueNs != 0 && nowNs >= rebuildDueNs) {
+          performRebuildLocked(rebuildReason);
+        } else if (pipelineState == PIPELINE_REBUILD_WAIT && nowNs >= rebuildDeadlineNs) {
+          pipelineState = PIPELINE_RECOVERY_FAILED;
+          lastRebuildNs = nowNs;
+          Log.w(TAG, "capture display rebuild produced no frame (" + rebuildReason + ")");
+        } else if (pipelineState == PIPELINE_RECOVERY_FAILED
+            && rebuildAttempts < MAX_REBUILD_ATTEMPTS
+            && nowNs - lastRebuildNs >= TimeUnit.MILLISECONDS.toNanos(300)) {
+          // 系统拆除旧镜像输出有延迟，刚重建的显示可能仍收不到帧；自动重试几次，
+          // 仍然没有新帧才对外报告采集未恢复。
+          rebuildDueNs = nowNs;
+          rebuildReason = "retry_after_no_frame";
+          pipelineState = PIPELINE_REBUILD_PENDING;
+        }
+      }
+    }
 
     Core(MediaProjection projection, int width, int height, int dpi) throws Exception {
       this.projection = projection;
       this.width = width;
       this.height = height;
+      this.dpi = dpi;
       Matrix.setIdentityM(texMatrix, 0);
       quadPos = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
       quadPos.put(new float[] {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f}).position(0);
@@ -508,13 +706,18 @@ final class ScreenCaptureEngine {
 
     private static final class RawRequest {
       final long barrierUs;
+      final long timeoutMs;
+      final long createdNs;
       final long deadlineNs;
+      boolean rebuildTriggered;
       RawFrame frame;
       String error;
       boolean done;
       RawRequest(long barrierUs, int timeoutMs) {
         this.barrierUs = barrierUs;
-        this.deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(50, timeoutMs));
+        this.timeoutMs = timeoutMs;
+        this.createdNs = System.nanoTime();
+        this.deadlineNs = this.createdNs + TimeUnit.MILLISECONDS.toNanos(Math.max(50, timeoutMs));
       }
       void complete(RawFrame frame) {
         this.frame = frame;
@@ -546,12 +749,27 @@ final class ScreenCaptureEngine {
               surfaceTexture.updateTexImage();
               surfaceTexture.getTransformMatrix(texMatrix);
               long ts = surfaceTexture.getTimestamp();
-              latestTsUs = ts > 0 ? ts / 1000L : System.nanoTime() / 1000L;
-              hasTexture = true;
+              long tsUs = ts > 0 ? ts / 1000L : System.nanoTime() / 1000L;
+              synchronized (monitor) {
+                // 重建前已排队的旧帧时间戳早于重建时刻，不算新画面。
+                boolean stale = pipelineState == PIPELINE_REBUILD_WAIT && tsUs < rebuildStartUs - 100_000L;
+                if (!stale) {
+                  latestTsUs = tsUs;
+                  hasTexture = true;
+                  frameSeq++;
+                  if (pipelineState == PIPELINE_REBUILD_WAIT && frameSeq > rebuildBaselineSeq) {
+                    pipelineState = PIPELINE_LIVE;
+                    rebuildDeadlineNs = 0;
+                    rebuildAttempts = 0;
+                  }
+                  if (expectingFrame && frameSeq > expectBaselineSeq) expectingFrame = false;
+                }
+              }
             } catch (Throwable t) {
               Log.w(TAG, "updateTexImage failed", t);
             }
           }
+          updatePipeline(System.nanoTime());
           RawRequest[] pending;
           synchronized (monitor) { pending = rawQueue.toArray(new RawRequest[0]); }
           processRawRequests(pending);
@@ -565,6 +783,9 @@ final class ScreenCaptureEngine {
             }
           }
           long waitMs = 50L;
+          synchronized (monitor) {
+            if (!rawQueue.isEmpty() || expectingFrame || pipelineState != PIPELINE_LIVE) waitMs = 20L;
+          }
           if (enc != null && enc.isRunning()) {
             long leftNs = nextEncodeNs - System.nanoTime();
             long leftMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(leftNs));
@@ -660,33 +881,117 @@ final class ScreenCaptureEngine {
       }
     }
 
+    private void deliverRaw(RawRequest req, boolean fresh) {
+      try {
+        RawFrame frame = grabRawFrame(fresh);
+        synchronized (monitor) { rawQueue.remove(req); }
+        req.complete(frame);
+      } catch (Throwable t) {
+        synchronized (monitor) { rawQueue.remove(req); }
+        req.fail("读取原始画面失败: " + t.getMessage());
+      }
+    }
+
     private void processRawRequests(RawRequest[] pending) {
       if (pending.length == 0) return;
       long now = System.nanoTime();
+      boolean displayChecked = false;
+      boolean displayAlive = true;
       for (RawRequest req : pending) {
         if (req.done) {
           synchronized (monitor) { rawQueue.remove(req); }
           continue;
         }
+        boolean expired = now >= req.deadlineNs;
+        int state = pipelineState;
         if (!hasTexture) {
-          if (now >= req.deadlineNs) {
+          if (expired) {
             synchronized (monitor) { rawQueue.remove(req); }
             req.fail("手机尚未产生可用的画面，请点亮手机后重试");
           }
           continue;
         }
-        boolean met = req.barrierUs <= 0 || latestTsUs >= req.barrierUs;
-        boolean expired = now >= req.deadlineNs;
-        if (met || expired) {
-          try {
-            RawFrame frame = grabRawFrame(met);
-            synchronized (monitor) { rawQueue.remove(req); }
-            req.complete(frame);
-          } catch (Throwable t) {
-            synchronized (monitor) { rawQueue.remove(req); }
-            req.fail("读取原始画面失败: " + t.getMessage());
+        if (state == PIPELINE_LIVE) {
+          if (!displayChecked) {
+            displayChecked = true;
+            displayAlive = isDisplayAlive();
+            if (!displayAlive) {
+              synchronized (monitor) {
+                if (pipelineState == PIPELINE_LIVE) {
+                  rebuildAttempts = 0;
+                  rebuildDueNs = now;
+                  rebuildReason = "display_lost";
+                  pipelineState = PIPELINE_REBUILD_PENDING;
+                  monitor.notifyAll();
+                }
+              }
+              state = pipelineState;
+            }
           }
+          if (!displayAlive) continue;
         }
+        boolean hasBarrier = req.barrierUs > 0;
+        boolean met = hasBarrier && latestTsUs >= req.barrierUs;
+        if (met) {
+          deliverRaw(req, state == PIPELINE_LIVE);
+          continue;
+        }
+        if (state == PIPELINE_RECOVERY_FAILED) {
+          // 重建后仍没有新帧：无屏障请求明确报错；带屏障请求等超时后以 fresh=false
+          // 返回最后一帧，不能把旧帧冒充当前画面。冷却期过后由新请求再次触发重建。
+          boolean canRetry = now - lastRebuildNs >= TimeUnit.MILLISECONDS.toNanos(500);
+          if (!hasBarrier) {
+            if (canRetry) {
+              synchronized (monitor) {
+                rebuildAttempts = 0;
+                rebuildDueNs = now;
+                rebuildReason = "request_retry";
+                pipelineState = PIPELINE_REBUILD_PENDING;
+              }
+            } else {
+              synchronized (monitor) { rawQueue.remove(req); }
+              req.fail(recoveryError);
+            }
+          } else if (expired) {
+            deliverRaw(req, false);
+          } else if (canRetry) {
+            synchronized (monitor) {
+              rebuildAttempts = 0;
+              rebuildDueNs = now;
+              rebuildReason = "request_retry";
+              pipelineState = PIPELINE_REBUILD_PENDING;
+            }
+          }
+          continue;
+        }
+        if (state == PIPELINE_REBUILD_PENDING || state == PIPELINE_REBUILD_WAIT) {
+          // 重建尚未得到首帧，旧纹理不能当作当前画面返回。
+          if (expired) {
+            if (hasBarrier) {
+              deliverRaw(req, false);
+            } else {
+              synchronized (monitor) { rawQueue.remove(req); }
+              req.fail(recoveryError);
+            }
+          }
+          continue;
+        }
+        // 管线正常：无屏障请求直接返回已确认实时的最新帧。
+        if (!hasBarrier) {
+          deliverRaw(req, true);
+          continue;
+        }
+        // 带屏障请求在静屏等待新帧时也可能遇到系统冻结：超时前主动重建，让系统
+        // 重新输出当前画面，避免一直等到超时拿到旧帧。
+        long stallNs = now - req.createdNs;
+        long thresholdNs = TimeUnit.MILLISECONDS.toNanos(
+            Math.min(400L, Math.max(120L, (req.timeoutMs * 2L) / 5L)));
+        if (!req.rebuildTriggered && stallNs >= thresholdNs) {
+          req.rebuildTriggered = true;
+          synchronized (monitor) { performRebuildLocked("barrier_stall"); }
+          continue;
+        }
+        if (expired) deliverRaw(req, false);
       }
     }
 

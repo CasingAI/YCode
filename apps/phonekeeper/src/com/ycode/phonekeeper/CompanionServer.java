@@ -147,6 +147,7 @@ final class CompanionServer {
         reply(out, "ERR launch_failed");
         return;
       }
+      service.onExpectedScreenChange("start-app");
       // 给系统完成 Activity 切换与首帧绘制的时间，避免紧接着的截图仍是旧界面。
       try { Thread.sleep(600); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
       reply(out, "OK");

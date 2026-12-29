@@ -30,11 +30,19 @@ public class KeepAwakeService extends Service {
   private long lastScreensaverAttempt = 0;
   private long lastCastCheck = 0;
   private boolean castCached = false;
+  private boolean lastInteractive = true;
 
   private final Runnable loop = new Runnable() {
     @Override public void run() {
       try {
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        // 协同投屏会话切换会让系统移除已存在虚拟显示的镜像输出，需要通知采集引擎自检重建。
+        if (captureEngine != null) captureEngine.refreshSynergyMode();
+        boolean interactive = pm.isInteractive();
+        if (interactive && !lastInteractive && captureEngine != null) {
+          captureEngine.onScreenTurnedOn();
+        }
+        lastInteractive = interactive;
         boolean plugged = isPlugged();
         if (!pm.isInteractive()) {
           if (plugged && !isCasting()) {
@@ -115,6 +123,11 @@ public class KeepAwakeService extends Service {
     }
   }
 
+  /** 启动应用等预期产生新画面的操作，交给采集引擎在无新帧时自检重建。 */
+  void onExpectedScreenChange(String reason) {
+    if (captureEngine != null) captureEngine.onExpectedScreenChange(reason);
+  }
+
   /** 由伴生命令服务调用：点亮屏幕并通过系统启动入口把目标应用带到主画面。 */
   boolean startFromCompanion(Intent launch) {
     try {
@@ -189,6 +202,8 @@ public class KeepAwakeService extends Service {
     companion = new CompanionServer(this);
     companion.start();
     captureEngine = new ScreenCaptureEngine(this);
+    PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+    lastInteractive = power == null || power.isInteractive();
     rawServer = new RawCaptureServer(this, captureEngine);
     rawServer.start();
     captureServer = new CaptureStreamServer(this, captureEngine);
