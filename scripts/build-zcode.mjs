@@ -8,6 +8,7 @@ import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
 import { QUICKJS_WASM_FILE_NAME } from "../apps/zcode-cli/packages/cli/scripts/quickjs-wasm-bundle.mjs";
+import { TINY_IMAGE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/tiny-image-worker-bundle.mjs";
 
 import {
   copyRuntimeNodeModules,
@@ -220,6 +221,15 @@ async function stageZCodePackage({ packageRoot, version }) {
   await cp(
     resolve(root, "apps/zcode-cli/packages/cli/dist", SANDBOX_WORKER_BUNDLE_NAME),
     resolve(packageRoot, "agent", SANDBOX_WORKER_BUNDLE_NAME),
+  );
+  // TinyImage 图片工作线程内嵌 OCR 与 WebP 资产，必须与 zcode.cjs 同级分发。
+  await assertFile(
+    resolve(root, "apps/zcode-cli/packages/cli/dist", TINY_IMAGE_WORKER_BUNDLE_NAME),
+    "TinyImage worker",
+  );
+  await cp(
+    resolve(root, "apps/zcode-cli/packages/cli/dist", TINY_IMAGE_WORKER_BUNDLE_NAME),
+    resolve(packageRoot, "agent", TINY_IMAGE_WORKER_BUNDLE_NAME),
   );
   // TUI 入口通过真正的 CLI 路径定位伴随配置；只复制 JS 会在仓库外启动失败。
   await cp(agentProvider, resolve(packageRoot, "agent/provider"), { recursive: true });

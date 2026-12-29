@@ -25,6 +25,7 @@ import {
   REMOTE_AGENT_QUICKJS_WASM_NAME,
   REMOTE_AGENT_SANDBOX_WORKER_NAME,
   REMOTE_AGENT_SQLITE_WORKER_NAME,
+  REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
 } from "@zcode/server/remote/zcodeAgentBundleWrapper.js";
 import {
   deployRemoteAgentWrapper,
@@ -135,6 +136,15 @@ async function computeDevelopmentAgentAssetsSha256(params: {
   }
   hash.update("bundle:sandbox-worker.cjs\n");
   hash.update(await readFile(localSandboxWorkerPath));
+  const localTinyImageWorkerPath = join(
+    dirname(params.localBundlePath),
+    REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
+  );
+  if (!existsSync(localTinyImageWorkerPath)) {
+    throw new Error(`[zcode-agent-deploy] missing TinyImage worker: ${localTinyImageWorkerPath}`);
+  }
+  hash.update("bundle:tiny-image-worker.cjs\n");
+  hash.update(await readFile(localTinyImageWorkerPath));
   const localQuickjsWasmPath = join(
     dirname(params.localBundlePath),
     REMOTE_AGENT_QUICKJS_WASM_NAME,
@@ -240,6 +250,7 @@ async function shouldSkipDevelopmentZCodeAgentDeploy(params: {
   remoteHistoryWorkerPath: string;
   remoteSqliteWorkerPath: string;
   remoteSandboxWorkerPath: string;
+  remoteTinyImageWorkerPath: string;
   remoteQuickjsWasmPath: string;
   runtimeResourceDir: string;
   runtimeVersion: string;
@@ -293,6 +304,10 @@ async function shouldSkipDevelopmentZCodeAgentDeploy(params: {
   }
 
   if (!(await params.backend.exists(params.remoteSandboxWorkerPath))) {
+    return false;
+  }
+
+  if (!(await params.backend.exists(params.remoteTinyImageWorkerPath))) {
     return false;
   }
 
@@ -423,6 +438,7 @@ export async function deployDevelopmentZCodeAgentRuntime(
   const remoteHistoryWorkerPath = `${params.remoteProviderDir}/${REMOTE_AGENT_HISTORY_WORKER_NAME}`;
   const remoteSqliteWorkerPath = `${params.remoteProviderDir}/${REMOTE_AGENT_SQLITE_WORKER_NAME}`;
   const remoteSandboxWorkerPath = `${params.remoteProviderDir}/${REMOTE_AGENT_SANDBOX_WORKER_NAME}`;
+  const remoteTinyImageWorkerPath = `${params.remoteProviderDir}/${REMOTE_AGENT_TINY_IMAGE_WORKER_NAME}`;
   const remoteQuickjsWasmPath = `${params.remoteProviderDir}/${REMOTE_AGENT_QUICKJS_WASM_NAME}`;
   const remoteDevVersionFile = `${params.remoteProviderDir}/${REMOTE_DEV_AGENT_VERSION_FILE_NAME}`;
   const devVersion = await computeDevelopmentAgentAssetsSha256({
@@ -444,6 +460,7 @@ export async function deployDevelopmentZCodeAgentRuntime(
       remoteHistoryWorkerPath,
       remoteSqliteWorkerPath,
       remoteSandboxWorkerPath,
+      remoteTinyImageWorkerPath,
       remoteQuickjsWasmPath,
       runtimeResourceDir: params.runtimeResourceDir,
       runtimeVersion: params.runtimeVersion,
@@ -515,6 +532,19 @@ export async function deployDevelopmentZCodeAgentRuntime(
     buildRemoteMoveCommand(remoteSandboxWorkerTempPath, remoteSandboxWorkerPath),
   );
   await waitForClose(sandboxWorkerStream);
+  const localTinyImageWorkerPath = join(
+    dirname(developmentBundle.localBundlePath),
+    REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
+  );
+  if (!existsSync(localTinyImageWorkerPath)) {
+    throw new Error(`[zcode-agent-deploy] missing TinyImage worker: ${localTinyImageWorkerPath}`);
+  }
+  const remoteTinyImageWorkerTempPath = `${remoteTinyImageWorkerPath}.new`;
+  await backend.upload(localTinyImageWorkerPath, remoteTinyImageWorkerTempPath);
+  const tinyImageWorkerStream = await backend.exec(
+    buildRemoteMoveCommand(remoteTinyImageWorkerTempPath, remoteTinyImageWorkerPath),
+  );
+  await waitForClose(tinyImageWorkerStream);
   const localQuickjsWasmPath = join(
     dirname(developmentBundle.localBundlePath),
     REMOTE_AGENT_QUICKJS_WASM_NAME,

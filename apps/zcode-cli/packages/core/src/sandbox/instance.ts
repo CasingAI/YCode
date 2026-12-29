@@ -21,6 +21,7 @@ import type {
   SandboxConsoleLine,
   SandboxEvalResult,
   SandboxImage,
+  SandboxTinyImagePort,
   SessionId,
 } from "@zcode/contracts";
 import { SandboxConsoleRing } from "./console-ring.js";
@@ -83,6 +84,8 @@ export interface SandboxInstanceWorkerOptions {
   onLocalStorageChange?: () => void;
   /** 图片规范化端口（emitImage 通道）；缺席时图片按 dropped 丢弃并写 console error。 */
   imageProcessorPort?: ImageProcessorPort;
+  /** TinyImage 解码/裁剪/缩放/离线识别端口；缺席时宿主操作报 TINY_IMAGE_NO_HOST。 */
+  tinyImagePort?: SandboxTinyImagePort;
   /** 手机控制宿主（Phone / devices）；实例销毁时释放租约与句柄。 */
   phoneHost?: SandboxPhoneHost;
 }
@@ -96,6 +99,7 @@ const noFsLookup: SandboxFsHostLookup = () => undefined;
 const noFetchLookup: SandboxFetchHostLookup = () => undefined;
 const noSqliteLookup: SandboxSqliteHostLookup = () => undefined;
 const noImageLookup: SandboxImageHostLookup = () => undefined;
+const noTinyImageLookup = () => undefined;
 const noPhoneLookup = () => undefined;
 
 interface ImageBuffer {
@@ -160,6 +164,8 @@ export class SandboxInstance {
                 sessionId: identity.sessionId as SessionId,
                 imageProcessorPort: options.imageProcessorPort,
               }),
+      tinyImage:
+        options.tinyImagePort === undefined ? noTinyImageLookup : () => options.tinyImagePort,
       phone: options.phoneHost === undefined ? noPhoneLookup : () => options.phoneHost,
     });
     this.ready = new Promise<void>((resolve, reject) => {

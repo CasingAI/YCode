@@ -68,7 +68,7 @@ export function installSandboxPhone(vm: QuickJS, host: SandboxHostCaller): void 
 }
 
 // guest 侧：devices()、Phone（构造器返回 thenable，成功 await 后删除 then）
-// 以及 PNG base64 解码；image 形状对齐 emitImage 可直接消费的入参。
+// 以及 PNG base64 解码；动作返回的 image 是 TinyImage 实例，可直接 emitImage 或 OCR。
 const PHONE_GUEST_BOOTSTRAP = `
 (function () {
   var B64_LOOKUP = new Int16Array(128);
@@ -103,20 +103,17 @@ const PHONE_GUEST_BOOTSTRAP = `
   }
   function makeImage(raw) {
     if (!raw || typeof raw !== "object" || typeof raw.png_b64 !== "string") {
-      throw new Error("phone host returned no image");
+      return Promise.reject(new Error("phone host returned no image"));
     }
-    return {
-      bytes: decodeBase64(raw.png_b64),
-      mimeType: "image/png",
-      width: raw.width,
-      height: raw.height,
-    };
+    return TinyImage.fromBytes(decodeBase64(raw.png_b64));
   }
   function makeImageResult(raw) {
-    return {
-      image: makeImage(raw && raw.image),
-      fresh: raw ? raw.fresh : false,
-    };
+    return makeImage(raw && raw.image).then(function (image) {
+      return {
+        image: image,
+        fresh: raw ? raw.fresh : false,
+      };
+    });
   }
   function requirePosition(value) {
     if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
@@ -204,7 +201,9 @@ const PHONE_GUEST_BOOTSTRAP = `
     return this._call("movePointer", function () {
       return [requireNonNegativeInt(x, "x"), requireNonNegativeInt(y, "y")];
     }).then(function (raw) {
-      return { image: makeImage(raw.image), position: raw.position };
+      return makeImage(raw.image).then(function (image) {
+        return { image: image, position: raw.position };
+      });
     });
   };
   Phone.prototype.clickPointer = function (position) {

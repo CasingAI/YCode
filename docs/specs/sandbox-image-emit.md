@@ -12,6 +12,7 @@
 
 - eval 作用域内提供 `emitImage(image): void`（不是全局持久 API；跨调用的全局不会被保留）。可随时调用，无需 `await`；调用顺序即交付顺序。
 - 接受的入参形态：
+  - `TinyImage` 实例（直接读取其当前压缩字节与真实 `mimeType`，不重新编码；见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）；
   - `Uint8Array`（默认 `image/png`）；
   - `{ bytes: Uint8Array, mimeType?: string }`；
   - `{ base64: string, mimeType?: string }`；
@@ -21,6 +22,7 @@
   - 形态/类型或 mimeType 非法 → `TypeError`；
   - 单张原始输入字节超过 8 MB → `Error`；
   - 本次 eval 累计超过 4 张 → `Error`。
+- 传入 `TinyImage` 时沿用其格式（PNG / JPEG / WebP）与字节；主线程仍按原规则做模型规范化，不因对象类型跳过检查。
 - 归属：每次 eval 在执行入口绑定到自己的 eval 请求；异步续体（`await`、定时器等）发出的图片仍归属发起该次 eval 的调用。并发交错的其它 eval 不会串图。
 - eval 已结算后迟到的 `emitImage` 调用被丢弃（主线程记一行 console error），不交付给任何调用。
 
@@ -77,6 +79,7 @@ sequenceDiagram
 2. **调用顺序**：连续 `emitImage(a); emitImage(b)`，`images` 顺序为 a、b。
 3. **同步校验**：`emitImage(123)` 抛 `TypeError` 可被 `try/catch` 捕获；第 5 张抛错；超过 8 MB 抛错。
 4. **单张坏图不毁调用**：一张合法 PNG + 一张伪造 bytes，结果为成功、只交付合法图，`imagesDropped` 为 1 且有 console error 行。
+   4a. **TinyImage 入参**：`const img = await TinyImage.fromBytes(pngBytes); emitImage(img)` 按 `img.mimeType` 与 `img.bytes` 交付，且不修改 `img`；`emitImage(img.bytes)` 与原行为一致。
 5. **交错归属**：eval A 先 `await` 再 emit，eval B 同步 emit；两张图分别进入各自结果，不串图。
 6. **失败丢弃**：eval 抛未接住错误或实例被 reset/dispose，图片不交付。
 7. **无图回退**：未调用 `emitImage` 时输出与现有行为一致，`formatSandboxModelContent` 仍为字符串。

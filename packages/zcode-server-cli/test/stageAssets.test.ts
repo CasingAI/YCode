@@ -8,6 +8,7 @@ import {
   QUICKJS_WASM_FILE_NAME,
   SANDBOX_WORKER_BUNDLE_NAME,
   SQLITE_READ_LANE_WORKER_BUNDLE_NAME,
+  TINY_IMAGE_WORKER_BUNDLE_NAME,
   assertAgentBundleAssetsExist,
   resolveAgentBundleAssets,
   stageAgentBundleAssets,
@@ -29,7 +30,7 @@ async function withAgentAssets(run: (distDir: string, runtimeDir: string) => Pro
   }
 }
 
-test("Agent runtime 暂存 zcode.cjs 和四个同级资产", async () => {
+test("Agent runtime 暂存 zcode.cjs 和五个同级资产", async () => {
   await withAgentAssets(async (distDir, runtimeDir) => {
     const assets = resolveAgentBundleAssets(distDir);
     await assertAgentBundleAssetsExist(assets);
@@ -49,6 +50,10 @@ test("Agent runtime 暂存 zcode.cjs 和四个同级资产", async () => {
       "sandboxWorkerPath\n",
     );
     assert.equal(
+      await readFile(join(runtimeDir, TINY_IMAGE_WORKER_BUNDLE_NAME), "utf8"),
+      "tinyImageWorkerPath\n",
+    );
+    assert.equal(
       await readFile(join(runtimeDir, QUICKJS_WASM_FILE_NAME), "utf8"),
       "quickjsWasmPath\n",
     );
@@ -64,6 +69,19 @@ test("缺少沙盒 worker 时 Agent runtime 暂存明确失败", async () => {
       stageAgentBundleAssets(assets, runtimeDir),
       (error: NodeJS.ErrnoException) =>
         error.code === "ENOENT" && error.message.includes(SANDBOX_WORKER_BUNDLE_NAME),
+    );
+  });
+});
+
+test("缺少 TinyImage worker 时 Agent runtime 暂存明确失败", async () => {
+  await withAgentAssets(async (distDir, runtimeDir) => {
+    const assets = resolveAgentBundleAssets(distDir);
+    await rm(assets.tinyImageWorkerPath);
+
+    await assert.rejects(
+      stageAgentBundleAssets(assets, runtimeDir),
+      (error: NodeJS.ErrnoException) =>
+        error.code === "ENOENT" && error.message.includes(TINY_IMAGE_WORKER_BUNDLE_NAME),
     );
   });
 });

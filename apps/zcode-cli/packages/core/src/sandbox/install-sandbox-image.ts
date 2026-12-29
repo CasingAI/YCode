@@ -63,9 +63,7 @@ export function installSandboxImage(
     const mimeArg = snapshotHostArg(vm, args[3]);
     const mimeType = mimeArg.kind === "string" ? mimeArg.value : "image/png";
     if (!ALLOWED_MIME_TYPES.has(mimeType)) {
-      throw new TypeError(
-        `emitImage supports image/png, image/jpeg, image/webp; got ${mimeType}`,
-      );
+      throw new TypeError(`emitImage supports image/png, image/jpeg, image/webp; got ${mimeType}`);
     }
     if (imageInputBytes(bytesArg, base64Arg) > SANDBOX_IMAGE_MAX_INPUT_BYTES) {
       throw new Error(`emitImage image exceeds ${SANDBOX_IMAGE_MAX_INPUT_BYTES} bytes`);
@@ -128,7 +126,10 @@ const IMAGE_GUEST_BOOTSTRAP = `
     var bytes = null;
     var base64 = null;
     var mimeType = "image/png";
-    if (image instanceof Uint8Array) {
+    if (typeof globalThis.TinyImage === "function" && image instanceof globalThis.TinyImage) {
+      bytes = image.bytes;
+      mimeType = image.mimeType;
+    } else if (image instanceof Uint8Array) {
       bytes = image;
     } else if (typeof image === "string") {
       var match = /^data:(image\\/[a-z0-9.+-]+);base64,([\\s\\S]*)$/i.exec(image);

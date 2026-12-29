@@ -18,11 +18,11 @@ If this skill is listed, treat it as required reading before non-trivial Sandbox
 
 ## What exists today
 
-JavaScript itself, `console`, timers, LocalStorage (5MB, survives restart), `return` to hand a value back, Node-shaped `fs` / `path` on the live instance (`require` / `import` / `import()` / globals for the same id set), read-only SQLite queries (`require("node:sqlite")` → `{ query, tables }`, all async, Ask/Plan/Agent can query), a frozen read-only `process` (`platform`, `arch`, `cwd()`), and global `fetch`.
+JavaScript itself, `console`, timers, LocalStorage (5MB, survives restart), `return` to hand a value back, Node-shaped `fs` / `path` on the live instance (`require` / `import` / `import()` / globals for the same id set), read-only SQLite queries (`require("node:sqlite")` → `{ query, tables }`, all async, Ask/Plan/Agent can query), a frozen read-only `process` (`platform`, `arch`, `cwd()`), global `fetch`, and `TinyImage` for in-memory image crop / resize / offline OCR.
 
 `fs.promises` implements whole-file read/write, append, readdir, stat/lstat, access, mkdir, unlink/rmdir/rm, rename, realpath, and single-file copy. The matching root `fs.*` methods also accept Node-style callbacks. The same 15 operations are available synchronously as `readFileSync`, `writeFileSync`, `appendFileSync`, `readdirSync`, `statSync`, `lstatSync`, `accessSync`, `mkdirSync`, `unlinkSync`, `rmdirSync`, `rmSync`, `renameSync`, `copyFileSync`, `realpathSync`, plus `existsSync`. All three forms share one permission check, path resolution, mode gate, and FileSystemPort. `path` also exposes `sep`, `delimiter`, and `isAbsolute` alongside `join` / `dirname` / `basename` / `extname`. Ask/Plan refuse writes in every form. `fetch` talks to servers in every JSVM-capable mode and never asks. There is no `Buffer` (unencoded `readFile` and `fetch` bodies use `Uint8Array` / `ArrayBuffer`), no general Node module loader, and no child-process or shell API.
 
-Inside an eval, `emitImage(image)` sends PNG/JPEG/WebP images to the model (see `references/images.md`). When the `phone-connect` plugin is enabled, `devices()` and `new Phone(hash)` control a discovered Xiaomi/HyperOS phone through the desktop phone-connect daemon (see `references/phone.md`).
+Inside an eval, `await TinyImage.fromBytes(bytes)` wraps PNG/JPEG/WebP bytes (no URL or file loading) into an immutable image with crop, resize, and OCR; see `references/tiny-image.md`. `emitImage(image)` sends a `TinyImage` or raw image bytes to the model (see `references/images.md`). When the `phone-connect` plugin is enabled, `devices()` and `new Phone(hash)` control a discovered Xiaomi/HyperOS phone through the desktop phone-connect daemon; action results return `TinyImage` images (see `references/phone.md`).
 
 One public page that should become readable text and an answered prompt still goes through WebFetch. Pagination, JSON, and keeping the response in the live world go through sandbox `fetch`.
 
@@ -48,5 +48,6 @@ Read only what you need:
 - `references/process.md` — frozen read-only `process` (`platform`, `arch`, `cwd()`), `path` platform members, what is deliberately absent
 - `references/sqlite.md` — read-only `require("node:sqlite")` queries, limits, value shapes
 - `references/fetch.md` — global `fetch`, headers/request/response/abort, egress hard blocks, vs WebFetch
-- `references/images.md` — `emitImage(image)`: accepted inputs, limits, delivery with results and TaskOutput
+- `references/tiny-image.md` — `TinyImage.fromBytes`: properties, crop / resize / offline OCR, coordinates, limits, errors
+- `references/images.md` — `emitImage(image)`: accepted inputs (including `TinyImage`), limits, delivery with results and TaskOutput
 - `references/phone.md` — `devices()` / `new Phone(hash)`: screen, pointer handles, actions, lease and errors

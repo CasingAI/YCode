@@ -13,6 +13,8 @@ export const REMOTE_AGENT_HISTORY_WORKER_NAME = "history-read-lane-worker.cjs";
 export const REMOTE_AGENT_SQLITE_WORKER_NAME = "sqlite-read-lane-worker.cjs";
 /** 必须与 cli/scripts/sandbox-worker-bundle.mjs 的文件名一致。 */
 export const REMOTE_AGENT_SANDBOX_WORKER_NAME = "sandbox-worker.cjs";
+/** 必须与 cli/scripts/tiny-image-worker-bundle.mjs 的文件名一致。 */
+export const REMOTE_AGENT_TINY_IMAGE_WORKER_NAME = "tiny-image-worker.cjs";
 /** 必须与 cli/scripts/quickjs-wasm-bundle.mjs 的文件名一致。 */
 export const REMOTE_AGENT_QUICKJS_WASM_NAME = "quickjs.wasm";
 

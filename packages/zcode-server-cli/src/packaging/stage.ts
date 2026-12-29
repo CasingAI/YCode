@@ -10,6 +10,7 @@ import {
   QUICKJS_WASM_FILE_NAME,
   SANDBOX_WORKER_BUNDLE_NAME,
   SQLITE_READ_LANE_WORKER_BUNDLE_NAME,
+  TINY_IMAGE_WORKER_BUNDLE_NAME,
   stageAgentBundleAssets,
 } from "./stageAssets.js";
 import { isTarCommand, resolveHostTarCommand } from "./tarCommand.js";
@@ -165,6 +166,7 @@ interface StageOptions {
     historyReadLaneWorkerPath: string;
     sqliteReadLaneWorkerPath: string;
     sandboxWorkerPath: string;
+    tinyImageWorkerPath: string;
     quickjsWasmPath: string;
   };
   /** 已准备好的目标平台 Node 二进制 */
@@ -526,6 +528,7 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
         `runtime/${HISTORY_READ_LANE_WORKER_BUNDLE_NAME}`,
         `runtime/${SQLITE_READ_LANE_WORKER_BUNDLE_NAME}`,
         `runtime/${SANDBOX_WORKER_BUNDLE_NAME}`,
+        `runtime/${TINY_IMAGE_WORKER_BUNDLE_NAME}`,
         `runtime/${QUICKJS_WASM_FILE_NAME}`,
         "runtime/licenses/agent",
       ],

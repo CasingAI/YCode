@@ -17,6 +17,7 @@ import type {
   SandboxEvalResult,
   SandboxLocalStorageSnapshot,
   SandboxPort,
+  SandboxTinyImagePort,
   SessionId,
   SqliteReadPort,
 } from "@zcode/contracts";
@@ -63,6 +64,8 @@ export interface SandboxTableDeps {
   workerFactory?: SandboxWorkerFactory;
   /** 图片规范化端口（emitImage 通道）；缺席时图片走 dropped 降级。 */
   imageProcessorPort?: ImageProcessorPort;
+  /** TinyImage 解码/裁剪/缩放/离线识别端口；缺席时宿主操作报 TINY_IMAGE_NO_HOST。 */
+  tinyImagePort?: SandboxTinyImagePort;
   /** 按 sessionId 解析手机控制宿主；席位缺席时按会话创建默认宿主。 */
   resolvePhoneHost?: (sessionId: SessionId) => SandboxPhoneHost | undefined;
 }
@@ -134,6 +137,7 @@ export class SandboxInstanceTable implements SandboxPort {
     this.deps.wasmPath = deps.wasmPath;
     this.deps.workerFactory = deps.workerFactory;
     this.deps.imageProcessorPort = deps.imageProcessorPort;
+    this.deps.tinyImagePort = deps.tinyImagePort;
     this.deps.resolvePhoneHost = deps.resolvePhoneHost;
   }
 
@@ -504,6 +508,9 @@ export class SandboxInstanceTable implements SandboxPort {
         ...(this.deps.imageProcessorPort === undefined
           ? {}
           : { imageProcessorPort: this.deps.imageProcessorPort }),
+        ...(this.deps.tinyImagePort === undefined
+          ? {}
+          : { tinyImagePort: this.deps.tinyImagePort }),
         // Worker 每次成功变更 LocalStorage 都会按序回传；主线程镜像更新后经
         // 现有异步端口 + 串行保存队列落盘。陈旧 generation 的实例已不在表里，
         // saveEntrySnapshot 的身份校验会丢弃其快照。

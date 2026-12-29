@@ -8,6 +8,7 @@ import {
   REMOTE_AGENT_QUICKJS_WASM_NAME,
   REMOTE_AGENT_SANDBOX_WORKER_NAME,
   REMOTE_AGENT_SQLITE_WORKER_NAME,
+  REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
 } from "../src/remote/zcodeAgentBundleWrapper.js";
 import { deployZCodeAgentRuntime } from "../src/remote/zcodeAgentDeploy.js";
 
@@ -16,6 +17,7 @@ const PLATFORM_ARCH = "linux-x64";
 const REMOTE_PROVIDER_DIR = `${REMOTE_BASE}/agents/glm`;
 const REMOTE_SQLITE_WORKER_PATH = `${REMOTE_PROVIDER_DIR}/${REMOTE_AGENT_SQLITE_WORKER_NAME}`;
 const REMOTE_SANDBOX_WORKER_PATH = `${REMOTE_PROVIDER_DIR}/${REMOTE_AGENT_SANDBOX_WORKER_NAME}`;
+const REMOTE_TINY_IMAGE_WORKER_PATH = `${REMOTE_PROVIDER_DIR}/${REMOTE_AGENT_TINY_IMAGE_WORKER_NAME}`;
 const REMOTE_QUICKJS_WASM_PATH = `${REMOTE_PROVIDER_DIR}/${REMOTE_AGENT_QUICKJS_WASM_NAME}`;
 
 function createSuccessfulStream(): StdioStream {
@@ -116,6 +118,11 @@ test("生产部署发现 SQLite worker 缺失时重新部署并安装全部 Agen
     REMOTE_AGENT_SANDBOX_WORKER_NAME,
     REMOTE_SANDBOX_WORKER_PATH,
   );
+  assertInstalledAsset(
+    installedFiles,
+    REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
+    REMOTE_TINY_IMAGE_WORKER_PATH,
+  );
   assertInstalledAsset(installedFiles, REMOTE_AGENT_QUICKJS_WASM_NAME, REMOTE_QUICKJS_WASM_PATH);
 });
 
@@ -126,6 +133,16 @@ test("生产部署发现沙盒 Worker 缺失时重新部署", async () => {
     installedFiles,
     REMOTE_AGENT_SANDBOX_WORKER_NAME,
     REMOTE_SANDBOX_WORKER_PATH,
+  );
+});
+
+test("生产部署发现 TinyImage worker 缺失时重新部署", async () => {
+  const installedFiles = await deployWithRemoteAssetMissing(REMOTE_TINY_IMAGE_WORKER_PATH);
+
+  assertInstalledAsset(
+    installedFiles,
+    REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
+    REMOTE_TINY_IMAGE_WORKER_PATH,
   );
 });
 

@@ -10,7 +10,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { ImageProcessorPort, SessionId } from "@zcode/contracts";
+import type { ImageProcessorPort, SandboxTinyImagePort, SessionId } from "@zcode/contracts";
 import { SandboxInstance } from "../src/sandbox/instance.js";
 import { SandboxInstanceTable } from "../src/sandbox/instance-table.js";
 import { createSandboxPhoneHost } from "../src/sandbox/phone-host-context.js";
@@ -48,6 +48,42 @@ function fakeImageProcessor(): ImageProcessorPort {
       strategy: "original" as const,
       transformedSizeBytes: request.data.byteLength,
     }),
+  };
+}
+
+function fakeTinyImagePort(width = 360, height = 640): SandboxTinyImagePort {
+  return {
+    inspect: async ({ data }) => ({
+      mimeType: "image/png",
+      width,
+      height,
+      byteLength: data.byteLength,
+    }),
+    crop: async (request) => ({
+      data: request.data,
+      mimeType: request.mimeType,
+      width: request.width,
+      height: request.height,
+    }),
+    resize: async (request) => {
+      const targetWidth =
+        request.width ??
+        (request.height !== undefined
+          ? Math.max(1, Math.round((width * request.height) / height))
+          : Math.max(1, Math.round(width * (request.scale ?? 1))));
+      const targetHeight =
+        request.height ??
+        (request.width !== undefined
+          ? Math.max(1, Math.round((height * request.width) / width))
+          : Math.max(1, Math.round(height * (request.scale ?? 1))));
+      return {
+        data: request.data,
+        mimeType: request.mimeType,
+        width: targetWidth,
+        height: targetHeight,
+      };
+    },
+    ocr: async () => ({ text: "", lines: [], width, height }),
   };
 }
 
@@ -602,6 +638,7 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
     sessionId,
     phoneHost: host,
     imageProcessorPort: fakeImageProcessor(),
+    tinyImagePort: fakeTinyImagePort(),
   });
   try {
     const outcome = await instance.eval(`
@@ -619,6 +656,10 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
       );
       const apps = await phone.recentApps();
       const shot = await phone.screenshot();
+      const copy = clicked.image.bytes;
+      const copyIsFresh = copy !== clicked.image.bytes;
+      copy[0] = 99;
+      const unchangedAfterCopyEdit = clicked.image.bytes[0] === 1;
       await phone.stop();
       return JSON.stringify({
         list,
@@ -627,17 +668,23 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
         movedKeys: Object.keys(moved),
         clickedFresh: clicked.fresh,
         clickedImage: [
+          clicked.image instanceof TinyImage,
+          Object.isFrozen(clicked.image),
           clicked.image.mimeType,
           clicked.image.width,
           clicked.image.height,
+          clicked.image.byteLength,
           clicked.image.bytes instanceof Uint8Array,
           clicked.image.bytes.length,
+          copyIsFresh,
+          unchangedAfterCopyEdit,
         ],
         typedFresh: typed.fresh,
         keyedFresh: keyed.fresh,
         badly,
         apps,
         shotFresh: shot.fresh,
+        shotImageType: shot.image instanceof TinyImage,
       });
     `);
     assert.equal(outcome.result.kind, "completed");
@@ -648,12 +695,24 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
     assert.match(String(payload.position), /^[0-9a-f]{32}$/);
     assert.deepEqual(payload.movedKeys, ["image", "position"]);
     assert.equal(payload.clickedFresh, true);
-    assert.deepEqual(payload.clickedImage, ["image/png", 360, 640, true, 3]);
+    assert.deepEqual(payload.clickedImage, [
+      true,
+      true,
+      "image/png",
+      360,
+      640,
+      3,
+      true,
+      3,
+      true,
+      true,
+    ]);
     assert.equal(payload.typedFresh, true);
     assert.equal(payload.keyedFresh, true);
     assert.match(String(payload.badly), /^TypeError:Unsupported key/);
     assert.deepEqual(payload.apps, [{ name: "设置", package: "com.android.settings" }]);
     assert.equal(payload.shotFresh, true);
+    assert.equal(payload.shotImageType, true);
     assert.deepEqual(outcome.result.images, [{ base64: b64([1, 2, 3]), mimeType: "image/png" }]);
 
     // 真实宿主侧的编排顺序：movePointer capture 后，click/type/key 都是 input → 带 barrier 的 capture。
@@ -1023,6 +1082,7 @@ test("JSVM guest 与宿主：手势时长 ms 上限 2000 校验", async () => {
   const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
     sessionId,
     phoneHost: guestHost,
+    tinyImagePort: fakeTinyImagePort(),
   });
   try {
     const outcome = await instance.eval(`

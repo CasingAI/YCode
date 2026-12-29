@@ -21,6 +21,7 @@ import { stageOfficialPlugins } from "./stage-official-plugins.mjs";
 import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../../../apps/zcode-cli/packages/cli/scripts/history-read-lane-worker-bundle.mjs";
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../../../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../../../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
+import { TINY_IMAGE_WORKER_BUNDLE_NAME } from "../../../apps/zcode-cli/packages/cli/scripts/tiny-image-worker-bundle.mjs";
 
 export const AGENT_BUNDLE_SOURCE_RELATIVE = "apps/zcode-cli/packages/cli/dist/zcode.cjs";
 
@@ -120,6 +121,12 @@ export function stageAgentBundle({ repoRoot, platformKey, log = console.log }) {
     throw new Error(`[stage:agent-bundle] 沙盒 QuickJS Worker 缺失：${sandboxWorkerSource}`);
   }
   copyFileSync(sandboxWorkerSource, resolve(glmDir, SANDBOX_WORKER_BUNDLE_NAME));
+  // TinyImage 图片工作线程与 CJS bundle 同级；缺它 TinyImage 初始化即显式失败。
+  const tinyImageWorkerSource = resolve(dirname(cliBundlePath), TINY_IMAGE_WORKER_BUNDLE_NAME);
+  if (!existsSync(tinyImageWorkerSource)) {
+    throw new Error(`[stage:agent-bundle] TinyImage 图片工作线程缺失：${tinyImageWorkerSource}`);
+  }
+  copyFileSync(tinyImageWorkerSource, resolve(glmDir, TINY_IMAGE_WORKER_BUNDLE_NAME));
   const provenance = resolveStagedBuildProvenance({ repoRoot, cliBundlePath });
   const meta = {
     runtime: "electron-node",

@@ -32,6 +32,7 @@ import {
 } from "./scripts/phone-connect-release-plan.mjs";
 import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/history-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
+import { TINY_IMAGE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/tiny-image-worker-bundle.mjs";
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
 import { QUICKJS_WASM_FILE_NAME } from "../../apps/zcode-cli/packages/cli/scripts/quickjs-wasm-bundle.mjs";
 import { CLI_VERSION_SIDECAR_NAME } from "../../scripts/cli-version-sidecar.mjs";
@@ -523,6 +524,7 @@ function assertPackagedGlmAgentAssets(context) {
     HISTORY_READ_LANE_WORKER_BUNDLE_NAME,
     SQLITE_READ_LANE_WORKER_BUNDLE_NAME,
     SANDBOX_WORKER_BUNDLE_NAME,
+    TINY_IMAGE_WORKER_BUNDLE_NAME,
   ];
   const missingAssets = requiredAssets.filter((name) => !existsSync(resolve(glmDir, name)));
   if (missingAssets.length > 0) {

@@ -18,6 +18,7 @@ import {
   type FileSystemPort,
   type HttpClientPort,
   type ImageProcessorPort,
+  type SandboxTinyImagePort,
   type JsonSchema,
   type PdfDocumentPort,
   type Logger,
@@ -45,6 +46,7 @@ export interface ScriptWorkflowAgentRuntimeDeps {
   fileSystemPort: FileSystemPort;
   httpClientPort?: HttpClientPort;
   imageProcessorPort: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   pdfDocumentPort?: PdfDocumentPort;
   logger: Logger;
   mcpPort?: McpPort;
@@ -213,6 +215,7 @@ function createRuntimeDeps(
         timeoutMs: deps.configResult.config.network.timeout,
       }),
     imageProcessorPort: deps.imageProcessorPort,
+    tinyImagePort: deps.tinyImagePort,
     pdfDocumentPort: deps.pdfDocumentPort,
     logger: deps.logger,
     mcpPort: deps.mcpPort,

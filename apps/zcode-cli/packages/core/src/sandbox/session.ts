@@ -10,6 +10,7 @@ import type {
   FileSystemPort,
   HttpClientPort,
   ImageProcessorPort,
+  SandboxTinyImagePort,
   SessionId,
   SqliteReadPort,
 } from "@zcode/contracts";
@@ -50,6 +51,7 @@ export function configureSandboxTableDeps(deps: {
   sqliteReadPort?: SqliteReadPort;
   resolveSqliteHost?: () => SandboxSqliteHostPaths | undefined;
   imageProcessorPort?: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   resolvePhoneHost?: (sessionId: SessionId) => SandboxPhoneHost | undefined;
 }): void {
   if (deps.sessionId !== undefined) {
@@ -69,6 +71,7 @@ export function configureSandboxTableDeps(deps: {
     sqliteReadPort: tableSqliteReadPort,
     resolveSqliteHost: lookupSqliteHost,
     imageProcessorPort: deps.imageProcessorPort,
+    tinyImagePort: deps.tinyImagePort,
     resolvePhoneHost: deps.resolvePhoneHost,
   });
 }

@@ -87,6 +87,7 @@ import type {
   HttpClientPort,
   SqliteReadPort,
   ImageProcessorPort,
+  SandboxTinyImagePort,
   PdfDocumentPort,
   HooksRuntimeConfig,
   SkillPort,
@@ -420,6 +421,7 @@ export interface AgentRuntimeDeps {
   /** 沙盒只读 SQLite 查询端口；缺席时沙盒 sqlite 查询拒绝（实例仍可跑其余能力）。 */
   sqliteReadPort?: SqliteReadPort;
   imageProcessorPort?: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   pdfDocumentPort?: PdfDocumentPort;
   skillPort?: SkillPort;
   mcpPort?: McpPort;

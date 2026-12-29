@@ -18,6 +18,7 @@ import {
 import { installSandboxPhone } from "../install-sandbox-phone.js";
 import { installSandboxProcess, setSandboxProcessCwd } from "../install-sandbox-process.js";
 import { installSandboxSqlite } from "../install-sandbox-sqlite.js";
+import { installSandboxTinyImage } from "../install-sandbox-tiny-image.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "../local-storage.js";
 import { rewriteSandboxImports } from "../rewrite-sandbox-imports.js";
 import type {
@@ -393,6 +394,7 @@ export class SandboxWorkerRuntime {
     installSandboxFs(vm, this.host);
     installSandboxFetch(vm, this.host);
     installSandboxSqlite(vm, this.host);
+    installSandboxTinyImage(vm, this.host);
     installSandboxPhone(vm, this.host);
     installSandboxProcess(vm);
     this.imageEmit = installSandboxImage(vm, this.host, (text) =>

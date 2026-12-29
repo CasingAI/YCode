@@ -21,6 +21,7 @@ import {
   REMOTE_AGENT_QUICKJS_WASM_NAME,
   REMOTE_AGENT_SANDBOX_WORKER_NAME,
   REMOTE_AGENT_SQLITE_WORKER_NAME,
+  REMOTE_AGENT_TINY_IMAGE_WORKER_NAME,
 } from "@zcode/server/remote/zcodeAgentBundleWrapper.js";
 import {
   deployRemoteAgentWrapper,
@@ -187,6 +188,7 @@ export async function deployZCodeAgentRuntime(
   const remoteHistoryWorkerPath = `${remoteProviderDir}/${REMOTE_AGENT_HISTORY_WORKER_NAME}`;
   const remoteSqliteWorkerPath = `${remoteProviderDir}/${REMOTE_AGENT_SQLITE_WORKER_NAME}`;
   const remoteSandboxWorkerPath = `${remoteProviderDir}/${REMOTE_AGENT_SANDBOX_WORKER_NAME}`;
+  const remoteTinyImageWorkerPath = `${remoteProviderDir}/${REMOTE_AGENT_TINY_IMAGE_WORKER_NAME}`;
   const remoteQuickjsWasmPath = `${remoteProviderDir}/${REMOTE_AGENT_QUICKJS_WASM_NAME}`;
   const remoteOfficialPluginDir = buildRemoteAgentOfficialPluginDir(remoteProviderDir);
   const missingOfficialPluginAssetPaths = await findMissingRemoteOfficialPluginAssetPaths(
@@ -282,6 +284,14 @@ export async function deployZCodeAgentRuntime(
       executable: false,
       forceRefresh: forceRefreshRuntimeAsset,
     });
+  const installTinyImageWorker = () =>
+    options.installer.installFile({
+      componentId,
+      sourceRelativePath: `${runtime.bundledResourceDir}/${options.platformArch}/${REMOTE_AGENT_TINY_IMAGE_WORKER_NAME}`,
+      remotePath: remoteTinyImageWorkerPath,
+      executable: false,
+      forceRefresh: forceRefreshRuntimeAsset,
+    });
   const installQuickjsWasm = () =>
     options.installer.installFile({
       componentId,
@@ -308,6 +318,7 @@ export async function deployZCodeAgentRuntime(
     await installHistoryWorker();
     await installSqliteWorker();
     await installSandboxWorker();
+    await installTinyImageWorker();
     await installQuickjsWasm();
     // 2) 安装随 agent bundle 发布的官方插件源资源，供远端 agent bootstrap seed builtin plugin。
     await installOfficialPluginPackages();
@@ -319,6 +330,7 @@ export async function deployZCodeAgentRuntime(
     await installHistoryWorker();
     await installSqliteWorker();
     await installSandboxWorker();
+    await installTinyImageWorker();
     await installQuickjsWasm();
   }
   // 3) 写入 wrapper（即 resolver 期望的 zcode-agent），用远端已部署的 node 执行 zcode.cjs。

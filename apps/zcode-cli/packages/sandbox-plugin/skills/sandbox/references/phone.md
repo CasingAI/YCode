@@ -36,14 +36,21 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 
 ### Images
 
-`image` is `{ bytes: Uint8Array, mimeType: "image/png", width, height }`. Pass it directly to `emitImage(image)` to show it to the model:
+`image` is a `TinyImage` instance built from the raw PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's native display resolution; pass it directly to `emitImage(image)` or run `await image.ocr()` / `crop()` / `resize()` and the original stays unchanged:
 
 ```js
 const { image, position } = await phone.movePointer(540, 1200);
 emitImage(image);
 const clicked = await phone.clickPointer(position);
 emitImage(clicked.image);
+
+const shot = await phone.screenshot();
+const { text, lines } = await shot.image.ocr();
+const top = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 300 });
+emitImage(top);
 ```
+
+OCR line boxes are in phone display pixels relative to the original capture (not preview-stream resolution). Capture again after actions; OCR does not change the control lease or pointer handles.
 
 ### Freshness
 
@@ -91,6 +98,6 @@ Errors carry a `.code` property. Common codes:
 
 ## Operating rules
 
-- Inspect the screen before acting: call `screenshot()` or `movePointer()` first and `emitImage` the returned image. Re-capture after actions instead of assuming they worked.
+- Inspect the screen before acting: call `screenshot()` or `movePointer()` first and `emitImage` the returned image; use `await image.ocr()` when you need text from the screen. Re-capture after actions instead of assuming they worked.
 - Coordinates are phone pixels; use the returned image `width` / `height` or `screenshot()` dimensions to map normalized positions.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone traffic goes only through this API.

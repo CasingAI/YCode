@@ -213,12 +213,12 @@ sequenceDiagram
 
 ### 常驻 Worker 的发行资产（阶段 1 已落地）
 
-- 新增独立 Worker 产物 `sandbox-worker.cjs`（名称实现时锁定），必须与 `zcode.cjs`、`quickjs.wasm` 同目录分发。不能依赖 `import.meta.url`：Worker 入口由主线程经 `__dirname` / `argv[1]` / SEA 物化定位，wasm 由主线程解析后经 `workerData` 传入。
+- 新增独立 Worker 产物 `sandbox-worker.cjs`（名称实现时锁定），必须与 `zcode.cjs`、`quickjs.wasm`、`tiny-image-worker.cjs` 同目录分发。不能依赖 `import.meta.url`：Worker 入口由主线程经 `__dirname` / `argv[1]` / SEA 物化定位，wasm 由主线程解析后经 `workerData` 传入。
 - SEA：新增 `sandbox-worker` 与现有 `quickjs-wasm` asset；首次定位时用 `fs.mkdtempSync(os.tmpdir(), "zcode-sandbox-worker-")` 建**每进程独享**目录，无条件从本进程 SEA 读取两个 asset 写入同一目录，再以该目录下的路径拉起 Worker 并传 wasm。不得按固定临时路径 `existsSync` 复用文件：发布更新后必须运行新二进制内嵌的 `sandbox-worker.cjs` / `quickjs.wasm`，不能拿到磁盘上的旧版本；不同进程 / 不同版本各持独立目录，互不覆写对方仍在使用的产物。缺任一 asset 时直接抛错（不缓存、不读同级 sibling、不静默回退主线程 VM）；同一进程重复定位返回同一缓存。
 - SEA 物化只属于 bootstrap 资产操作：banner 中的 `node:fs` 仅用于把自身内嵌 asset 写到临时目录；guest 代码里的 `node:fs` 是注入的沙盒 FS 投影，core 主线程不以 `node:fs` 直接读写工作区。临时目录不主动删除，避免与仍在启动的 Worker 读取竞争，交由系统临时目录清理。
-- 桌面 dev / 安装包、旧远端预构建资源、server CLI 发行包、远端生产 / 开发部署、独立 CLI 包都必须携带 `sandbox-worker.cjs` 与 `quickjs.wasm`；桌面 bundle 复用判定与远端部署复用判定都把这两个文件列为必需资产。
-- 远端生产部署的必需资产清单（`zcodeAgentAssetPaths.ts`）同时包含 `zcode.cjs`、History / SQLite worker、`sandbox-worker.cjs` 与 `quickjs.wasm`；跳过判定读取该清单，安装动作使用同一组文件名常量，旧远端缺任一文件即重新部署。开发态 hash 与存在性判定使用同一组文件名。
-- 桌面安装包的 `afterPack` 对 `resources/glm` 做存在性断言，缺 `zcode.cjs`、sidecar、两个只读 worker、`sandbox-worker.cjs` 或 `quickjs.wasm` 时直接阻断打包。
+- 桌面 dev / 安装包、旧远端预构建资源、server CLI 发行包、远端生产 / 开发部署、独立 CLI 包都必须携带 `sandbox-worker.cjs`、`tiny-image-worker.cjs` 与 `quickjs.wasm`；桌面 bundle 复用判定与远端部署复用判定都把这些文件列为必需资产。`tiny-image-worker.cjs` 是 TinyImage 的独立图片工作线程，内嵌离线 OCR 与图片编解码资产，规则见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)。
+- 远端生产部署的必需资产清单（`zcodeAgentAssetPaths.ts`）同时包含 `zcode.cjs`、History / SQLite worker、`sandbox-worker.cjs`、`tiny-image-worker.cjs` 与 `quickjs.wasm`；跳过判定读取该清单，安装动作使用同一组文件名常量，旧远端缺任一文件即重新部署。开发态 hash 与存在性判定使用同一组文件名。
+- 桌面安装包的 `afterPack` 对 `resources/glm` 做存在性断言，缺 `zcode.cjs`、sidecar、两个只读 worker、`sandbox-worker.cjs`、`tiny-image-worker.cjs` 或 `quickjs.wasm` 时直接阻断打包。
 - 缺少任一资产时构建 / 暂存失败；桌面构建应重建不完整的本地 bundle，远端部署必须重新部署缺失资产。不得在运行时静默降级回主线程 VM（那会重新引入 CPU 死循环阻塞 CLI 的问题）。
 - 现有 `sqlite-read-lane-worker.cjs`、`history-read-lane-worker.cjs` 的资产规则不变；沙盒 Worker 是新的独立入口，不与这两个车道合并。
 

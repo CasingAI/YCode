@@ -18,6 +18,7 @@ import type {
   FileSystemPort,
   HookRunner,
   ImageProcessorPort,
+  SandboxTinyImagePort,
   PdfDocumentPort,
   McpConnectionSnapshot,
   SkillLoadOutcome,
@@ -128,6 +129,7 @@ export interface AgentRuntimeInternal
   executionPort?: ExecutionPort;
   fileSystemPort?: FileSystemPort;
   imageProcessorPort?: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   pdfDocumentPort?: PdfDocumentPort;
   skillLoadOutcome?: SkillLoadOutcome;
   workingDirectory: string;

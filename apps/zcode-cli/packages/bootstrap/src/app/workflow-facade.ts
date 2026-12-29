@@ -28,6 +28,7 @@ import {
   type FileSystemPort,
   type HttpClientPort,
   type ImageProcessorPort,
+  type SandboxTinyImagePort,
   type PdfDocumentPort,
   type Logger,
   type McpPort,
@@ -55,6 +56,7 @@ interface CreateWorkflowFacadeDeps {
   fileSystemPort?: FileSystemPort;
   httpClientPort?: HttpClientPort;
   imageProcessorPort: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   pdfDocumentPort?: PdfDocumentPort;
   logger: Logger;
   mcpPort?: McpPort;
@@ -322,6 +324,7 @@ export function createWorkflowChildRuntime(
           caCertFile: deps.configResult.config.network.caCertFile,
         }),
       imageProcessorPort: deps.imageProcessorPort,
+      tinyImagePort: deps.tinyImagePort,
       pdfDocumentPort: deps.pdfDocumentPort,
       artifactStore: deps.artifactStore,
       contextSourcePort:

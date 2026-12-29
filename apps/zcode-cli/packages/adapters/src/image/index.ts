@@ -9,6 +9,8 @@ import {
 import { prepareJimpImageForModel } from "./jimp-compression.js";
 import { jimpOutputMediaType, throwIfAborted } from "./jimp-media.js";
 
+export { createTinyImageProcessorAdapter } from "./tiny-image-port.js";
+
 export function createJimpImageProcessorAdapter(): ImageProcessorPort {
   return new JimpImageProcessorAdapter();
 }

@@ -45,6 +45,7 @@ import type {
   ExecutionPort,
   FileSystemPort,
   ImageProcessorPort,
+  SandboxTinyImagePort,
   PdfDocumentPort,
   McpConnectionSnapshot,
   SkillLoadOutcome,
@@ -198,6 +199,7 @@ export class AgentRuntime {
   private executionPort?: ExecutionPort;
   private fileSystemPort?: FileSystemPort;
   private imageProcessorPort?: ImageProcessorPort;
+  private tinyImagePort?: SandboxTinyImagePort;
   private pdfDocumentPort?: PdfDocumentPort;
   private skillLoadOutcome?: SkillLoadOutcome;
   private workingDirectory: string;
@@ -328,6 +330,7 @@ export class AgentRuntime {
     this.executionPort = deps.executionPort;
     this.fileSystemPort = deps.fileSystemPort;
     this.imageProcessorPort = deps.imageProcessorPort;
+    this.tinyImagePort = deps.tinyImagePort;
     this.pdfDocumentPort = deps.pdfDocumentPort;
     this.subagentPort = deps.subagentPort ?? runtime.createDefaultSubagentPort(deps);
     this.dynamicWorkflowRunPort = deps.dynamicWorkflowRunPort;

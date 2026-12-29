@@ -15,6 +15,7 @@ import {
   type HttpClientMethod,
   type HttpClientResponse,
   type SandboxImage,
+  type SandboxTinyImagePort,
 } from "@zcode/contracts";
 import { resolveWorkspacePath } from "../tool/path-policy.js";
 import {
@@ -28,6 +29,7 @@ import { assertSandboxFetchUrl } from "./fetch-egress.js";
 import type { SandboxFetchHostLookup } from "./fetch-host-context.js";
 import type { SandboxImageHostLookup } from "./image-host-context.js";
 import type { SandboxPhoneHost } from "./phone-host-context.js";
+import { isTinyImageHostOperation, runTinyImageOperation } from "./tiny-image-host.js";
 import {
   fromHttpClientOrUnknown,
   SANDBOX_FETCH_REDIRECT,
@@ -66,6 +68,7 @@ export interface SandboxHostLookups {
   fetch?: SandboxFetchHostLookup;
   sqlite?: SandboxSqliteHostLookup;
   image?: SandboxImageHostLookup;
+  tinyImage?: () => SandboxTinyImagePort | undefined;
   phone?: () => SandboxPhoneHost | undefined;
 }
 
@@ -125,6 +128,11 @@ export class SandboxHostDispatcher {
         return runSqliteTables(this.lookups, args, signal);
       case "image.emit":
         return runImageEmit(this.lookups.image, args, signal);
+      case "tinyImage.inspect":
+      case "tinyImage.crop":
+      case "tinyImage.resize":
+      case "tinyImage.ocr":
+        return runTinyImageOperation(this.lookups.tinyImage?.(), op, args, signal);
       case "phone.devices":
         return runPhoneDevices(this.lookups.phone);
       case "phone.open":
@@ -143,6 +151,7 @@ function normalizeHostError(op: SandboxHostOperation, error: unknown): SandboxHo
   if (op === "fetch") return sandboxHostErrorInfo(fromHttpClientOrUnknown(error));
   if (op.startsWith("sqlite.")) return sandboxHostErrorInfo(fromSqlitePortOrUnknown(error));
   if (op === "image.emit") return sandboxHostErrorInfo(error);
+  if (isTinyImageHostOperation(op)) return sandboxHostErrorInfo(error);
   if (op.startsWith("phone.")) return sandboxHostErrorInfo(error);
   return sandboxHostErrorInfo(fromPortOrUnknown(error));
 }

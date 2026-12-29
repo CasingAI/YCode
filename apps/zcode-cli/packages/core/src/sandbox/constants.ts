@@ -22,6 +22,18 @@ export const SANDBOX_IMAGE_MAX_COUNT = 4;
 export const SANDBOX_IMAGE_MAX_INPUT_BYTES = 8 * 1024 * 1024;
 /** emitImage 允许的图片媒体类型。 */
 export const SANDBOX_IMAGE_ALLOWED_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+/** TinyImage 单张输入压缩字节上限（8 MB）。 */
+export const SANDBOX_TINY_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+/** TinyImage 单边尺寸上限。 */
+export const SANDBOX_TINY_IMAGE_MAX_DIMENSION = 8192;
+/** TinyImage 像素总数上限。 */
+export const SANDBOX_TINY_IMAGE_MAX_PIXELS = 16_000_000;
+/** OCR 放大倍数上限。 */
+export const SANDBOX_TINY_IMAGE_MAX_OCR_SCALE = 4;
+/** OCR 返回行数上限。 */
+export const SANDBOX_TINY_IMAGE_MAX_OCR_LINES = 2000;
+/** OCR 结果文本长度上限（UTF-16 码元）。 */
+export const SANDBOX_TINY_IMAGE_MAX_OCR_TEXT_LENGTH = 200_000;
 
 /** LocalStorage 落盘文件名（每会话目录下一文件）。 */
 export const SANDBOX_LOCAL_STORAGE_FILE_NAME = "local-storage.json";

@@ -13,7 +13,10 @@ import {
 import { createNodeFileSystemAdapter } from "@zcode/adapters/fs";
 import { createSqliteReadPort } from "@zcode/adapters/sqlite-read";
 import { createNodeWebFetchHttpClientAdapter } from "@zcode/adapters/http";
-import { createJimpImageProcessorAdapter } from "@zcode/adapters/image";
+import {
+  createJimpImageProcessorAdapter,
+  createTinyImageProcessorAdapter,
+} from "@zcode/adapters/image";
 import { createPopplerPdfDocumentAdapter } from "@zcode/adapters/pdf";
 import { createNodeSessionMailboxAdapter } from "@zcode/adapters/mailbox";
 import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
@@ -385,6 +388,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         videoCacheRootDir: join(storageRoot, "cli", "video-cache"),
       });
     const imageProcessorPort = options.imageProcessorPort ?? createJimpImageProcessorAdapter();
+    const tinyImagePort = options.tinyImagePort ?? createTinyImageProcessorAdapter();
     const messageEnabled = isMessageEnabled(options.env ?? process.env);
     const sessionMailboxPort =
       options.sessionMailboxPort ??
@@ -615,6 +619,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       fileSystemPort,
       httpClientPort,
       imageProcessorPort,
+      tinyImagePort,
       pdfDocumentPort,
       logger,
       mcpPort,
@@ -685,6 +690,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
                   fileSystemPort,
                   httpClientPort,
                   imageProcessorPort,
+                  tinyImagePort,
                   logger,
                   mcpPort,
                   // 父会话的 model factory：actor 与主 turn 从同一份 Registry 视图造 Model，
@@ -793,6 +799,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       httpClientPort,
       sqliteReadPort,
       imageProcessorPort,
+      tinyImagePort,
       pdfDocumentPort,
       artifactStore,
       contextSourcePort:
@@ -890,6 +897,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       configResult,
       eventSink: options.eventSink,
       imageProcessorPort,
+      tinyImagePort,
       pdfDocumentPort,
       logger,
       mcpPort,

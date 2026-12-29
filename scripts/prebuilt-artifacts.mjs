@@ -4,6 +4,7 @@ import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
 import { QUICKJS_WASM_FILE_NAME } from "../apps/zcode-cli/packages/cli/scripts/quickjs-wasm-bundle.mjs";
+import { TINY_IMAGE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/tiny-image-worker-bundle.mjs";
 import { resolveAgentBundlePaths } from "../packages/desktop/scripts/stage-agent-bundle.mjs";
 
 export function buildRequiredPrebuiltArtifacts({ repoRoot, desktopRoot, platformKey }) {
@@ -35,6 +36,10 @@ export function buildRequiredPrebuiltArtifacts({ repoRoot, desktopRoot, platform
     {
       label: "Sandbox QuickJS worker (bundled-agents)",
       path: join(agentBundlePaths.glmDir, SANDBOX_WORKER_BUNDLE_NAME),
+    },
+    {
+      label: "TinyImage worker (bundled-agents)",
+      path: join(agentBundlePaths.glmDir, TINY_IMAGE_WORKER_BUNDLE_NAME),
     },
     {
       label: "official plugin asset browser-use (bundled-agents)",

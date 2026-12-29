@@ -63,6 +63,7 @@ import type {
   HttpClientPort,
   SqliteReadPort,
   ImageProcessorPort,
+  SandboxTinyImagePort,
   PdfDocumentPort,
   InputDelivery,
   InputHistoryEntry,
@@ -191,6 +192,7 @@ export interface ZCodeAppOptions {
   /** 沙盒只读 SQLite 查询端口；缺省时 app 自建默认实现。 */
   sqliteReadPort?: SqliteReadPort;
   imageProcessorPort?: ImageProcessorPort;
+  tinyImagePort?: SandboxTinyImagePort;
   pdfDocumentPort?: PdfDocumentPort;
   artifactStore?: ToolArtifactStorePort;
   contextSourcePort?: ContextSourcePort;

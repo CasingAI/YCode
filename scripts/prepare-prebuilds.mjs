@@ -36,6 +36,7 @@ import { HISTORY_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages
 import { SQLITE_READ_LANE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sqlite-read-lane-worker-bundle.mjs";
 import { SANDBOX_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/sandbox-worker-bundle.mjs";
 import { QUICKJS_WASM_FILE_NAME } from "../apps/zcode-cli/packages/cli/scripts/quickjs-wasm-bundle.mjs";
+import { TINY_IMAGE_WORKER_BUNDLE_NAME } from "../apps/zcode-cli/packages/cli/scripts/tiny-image-worker-bundle.mjs";
 
 export { computeComponentSourceSha256, packComponentSourceAsArchive };
 
@@ -569,6 +570,13 @@ function stageRemoteAgentBundles() {
       );
     }
     copyFileSync(sandboxWorkerSource, join(glmDir, SANDBOX_WORKER_BUNDLE_NAME));
+    const tinyImageWorkerSource = join(dirname(cliBundlePath), TINY_IMAGE_WORKER_BUNDLE_NAME);
+    if (!existsSync(tinyImageWorkerSource)) {
+      throw new Error(
+        `[prepare-prebuilds] expected TinyImage worker missing: ${tinyImageWorkerSource}`,
+      );
+    }
+    copyFileSync(tinyImageWorkerSource, join(glmDir, TINY_IMAGE_WORKER_BUNDLE_NAME));
     const quickjsWasmSource = join(dirname(cliBundlePath), QUICKJS_WASM_FILE_NAME);
     if (!existsSync(quickjsWasmSource)) {
       throw new Error(
@@ -839,6 +847,7 @@ function buildReusableComponentRequiredPaths(componentId, platformKey) {
         HISTORY_READ_LANE_WORKER_BUNDLE_NAME,
         SQLITE_READ_LANE_WORKER_BUNDLE_NAME,
         SANDBOX_WORKER_BUNDLE_NAME,
+        TINY_IMAGE_WORKER_BUNDLE_NAME,
         ...remoteOfficialPluginRequiredPaths,
       ];
     case "bfs":

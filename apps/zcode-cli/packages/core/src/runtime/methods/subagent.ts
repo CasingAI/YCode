@@ -461,6 +461,7 @@ export function createDefaultSubagentPort(
             // WebSearch（全局已启用却不可见），执行侧也无端口可用。
             webSearchPort: this.webSearchPort,
             imageProcessorPort: deps.imageProcessorPort,
+            tinyImagePort: deps.tinyImagePort,
             pdfDocumentPort: deps.pdfDocumentPort,
             memoryRoot: persistentMemory?.rootDir,
             mcpPort: childMcpAccess.port,
