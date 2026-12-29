@@ -217,6 +217,8 @@ final class CaptureStreamServer {
       };
 
       try {
+        // 远程建立预览流前先退出屏保，避免预览停留在屏保画面。
+        service.dismissScreensaverForRemote(250);
         session = engine.start(config, listener);
       } catch (Throwable t) {
         Log.e(TAG, "start capture failed", t);

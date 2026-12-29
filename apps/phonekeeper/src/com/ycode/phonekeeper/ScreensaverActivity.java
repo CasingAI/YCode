@@ -3,9 +3,8 @@ package com.ycode.phonekeeper;
 import android.app.Activity;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Shader;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -15,14 +14,17 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
- * 充电时替代系统息屏显示的全屏屏保。
+ * 插电闲置达到系统屏幕超时后显示的低亮度屏保。
  *
- * HyperOS 的系统资源把 config_dreamsSupported 设为 false，系统设置里的「充电时启动屏保」
- * 在息屏超时后不会进入 DreamService，而是直接落到 Doze/AOD。因此由配套软件在插电息屏时
- * 自己拉起这个界面并保持屏幕常亮：设备持续可被互联服务发现，轻触一下即退出回到原界面，
- * 不出现锁屏/解锁页。
+ * HyperOS 关闭了系统 DreamService 的自动触发，因此由配套软件在确认是闲置超时息屏
+ * （而不是手动按电源键）时拉起本界面。纯黑底、低亮度、小字号时间与提示缓慢漂移，
+ * 避免 OLED 长时间停留在静态画面造成烧屏。屏保不覆盖安全锁屏；按电源键立即息屏，
+ * 轻触退出回到原界面。
  */
 public class ScreensaverActivity extends Activity {
   private static final String TAG = "YCodeScreensaver";
@@ -31,32 +33,37 @@ public class ScreensaverActivity extends Activity {
 
   private final Handler handler = new Handler(Looper.getMainLooper());
   private SaverView view;
-  private float phase = 0f;
+  private long startUptimeMs = 0;
 
   private final Runnable tick = new Runnable() {
     @Override public void run() {
-      phase += 0.025f;
-      if (view != null) {
-        view.setPhase(phase);
-      }
-      handler.postDelayed(this, 16);
+      if (view != null) view.update(System.currentTimeMillis(), SystemClock_elapsed());
+      handler.postDelayed(this, 1000);
     }
   };
+
+  private long SystemClock_elapsed() {
+    return android.os.SystemClock.uptimeMillis();
+  }
 
   @Override protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     Window window = getWindow();
-    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     if (Build.VERSION.SDK_INT >= 27) {
-      setShowWhenLocked(true);
       setTurnScreenOn(true);
     }
+    if (Build.VERSION.SDK_INT < 27) {
+      window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+    }
+    WindowManager.LayoutParams attrs = window.getAttributes();
+    attrs.screenBrightness = 0.06f;
+    window.setAttributes(attrs);
     view = new SaverView(this);
     setContentView(view);
     hideSystemBars();
     current = this;
+    startUptimeMs = SystemClock_elapsed();
   }
 
   private void hideSystemBars() {
@@ -103,6 +110,7 @@ public class ScreensaverActivity extends Activity {
   }
 
   @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+    KeepAwakeService.notifyUserActivity();
     // 抬起手指即退出屏保；吞掉全部触摸，避免误点到屏保下面的界面。
     if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
       Log.i(TAG, "touch dismiss");
@@ -115,7 +123,12 @@ public class ScreensaverActivity extends Activity {
     finish();
   }
 
-  /** 拔掉电源后由保活服务调用，关闭正在显示的屏保。 */
+  /** 屏保界面是否仍存在（包含息屏后已 onStop 但尚未 finish 的情况）。 */
+  public static boolean hasInstance() {
+    return current != null;
+  }
+
+  /** 息屏、拔电或远程操作前关闭正在显示的屏保。 */
   public static void finishIfShowing() {
     final ScreensaverActivity activity = current;
     if (activity == null) return;
@@ -129,22 +142,26 @@ public class ScreensaverActivity extends Activity {
   }
 
   private static final class SaverView extends View {
-    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private float phase = 0f;
+    private final Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final SimpleDateFormat clockFormat = new SimpleDateFormat("HH:mm", Locale.getDefault());
+    private long nowWallMs = System.currentTimeMillis();
+    private long elapsedMs = 0;
 
     SaverView(ScreensaverActivity context) {
       super(context);
-      textPaint.setColor(Color.WHITE);
-      textPaint.setTextAlign(Paint.Align.CENTER);
-      textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-      subPaint.setColor(0xFFB8C4FF);
-      subPaint.setTextAlign(Paint.Align.CENTER);
+      setBackgroundColor(Color.BLACK);
+      clockPaint.setColor(0xFFB8BEC8);
+      clockPaint.setTextAlign(Paint.Align.CENTER);
+      clockPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+      hintPaint.setColor(0xFF6B7078);
+      hintPaint.setTextAlign(Paint.Align.CENTER);
+      hintPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
     }
 
-    void setPhase(float value) {
-      phase = value;
+    void update(long wallMs, long elapsed) {
+      nowWallMs = wallMs;
+      elapsedMs = elapsed;
       invalidate();
     }
 
@@ -152,44 +169,21 @@ public class ScreensaverActivity extends Activity {
       super.onDraw(canvas);
       int w = getWidth();
       int h = getHeight();
-      float t = phase;
-
-      int top = Color.rgb(
-          10 + (int) (18 * (0.5f + 0.5f * Math.sin(t))),
-          14 + (int) (22 * (0.5f + 0.5f * Math.sin(t + 1.7f))),
-          36 + (int) (38 * (0.5f + 0.5f * Math.cos(t * 0.7f))));
-      int bottom = Color.rgb(
-          36 + (int) (28 * (0.5f + 0.5f * Math.cos(t * 0.8f))),
-          10 + (int) (10 * (0.5f + 0.5f * Math.sin(t * 0.6f))),
-          58 + (int) (34 * (0.5f + 0.5f * Math.sin(t))));
-      paint.setShader(new LinearGradient(0, 0, w, h, top, bottom, Shader.TileMode.CLAMP));
-      canvas.drawRect(0, 0, w, h, paint);
-      paint.setShader(null);
-
+      if (w <= 0 || h <= 0) return;
+      canvas.drawColor(Color.BLACK);
       float min = Math.min(w, h);
-      drawGlow(canvas, w * (0.5f + 0.32f * (float) Math.cos(t)),
-          h * (0.45f + 0.22f * (float) Math.sin(t * 1.3f)), min * 0.22f,
-          0x66FF4FD8);
-      drawGlow(canvas, w * (0.5f + 0.28f * (float) Math.cos(t * 0.8f + 2.1f)),
-          h * (0.5f + 0.24f * (float) Math.sin(t * 0.9f + 1.2f)), min * 0.18f,
-          0x663B82F6);
-      drawGlow(canvas, w * (0.5f + 0.26f * (float) Math.cos(t * 0.6f + 4.1f)),
-          h * (0.55f + 0.2f * (float) Math.sin(t * 1.1f + 3.4f)), min * 0.16f,
-          0x6622D3EE);
 
-      textPaint.setTextSize(min * 0.075f);
-      subPaint.setTextSize(min * 0.038f);
-      float cy = h * 0.5f;
-      canvas.drawText("YCode 屏保", w * 0.5f, cy, textPaint);
-      canvas.drawText("轻触屏幕继续", w * 0.5f, cy + min * 0.075f, subPaint);
-    }
+      // 时间与提示在中央区域缓慢漂移（约两分钟一个周期），避免 OLED 像素长期受力。
+      double t = (elapsedMs / 1000.0) * (Math.PI * 2.0 / 120.0);
+      float cx = w * 0.5f + (float) (Math.cos(t) * min * 0.10);
+      float cy = h * 0.46f + (float) (Math.sin(t * 1.3) * min * 0.10);
 
-    private void drawGlow(Canvas canvas, float x, float y, float radius, int color) {
-      paint.setColor(color);
-      paint.setMaskFilter(new android.graphics.BlurMaskFilter(radius * 0.55f,
-          android.graphics.BlurMaskFilter.Blur.NORMAL));
-      canvas.drawCircle(x, y, radius, paint);
-      paint.setMaskFilter(null);
+      clockPaint.setTextSize(min * 0.10f);
+      hintPaint.setTextSize(min * 0.028f);
+      String time = clockFormat.format(new Date(nowWallMs));
+      canvas.drawText(time, cx, cy, clockPaint);
+      canvas.drawText("YCode 屏保 · 轻触继续", cx,
+          cy + clockPaint.getTextSize() * 0.95f + hintPaint.getTextSize(), hintPaint);
     }
   }
 }

@@ -175,6 +175,8 @@ final class RawCaptureServer {
             continue;
           }
           try {
+            // 远程取原始画面前先退出屏保，避免把屏保画面当成手机当前界面。
+            service.dismissScreensaverForRemote(250);
             ScreenCaptureEngine.RawFrame frame = engine.captureRaw(barrierUs, timeoutMs);
             if (frame.rgba.length > MAX_FRAME_BYTES) {
               writeLine(out, "ERR frame_too_large");

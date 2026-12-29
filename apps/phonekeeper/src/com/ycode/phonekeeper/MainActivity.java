@@ -42,7 +42,6 @@ public class MainActivity extends Activity {
 
   @Override protected void onCreate(Bundle b) {
     super.onCreate(b);
-    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
     ScrollView sv = new ScrollView(this);
     sv.setBackgroundColor(Color.rgb(18, 20, 24));
     LinearLayout root = new LinearLayout(this);
@@ -76,7 +75,7 @@ public class MainActivity extends Activity {
     root.addView(rows);
 
     TextView note = new TextView(this);
-    note.setText("所有权限都可以在这里自动检测；未开启的项点右侧按钮去开启，返回后状态自动刷新。全部开启后，装好这个软件就不需要电脑再用 ADB 唤醒手机：插电息屏会自动进入屏保，轻触一下即可退出（无需解锁）；未插电息屏仍会自动点亮。");
+    note.setText("所有权限都可以在这里自动检测；未开启的项点右侧按钮去开启，返回后状态自动刷新。按电源键息屏后保持熄灭，不会被自动点亮；插电且无操作达到系统屏幕超时后进入低亮度屏保（轻触退出，避免 OLED 烧屏）；未插电息屏正常休眠；远程打开投屏或启动应用时才显式唤醒。");
     note.setTextColor(Color.rgb(170, 175, 185));
     note.setTextSize(13);
     note.setPadding(0, dp(18), 0, 0);
@@ -255,7 +254,7 @@ public class MainActivity extends Activity {
     addRow("受控启动应用", paired ? "已由电脑配对" : "未配对（安装时由电脑写入密钥）", paired, null, null);
 
     boolean all = notif && overlay && battery && autoOk && bgOk && lockShowOk;
-    summary.setText(all ? "权限已齐全，手机可由软件自动唤醒" : "还有权限未开启，请逐项开启");
+    summary.setText(all ? "权限已齐全，电源键正常息屏，插电闲置超时显示屏保" : "还有权限未开启，请逐项开启");
     summary.setTextColor(all ? Color.rgb(120, 220, 160) : Color.rgb(255, 180, 90));
   }
 
