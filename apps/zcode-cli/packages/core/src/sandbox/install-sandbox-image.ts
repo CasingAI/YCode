@@ -22,6 +22,8 @@ export interface SandboxImageEmitController {
   armBind(evalRequestId: number): void;
   /** evalCode 同步返回后调用：关闭绑定窗口，之后的调用拿不到绑定。 */
   disarmBind(): void;
+  /** 本次 eval 超出 4 张上限、未交付给主线程的图片张数（结算时读取）。 */
+  droppedFor(evalRequestId: number): number;
   /** eval 结算后调用：释放该 eval 的绑定 token。 */
   releaseEval(evalRequestId: number): void;
 }
@@ -32,7 +34,7 @@ export function installSandboxImage(
   reportError: (text: string) => void,
 ): SandboxImageEmitController {
   let armedEvalRequestId: number | undefined;
-  const bindings = new Map<string, { evalRequestId: number; count: number }>();
+  const bindings = new Map<string, { evalRequestId: number; count: number; dropped: number }>();
 
   using bindFn = vm.newFunction("__sandboxEmitBind", () => {
     if (armedEvalRequestId === undefined) {
@@ -41,10 +43,22 @@ export function installSandboxImage(
     const evalRequestId = armedEvalRequestId;
     armedEvalRequestId = undefined;
     const token = randomUUID();
-    bindings.set(token, { evalRequestId, count: 0 });
+    bindings.set(token, { evalRequestId, count: 0, dropped: 0 });
     return vm.newString(token);
   });
   vm.setProp(vm.global, "__sandboxEmitBind", bindFn);
+
+  using dropFn = vm.newFunction("__sandboxEmitDropped", (tokenArg) => {
+    const token = snapshotHostArg(vm, tokenArg);
+    const tokenValue = token.kind === "string" ? token.value : undefined;
+    const binding = tokenValue === undefined ? undefined : bindings.get(tokenValue);
+    if (!binding) {
+      throw new Error("emitImage binding is invalid or the evaluation has ended");
+    }
+    binding.dropped += 1;
+    return vm.undefined;
+  });
+  vm.setProp(vm.global, "__sandboxEmitDropped", dropFn);
 
   using emitFn = vm.newFunction("__sandboxEmitImage", (...args) => {
     const tokenArg = snapshotHostArg(vm, args[0]);
@@ -54,9 +68,9 @@ export function installSandboxImage(
       throw new Error("emitImage binding is invalid or the evaluation has ended");
     }
     if (binding.count >= SANDBOX_IMAGE_MAX_COUNT) {
-      throw new Error(
-        `emitImage supports at most ${SANDBOX_IMAGE_MAX_COUNT} images per evaluation`,
-      );
+      // 超限图片只计数丢弃，不中断脚本也不连同前 4 张一起失败。
+      binding.dropped += 1;
+      return vm.undefined;
     }
     const bytesArg = snapshotHostArg(vm, args[1]);
     const base64Arg = snapshotHostArg(vm, args[2]);
@@ -94,6 +108,13 @@ export function installSandboxImage(
     },
     disarmBind() {
       armedEvalRequestId = undefined;
+    },
+    droppedFor(evalRequestId) {
+      let dropped = 0;
+      for (const binding of bindings.values()) {
+        if (binding.evalRequestId === evalRequestId) dropped += binding.dropped;
+      }
+      return dropped;
     },
     releaseEval(evalRequestId) {
       for (const [token, binding] of bindings) {
@@ -160,7 +181,9 @@ const IMAGE_GUEST_BOOTSTRAP = `
     var used = 0;
     return function emitImage(image) {
       if (used >= MAX_COUNT) {
-        throw new Error("emitImage supports at most " + MAX_COUNT + " images per evaluation");
+        used += 1;
+        __sandboxEmitDropped(token);
+        return;
       }
       var parts = normalize(image);
       used += 1;

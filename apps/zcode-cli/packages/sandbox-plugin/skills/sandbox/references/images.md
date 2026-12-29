@@ -2,6 +2,8 @@
 
 Inside a `JSVM` eval, call `emitImage(image)` to hand pictures to the model. Images are delivered as image content blocks before the text result and do not count toward the 30_000-byte text budget. Chat tool cards and history do not show thumbnails.
 
+Images are opt-in: creating or operating on a `TinyImage`, returning it from the eval, or receiving `image` in phone action results does not automatically deliver it. Only explicit `emitImage` calls deliver pictures (at most 4 per eval). For OCR loops and long-list searches, return only text/coordinates and do not call `emitImage` inside the loop; emit at most one final confirmation image when needed. Extra calls beyond 4 do not throw and do not stop the script: the first 4 are delivered and the rest are counted in the dropped notice.
+
 `emitImage` belongs to the current eval. Call it while that eval is running; do not save it on globals for later `JSVM` calls. It returns `undefined`, so no `await` is needed.
 
 ## Accepted inputs
@@ -25,7 +27,7 @@ emitImage("data:image/png;base64,...");
 
 - Bad shape or mime type: throws `TypeError` synchronously.
 - One image whose original input exceeds 8 MB: throws `Error`.
-- More than 4 images in one eval: throws `Error`.
+- At most 4 images are delivered per eval; calls after the 4th are ignored without throwing, and the result reports how many were not delivered.
 - Catch validation errors inside the eval if you want the rest of the script to continue.
 - To crop, resize, or OCR an image before emitting it, use `TinyImage` (see `references/tiny-image.md`).
 

@@ -659,6 +659,55 @@ test("TinyImage.ocr：区域/缩放入参、结果规范化与错误/异常结�
   }
 });
 
+test("不显式 emitImage：TinyImage 构造/裁剪/缩放/OCR 不交付图片，也不请求模型规范化", async () => {
+  const sessionId = freshSession("sess_tiny_no_emit");
+  const { port } = fakeTinyImagePort();
+  const processor = fakeImageProcessor();
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    tinyImagePort: port,
+    imageProcessorPort: processor.port,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const image = await TinyImage.fromBytes(new Uint8Array([1, 2, 3]));
+      const cropped = await image.crop({ x: 0, y: 0, width: 10, height: 10 });
+      const resized = await image.resize({ width: 50 });
+      const ocr = await image.ocr();
+      return JSON.stringify({
+        text: ocr.text,
+        cropSize: [cropped.width, cropped.height],
+        resizedSize: [resized.width, resized.height],
+        bytes: Array.from(resized.bytes),
+        isImage: resized instanceof TinyImage,
+      });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    assert.deepEqual(JSON.parse(outcome.result.returnText ?? "{}"), {
+      text: "first\nsecond",
+      cropSize: [10, 10],
+      resizedSize: [50, 25],
+      bytes: [1, 2, 3],
+      isImage: true,
+    });
+    assert.equal(outcome.result.images, undefined);
+    assert.equal(outcome.result.imagesDropped, undefined);
+    assert.equal(processor.requests.length, 0);
+
+    const returned = await instance.eval(`
+      const image = await TinyImage.fromBytes(new Uint8Array([1, 2, 3]));
+      return image;
+    `);
+    assert.equal(returned.result.kind, "completed");
+    assert.equal(returned.result.images, undefined);
+    assert.equal(returned.result.imagesDropped, undefined);
+    assert.equal(processor.requests.length, 0);
+  } finally {
+    instance.dispose();
+  }
+});
+
 test("emitImage 直接接受 TinyImage：沿用格式与字节，原实例保持不变", async () => {
   const sessionId = freshSession("sess_tiny_emit");
   const { port, calls } = fakeTinyImagePort();

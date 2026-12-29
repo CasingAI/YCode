@@ -431,13 +431,14 @@ export class SandboxInstance {
     this.imageBuffers.delete(message.requestId);
     if (message.ok) {
       const images = buffer?.images ?? [];
+      const imagesDropped = (buffer?.dropped ?? 0) + (message.imagesDropped ?? 0);
       pending.resolve({
         alive: message.alive,
         result: {
           kind: "completed",
           ...(message.returnText === undefined ? {} : { returnText: message.returnText }),
           ...(images.length > 0 ? { images } : {}),
-          ...(buffer && buffer.dropped > 0 ? { imagesDropped: buffer.dropped } : {}),
+          ...(imagesDropped > 0 ? { imagesDropped } : {}),
           ...window,
         },
       });

@@ -116,7 +116,7 @@ test("emitImage 三种入参归一，经 ImageProcessorPort 按 Read 常量规�
   }
 });
 
-test("emitImage 同步校验：类型、data URL、空数据、mime、8MB 与每次 4 张上限", async () => {
+test("emitImage 同步校验：类型、data URL、空数据、mime、8MB；超限调用不抛错", async () => {
   const sessionId = freshSession("sess_sandbox_img_validate");
   const fake = fakeImageProcessor();
   const instance = await createInstance(sessionId, fake.port);
@@ -133,6 +133,7 @@ test("emitImage 同步校验：类型、data URL、空数据、mime、8MB 与每
       errors.push(capture(() => emitImage(new Uint8Array(${8 * 1024 * 1024 + 1}))));
       for (let i = 0; i < 4; i += 1) emitImage(new Uint8Array([i + 1]));
       errors.push(capture(() => emitImage(new Uint8Array([9]))));
+      errors.push(capture(() => emitImage(new Uint8Array([10]))));
       return errors.join("\\n");
     `);
     assert.equal(outcome.result.kind, "completed");
@@ -144,9 +145,52 @@ test("emitImage 同步校验：类型、data URL、空数据、mime、8MB 与每
     assert.match(lines[2] ?? "", /^TypeError: emitImage image data is empty/);
     assert.match(lines[3] ?? "", /^TypeError: emitImage supports image\/png/);
     assert.match(lines[4] ?? "", /^Error: emitImage image exceeds 8 MB/);
-    assert.match(lines[5] ?? "", /^Error: emitImage supports at most 4 images/);
+    assert.equal(lines[5], "ok");
+    assert.equal(lines[6], "ok");
     assert.equal(outcome.result.images?.length, 4);
-    assert.equal(outcome.result.imagesDropped, undefined);
+    assert.equal(outcome.result.imagesDropped, 2);
+    assert.equal(fake.requests.length, 4);
+  } finally {
+    instance.dispose();
+  }
+});
+
+test("emitImage 超过 4 张：循环 100 次不中断，前 4 张交付、其余计 dropped 并提示模型", async () => {
+  const sessionId = freshSession("sess_sandbox_img_overflow");
+  const fake = fakeImageProcessor();
+  const instance = await createInstance(sessionId, fake.port);
+  try {
+    const outcome = await instance.eval(`
+      for (let i = 0; i < 100; i += 1) emitImage(new Uint8Array([i, 1]));
+      return "done";
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    assert.equal(outcome.result.returnText, "done");
+    assert.deepEqual(outcome.result.images, [
+      { base64: b64([0, 1]), mimeType: "image/png" },
+      { base64: b64([1, 1]), mimeType: "image/png" },
+      { base64: b64([2, 1]), mimeType: "image/png" },
+      { base64: b64([3, 1]), mimeType: "image/png" },
+    ]);
+    assert.equal(outcome.result.imagesDropped, 96);
+    assert.equal(fake.requests.length, 4);
+
+    const content = sandboxToolEntry.formatModelContent?.({
+      status: "success",
+      returnText: outcome.result.returnText,
+      console: "",
+      images: outcome.result.images,
+      imagesDropped: outcome.result.imagesDropped,
+    });
+    assert.ok(Array.isArray(content));
+    assert.equal(content.length, 5);
+    const textBlock = content[content.length - 1];
+    assert.equal(textBlock?.type, "text");
+    assert.match(
+      textBlock?.type === "text" ? textBlock.text : "",
+      /\[emitImage\] 96 image\(s\) could not be delivered\./,
+    );
   } finally {
     instance.dispose();
   }

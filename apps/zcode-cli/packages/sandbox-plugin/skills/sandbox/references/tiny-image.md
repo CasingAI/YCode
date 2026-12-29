@@ -50,6 +50,27 @@ const { text, lines, width, height } = await image.ocr();
 - No pixel readback, drawing, filters, rotation, color sampling, or URL/file loading exists.
 - JPEG and WebP crop/resize re-encode at quality 90; PNG is lossless.
 
+## Images and OCR loops
+
+`TinyImage` construction, `crop`, `resize`, `ocr`, and phone action results stay inside the sandbox. They are **never sent to the model automatically**: only an explicit `emitImage(image)` call delivers pictures, up to 4 per eval. Do not call `emitImage` inside an OCR/search loop. For a long list, process each screenshot for OCR, keep only the recognized text/boxes or matches you need, let each image go out of scope, and return a text summary or hit coordinates:
+
+```js
+const hits = [];
+for (let i = 0; i < 40; i++) {
+  const shot = await phone.screenshot();
+  const { text, lines } = await shot.image.ocr();
+  const match = lines.find((line) => line.text.includes("目标文字"));
+  if (match) {
+    hits.push({ page: i, text, box: match.box });
+    break;
+  }
+  // move/scroll for the next page, then capture the next screenshot
+}
+return hits; // no image blocks delivered
+```
+
+If you actually need the model to see one final screen or region for visual confirmation, call `emitImage` once outside the loop on that single final image (or a crop of it). Never emit one image per scroll, step, or action.
+
 ## Use with phone screenshots
 
 Phone action results return a `TinyImage` directly in `image`:
@@ -58,7 +79,6 @@ Phone action results return a `TinyImage` directly in `image`:
 const list = await devices();
 const phone = await new Phone(list[0].hash);
 const shot = await phone.screenshot();
-emitImage(shot.image);
 
 const { text, lines, width, height } = await shot.image.ocr();
 const title = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 240 });
@@ -101,9 +121,15 @@ try {
 ```js
 const shot = await phone.screenshot();
 const topBar = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 300 });
-emitImage(topBar);
 const { text } = await topBar.ocr();
-return text;
+return text; // OCR only: no image delivered
+```
+
+```js
+const shot = await phone.screenshot();
+const topBar = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 300 });
+emitImage(topBar); // explicit visual confirmation: at most one final image
+return "top bar captured";
 ```
 
 Do not invent methods or properties not listed here.

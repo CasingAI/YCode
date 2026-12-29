@@ -169,7 +169,7 @@ sequenceDiagram
 5. **滑动**：`swipe(from, to)` 校验两个句柄同设备同分辨率，发送 `input(swipe)`、`pointer-move(to)` 后以屏障采集。
 6. **其余动作**：`typeText`/`pressKey`/`nav` 走 `input` + 屏障 `capture`；`pressKey` 越界键名被拒；`startApp` 先 `start-app` 再无屏障 `capture`；`recentApps` 返回 `[{name, package}]`；`screenshot` 直接 `capture`。
 7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`recent-apps`/`request-idr` 与其余受限命令一样由 daemon 校验 owner；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
-8. **图片交付**：动作返回的 `image` 是 `TinyImage`（属性只读且冻结，`bytes` 为副本），直接传给 `emitImage(image)` 时按当前 PNG 字节不重编码交付；可再对其 `ocr()` / `crop()` / `resize()`，原实例不变。
+8. **图片交付**：动作返回的 `image` 是 `TinyImage`（属性只读且冻结，`bytes` 为副本），只有显式传给 `emitImage(image)` 时才交付，且按当前 PNG 字节不重编码；不主动发图时动作图片与 OCR 循环结果都不进入模型图片交付；可再对其 `ocr()` / `crop()` / `resize()`，原实例不变。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
 10. **自动拉起**：命令遇到 `PHONE_DAEMON_UNAVAILABLE` 且环境变量存在时，宿主先拉起再重试原命令一次，`devices()` 最终返回设备列表；并发命令共用同一次拉起（串行锁），锁内探测可达时不重复 spawn。`PHONE_DAEMON_PROTOCOL` 不触发拉起；默认拉起命令为 `mcl mirror-serve`（不传宽高，默认 360×800）。
 11. **无二进制回退**：`ZCODE_PHONE_CONNECT_BINARY` 缺失时不尝试 spawn，错误与旧版一致（提示在桌面端打开手机互联面板）。

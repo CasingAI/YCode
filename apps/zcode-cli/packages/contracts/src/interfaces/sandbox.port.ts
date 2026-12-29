@@ -42,7 +42,7 @@ export type SandboxEvalResult =
       consoleTruncated: boolean;
       /** 本次调用经 emitImage 交付的图片（按调用顺序；仅成功结果携带）。 */
       images?: SandboxImage[];
-      /** 规范化失败/宿主缺席被丢弃的图片张数。 */
+      /** 超限/规范化失败/宿主缺席被丢弃的图片张数。 */
       imagesDropped?: number;
     }
   | {

@@ -42,9 +42,27 @@ interface RuntimeEvents {
 
 const CONSOLE_METHODS = ["log", "info", "warn", "error", "debug"] as const;
 
+interface WrapperSourceMap {
+  /** 包装器在提交源码前引入的整行偏移。 */
+  lineOffset: number;
+  /** 包装器在源码第一行前引入的列偏移（同一行时生效）。 */
+  firstLineColumnOffset: number;
+}
+
+const STATEMENT_WRAPPER_PREFIX = ";(async (emitImage) => { ";
+const EXPRESSION_WRAPPER_PREFIX = ";(async (emitImage) => { return (\n";
+const STATEMENT_SOURCE_MAP: WrapperSourceMap = {
+  lineOffset: 0,
+  firstLineColumnOffset: STATEMENT_WRAPPER_PREFIX.length,
+};
+const EXPRESSION_SOURCE_MAP: WrapperSourceMap = {
+  lineOffset: 1,
+  firstLineColumnOffset: 0,
+};
+
 type EvalSettlement =
   | { kind: "settled"; alive: boolean; ok: boolean; returnText?: string; error?: { code: string; message: string } }
-  | { kind: "parseError"; error: unknown };
+  | { kind: "parseError"; error: unknown; sourceMap: WrapperSourceMap };
 
 export class SandboxWorkerRuntime {
   private vm: QuickJS | null = null;
@@ -95,49 +113,58 @@ export class SandboxWorkerRuntime {
     mode: "model" | "user",
     cwd?: string,
   ): Promise<SandboxWorkerEvalResultMessage> {
-    const vm = this.vm;
-    // cwd 每次现读由主线程下发，执行源码前刷新；用户 eval 的表达式/语句两次
-    // 尝试共用同一次刷新。undefined 即清空槽位（无 FS 宿主）。
-    if (!this.disposed && vm) {
-      try {
-        setSandboxProcessCwd(vm, cwd);
-      } catch {
-        // 刷新失败不阻断本次执行；cwd() 会按槽位现状返回或抛错。
+    try {
+      const vm = this.vm;
+      // cwd 每次现读由主线程下发，执行源码前刷新；用户 eval 的表达式/语句两次
+      // 尝试共用同一次刷新。undefined 即清空槽位（无 FS 宿主）。
+      if (!this.disposed && vm) {
+        try {
+          setSandboxProcessCwd(vm, cwd);
+        } catch {
+          // 刷新失败不阻断本次执行；cwd() 会按槽位现状返回或抛错。
+        }
       }
-    }
-    const source = rewriteSandboxImports(code);
-    // 每次 eval 的 emitImage 在启动同步窗口绑定到本 eval id（闭包随 wrapper
-    // 参数传入 guest），await/定时器续体仍归属原 eval，交错调用不串图。
-    const emitArg = "globalThis.__sandboxMakeEmit(__sandboxEmitBind())";
-    if (mode === "model") {
-      return this.toResultMessage(
-        requestId,
-        await this.runWrapped(
+      const source = rewriteSandboxImports(code);
+      // 每次 eval 的 emitImage 在启动同步窗口绑定到本 eval id（闭包随 wrapper
+      // 参数传入 guest），await/定时器续体仍归属原 eval，交错调用不串图。
+      const emitArg = "globalThis.__sandboxMakeEmit(__sandboxEmitBind())";
+      if (mode === "model") {
+        return this.toResultMessage(
           requestId,
-          `;(async (emitImage) => { ${source} })(${emitArg})`,
-        ),
+          await this.runWrapped(
+            requestId,
+            `${STATEMENT_WRAPPER_PREFIX}${source} })(${emitArg})`,
+            STATEMENT_SOURCE_MAP,
+          ),
+        );
+      }
+      const expression = await this.runWrapped(
+        requestId,
+        `${EXPRESSION_WRAPPER_PREFIX}${source}\n) })(${emitArg})`,
+        EXPRESSION_SOURCE_MAP,
       );
+      if (expression.kind === "settled") {
+        return this.toResultMessage(requestId, expression);
+      }
+      if (!isSandboxSyntaxError(expression.error)) {
+        return this.toResultMessage(requestId, {
+          kind: "settled",
+          alive: true,
+          ok: false,
+          error: normalizeSandboxError(expression.error, expression.sourceMap, {
+            includeColumn: false,
+          }),
+        });
+      }
+      const statement = await this.runWrapped(
+        requestId,
+        `${STATEMENT_WRAPPER_PREFIX}${source} })(${emitArg})`,
+        STATEMENT_SOURCE_MAP,
+      );
+      return this.toResultMessage(requestId, statement);
+    } finally {
+      this.imageEmit?.releaseEval(requestId);
     }
-    const expression = await this.runWrapped(
-      requestId,
-      `;(async (emitImage) => { return (\n${source}\n) })(${emitArg})`,
-    );
-    if (expression.kind === "settled") {
-      return this.toResultMessage(requestId, expression);
-    }
-    if (!isSandboxSyntaxError(expression.error)) {
-      return this.toResultMessage(requestId, {
-        kind: "settled",
-        alive: true,
-        ok: false,
-        error: normalizeSandboxError(expression.error),
-      });
-    }
-    const statement = await this.runWrapped(
-      requestId,
-      `;(async (emitImage) => { ${source} })(${emitArg})`,
-    );
-    return this.toResultMessage(requestId, statement);
   }
 
   dispose(): void {
@@ -165,6 +192,8 @@ export class SandboxWorkerRuntime {
     requestId: number,
     settlement: EvalSettlement,
   ): SandboxWorkerEvalResultMessage {
+    const imagesDropped = this.imageEmit?.droppedFor(requestId) ?? 0;
+    const droppedPayload = imagesDropped > 0 ? { imagesDropped } : {};
     if (settlement.kind === "parseError") {
       return {
         ...this.identity,
@@ -172,7 +201,10 @@ export class SandboxWorkerRuntime {
         requestId,
         alive: true,
         ok: false,
-        error: normalizeSandboxError(settlement.error),
+        error: normalizeSandboxError(settlement.error, settlement.sourceMap, {
+          includeColumn: false,
+        }),
+        ...droppedPayload,
         ...this.heapBytesPayload(),
       };
     }
@@ -184,6 +216,7 @@ export class SandboxWorkerRuntime {
       ok: settlement.ok,
       ...(settlement.returnText !== undefined ? { returnText: settlement.returnText } : {}),
       ...(settlement.error !== undefined ? { error: settlement.error } : {}),
+      ...droppedPayload,
       ...this.heapBytesPayload(),
     };
   }
@@ -200,6 +233,7 @@ export class SandboxWorkerRuntime {
   private async runWrapped(
     requestId: number,
     wrapped: string,
+    sourceMap: WrapperSourceMap,
   ): Promise<EvalSettlement> {
     const vm = this.vm;
     if (this.disposed || !vm) {
@@ -216,7 +250,7 @@ export class SandboxWorkerRuntime {
     try {
       settlement = vm.evalCode(wrapped, "<sandbox>");
     } catch (error) {
-      return { kind: "parseError", error };
+      return { kind: "parseError", error, sourceMap };
     } finally {
       this.imageEmit?.disarmBind();
     }
@@ -227,7 +261,7 @@ export class SandboxWorkerRuntime {
       const outcome = await vm.resolvePromise(settlement);
       vm.executePendingJobs();
       if ("error" in outcome) {
-        const error = normalizeSandboxErrorValue(vm, outcome.error);
+        const error = normalizeSandboxErrorValue(vm, outcome.error, sourceMap);
         outcome.error.dispose();
         return { kind: "settled", alive: true, ok: false, error };
       }
@@ -245,7 +279,7 @@ export class SandboxWorkerRuntime {
         kind: "settled",
         alive: false,
         ok: false,
-        error: normalizeSandboxError(error),
+        error: normalizeSandboxError(error, sourceMap),
       };
     } finally {
       try {
@@ -253,7 +287,6 @@ export class SandboxWorkerRuntime {
       } catch {
         // dispose 幂等：VM 已坏时释放失败不掩盖本次结果。
       }
-      this.imageEmit?.releaseEval(requestId);
     }
   }
 
@@ -462,9 +495,21 @@ function stringifySandboxArg(vm: QuickJS, handle: JSValueHandle): string {
   return text === undefined ? "undefined" : text;
 }
 
-function normalizeSandboxError(error: unknown): { code: string; message: string } {
+function normalizeSandboxError(
+  error: unknown,
+  sourceMap?: WrapperSourceMap,
+  options: { includeColumn?: boolean } = {},
+): { code: string; message: string } {
   if (error instanceof Error) {
-    return { code: error.name || "Error", message: error.message || String(error) };
+    return {
+      code: error.name || "Error",
+      message: withSourceLocation(
+        error.message || String(error),
+        error.stack,
+        sourceMap,
+        options.includeColumn ?? true,
+      ),
+    };
   }
   return { code: "Error", message: String(error) };
 }
@@ -473,18 +518,52 @@ function isSandboxSyntaxError(error: unknown): boolean {
   return error instanceof Error && error.name === "SyntaxError";
 }
 
+const SANDBOX_STACK_LOCATION = /<sandbox>:(\d+):(\d+)/;
+
+// 报错位置映射回提交源码：去掉包装器引入的行/列偏移，AI 才能直接定位。
+function withSourceLocation(
+  message: string,
+  stack: string | undefined,
+  sourceMap: WrapperSourceMap | undefined,
+  includeColumn: boolean,
+): string {
+  if (sourceMap === undefined || stack === undefined) return message;
+  const match = SANDBOX_STACK_LOCATION.exec(stack);
+  if (!match) return message;
+  const guestLine = Number(match[1]);
+  const guestColumn = Number(match[2]);
+  const line = guestLine - sourceMap.lineOffset;
+  if (!Number.isInteger(line) || line < 1) return message;
+  if (!includeColumn) return `${message} (at line ${line})`;
+  // QuickJS 对包装源码第一行的列号按 0 起始的绝对偏移给出，其余行按 1 起始列号给出；
+  // 第一行需补回包装前缀并转成 1 起始，否则首行报错会算成第 0 列。
+  const column =
+    sourceMap.lineOffset === 0 && guestLine === 1
+      ? guestColumn - sourceMap.firstLineColumnOffset + 1
+      : guestColumn;
+  if (!Number.isInteger(column) || column < 1) return message;
+  return `${message} (at line ${line}, column ${column})`;
+}
+
 function normalizeSandboxErrorValue(
   vm: QuickJS,
   handle: JSValueHandle,
+  sourceMap: WrapperSourceMap,
 ): { code: string; message: string } {
   try {
     const dumped = vm.dump(handle);
-    if (dumped instanceof Error) return { code: dumped.name || "Error", message: dumped.message };
+    if (dumped instanceof Error) {
+      return {
+        code: dumped.name || "Error",
+        message: withSourceLocation(dumped.message, dumped.stack, sourceMap, true),
+      };
+    }
     if (typeof dumped === "object" && dumped !== null) {
       const record = dumped as Record<string, unknown>;
       const message = typeof record.message === "string" ? record.message : String(dumped);
       const code = typeof record.name === "string" ? record.name : "Error";
-      return { code, message };
+      const stack = typeof record.stack === "string" ? record.stack : undefined;
+      return { code, message: withSourceLocation(message, stack, sourceMap, true) };
     }
     return { code: "Error", message: String(dumped) };
   } catch {

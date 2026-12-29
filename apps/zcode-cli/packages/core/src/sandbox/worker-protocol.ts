@@ -174,6 +174,8 @@ export interface SandboxWorkerEvalResultMessage extends SandboxWorkerIdentity {
   ok: boolean;
   returnText?: string;
   error?: { code: string; message: string };
+  /** 本次 eval 超过 4 张上限、未送往主线程的图片张数。 */
+  imagesDropped?: number;
   heapBytes?: number;
 }
 
@@ -237,7 +239,11 @@ export function isSandboxWorkerOutboundMessage(
     case "local-storage":
       return isRecord(message.change) && typeof message.change.op === "string";
     case "eval-result":
-      return typeof message.requestId === "number" && typeof message.alive === "boolean";
+      return (
+        typeof message.requestId === "number" &&
+        typeof message.alive === "boolean" &&
+        (message.imagesDropped === undefined || typeof message.imagesDropped === "number")
+      );
     case "host-call":
       return (
         typeof message.requestId === "number" &&

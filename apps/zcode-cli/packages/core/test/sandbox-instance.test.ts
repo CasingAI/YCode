@@ -136,6 +136,75 @@ test("语法错与未接住抛错：调用失败，活实例留下", async () =>
   }
 });
 
+test("失败消息附带提交源码的行列号：运行时、首行、异步、语法错、用户回退", async () => {
+  const instance = await SandboxInstance.create();
+  try {
+    const single = await instance.eval("null.x;");
+    assert.equal(single.result.kind, "failed");
+    if (single.result.kind !== "failed") return;
+    assert.equal(single.result.error.code, "TypeError");
+    assert.equal(
+      single.result.error.message,
+      "cannot read property 'x' of null (at line 1, column 1)",
+    );
+
+    const indented = await instance.eval("let a = 1; null.x;");
+    assert.equal(indented.result.kind, "failed");
+    if (indented.result.kind !== "failed") return;
+    assert.match(indented.result.error.message, /\(at line 1, column 12\)$/);
+
+    const multiline = await instance.eval("\nlet a = 1;\nnull.x;");
+    assert.equal(multiline.result.kind, "failed");
+    if (multiline.result.kind !== "failed") return;
+    assert.match(multiline.result.error.message, /\(at line 3, column 1\)$/);
+
+    const syntax = await instance.eval("const a = 1;\nconst b = ;");
+    assert.equal(syntax.result.kind, "failed");
+    if (syntax.result.kind !== "failed") return;
+    assert.equal(syntax.result.error.code, "SyntaxError");
+    assert.match(syntax.result.error.message, /\(at line 2\)$/);
+    assert.doesNotMatch(syntax.result.error.message, /column/);
+
+    const asyncError = await instance.eval(
+      "await Promise.resolve();\nthrow new Error('async boom');",
+    );
+    assert.equal(asyncError.result.kind, "failed");
+    if (asyncError.result.kind !== "failed") return;
+    assert.equal(asyncError.result.error.message, "async boom (at line 2, column 11)");
+
+    const nested = await instance.eval(
+      "async function f() {\n  throw new Error('nested');\n}\nawait f();",
+    );
+    assert.equal(nested.result.kind, "failed");
+    if (nested.result.kind !== "failed") return;
+    assert.equal(nested.result.error.message, "nested (at line 2, column 13)");
+
+    const nonError = await instance.eval("throw 'plain boom';");
+    assert.equal(nonError.result.kind, "failed");
+    if (nonError.result.kind !== "failed") return;
+    assert.equal(nonError.result.error.code, "Error");
+    assert.equal(nonError.result.error.message, "plain boom");
+
+    const userStatement = await instance.evalUser("const a = 1;\nnull.x;");
+    assert.equal(userStatement.result.kind, "failed");
+    if (userStatement.result.kind !== "failed") return;
+    assert.match(userStatement.result.error.message, /\(at line 2, column 1\)$/);
+
+    const userExpression = await instance.evalUser("(() => {\n  null.x;\n})()");
+    assert.equal(userExpression.result.kind, "failed");
+    if (userExpression.result.kind !== "failed") return;
+    assert.match(userExpression.result.error.message, /\(at line 2, column 3\)$/);
+
+    const userSyntax = await instance.evalUser("const a = 1;\nconst b = ;");
+    assert.equal(userSyntax.result.kind, "failed");
+    if (userSyntax.result.kind !== "failed") return;
+    assert.equal(userSyntax.result.error.code, "SyntaxError");
+    assert.match(userSyntax.result.error.message, /\(at line 2\)$/);
+  } finally {
+    instance.dispose();
+  }
+});
+
 // -----------------------------------------------
 // console 环：收集、窗口增量、定时器交错
 // -----------------------------------------------

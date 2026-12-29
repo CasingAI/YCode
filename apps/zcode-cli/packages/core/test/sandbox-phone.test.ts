@@ -32,23 +32,28 @@ function b64(bytes: number[]): string {
   return Buffer.from(bytes).toString("base64");
 }
 
-function fakeImageProcessor(): ImageProcessorPort {
-  return {
+function fakeImageProcessor(): { port: ImageProcessorPort; requests: unknown[] } {
+  const requests: unknown[] = [];
+  const port: ImageProcessorPort = {
     resizeToFit: async (request) => ({
       data: request.data,
       mediaType: request.mediaType,
       resized: false,
     }),
-    prepareForModel: async (request) => ({
-      data: request.data,
-      mediaType: request.mediaType,
-      resized: false,
-      compressed: false,
-      originalSizeBytes: request.data.byteLength,
-      strategy: "original" as const,
-      transformedSizeBytes: request.data.byteLength,
-    }),
+    prepareForModel: async (request) => {
+      requests.push(request);
+      return {
+        data: request.data,
+        mediaType: request.mediaType,
+        resized: false,
+        compressed: false,
+        originalSizeBytes: request.data.byteLength,
+        strategy: "original" as const,
+        transformedSizeBytes: request.data.byteLength,
+      };
+    },
   };
+  return { port, requests };
 }
 
 function fakeTinyImagePort(width = 360, height = 640): SandboxTinyImagePort {
@@ -637,7 +642,7 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
   const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
     sessionId,
     phoneHost: host,
-    imageProcessorPort: fakeImageProcessor(),
+    imageProcessorPort: fakeImageProcessor().port,
     tinyImagePort: fakeTinyImagePort(),
   });
   try {
@@ -744,6 +749,47 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
       daemon.commands.filter((command) => command.command === "lease-release").length,
       1,
     );
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});
+
+test("JSVM guest：手机动作与 OCR 不自动发图，不触发模型图片规范化", async () => {
+  const daemon = createFakePhoneDaemon({ pngBytes: [1, 2, 3] });
+  const sessionId = freshSession("sess_phone_no_auto_emit");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const processor = fakeImageProcessor();
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+    imageProcessorPort: processor.port,
+    tinyImagePort: fakeTinyImagePort(),
+  });
+  try {
+    const outcome = await instance.eval(`
+      const list = await devices();
+      const phone = await new Phone(list[0].hash);
+      const moved = await phone.movePointer(10, 20);
+      for (let i = 0; i < 5; i += 1) {
+        const clicked = await phone.clickPointer(moved.position);
+        await clicked.image.ocr();
+      }
+      const shot = await phone.screenshot();
+      const ocr = await shot.image.ocr();
+      await phone.stop();
+      return ocr.text;
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    assert.equal(outcome.result.returnText, "");
+    assert.equal(outcome.result.images, undefined);
+    assert.equal(outcome.result.imagesDropped, undefined);
+    assert.equal(processor.requests.length, 0);
+    assert.equal(daemon.owner, undefined);
   } finally {
     instance.dispose();
     host.dispose();
