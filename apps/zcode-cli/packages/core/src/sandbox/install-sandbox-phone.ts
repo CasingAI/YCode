@@ -115,6 +115,49 @@ const PHONE_GUEST_BOOTSTRAP = `
       };
     });
   }
+  function requireSettingsPatch(value) {
+    var prototype = value !== null && typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+    if (
+      value === null ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      (prototype !== Object.prototype && prototype !== null)
+    ) {
+      var error = new TypeError("settings patch must be a non-null, non-array JSON object");
+      error.code = "PHONE_INVALID_ARGUMENT";
+      throw error;
+    }
+    return value;
+  }
+  function readSettingsReply(raw) {
+    var malformed = function () {
+      var error = new Error("phone host returned malformed settings");
+      error.code = "PHONE_COMMAND_FAILED";
+      return error;
+    };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw malformed();
+    var settings = raw.settings;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw malformed();
+    var boolKeys = ["aiTakeover.dimScreen", "aiTakeover.silenceAllSounds"];
+    var percentKeys = ["aiTakeover.screenBrightnessPercent", "aiTakeover.soundVolumePercent"];
+    var keys = Object.keys(settings);
+    if (keys.length !== 4) throw malformed();
+    for (var i = 0; i < boolKeys.length; i++) {
+      var boolKey = boolKeys[i];
+      if (!Object.prototype.hasOwnProperty.call(settings, boolKey) || typeof settings[boolKey] !== "boolean") {
+        throw malformed();
+      }
+    }
+    for (var j = 0; j < percentKeys.length; j++) {
+      var percentKey = percentKeys[j];
+      if (!Object.prototype.hasOwnProperty.call(settings, percentKey)) throw malformed();
+      var percent = settings[percentKey];
+      if (typeof percent !== "number" || !isFinite(percent) || Math.floor(percent) !== percent || percent < 0 || percent > 100) {
+        throw malformed();
+      }
+    }
+    return settings;
+  }
   function requirePosition(value) {
     if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value)) {
       throw new TypeError("position must be a string returned by movePointer()");
@@ -190,7 +233,11 @@ const PHONE_GUEST_BOOTSTRAP = `
   Phone.prototype._call = function (method, buildArgs) {
     var self = this;
     return this._ready.then(function () {
-      if (self._closed) throw new Error("Phone control has been released");
+      if (self._closed) {
+        var released = new Error("Phone control has been released");
+        released.code = "PHONE_NO_LEASE";
+        throw released;
+      }
       var args = typeof buildArgs === "function" ? buildArgs() : buildArgs;
       return __sandboxPhoneAction(self._token, method, JSON.stringify(args || [])).then(function (raw) {
         return JSON.parse(raw);
@@ -255,6 +302,14 @@ const PHONE_GUEST_BOOTSTRAP = `
     return this._call("recentApps", []).then(function (raw) {
       return Array.isArray(raw.apps) ? raw.apps : [];
     });
+  };
+  Phone.prototype.getSettings = function () {
+    return this._call("getSettings", []).then(readSettingsReply);
+  };
+  Phone.prototype.updateSettings = function (patch) {
+    return this._call("updateSettings", function () {
+      return [requireSettingsPatch(patch)];
+    }).then(readSettingsReply);
   };
   Phone.prototype.screenshot = function () {
     return this._call("screenshot", []).then(makeImageResult);

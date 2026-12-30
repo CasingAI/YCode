@@ -869,7 +869,7 @@ fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
 ///
 /// `client` identifies the caller for lease ownership; all control-plane
 /// commands may carry it and default to `"default"` when omitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirrorRequest {
     /// Calling client id (optional on the wire).
     pub client: Option<String>,
@@ -1834,7 +1834,7 @@ fn pump_companion(
 }
 
 /// One control-plane request from a local client (the `YCode` host).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MirrorCommand {
     /// Report session, stream and ring state.
     Status,
@@ -1877,6 +1877,10 @@ pub enum MirrorCommand {
     ApplyStreamConfig(StreamConfig),
     /// 恢复默认画面参数。
     ResetStreamConfig,
+    /// Read the paired phone companion settings JSON.
+    GetSettings,
+    /// Submit a partial settings patch to the paired phone companion.
+    UpdateSettings(Value),
     /// Stop the daemon.
     Shutdown,
 }
@@ -2652,6 +2656,16 @@ impl MirrorCommand {
             }
             "recent-apps" => Ok(Self::RecentApps),
             "request-idr" => Ok(Self::RequestIdr),
+            "get-settings" => Ok(Self::GetSettings),
+            "update-settings" => {
+                let patch = value
+                    .get("patch")
+                    .ok_or_else(|| "missing patch".to_owned())?;
+                if !patch.is_object() {
+                    return Err("update-settings patch must be a JSON object".to_owned());
+                }
+                Ok(Self::UpdateSettings(patch.clone()))
+            }
             "apply-stream-config" => {
                 let field_u32 = |key: &str| -> Result<u32, String> {
                     value
@@ -2774,6 +2788,10 @@ impl MirrorCommand {
             }
             Self::RecentApps => json!({"command": "recent-apps"}).to_string(),
             Self::RequestIdr => json!({"command": "request-idr"}).to_string(),
+            Self::GetSettings => json!({"command": "get-settings"}).to_string(),
+            Self::UpdateSettings(patch) => {
+                json!({"command": "update-settings", "patch": patch}).to_string()
+            }
             Self::ApplyStreamConfig(config) => json!({
                 "command": "apply-stream-config",
                 "width": config.width,
@@ -3011,6 +3029,9 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     let start_raw = Arc::clone(&raw);
     let session_alive = Arc::new(AtomicBool::new(false));
     let start_alive = Arc::clone(&session_alive);
+    // 当前投屏会话的手机地址：接管通知线程只按租约归属与这个地址驱动手机。
+    let session_phone_ip: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
+    let start_phone_ip = Arc::clone(&session_phone_ip);
     let start_config = Arc::clone(&stream_config);
     let start_suppress = Arc::clone(&suppress_wfd);
     let start_stream_size = Arc::clone(&stream_size);
@@ -3040,6 +3061,9 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
             {
                 return busy;
             }
+            if start_alive.load(Ordering::SeqCst) {
+                *start_phone_ip.lock().expect("session phone mutex") = Some(peer.ip());
+            }
             return json!({"ok": true, "started": peer.to_string(), "reused": true});
         }
         // A live session owns the phone's single mirror slot; restart from
@@ -3055,6 +3079,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         start_locked.store(false, Ordering::SeqCst);
         start_raw.clear_peer();
         start_alive.store(false, Ordering::SeqCst);
+        *start_phone_ip.lock().expect("session phone mutex") = None;
         if let Err(busy) = start_control
             .lock()
             .expect("control mutex")
@@ -3077,9 +3102,12 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         let suppress_state = Arc::clone(&start_suppress);
         let raw_state = Arc::clone(&start_raw);
         let alive_slot = Arc::clone(&start_alive);
+        let stopped_phone_ip = Arc::clone(&start_phone_ip);
         // 默认预览由配套软件低分辨率采集；启动瞬间先挡住系统投屏帧，
         // 等配套软件就绪或明确失败后再放开系统投屏回退。
         start_suppress.store(true, Ordering::SeqCst);
+        // 先记录手机地址再置存活，避免通知线程看到存活却拿不到地址。
+        *start_phone_ip.lock().expect("session phone mutex") = Some(peer.ip());
         start_alive.store(true, Ordering::SeqCst);
         let controller = MirrorController::start_with_audio_and_stream_size(
             build_options(peer),
@@ -3135,6 +3163,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                         locked_slot.store(false, Ordering::SeqCst);
                         reset_stream_config_for_session_end(&config_state, &suppress_state);
                         raw_state.clear_peer();
+                        *stopped_phone_ip.lock().expect("session phone mutex") = None;
                         alive_slot.store(false, Ordering::SeqCst);
                     }
                     _ => {}
@@ -3153,6 +3182,33 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
             }
         }
         json!({"ok": true, "started": peer.to_string()})
+    };
+
+    // 接管通知线程只观察租约归属与当前手机会话地址，不持有锁执行网络 IO。
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_handle = {
+        let monitor_stop = Arc::clone(&monitor_stop);
+        let monitor_control = Arc::clone(&control);
+        let monitor_alive = Arc::clone(&session_alive);
+        let monitor_phone_ip = Arc::clone(&session_phone_ip);
+        match crate::ai_takeover::spawn_monitor(monitor_stop, move || {
+            let now = monotonic_ms();
+            let ai_owner = monitor_control
+                .lock()
+                .expect("control mutex")
+                .owner_info(now)
+                .is_some_and(|(client, _)| client.starts_with("sandbox-"));
+            if !ai_owner || !monitor_alive.load(Ordering::SeqCst) {
+                return None;
+            }
+            *monitor_phone_ip.lock().expect("session phone mutex")
+        }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("mirror-serve: cannot start AI takeover monitor thread: {error}");
+                None
+            }
+        }
     };
 
     if options.auto_start {
@@ -3241,6 +3297,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                 stop,
                 &mirror_start,
                 &devices,
+                &session_phone_ip,
             ),
             Err(error) => json!({"ok": false, "error": error}),
         };
@@ -3249,12 +3306,18 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
 
     pump_stop.store(true, Ordering::SeqCst);
     let _ = pump_handle.join();
+    // 退出前先让接管线程发送一次尽力结束通知，再停止投屏会话。
+    monitor_stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = monitor_handle {
+        let _ = handle.join();
+    }
     if let Some(mut controller) = session.lock().expect("session mutex").take() {
         controller.stop();
     }
     control.lock().expect("control mutex").clear();
     reset_stream_config_for_session_end(&stream_config, &suppress_wfd);
     raw.clear_peer();
+    *session_phone_ip.lock().expect("session phone mutex") = None;
     session_alive.store(false, Ordering::SeqCst);
     discovery_stop.store(true, Ordering::SeqCst);
     accept_stop.store(true, Ordering::Relaxed);
@@ -3278,6 +3341,7 @@ fn handle_command(
     stop: &AtomicBool,
     mirror_start: &dyn Fn(SocketAddr, Option<&str>) -> Value,
     devices: &Arc<DeviceRegistry>,
+    session_phone_ip: &Arc<Mutex<Option<IpAddr>>>,
 ) -> Value {
     let now = monotonic_ms();
     let client = request.client.as_deref();
@@ -3311,6 +3375,7 @@ fn handle_command(
             shared.clear_streaming();
             reset_stream_config_for_session_end(stream_config, suppress_wfd);
             raw.clear_peer();
+            *session_phone_ip.lock().expect("session phone mutex") = None;
             locked.store(false, Ordering::SeqCst);
             json!({"ok": true, "stopped": stopped})
         }
@@ -3452,6 +3517,28 @@ fn handle_command(
             }
             json!({"ok": true, "package": package_name})
         }
+        MirrorCommand::GetSettings => {
+            let peer_ip = match settings_peer_and_owner(session, control, client, now) {
+                Ok(ip) => ip,
+                Err(reply) => return reply,
+            };
+            let result = match companion::pairing_key() {
+                Ok(key) => companion::get_settings(peer_ip, &key),
+                Err(error) => Err(companion::SettingsError::Failed(error)),
+            };
+            settings_reply(result)
+        }
+        MirrorCommand::UpdateSettings(patch) => {
+            let peer_ip = match settings_peer_and_owner(session, control, client, now) {
+                Ok(ip) => ip,
+                Err(reply) => return reply,
+            };
+            let result = match companion::pairing_key() {
+                Ok(key) => companion::update_settings(peer_ip, &key, &patch),
+                Err(error) => Err(companion::SettingsError::Failed(error)),
+            };
+            settings_reply(result)
+        }
         MirrorCommand::RecentApps => {
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
@@ -3536,6 +3623,43 @@ fn handle_command(
         MirrorCommand::Shutdown => {
             stop.store(true, Ordering::SeqCst);
             json!({"ok": true, "shutdown": true})
+        }
+    }
+}
+
+/// 设置命令共用前置校验：必须有存活投屏会话，且当前租约属于调用方。
+fn settings_peer_and_owner(
+    session: &Arc<Mutex<Option<MirrorController>>>,
+    control: &Arc<Mutex<ControlState>>,
+    client: Option<&str>,
+    now: u64,
+) -> Result<IpAddr, Value> {
+    let peer_ip = {
+        let guard = session.lock().expect("session mutex");
+        let Some(controller) = guard.as_ref() else {
+            return Err(json!({"ok": false, "error": "mirror session is not running"}));
+        };
+        controller.peer().ip()
+    };
+    if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+        return Err(busy);
+    }
+    Ok(peer_ip)
+}
+
+fn settings_reply(result: Result<Value, companion::SettingsError>) -> Value {
+    match result {
+        Ok(settings) => json!({"ok": true, "settings": settings}),
+        Err(companion::SettingsError::Invalid(message)) => {
+            json!({"ok": false, "error": "settings_invalid", "message": message})
+        }
+        Err(companion::SettingsError::Unsupported) => json!({
+            "ok": false,
+            "error": "settings_unsupported",
+            "message": "手机上的 YCode 互联版本过旧，请更新配套软件后再读写设置。",
+        }),
+        Err(companion::SettingsError::Failed(message)) => {
+            json!({"ok": false, "error": "settings_failed", "message": message})
         }
     }
 }
@@ -4058,6 +4182,8 @@ mod tests {
                 fps: 30,
             }),
             MirrorCommand::ResetStreamConfig,
+            MirrorCommand::GetSettings,
+            MirrorCommand::UpdateSettings(json!({"aiTakeover.dimScreen": false})),
             MirrorCommand::Shutdown,
         ] {
             assert_eq!(MirrorCommand::decode(&command.encode()).unwrap(), command);
@@ -4433,6 +4559,62 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown nav key")
         );
+        assert!(
+            MirrorCommand::decode(r#"{"command":"update-settings"}"#)
+                .unwrap_err()
+                .contains("patch")
+        );
+        assert!(
+            MirrorCommand::decode(r#"{"command":"update-settings","patch":[]}"#)
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        assert_eq!(
+            MirrorCommand::decode(r#"{"command":"get-settings"}"#).unwrap(),
+            MirrorCommand::GetSettings
+        );
+    }
+
+    #[test]
+    fn settings_reply_maps_phone_outcomes_to_the_control_error_shape() {
+        let settings = json!({"aiTakeover.dimScreen": true});
+        assert_eq!(
+            settings_reply(Ok(settings.clone())),
+            json!({"ok": true, "settings": settings})
+        );
+        assert_eq!(
+            settings_reply(Err(companion::SettingsError::Invalid("未知设置项".to_owned()))),
+            json!({
+                "ok": false,
+                "error": "settings_invalid",
+                "message": "未知设置项",
+            })
+        );
+        assert_eq!(
+            settings_reply(Err(companion::SettingsError::Unsupported)),
+            json!({
+                "ok": false,
+                "error": "settings_unsupported",
+                "message": "手机上的 YCode 互联版本过旧，请更新配套软件后再读写设置。",
+            })
+        );
+        assert_eq!(
+            settings_reply(Err(companion::SettingsError::Failed("无法连接手机".to_owned()))),
+            json!({
+                "ok": false,
+                "error": "settings_failed",
+                "message": "无法连接手机",
+            })
+        );
+    }
+
+    #[test]
+    fn settings_peer_and_owner_requires_a_running_session() {
+        let session: Arc<Mutex<Option<MirrorController>>> = Arc::new(Mutex::new(None));
+        let control = Arc::new(Mutex::new(ControlState::default()));
+        let reply = settings_peer_and_owner(&session, &control, Some("sandbox-1"), 1_000)
+            .expect_err("no session");
+        assert_eq!(reply, json!({"ok": false, "error": "mirror session is not running"}));
     }
 
     #[test]

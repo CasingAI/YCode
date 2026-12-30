@@ -130,6 +130,12 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
   let streamWidth = options.streamWidth ?? 1080;
   let streamHeight = options.streamHeight ?? 2400;
   const pngBytes = options.pngBytes ?? [1, 2, 3];
+  let settings: Record<string, unknown> = {
+    "aiTakeover.dimScreen": true,
+    "aiTakeover.screenBrightnessPercent": 0,
+    "aiTakeover.silenceAllSounds": true,
+    "aiTakeover.soundVolumePercent": 0,
+  };
 
   const busyReply = (client: string | undefined): PhoneControlReply | undefined => {
     if (!owner && options.busyOwner) {
@@ -149,7 +155,11 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         return { ok: true, devices };
       case "mirror-start": {
         if (!owner && options.busyOwner) {
-          return { ok: false, error: "busy", owner: { client: options.busyOwner, last_seen_ms: 1 } };
+          return {
+            ok: false,
+            error: "busy",
+            owner: { client: options.busyOwner, last_seen_ms: 1 },
+          };
         }
         if (owner && owner !== client) {
           return { ok: false, error: "busy", owner: { client: owner, last_seen_ms: 1 } };
@@ -220,6 +230,33 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
           apps: [{ name: "设置", package: "com.android.settings", icon: "ignored" }],
         };
       }
+      case "get-settings": {
+        const controlBusy = !owner
+          ? { ok: false, error: "busy", owner: null }
+          : owner !== client
+            ? {
+                ok: false,
+                error: "busy",
+                owner: { client: owner, last_seen_ms: 1 },
+              }
+            : undefined;
+        if (controlBusy) return controlBusy;
+        return { ok: true, settings: { ...settings } };
+      }
+      case "update-settings": {
+        const controlBusy = !owner
+          ? { ok: false, error: "busy", owner: null }
+          : owner !== client
+            ? {
+                ok: false,
+                error: "busy",
+                owner: { client: owner, last_seen_ms: 1 },
+              }
+            : undefined;
+        if (controlBusy) return controlBusy;
+        settings = { ...settings, ...(command.patch as Record<string, unknown>) };
+        return { ok: true, settings: { ...settings } };
+      }
       default:
         return { ok: false, error: `unknown command ${String(command.command)}` };
     }
@@ -246,6 +283,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     },
     get owner() {
       return owner;
+    },
+    get settings() {
+      return { ...settings };
     },
   };
 }
@@ -306,7 +346,10 @@ test("phone-daemon-client：发现端点并完成一行 JSON 命令往返；缺�
       const reply = await sendPhoneCommand({ command: "devices", client: "sandbox-test" }, { env });
       assert.equal(reply.ok, true);
       assert.deepEqual(reply.echoes, { command: "devices", client: "sandbox-test" });
-      assert.deepEqual(receivedLines, ["secret", JSON.stringify({ command: "devices", client: "sandbox-test" })]);
+      assert.deepEqual(receivedLines, [
+        "secret",
+        JSON.stringify({ command: "devices", client: "sandbox-test" }),
+      ]);
     } else {
       const socketPath = join(mirrorDir, "control.sock");
       let received = "";
@@ -331,7 +374,11 @@ test("phone-daemon-client：发现端点并完成一行 JSON 命令往返；缺�
     // 端点缺失：Windows 无 control.json / Unix 无监听 socket，都归一为明确不可用错误。
     const missingRoot = await mkdtemp(join(tmpdir(), "ycode-phone-missing-"));
     try {
-      const missingEnv: NodeJS.ProcessEnv = { ...process.env, APPDATA: missingRoot, HOME: missingRoot };
+      const missingEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        APPDATA: missingRoot,
+        HOME: missingRoot,
+      };
       await assert.rejects(
         sendPhoneCommand({ command: "devices" }, { env: missingEnv }),
         (error: unknown) => {
@@ -404,11 +451,16 @@ test("SandboxPhoneHost：open 获取租约、busy 拒绝、心跳刷新、stop �
     assert.equal(daemon.owner, undefined);
     const release = daemon.commands.filter((command) => command.command === "lease-release");
     assert.equal(release.at(-1)?.client, `sandbox-${sessionA}`);
-    await assert.rejects(hostA.action(opened.token, "clickPointer", [position]), (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
-      return true;
-    });
-    const statusAfterStop = daemon.commands.filter((command) => command.command === "status").length;
+    await assert.rejects(
+      hostA.action(opened.token, "clickPointer", [position]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+        return true;
+      },
+    );
+    const statusAfterStop = daemon.commands.filter(
+      (command) => command.command === "status",
+    ).length;
     await new Promise((resolve) => setTimeout(resolve, 80));
     assert.equal(
       daemon.commands.filter((command) => command.command === "status").length,
@@ -437,10 +489,7 @@ test("SandboxPhoneHost：devices 透出在线状态，待机设备经 mirror-sta
     ]);
     const opened = await host.open("0123456789abcdef");
     assert.match(opened.token, /^[0-9a-f]{32}$/);
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "mirror-start").length,
-      1,
-    );
+    assert.equal(daemon.commands.filter((command) => command.command === "mirror-start").length, 1);
     await host.stop(opened.token);
   } finally {
     host.dispose();
@@ -463,10 +512,7 @@ test("SandboxPhoneHost：离线设备直接拒绝，不发 mirror-start 也不�
       assert.match(error.message, /已离线/);
       return true;
     });
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "mirror-start").length,
-      0,
-    );
+    assert.equal(daemon.commands.filter((command) => command.command === "mirror-start").length, 0);
     assert.equal(
       daemon.commands.filter((command) => command.command === "lease-release").length,
       0,
@@ -602,7 +648,9 @@ test("SandboxPhoneHost：指针两步、动作编排顺序、白名单与句柄 
     );
     const swipeOrder = swipeCommands
       .map((command) => command.command)
-      .filter((command) => command === "input" || command === "pointer-move" || command === "capture");
+      .filter(
+        (command) => command === "input" || command === "pointer-move" || command === "capture",
+      );
     assert.deepEqual(swipeOrder, ["input", "pointer-move", "capture"]);
     assert.deepEqual(daemon.pointer, { x: 300, y: 500 });
 
@@ -648,17 +696,23 @@ test("SandboxPhoneHost：指针两步、动作编排顺序、白名单与句柄 
     const rebuilt = await host.action(token, "movePointer", [10, 20]);
     const rebuiltPosition = rebuilt.position as string;
     daemon.setResolution(720, 1280);
-    await assert.rejects(host.action(token, "clickPointer", [rebuiltPosition]), (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "PHONE_RESOLUTION_CHANGED");
-      assert.match((error as Error).message, /分辨率/);
-      return true;
-    });
+    await assert.rejects(
+      host.action(token, "clickPointer", [rebuiltPosition]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_RESOLUTION_CHANGED");
+        assert.match((error as Error).message, /分辨率/);
+        return true;
+      },
+    );
     assert.equal(daemon.inputs.length, inputsBeforeExpired);
     // 句柄已被清空：同一新分辨率下再试旧句柄报无效，而不是再次报分辨率变化。
-    await assert.rejects(host.action(token, "clickPointer", [rebuiltPosition]), (error: unknown) => {
-      assert.equal((error as { code?: string }).code, "PHONE_INVALID_HANDLE");
-      return true;
-    });
+    await assert.rejects(
+      host.action(token, "clickPointer", [rebuiltPosition]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_HANDLE");
+        return true;
+      },
+    );
     // 新分辨率下重建句柄后可继续操作；恢复旧分辨率同样触发失效。
     const afterChange = await host.action(token, "movePointer", [30, 40]);
     assert.match(afterChange.position as string, /^[0-9a-f]{32}$/);
@@ -825,15 +879,12 @@ test("JSVM guest：devices / new Phone thenable / 指针两步 / 动作图片直
       "capture",
       "capture",
     ]);
-    const capturesWithBarrier = daemon.commands
-      .filter((command) => command.command === "capture" && command.barrier_90k !== undefined)
-      .length;
+    const capturesWithBarrier = daemon.commands.filter(
+      (command) => command.command === "capture" && command.barrier_90k !== undefined,
+    ).length;
     assert.ok(capturesWithBarrier >= 3);
     // guest pressKey 越界在进入宿主前就被拒。
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "input").length,
-      3,
-    );
+    assert.equal(daemon.commands.filter((command) => command.command === "input").length, 3);
     // stop 释放租约（guest stop 走 phone.stop → host lease-release）。
     assert.equal(daemon.owner, undefined);
     assert.equal(
@@ -1124,9 +1175,7 @@ test("SandboxPhoneHost：新的 open 取代等待中的旧 open，旧尝试释�
     const { token } = await second;
     assert.equal(daemon.owner, `sandbox-${sessionId}`);
     const names = daemon.commands.map((command) => command.command);
-    const startIndexes = names.flatMap((name, index) =>
-      name === "mirror-start" ? [index] : [],
-    );
+    const startIndexes = names.flatMap((name, index) => (name === "mirror-start" ? [index] : []));
     const releaseIndexes = names.flatMap((name, index) =>
       name === "lease-release" ? [index] : [],
     );
@@ -1390,15 +1439,12 @@ test("ensurePhoneDaemonRunning：无二进制保持旧提示，失败进入冷�
     });
 
     // 无二进制环境：保持"请先在桌面端打开手机互联面板"的旧提示，不 spawn。
-    await assert.rejects(
-      ensurePhoneDaemonRunning(baseOptions({})),
-      (error: unknown) => {
-        assert.ok(error instanceof PhoneDaemonClientError);
-        assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
-        assert.match(error.message, /桌面端/);
-        return true;
-      },
-    );
+    await assert.rejects(ensurePhoneDaemonRunning(baseOptions({})), (error: unknown) => {
+      assert.ok(error instanceof PhoneDaemonClientError);
+      assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.match(error.message, /桌面端/);
+      return true;
+    });
     assert.equal(spawnCount, 0);
 
     // 拉起失败：报带原因的中文错误并进入冷却。
@@ -1495,15 +1541,12 @@ test("SandboxPhoneHost：daemon 被重新拉起后旧租约按失效收口且不
     // daemon 挂掉后被重新拉起：下一个动作按"控制权已释放"收口。
     failing = true;
     ensureResult = "spawned";
-    await assert.rejects(
-      host.action(acquired.token, "screenshot", []),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
-        assert.match(error.message, /不要自动重新获取/);
-        return true;
-      },
-    );
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      assert.match(error.message, /不要自动重新获取/);
+      return true;
+    });
     assert.equal(ensureCalls, 1);
 
     // 本地租约已清空：旧 token 的后续动作直接报 PHONE_NO_LEASE，不再触达 daemon。
@@ -1541,14 +1584,11 @@ test("SandboxPhoneHost：ensure 报服务正在运行但未响应时保留租约
     const acquired = await clientHost.open("0123456789abcdef");
     assert.ok(daemon.owner?.startsWith("sandbox-"));
     unavailableOnce = true;
-    await assert.rejects(
-      clientHost.action(acquired.token, "screenshot", []),
-      (error: unknown) => {
-        assert.equal((error as { code?: string }).code, "PHONE_DAEMON_UNAVAILABLE");
-        assert.match((error as Error).message, /正在运行但没有及时响应/);
-        return true;
-      },
-    );
+    await assert.rejects(clientHost.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.match((error as Error).message, /正在运行但没有及时响应/);
+      return true;
+    });
     // ensure 失败不清本地租约，daemon 侧 owner 也不变；恢复后可继续用同一 token。
     assert.ok(daemon.owner?.startsWith("sandbox-"));
     const shot = await clientHost.action(acquired.token, "screenshot", []);
@@ -1605,6 +1645,337 @@ test("SandboxPhoneHost：协议错误不触发自动拉起", async () => {
     assert.equal(ensureCalls, 0);
     assert.equal(daemon.commands.length, 0);
   } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：getSettings/updateSettings 读取与部分更新完整设置且不缓存", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_settings");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const defaults = {
+    "aiTakeover.dimScreen": true,
+    "aiTakeover.screenBrightnessPercent": 0,
+    "aiTakeover.silenceAllSounds": true,
+    "aiTakeover.soundVolumePercent": 0,
+  };
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const initial = await host.action(token, "getSettings", []);
+    assert.deepEqual(initial, { settings: defaults });
+    const getCommands = () =>
+      daemon.commands.filter(
+        (command) =>
+          command.command === "get-settings" && command.client === `sandbox-${sessionId}`,
+      );
+    assert.equal(getCommands().length, 1);
+
+    const patch = {
+      "aiTakeover.dimScreen": false,
+      "aiTakeover.screenBrightnessPercent": 25,
+    };
+    const updated = await host.action(token, "updateSettings", [patch]);
+    assert.deepEqual(updated, {
+      settings: {
+        "aiTakeover.dimScreen": false,
+        "aiTakeover.screenBrightnessPercent": 25,
+        "aiTakeover.silenceAllSounds": true,
+        "aiTakeover.soundVolumePercent": 0,
+      },
+    });
+    const updateCommand = daemon.commands.find((command) => command.command === "update-settings");
+    assert.deepEqual(updateCommand?.patch, patch);
+    assert.equal(updateCommand?.client, `sandbox-${sessionId}`);
+
+    // 连续读取必须再次请求 daemon，不能复用上一次结果。
+    const reread = await host.action(token, "getSettings", []);
+    assert.deepEqual(reread, updated);
+    assert.equal(getCommands().length, 2);
+
+    const commandsBeforeInvalid = daemon.commands.length;
+    for (const badPatch of [null, [], "text", 7, new Date()]) {
+      await assert.rejects(host.action(token, "updateSettings", [badPatch]), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        assert.match((error as Error).message, /JSON 对象/);
+        return true;
+      });
+    }
+    assert.equal(
+      daemon.commands.length,
+      commandsBeforeInvalid,
+      "非法 patch 必须在宿主侧拒绝，不得发出 daemon 请求",
+    );
+
+    // 停止控制后与宿主销毁后都不得再发 daemon 请求。
+    await host.stop(token);
+    const commandsAfterStop = daemon.commands.length;
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    await assert.rejects(host.action(token, "updateSettings", [{}]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    assert.equal(daemon.commands.length, commandsAfterStop);
+
+    host.dispose();
+    const commandsAfterDispose = daemon.commands.length;
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      return true;
+    });
+    assert.equal(daemon.commands.length, commandsAfterDispose);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：被夺权后设置调用拒绝且不再发 daemon 请求", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_settings_revoked");
+  const client = `sandbox-${sessionId}`;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+    heartbeatIntervalMs: 10,
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const statusCount = () =>
+      daemon.commands.filter((command) => command.command === "status" && command.client === client)
+        .length;
+    const before = statusCount();
+    daemon.setOwner("desktop-host");
+    await waitFor(() => statusCount() >= before + 1);
+    await delay(15);
+    const afterRevoked = daemon.commands.length;
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    await assert.rejects(host.action(token, "updateSettings", [{}]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    assert.equal(daemon.commands.length, afterRevoked);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：设置错误按约定映射参数错误或命令失败，并校验回复形状", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_settings_errors");
+  let override: PhoneControlReply | undefined;
+  let overrideCommand: string | undefined;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: async (command) => {
+      if (override && command.command === overrideCommand) return override;
+      return daemon.sendCommand(command);
+    },
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+
+    overrideCommand = "get-settings";
+    override = { ok: false, error: "settings_invalid", message: "不支持的设置项：foo" };
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+      assert.match((error as Error).message, /不支持的设置项：foo/);
+      return true;
+    });
+
+    overrideCommand = "update-settings";
+    override = {
+      ok: false,
+      error: "settings_invalid",
+      message: "设置项 aiTakeover.soundVolumePercent 必须是 0 到 100 的整数",
+    };
+    await assert.rejects(
+      host.action(token, "updateSettings", [{ "aiTakeover.soundVolumePercent": -1 }]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        assert.match((error as Error).message, /0 到 100 的整数/);
+        return true;
+      },
+    );
+
+    overrideCommand = "get-settings";
+    override = {
+      ok: false,
+      error: "settings_unsupported",
+      message: "手机上的 YCode 互联版本过旧，请更新配套软件后再读写设置。",
+    };
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+      assert.match((error as Error).message, /版本过旧/);
+      return true;
+    });
+
+    overrideCommand = "update-settings";
+    override = { ok: false, error: "settings_failed", message: "无法连接手机" };
+    await assert.rejects(host.action(token, "updateSettings", [{}]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+      assert.match((error as Error).message, /无法连接手机/);
+      return true;
+    });
+
+    overrideCommand = "get-settings";
+    override = { ok: false, error: "busy", owner: { client: "desktop-host", last_seen_ms: 1 } };
+    await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_BUSY");
+      return true;
+    });
+    override = { ok: false, error: "busy", owner: null };
+    overrideCommand = "update-settings";
+    await assert.rejects(host.action(token, "updateSettings", [{}]), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+
+    overrideCommand = "get-settings";
+    for (const malformed of [
+      { ok: true, settings: { "aiTakeover.dimScreen": true } },
+      {
+        ok: true,
+        settings: {
+          "aiTakeover.dimScreen": true,
+          "aiTakeover.screenBrightnessPercent": 101,
+          "aiTakeover.silenceAllSounds": true,
+          "aiTakeover.soundVolumePercent": 0,
+        },
+      },
+      {
+        ok: true,
+        settings: {
+          "aiTakeover.dimScreen": "yes",
+          "aiTakeover.screenBrightnessPercent": 0,
+          "aiTakeover.silenceAllSounds": true,
+          "aiTakeover.soundVolumePercent": 0,
+        },
+      },
+      { ok: true },
+    ]) {
+      override = malformed;
+      await assert.rejects(host.action(token, "getSettings", []), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+        assert.match((error as Error).message, /设置格式不正确/);
+        return true;
+      });
+    }
+  } finally {
+    host.dispose();
+  }
+});
+
+test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状，停止后不再请求", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_settings_guest");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const phone = await new Phone("0123456789abcdef");
+      const initial = await phone.getSettings();
+      const updated = await phone.updateSettings({
+        "aiTakeover.dimScreen": false,
+        "aiTakeover.screenBrightnessPercent": 25,
+      });
+      const again = await phone.getSettings();
+      const errors = [];
+      for (const bad of [null, [], "text", 7, new Date()]) {
+        try {
+          await phone.updateSettings(bad);
+          errors.push("resolved");
+        } catch (error) {
+          errors.push(error.name + ":" + error.code);
+        }
+      }
+      const unchanged = await phone.getSettings();
+      await phone.stop();
+      try {
+        await phone.getSettings();
+        errors.push("stopped-get-resolved");
+      } catch (error) {
+        errors.push("stopped-get:" + error.code);
+      }
+      try {
+        await phone.updateSettings({});
+        errors.push("stopped-update-resolved");
+      } catch (error) {
+        errors.push("stopped-update:" + error.code);
+      }
+      return JSON.stringify({ initial, updated, again, unchanged, errors });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind === "completed") {
+      const payload = JSON.parse(outcome.result.returnText ?? "{}") as {
+        initial?: unknown;
+        updated?: unknown;
+        again?: unknown;
+        unchanged?: unknown;
+        errors?: string[];
+      };
+      const defaults = {
+        "aiTakeover.dimScreen": true,
+        "aiTakeover.screenBrightnessPercent": 0,
+        "aiTakeover.silenceAllSounds": true,
+        "aiTakeover.soundVolumePercent": 0,
+      };
+      const expected = {
+        ...defaults,
+        "aiTakeover.dimScreen": false,
+        "aiTakeover.screenBrightnessPercent": 25,
+      };
+      assert.deepEqual(payload.initial, defaults);
+      assert.deepEqual(payload.updated, expected);
+      assert.deepEqual(payload.again, expected);
+      assert.deepEqual(payload.unchanged, expected);
+      assert.deepEqual(payload.errors, [
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "stopped-get:PHONE_NO_LEASE",
+        "stopped-update:PHONE_NO_LEASE",
+      ]);
+    }
+    const client = `sandbox-${sessionId}`;
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "get-settings" && command.client === client,
+      ).length,
+      3,
+      "每次 getSettings 与更新后的读取都应重新请求 daemon",
+    );
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "update-settings" && command.client === client,
+      ).length,
+      1,
+      "非法 patch 与停止后的调用不得发 update-settings 请求",
+    );
+    assert.deepEqual(daemon.settings, {
+      "aiTakeover.dimScreen": false,
+      "aiTakeover.screenBrightnessPercent": 25,
+      "aiTakeover.silenceAllSounds": true,
+      "aiTakeover.soundVolumePercent": 0,
+    });
+    assert.equal(daemon.owner, undefined);
+  } finally {
+    instance.dispose();
     host.dispose();
   }
 });

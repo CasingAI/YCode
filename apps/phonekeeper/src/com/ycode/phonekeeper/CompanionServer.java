@@ -17,17 +17,18 @@ import java.security.SecureRandom;
 import java.util.Locale;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONObject;
 
 /**
- * 局域网受控启动服务：只接受用配对密钥签名的 LAUNCH <package> 请求，
- * 启动后由系统入口把应用带到主画面。不提供 shell 或通用命令。
+ * 局域网受控服务：只接受用配对密钥签名的 WAKE、LAUNCH、GETSETTINGS、SETSETTINGS 与 AI 请求，
+ * 不提供 shell 或通用命令。每条连接只处理一条命令。
  */
 final class CompanionServer {
   static final int PORT = 45879;
   static final String PAIR_PREF = "ycode_phonekeeper";
   static final String PAIR_KEY = "pair_key";
   private static final String TAG = "YCodeCompanion";
-  private static final int MAX_LINE = 512;
+  private static final int MAX_LINE = 4096;
 
   private final KeepAwakeService service;
   private final SecureRandom random = new SecureRandom();
@@ -109,7 +110,29 @@ final class CompanionServer {
       String[] parts = request.split(" ", 3);
       boolean wake = parts.length == 2 && "WAKE".equals(parts[0]) && isHex(parts[1], 64);
       boolean isLaunch = parts.length == 3 && "LAUNCH".equals(parts[0]) && isHex(parts[1], 64);
-      if (!wake && !isLaunch) {
+      boolean isGetSettings = parts.length == 2 && "GETSETTINGS".equals(parts[0]) && isHex(parts[1], 64);
+      boolean isSetSettings = parts.length == 3 && "SETSETTINGS".equals(parts[0])
+          && isHex(parts[1], 64) && isHexString(parts[2]);
+      String[] aiParts = request.split(" ");
+      boolean isAi = false;
+      boolean aiActive = false;
+      long aiTtlMs = 0;
+      if (aiParts.length == 4 && "AI".equals(aiParts[0]) && isHex(aiParts[1], 64)
+          && ("0".equals(aiParts[2]) || "1".equals(aiParts[2]))
+          && aiParts[3].matches("[0-9]{1,6}")) {
+        long ttl;
+        try {
+          ttl = Long.parseLong(aiParts[3]);
+        } catch (NumberFormatException e) {
+          ttl = -1;
+        }
+        if (ttl >= 1 && ttl <= AiTakeoverController.TTL_MAX_MS) {
+          isAi = true;
+          aiActive = "1".equals(aiParts[2]);
+          aiTtlMs = ttl;
+        }
+      }
+      if (!wake && !isLaunch && !isGetSettings && !isSetSettings && !isAi) {
         reply(out, "ERR invalid");
         return;
       }
@@ -117,16 +140,26 @@ final class CompanionServer {
         reply(out, "ERR invalid");
         return;
       }
-      String macHex = parts[1].toLowerCase(Locale.US);
+      String macHex = (isAi ? aiParts[1] : parts[1]).toLowerCase(Locale.US);
 
       String keyHex = pairKey();
       if (keyHex == null || !isHex(keyHex, 64)) {
         reply(out, "ERR unpaired");
         return;
       }
-      String signed = wake
-          ? "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nwake"
-          : "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nlaunch\n" + parts[2];
+      String signed;
+      if (wake) {
+        signed = "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nwake";
+      } else if (isLaunch) {
+        signed = "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nlaunch\n" + parts[2];
+      } else if (isGetSettings) {
+        signed = "YCODE1\n" + clientNonce + "\n" + serverNonce + "\ngetsettings";
+      } else if (isSetSettings) {
+        signed = "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nsetsettings\n" + parts[2];
+      } else {
+        signed = "YCODE1\n" + clientNonce + "\n" + serverNonce + "\nai\n"
+            + (aiActive ? "1" : "0") + "\n" + aiTtlMs;
+      }
       byte[] expected = hmac(keyHex, signed);
       byte[] actual = hexToBytes(macHex);
       if (actual == null || !MessageDigest.isEqual(expected, actual)) {
@@ -139,6 +172,45 @@ final class CompanionServer {
           return;
         }
         reply(out, "OK");
+        return;
+      }
+      if (isGetSettings) {
+        try {
+          JSONObject settings = service.settingsStore().read();
+          reply(out, "SETTINGS " + hex(settings.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (Throwable t) {
+          Log.e(TAG, "get settings error", t);
+          reply(out, "ERR error");
+        }
+        return;
+      }
+      if (isSetSettings) {
+        try {
+          byte[] payload = hexToBytes(parts[2]);
+          if (payload == null) {
+            replySettingsInvalid(out, "设置编码无效：必须是十六进制文本");
+            return;
+          }
+          String json = new String(payload, StandardCharsets.UTF_8);
+          JSONObject updated = service.settingsStore().applyPatchJson(json);
+          service.notifySettingsChanged();
+          reply(out, "SETTINGS " + hex(updated.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (PhoneSettings.SettingsException e) {
+          replySettingsInvalid(out, e.getMessage());
+        } catch (Throwable t) {
+          Log.e(TAG, "set settings error", t);
+          reply(out, "ERR error");
+        }
+        return;
+      }
+      if (isAi) {
+        try {
+          service.takeoverController().onAiCommand(aiActive, aiTtlMs);
+          reply(out, "OK");
+        } catch (Throwable t) {
+          Log.e(TAG, "ai command error", t);
+          reply(out, "ERR error");
+        }
         return;
       }
 
@@ -170,6 +242,11 @@ final class CompanionServer {
     } finally {
       try { socket.close(); } catch (Throwable ignored) {}
     }
+  }
+
+  private void replySettingsInvalid(OutputStream out, String reason) throws IOException {
+    String message = reason == null || reason.isEmpty() ? "设置无效" : reason;
+    reply(out, "ERR settings_invalid " + hex(message.getBytes(StandardCharsets.UTF_8)));
   }
 
   private String pairKey() {
@@ -215,6 +292,11 @@ final class CompanionServer {
 
   private static boolean isHex(String value, int length) {
     if (value == null || value.length() != length) return false;
+    return isHexString(value);
+  }
+
+  private static boolean isHexString(String value) {
+    if (value == null || value.isEmpty()) return false;
     for (int i = 0; i < value.length(); i++) {
       char c = value.charAt(i);
       boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');

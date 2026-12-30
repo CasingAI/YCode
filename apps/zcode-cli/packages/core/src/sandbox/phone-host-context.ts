@@ -108,9 +108,7 @@ interface PointerHandle {
   expiresAt: number;
 }
 
-export function createSandboxPhoneHost(
-  options: CreateSandboxPhoneHostOptions,
-): SandboxPhoneHost {
+export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): SandboxPhoneHost {
   const client = `sandbox-${String(options.sessionId)}`;
   const sendRaw: PhoneDaemonCommandSender =
     options.sendCommand ?? ((command) => sendPhoneCommand(command));
@@ -297,8 +295,7 @@ export function createSandboxPhoneHost(
           // 为 null 或 owner 已换人才表示本会话租约已失效（Stopped/过期/被释放）。
           if (reply.control === undefined) return;
           const control = asRecord(reply.control);
-          const ownerClient =
-            typeof control?.client === "string" ? control.client : undefined;
+          const ownerClient = typeof control?.client === "string" ? control.client : undefined;
           if (ownerClient === client) return;
           clearLocalLease();
         })
@@ -460,7 +457,12 @@ export function createSandboxPhoneHost(
     const png = reply.png_b64;
     const width = positiveInteger(reply.width);
     const height = positiveInteger(reply.height);
-    if (typeof png !== "string" || png.length === 0 || width === undefined || height === undefined) {
+    if (
+      typeof png !== "string" ||
+      png.length === 0 ||
+      width === undefined ||
+      height === undefined
+    ) {
       throw hostError("PHONE_COMMAND_FAILED", "手机互联 capture 回复缺少有效画面数据。");
     }
     return { png_b64: png, width, height };
@@ -574,10 +576,7 @@ export function createSandboxPhoneHost(
     }
   }
 
-  async function movePointer(
-    token: unknown,
-    args: unknown[],
-  ): Promise<Record<string, unknown>> {
+  async function movePointer(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
     ensureUsable();
     const active = requireLease(token);
     // movePointer 是句柄重建入口：分辨率变化时先清掉旧句柄，再按新分辨率重建。
@@ -620,14 +619,14 @@ export function createSandboxPhoneHost(
   async function clickPointer(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
     const { resolution, pointers } = await pointerActionResolution(token, [args[0]]);
     const pointer = pointers[0] as PointerHandle;
-    const result = await inputAndCapture(
-      { kind: "tap", x: pointer.x, y: pointer.y },
-      resolution,
-    );
+    const result = await inputAndCapture({ kind: "tap", x: pointer.x, y: pointer.y }, resolution);
     return { image: result.image, fresh: result.fresh };
   }
 
-  async function longPressPointer(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+  async function longPressPointer(
+    token: unknown,
+    args: unknown[],
+  ): Promise<Record<string, unknown>> {
     const { resolution, pointers } = await pointerActionResolution(token, [args[0]]);
     const pointer = pointers[0] as PointerHandle;
     const ms = optionalDurationMs(args[1]);
@@ -731,6 +730,83 @@ export function createSandboxPhoneHost(
     return { apps };
   }
 
+  // 设置读写沿用 daemon 控制命令；手机返回的错误码映射成沙盒统一错误语义。
+  function settingsReplyError(reply: PhoneControlReply, command: string): SandboxHostError {
+    if (reply.error === "busy") return replyError(reply, command);
+    const message =
+      typeof reply.message === "string" && reply.message.length > 0
+        ? reply.message
+        : typeof reply.error === "string"
+          ? reply.error
+          : "unknown error";
+    if (reply.error === "settings_invalid") {
+      return invalidArgumentError(message);
+    }
+    if (reply.error === "settings_unsupported" || reply.error === "settings_failed") {
+      return hostError("PHONE_COMMAND_FAILED", message);
+    }
+    return replyError(reply, command);
+  }
+
+  function validateSettings(value: unknown, malformedMessage: string): Record<string, unknown> {
+    const settings = asRecord(value);
+    if (!settings) throw hostError("PHONE_COMMAND_FAILED", malformedMessage);
+    const keys = Object.keys(settings);
+    const boolKeys = ["aiTakeover.dimScreen", "aiTakeover.silenceAllSounds"] as const;
+    const percentKeys = [
+      "aiTakeover.screenBrightnessPercent",
+      "aiTakeover.soundVolumePercent",
+    ] as const;
+    const expected = [...boolKeys, ...percentKeys];
+    if (
+      keys.length !== expected.length ||
+      expected.some((key) => !Object.prototype.hasOwnProperty.call(settings, key))
+    ) {
+      throw hostError("PHONE_COMMAND_FAILED", malformedMessage);
+    }
+    for (const key of boolKeys) {
+      if (typeof settings[key] !== "boolean") {
+        throw hostError("PHONE_COMMAND_FAILED", malformedMessage);
+      }
+    }
+    for (const key of percentKeys) {
+      const percent = settings[key];
+      if (
+        typeof percent !== "number" ||
+        !Number.isInteger(percent) ||
+        percent < 0 ||
+        percent > 100
+      ) {
+        throw hostError("PHONE_COMMAND_FAILED", malformedMessage);
+      }
+    }
+    return settings;
+  }
+
+  function readSettingsReply(reply: PhoneControlReply): Record<string, unknown> {
+    return validateSettings(reply.settings, "手机互联返回的设置格式不正确。");
+  }
+
+  async function getSettings(token: unknown): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const reply = await send({ command: "get-settings" });
+    if (!reply.ok) throw settingsReplyError(reply, "get-settings");
+    return { settings: readSettingsReply(reply) };
+  }
+
+  async function updateSettings(token: unknown, args: unknown[]): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const patch = args[0];
+    if (!isPlainObject(patch)) {
+      throw invalidArgumentError("设置 patch 必须是非 null、非数组的 JSON 对象。");
+    }
+    const reply = await send({ command: "update-settings", patch });
+    if (!reply.ok) throw settingsReplyError(reply, "update-settings");
+    return { settings: readSettingsReply(reply) };
+  }
+
   async function screenshot(token: unknown): Promise<Record<string, unknown>> {
     ensureUsable();
     requireLease(token);
@@ -768,6 +844,10 @@ export function createSandboxPhoneHost(
         return startApp(token, safeArgs);
       case "recentApps":
         return recentApps(token);
+      case "getSettings":
+        return getSettings(token);
+      case "updateSettings":
+        return updateSettings(token, safeArgs);
       case "screenshot":
         return screenshot(token);
       default:
@@ -812,6 +892,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as unknown;
+  return prototype === Object.prototype || prototype === null;
 }
 
 function positiveInteger(value: unknown): number | undefined {

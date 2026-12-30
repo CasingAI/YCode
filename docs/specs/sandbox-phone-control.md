@@ -13,11 +13,12 @@
 ### 手机端前提（配套 APK）
 
 - 目标手机为小米 HyperOS，需登录与桌面相同的小米账号、开启互联/跨屏协作、与电脑同网。
-- 允许在手机上安装配套 APK「YCode 唤醒」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后屏幕亮灭遵循系统规则：按电源键息屏后保持熄灭、未插电息屏不自动点亮；插电且无触控达到系统屏幕超时后进入纯黑屏保（轻触退出、不弹锁屏），屏保期间按电源键或拔电立即退出并保持熄灭；投屏/协同期间不自动点亮或常亮当前应用，用户或 AI 明确发起投屏连接时经受认证的唤醒命令显式唤醒，设备列表查询、后台探测和预览轮询不会点亮屏幕；重启后保活，后续不再需要 ADB 自动唤醒手机。配套 APK 同时提供受认证的拉起应用命令与显式唤醒命令（TCP 45879，密钥由桌面身份证书包派生并在首次安装时经 ADB 配对）：拉起应用用于在手机主画面启动任意已安装应用，未配对、未安装或无启动入口时拒绝；显式唤醒只退出屏保、刷新活动计时并仅在熄屏时短暂点亮屏幕，不启动或切换应用。
+- 允许在手机上安装配套 APK「YCode 互联」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后屏幕亮灭遵循系统规则：按电源键息屏后保持熄灭、未插电息屏不自动点亮；插电且无触控达到系统屏幕超时后进入纯黑屏保（轻触退出、不弹锁屏），屏保期间按电源键或拔电立即退出并保持熄灭；投屏/协同期间不自动点亮或常亮当前应用，用户或 AI 明确发起投屏连接时经受认证的唤醒命令显式唤醒，设备列表查询、后台探测和预览轮询不会点亮屏幕；重启后保活，后续不再需要 ADB 自动唤醒手机。配套 APK 同时提供受认证的拉起应用命令与显式唤醒命令（TCP 45879，密钥由桌面身份证书包派生并在首次安装时经 ADB 配对）：拉起应用用于在手机主画面启动任意已安装应用，未配对、未安装或无启动入口时拒绝；显式唤醒只退出屏保、刷新活动计时并仅在熄屏时短暂点亮屏幕，不启动或切换应用。
+- AI 接管时配套 APK 按手机端设置自动降低屏幕亮度并把全部声音调到设定值，AI 接管结束、超时或服务销毁后恢复原值；手机端设置 JSON 由配套 APK 唯一持有，沙盒通过 `Phone.getSettings()` / `Phone.updateSettings(patch)` 读取与提交部分修改，daemon 校验控制权持有者后经配对签名命令转发且不缓存；详细规则见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 - 配套 APK 还提供独立认证的原始画面服务（TCP 45881，同一配对密钥）：`SIZE` 返回手机原生显示分辨率，`CAPTURE` 从共享采集核心直接读取最新原始 RGBA 帧（可按手机时间戳等待屏障），传输时做 zlib 无损压缩、daemon 解压还原原始像素，不依赖视频编码连接、串流参数、关键帧或码流缓冲；未启动投屏/无预览时只要授权有效也能取原始画面。视频编码只是共享采集核心的可替换消费者，默认 360×800，帧率 1～60。
 - 共享采集核心必须自检画面管线是否仍在更新。小米互联/协同会话结束（`synergy_mode` 由 1 变为 0）、采集显示被系统移除或失效、手机亮屏、启动应用，或带屏障请求在超时前一直收不到新帧时，配套软件要主动重建采集显示（在不结束当前屏幕录制授权的前提下优先复用现有授权），让系统重新建立镜像输出，不要求用户重新确认授权或人工重连。静屏本身没有新帧不属于故障；只有存在应产生新画面的活动却持续收不到新帧、或采集显示已失效时才判定管线失效并重建。系统移除虚拟显示后对象可能仍存在但已无输出，取帧前必须识别并排除其中的陈旧纹理。重建后仍收不到新帧时，后续取帧返回明确错误，不能把旧帧当作当前画面继续返回。
 - 配套 APK 只负责保活、显式唤醒与插电闲置屏保，不解除锁屏；锁屏解锁不考虑。
-- `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 唤醒」确认所有权限已开启；首次安装仍允许使用一次 ADB。
+- `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 互联」确认所有权限已开启；首次安装仍允许使用一次 ADB。
 
 ### daemon 自动拉起（ensure）
 
@@ -60,6 +61,8 @@
   - `startApp(pkg)` → `{ image, fresh }`；包名必须是非空字符串。
   - `recentApps()` → `Array<{ name: string; package: string }>`。
   - `screenshot()` → `{ image, fresh }`；无屏障直接经原始画面通道取当前帧。
+  - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number }`；读取手机配套软件设置文件的完整配置，不缓存。
+  - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
 - `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为手机原生显示分辨率（原始画面通道），不是预览编码流分辨率。
 - `fresh` 语义：`true` 表示该帧确实达到请求屏障，或对无屏障请求表示采集管线经自检确认处于实时状态（当前画面就是手机最新画面，不要求静屏期间有新帧）；`false` 表示带屏障等待手机新帧超时，返回的是未达到屏障的最新原始帧。采集管线冻结且重建后仍无新帧时不得返回 `fresh: true` 的旧帧：带屏障请求按超时返回 `fresh: false`，无屏障请求返回明确错误（画面采集未恢复），由模型/宿主重试或向用户报告。原始画面不再走视频编解码降级路径，不出现 `"degraded"`。
@@ -105,7 +108,7 @@
 
 - 主线程新文件 `sandbox/phone-daemon-client.ts`：独立发现 daemon control 端点并发送一行 JSON 命令（与桌面服务同一端点规则：Windows `%APPDATA%\mcl\mirror-serve\control.json` 的 loopback TCP + token；Unix `~/.config/mcl/mirror-serve/control.sock`）。端点缺失、连接失败或回复不可解析时给出明确错误并提示先在桌面端启动手机互联。同一文件提供 `ensurePhoneDaemonRunning`（「daemon 自动拉起」的默认实现：探测存活/确认无监听 → detached spawn（不预删端点）→ 轮询等待，模块级串行锁与 30 秒失败冷却）。
 - 主线程新文件 `sandbox/phone-host-context.ts`：`SandboxPhoneHost` 接口与默认实现（租约、心跳、句柄、动作编排、daemon 自动拉起与单次重试、`dispose`）；`resolvePhoneHost` 可由装配注入。`CreateSandboxPhoneHostOptions.ensureDaemon` 允许测试注入拉起替身。
-- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。
+- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。`phone.action` 方法包含 `getSettings` 与 `updateSettings`：宿主校验租约令牌与 `patch` 形状后向 daemon 发 `get-settings` / `update-settings`，不缓存设置；`settings_invalid` 映射为 `PHONE_INVALID_ARGUMENT`，旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`。
 - guest 安装器 `sandbox/install-sandbox-phone.ts` 安装 `devices` 与 `Phone`；参数形态与键名白名单在 guest 与宿主双侧校验。
 - 实例装配：`SandboxInstanceWorkerOptions.phoneHost` 注入；实例 `dispose()` 调用 `phoneHost.dispose()`。实例表按会话创建默认 `SandboxPhoneHost`（或由 `resolvePhoneHost` 注入），创建失败时释放已建宿主。
 - 桌面端的手机互联面板与 `PhoneConnectService` 不受本能力影响；JSVM 不调用桌面 `PhoneConnectService` 的 `ensureDaemon`（自行拉起见「daemon 自动拉起」），也不向 UI 发布状态。
@@ -156,6 +159,7 @@ sequenceDiagram
 | `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份） |
 | daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
 | VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
+| 手机设置 JSON（四键配置）、AI 接管原始亮度/音量快照与恢复状态 | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存） |
 | 图片交付到模型 | 现有 `emitImage` 通道（按 eval 归属收集） |
 
 ## 验收场景
@@ -178,6 +182,7 @@ sequenceDiagram
 12. **拉起失败冷却**：spawn 失败或端点等待超时时抛出带原因的错误并进入 30 秒冷却；冷却期内的后续命令直接报错且不再 spawn（测试注入 `now` 验证时间推进后恢复尝试）。端点能连上但状态超时/格式异常时只报“服务暂未响应”，不 spawn、不预删端点、不清本地租约，后续命令仍可重试。
 12a. **控制面不阻塞**：`capture` 等待原始画面/传输/编码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
 13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
+13a. **设置读写**：`phone.getSettings()` 返回手机完整四项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 
 ## 真机验收清单（待真机安排）

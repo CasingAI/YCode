@@ -1,6 +1,6 @@
 # Sandbox phone control (`devices` / `Phone`)
 
-The `JSVM` live instance can list discovered Xiaomi/HyperOS phones and control one through the desktop `mcl mirror-serve` daemon. The daemon starts automatically: when it is not running, the host launches the bundled binary and retries, so a `devices()` call normally just works without opening the desktop Phone Connect panel first. `JSVM` never talks to the phone directly.
+The `JSVM` live instance can list discovered Xiaomi/HyperOS phones and control one through the desktop `mcl mirror-serve` daemon. The daemon starts automatically: when it is not running, the host launches the bundled binary and retries, so a `devices()` call normally just works without opening the desktop Phone Connect panel first. `JSVM` never talks to the phone directly. While an AI session controls the phone, the companion app「YCode 互联」automatically lowers brightness and silences all sounds by default according to its settings, restoring them when AI control ends; use `Phone.getSettings()` / `Phone.updateSettings(patch)` to read or change those settings.
 
 ## Discover and acquire control
 
@@ -13,7 +13,7 @@ const phone = await new Phone(list[0].hash);
 - `await new Phone(hash)` validates the hash against the current `devices()` list and acquires control. It rejects when the device is unknown or when another client owns the control lease.
 - The session uses one fixed client identifier (`sandbox-<sessionId>`). A second `new Phone(hash)` in the same session releases the first lease and invalidates its pointer handles.
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after the automatic retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel.
-- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and retry, then ask the user to check the phone preconditions (same Xiaomi account, 互联/跨屏协作 enabled, same network, companion app「YCode 唤醒」installed with every permission enabled — after installation it wakes the phone automatically without ADB; while charging it shows a screensaver that a single tap dismisses without unlocking; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back) or to log in via the desktop panel.
+- If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and retry, then ask the user to check the phone preconditions (same Xiaomi account, 互联/跨屏协作 enabled, same network, companion app「YCode 互联」installed with every permission enabled — after installation it wakes the phone automatically without ADB; while charging it shows a screensaver that a single tap dismisses without unlocking; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back) or to log in via the desktop panel.
 - If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone side-pane tab). Explain and ask before continuing.
 
 ## Instance methods
@@ -32,7 +32,22 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | `startApp(pkg)` | `{ image, fresh }` | Launch a non-empty package name |
 | `recentApps()` | `Array<{ name, package }>` | List recent apps |
 | `screenshot()` | `{ image, fresh }` | Capture the current frame without waiting for an input barrier |
+| `getSettings()` | settings object | Read the companion's four JSON settings from the phone |
+| `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged four-key settings |
 | `stop()` | `Promise<void>` | Release control; idempotent, and does not stop the mirror stream |
+
+### Companion settings and AI takeover
+
+The companion app「YCode 互联」owns a JSON settings file on the phone. `await phone.getSettings()` returns all four keys; `await phone.updateSettings(patch)` accepts a plain JSON object (not an array or null) containing any subset of the keys and returns the full merged object. The allowed keys, types, and defaults are:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `aiTakeover.dimScreen` | boolean | `true` | Lower screen brightness during AI control |
+| `aiTakeover.screenBrightnessPercent` | integer 0–100 | `0` | Target brightness percentage (0 = minimum) |
+| `aiTakeover.silenceAllSounds` | boolean | `true` | Silence all sounds including alarms during AI control |
+| `aiTakeover.soundVolumePercent` | integer 0–100 | `0` | Target volume percentage for all audio streams (0 = silent) |
+
+Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. Screenshots, raw captures, and future internal audio capture are unaffected. The user can edit the same settings with graphical controls in the phone app; neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
 
 ### Images
 
@@ -98,7 +113,7 @@ Errors carry a `.code` property. Common codes:
 - `PHONE_BUSY`: another client owns the control lease.
 - `PHONE_STREAM_NOT_READY`: resolution was not ready within 5 seconds.
 - `PHONE_INVALID_HANDLE`, `PHONE_RESOLUTION_CHANGED`: re-run `movePointer`.
-- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, or an unsupported key/nav name.
+- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, or a malformed/rejected settings patch (the message carries the phone's reason for settings).
 - `PHONE_NO_LEASE`: the Phone instance's control was released.
 
 ## Operating rules

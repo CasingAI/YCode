@@ -6,11 +6,11 @@ description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS
 
 # Phone control (phone-connect)
 
-Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, and listing recent apps. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
+Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, listing recent apps, and reading or updating the phone companion's settings. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
 
 ## Before you start
 
-1. On the Xiaomi phone, Xiaomi 互联/跨屏协作 must be enabled, the same Xiaomi account signed in, and the YCode companion app「YCode 唤醒」installed with all permissions enabled (the app keeps the phone discoverable, turns on the screen automatically when unplugged, and while charging shows a built-in screensaver that exits with a single tap and no unlock; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back; after the one-time install it needs no ADB wake-up). The phone and this machine must be on the same network.
+1. On the Xiaomi phone, Xiaomi 互联/跨屏协作 must be enabled, the same Xiaomi account signed in, and the YCode companion app「YCode 互联」installed with all permissions enabled (the app keeps the phone discoverable, turns on the screen automatically when unplugged, and while charging shows a built-in screensaver that exits with a single tap and no unlock; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back; after the one-time install it needs no ADB wake-up). The phone and this machine must be on the same network.
 2. In `JSVM`, confirm discovery:
 
 ```js
@@ -23,7 +23,7 @@ return list; // [{ hash, name, status }]
 The phone-connect daemon starts automatically: when it is not running, the host launches the bundled `mcl mirror-serve` and retries, so a `devices()` call normally just works without opening the desktop panel first.
 
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after a retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel and connect the phone there.
-- If `devices()` succeeds but the list is empty, the daemon is up but has no discovered or remembered phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 唤醒」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
+- If `devices()` succeeds but the list is empty, the daemon is up but has no discovered or remembered phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 互联」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
 - Calling `devices()` never wakes the phone. A remembered phone stays listed as `standby` while the screen is off and after the daemon restarts; only an explicit `new Phone(hash)` connection asks the companion app to wake it.
 
 ## Basic flow
@@ -60,7 +60,25 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.startApp("com.example.app")` | Launch an app on the phone display; returns `{ image, fresh }` |
 | `await phone.recentApps()` | List recent apps as `{ name, package }` |
 | `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
+| `await phone.getSettings()` | Read the four companion settings from the phone as a JSON object |
+| `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
+
+### Companion settings and AI takeover
+
+The phone companion app「YCode 互联」stores one JSON settings object in its private files. Read it with `await phone.getSettings()` and change it with `await phone.updateSettings(patch)`. Only these four flat keys exist and unknown keys are rejected:
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `aiTakeover.dimScreen` | boolean | `true` | Lower screen brightness while AI controls the phone |
+| `aiTakeover.screenBrightnessPercent` | integer 0–100 | `0` | Target brightness percentage (0 = minimum) |
+| `aiTakeover.silenceAllSounds` | boolean | `true` | Silence all sounds (including alarms) while AI controls the phone |
+| `aiTakeover.soundVolumePercent` | integer 0–100 | `0` | Target volume percentage for all audio streams (0 = silent) |
+
+- `updateSettings(patch)` accepts a plain JSON object (not an array/null) with any subset of the keys and returns the full four-key object. Invalid keys, wrong types, non-integer or out-of-range percentages fail with `PHONE_INVALID_ARGUMENT` and change nothing; read the error text and correct the patch instead of guessing.
+- While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect screenshots, raw captures, or future internal audio capture.
+- The user can change the same settings with graphical controls in the phone app; the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
+- Read or update settings only when it serves the user's request (for example changing how AI takeover behaves); do not change them silently as a side effect of unrelated phone work.
 
 ### Images and freshness
 
@@ -82,8 +100,9 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 - Coordinates are phone native-display pixels. Use the returned image's `width` and `height` to scale from a normalized position.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
 - If `new Phone(hash)` fails with `PHONE_DEVICE_OFFLINE`, the remembered phone is unreachable; surface the error and ask the user to check that the phone is powered on and on the same Wi-Fi. Do not automatically retry waking it.
-- If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 唤醒」and confirm it is enabled. Do not automatically retry in a loop.
+- If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 互联」and confirm it is enabled. Do not automatically retry in a loop.
 - If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone tab in the side pane). Explain what happened and ask before continuing phone operations.
+- If `getSettings()` / `updateSettings()` fails with `PHONE_COMMAND_FAILED` saying the companion app is outdated, tell the user to update「YCode 互联」on the phone. If it fails with `PHONE_INVALID_ARGUMENT`, quote the returned reason and fix the patch keys/types/ranges before retrying.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
 - This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

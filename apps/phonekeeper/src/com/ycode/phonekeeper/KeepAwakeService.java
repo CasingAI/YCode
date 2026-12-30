@@ -38,6 +38,8 @@ public class KeepAwakeService extends Service {
   private static volatile KeepAwakeService instance;
   private Handler handler = new Handler();
   private CompanionServer companion;
+  private PhoneSettings settingsStore;
+  private AiTakeoverController takeover;
   private ScreenCaptureEngine captureEngine;
   private CaptureStreamServer captureServer;
   private RawCaptureServer rawServer;
@@ -57,6 +59,7 @@ public class KeepAwakeService extends Service {
       try {
         // 协同投屏会话切换会让系统移除已存在虚拟显示的镜像输出，需要通知采集引擎自检重建。
         if (captureEngine != null) captureEngine.refreshSynergyMode();
+        if (takeover != null) takeover.reconcile();
         ensureTouchWatcher();
         // HyperOS 协同/挂起状态下 isInteractive() 可能为 false 但屏幕仍点亮，按显示状态判断。
         if (isScreenOn()) maybeShowScreensaverWhileAwake();
@@ -104,6 +107,34 @@ public class KeepAwakeService extends Service {
   static void notifyUserActivity() {
     KeepAwakeService current = instance;
     if (current != null) current.noteUserActivity();
+  }
+
+  PhoneSettings settingsStore() {
+    return settingsStore;
+  }
+
+  AiTakeoverController takeoverController() {
+    return takeover;
+  }
+
+  /** 设置修改后让保活线程立即重算当前接管效果。 */
+  void notifySettingsChanged() {
+    handler.post(new Runnable() {
+      @Override public void run() {
+        if (takeover != null) takeover.reconcile();
+      }
+    });
+  }
+
+  static void requestSettingsReconcile() {
+    KeepAwakeService current = instance;
+    if (current != null) current.notifySettingsChanged();
+  }
+
+  static AiTakeoverController.Snapshot takeoverSnapshot() {
+    KeepAwakeService current = instance;
+    if (current == null || current.takeover == null) return AiTakeoverController.Snapshot.INACTIVE;
+    return current.takeover.snapshot();
   }
 
   private boolean isScreenOn() {
@@ -385,12 +416,12 @@ public class KeepAwakeService extends Service {
     String channelId = "ycode_keep_awake";
     if (Build.VERSION.SDK_INT >= 26) {
       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-      NotificationChannel ch = new NotificationChannel(channelId, "YCode 唤醒保活", NotificationManager.IMPORTANCE_LOW);
-      ch.setDescription("保持手机可被互联服务发现；插电闲置超时进入低亮度屏保，远程操作时按需显式唤醒");
+      NotificationChannel ch = new NotificationChannel(channelId, "YCode 互联保活", NotificationManager.IMPORTANCE_LOW);
+      ch.setDescription("保持手机可被互联服务发现；插电闲置超时进入低亮度屏保，AI 接管时按设置调整亮度与音量");
       nm.createNotificationChannel(ch);
     }
     Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, channelId) : new Notification.Builder(this);
-    nb.setContentTitle("YCode 唤醒保活运行中")
+    nb.setContentTitle("YCode 互联运行中")
       .setContentText("电源键正常息屏；插电闲置超时进入低亮度屏保")
       .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
       .setOngoing(true);
@@ -426,6 +457,9 @@ public class KeepAwakeService extends Service {
     }
     noteUserActivity();
 
+    settingsStore = new PhoneSettings(this);
+    takeover = new AiTakeoverController(this, settingsStore);
+    takeover.reconcile(); // 恢复过期接管或续上服务重启前仍有效的接管状态
     companion = new CompanionServer(this);
     companion.start();
     captureEngine = new ScreenCaptureEngine(this);
@@ -456,6 +490,15 @@ public class KeepAwakeService extends Service {
     handler.removeCallbacks(loop);
     try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
     removeTouchWatcher();
+    if (companion != null) {
+      companion.stop(); // 先停止接收新的 AI 接管指令，再恢复原亮度与音量
+      companion = null;
+    }
+    if (takeover != null) {
+      takeover.shutdown();
+      takeover = null;
+    }
+    settingsStore = null;
     if (rawServer != null) {
       rawServer.stop();
       rawServer = null;
@@ -467,10 +510,6 @@ public class KeepAwakeService extends Service {
     if (captureEngine != null) {
       captureEngine.shutdown();
       captureEngine = null;
-    }
-    if (companion != null) {
-      companion.stop();
-      companion = null;
     }
     ScreensaverActivity.finishIfShowing();
     try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}

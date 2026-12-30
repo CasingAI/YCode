@@ -15,6 +15,7 @@ use mc_proto::hello::{DeviceInfo, Hello};
 use mc_proto::pb::Field;
 use serde::Serialize;
 
+pub mod ai_takeover;
 pub mod companion;
 pub mod companion_capture;
 pub mod config;
