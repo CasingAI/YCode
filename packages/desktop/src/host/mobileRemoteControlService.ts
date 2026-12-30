@@ -20,6 +20,7 @@ import { createLanHttpServer, type LanHttpServer } from "@zcode/server";
 import {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   IMobileRemoteControlService,
+  IPhoneConnectService,
   isExpectedLocaltunnelUrl,
   normalizeNamedPublicUrl,
   validatePublicTunnelParams,
@@ -58,6 +59,8 @@ import {
 } from "./mobileRemoteControlWebRtcPeer.js";
 import { resolvePublicSubdomain } from "./mobileRemoteControlPublicSubdomain.js";
 import { registerHostFileDownloadRoutes } from "./mobileRemoteFileDownload.js";
+import { registerPhoneConnectVideoRoutes } from "./phoneConnectVideoHttp.js";
+import { attachPhoneConnectVideoChannel } from "./phoneConnectVideoChannel.js";
 import type { LocaltunnelClientFactory } from "./publicTunnelLocaltunnel.js";
 
 export interface MobileRemoteControlLogger {
@@ -157,6 +160,8 @@ function errorMessage(error: unknown): string {
  */
 interface ListeningAdmission {
   revoked: boolean;
+  /** 该 listener 上全部活动 HTTP 视频拉流会话的关闭入口（重建监听时整体作废）。 */
+  closeVideoSessions?: () => void;
 }
 
 export function createMobileRemoteControlRuntime(
@@ -327,6 +332,11 @@ export function createMobileRemoteControlRuntime(
   const webRtc = createMobileRemoteWebRtcController({
     createPeer: options.webRtcPeerFactory ?? createWeriftPeerFactory(),
     attachDataChannel: (socket) => attachments.attach(socket, { counted: false }),
+    attachVideoDataChannel: (channel) =>
+      attachPhoneConnectVideoChannel(channel, {
+        getService: () => options.getServices()?.getOptional(IPhoneConnectService) ?? null,
+        logger: options.logger,
+      }),
     logger: options.logger,
   });
 
@@ -355,10 +365,12 @@ export function createMobileRemoteControlRuntime(
 
   /** 只回收监听与手机连接，不动落盘状态；stop() 与 resetToken() 共用。 */
   const closeListener = async (): Promise<void> => {
-    // 同步段：先撤销接入许可并摘掉 listener owner，再作废所有 RTC。
+    // 同步段：先撤销接入许可并摘掉 listener owner，再作废所有 RTC 与 HTTP 视频会话。
     // stop/resetToken/suspend/dispose 一进入这里，新 fallback/信令就只能被 dispose，
     // 不会在 await 隧道/监听关闭期间接入或创建 peer。
+    const activeListener = admittedListener;
     revokeListenerAdmission();
+    activeListener?.closeVideoSessions?.();
     const nextLan = lan;
     lan = undefined;
     webRtc.closeAll();
@@ -440,6 +452,12 @@ export function createMobileRemoteControlRuntime(
             getWorkspaceRoots: () => (workspace?.path ? [workspace.path] : []),
             logger: options.logger,
           });
+          // 手机互联独立视频拉流：活动会话表同样属于本次监听，关闭/轮换即全部结束。
+          const videoRoutes = registerPhoneConnectVideoRoutes(app, {
+            getService: () => options.getServices()?.getOptional(IPhoneConnectService) ?? null,
+            logger: options.logger,
+          });
+          listener.closeVideoSessions = () => videoRoutes.closeAll();
         },
         serverInfo: {
           // authRequired 必须显式给：createServerInfo 默认读的是 ZCODE_SERVER_TOKEN 环境变量，
@@ -510,6 +528,7 @@ export function createMobileRemoteControlRuntime(
           listener: attempt.listener,
         };
       } catch (error) {
+        attempt.listener.closeVideoSessions?.();
         await attempt.server.close().catch(() => {});
         return { ok: false, error };
       }
@@ -539,6 +558,7 @@ export function createMobileRemoteControlRuntime(
 
     if (disposed) {
       // 启动过程中窗口被关闭：立刻收回监听，不能留下无人管的端口。
+      started.listener.closeVideoSessions?.();
       await nextLan.close().catch(() => {});
       return status;
     }

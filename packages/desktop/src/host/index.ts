@@ -2361,7 +2361,10 @@ function buildAttachmentOverrides(
   // phone-connect 预览订阅按连接隔离；Web 崩溃/断连时随连接销毁一次性释放。
   const phoneConnectService = services.getOptional(IPhoneConnectService);
   const phoneConnectAttachment = phoneConnectService
-    ? scopePhoneConnectServiceForAttachment(phoneConnectService)
+    ? scopePhoneConnectServiceForAttachment(phoneConnectService, {
+        // 手机/远端浏览器的画面只走独立视频通道，不能再从普通 RPC 事件收帧。
+        hideVideo: clientMode === "web-remote-replayable",
+      })
     : undefined;
   if (phoneConnectAttachment) {
     overrides.set(IPhoneConnectService.channelName, phoneConnectAttachment.service);

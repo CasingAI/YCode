@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { PhoneConnectStatus } from "@zcode/services";
+import type { PhoneConnectStatus, PhoneConnectVideoChunk } from "@zcode/services";
 import type {
   ControlReply,
   MclCommandResult,
@@ -2106,6 +2106,32 @@ describe("scopePhoneConnectServiceForAttachment 预览订阅回收", () => {
 
     await b.dispose();
     assert.equal(closeCalls.includes(openCalls[2]!), true);
+  });
+
+  it("远端 attachment 隐藏 onVideo，桌面本地 attachment 仍收到画面事件", () => {
+    const listeners = new Set<(chunk: PhoneConnectVideoChunk) => void>();
+    const base = {
+      openStream: () => Promise.resolve(),
+      closeStream: () => Promise.resolve(),
+      onVideo: (listener: (chunk: PhoneConnectVideoChunk) => void) => {
+        listeners.add(listener);
+        return { dispose: () => listeners.delete(listener) };
+      },
+    } as unknown as IPhoneConnectService;
+    const local = scopePhoneConnectServiceForAttachment(base);
+    const remote = scopePhoneConnectServiceForAttachment(base, { hideVideo: true });
+    const localReceived: PhoneConnectVideoChunk[] = [];
+    const remoteReceived: PhoneConnectVideoChunk[] = [];
+    const localSub = local.service.onVideo((chunk) => localReceived.push(chunk));
+    const remoteSub = remote.service.onVideo((chunk) => remoteReceived.push(chunk));
+    const chunk: PhoneConnectVideoChunk = [1, true, new Uint8Array([9])];
+    for (const listener of listeners) listener(chunk);
+    assert.deepEqual(localReceived, [chunk]);
+    assert.deepEqual(remoteReceived, []);
+    localSub.dispose();
+    remoteSub.dispose();
+    void local.dispose();
+    void remote.dispose();
   });
 });
 

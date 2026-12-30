@@ -8,6 +8,7 @@ import {
 } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
 import {
+  PHONE_CONNECT_VIDEO_CHANNEL_LABEL,
   WEB_RTC_SIGNAL_VERSION,
   webRtcSignalSchema,
   type WebConnectionInfo,
@@ -23,6 +24,7 @@ import {
   type WebSocketConnectionStatus,
   type WebSocketFactory,
 } from "./websocket.js";
+import { PhoneConnectVideoChannelProvider } from "./phoneConnectVideoTransport.js";
 import { RemoteServiceAccess } from "./remoteServiceAccess.js";
 import { createDataChannelTransport, type RtcDataChannelLike } from "./webRtcTransport.js";
 
@@ -81,20 +83,16 @@ export interface WebRtcConnectionOptions extends WebSocketConnectionOptions {
 export interface WebRtcDirectAvailability {
   capability: boolean;
   isRemoteRoute: boolean;
-  isSecureContext: boolean;
   hasPeerConnection: boolean;
 }
 
 /**
- * Web bootstrap 的唯一能力开关：只有宿主声明能力、当前不是 `?remote=` 路由、
- * 页面处于安全上下文且浏览器提供 RTCPeerConnection 时才尝试直连。
+ * Web bootstrap 的唯一能力开关：宿主声明能力、当前不是 `?remote=` 路由且浏览器
+ * 提供 RTCPeerConnection 就尝试直连；普通 HTTP 的局域网页面同样可以建立直连。
  */
 export function shouldAttemptWebRtcDirect(input: WebRtcDirectAvailability): boolean {
   return (
-    input.capability === true &&
-    input.isRemoteRoute === false &&
-    input.isSecureContext === true &&
-    input.hasPeerConnection === true
+    input.capability === true && input.isRemoteRoute === false && input.hasPeerConnection === true
   );
 }
 
@@ -107,6 +105,9 @@ interface RtcSession {
   peer: RtcPeerConnectionLike | null;
   signal: WebSocket | null;
   channel: RtcDataChannelLike | null;
+  videoChannel: RtcDataChannelLike | null;
+  videoTransport: DataChannelTransport | null;
+  readonly videoProvider: PhoneConnectVideoChannelProvider;
   socket: ISocket | null;
   protocol: SocketProtocol | null;
   client: ChannelClient | null;
@@ -117,6 +118,7 @@ interface RtcSession {
   signalCloseHandler: (() => void) | null;
   signalErrorHandler: (() => void) | null;
   readonly channelListeners: [string, (event: unknown) => void][];
+  readonly videoChannelListeners: [string, (event: unknown) => void][];
   rpcInitialized: boolean;
   rpcInitializePromise: Promise<void>;
   resolveRpcInitialize: (() => void) | null;
@@ -136,12 +138,18 @@ function resolvePeerConnectionFactory(
     RTCPeerConnection?: new (
       configuration: RtcPeerConnectionConfiguration,
     ) => RtcPeerConnectionLike;
-    isSecureContext?: boolean;
   };
-  // 非安全上下文不实例化 peer；HTTP LAN 继续沿用现有 WSS 行为。
-  if (scope.isSecureContext === false) return null;
   const ctor = scope.RTCPeerConnection;
   return typeof ctor === "function" ? (configuration) => new ctor(configuration) : null;
+}
+
+function formatUuidV4(bytes: Uint8Array): string {
+  // 按 RFC 4122 版本 4 / variant 10 设置固定位，输出标准 8-4-4-4-12 格式。
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function resolveRtcId(options: WebRtcConnectionOptions): string | null {
@@ -153,10 +161,27 @@ function resolveRtcId(options: WebRtcConnectionOptions): string | null {
       return null;
     }
   }
-  const randomUUID = (globalThis.crypto as Crypto | undefined)?.randomUUID;
-  if (typeof randomUUID !== "function") return null;
+  const cryptoScope = globalThis as {
+    crypto?: {
+      randomUUID?: () => string;
+      getRandomValues?: (array: Uint8Array) => Uint8Array;
+    };
+  };
+  const crypto = cryptoScope.crypto;
+  if (!crypto) return null;
+  if (typeof crypto.randomUUID === "function") {
+    try {
+      const id = crypto.randomUUID.call(crypto);
+      if (id) return id;
+    } catch {
+      // 标准接口不可用时退回安全随机数生成同格式标识。
+    }
+  }
+  if (typeof crypto.getRandomValues !== "function") return null;
   try {
-    return randomUUID.call(globalThis.crypto);
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues.call(crypto, bytes);
+    return formatUuidV4(bytes);
   } catch {
     return null;
   }
@@ -525,6 +550,9 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       peer: null,
       signal: null,
       channel: null,
+      videoChannel: null,
+      videoTransport: null,
+      videoProvider: new PhoneConnectVideoChannelProvider(),
       socket: null,
       protocol: null,
       client: null,
@@ -535,6 +563,7 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       signalCloseHandler: null,
       signalErrorHandler: null,
       channelListeners: [],
+      videoChannelListeners: [],
       rpcInitialized: false,
       rpcInitializePromise: Promise.resolve(),
       resolveRpcInitialize: null,
@@ -661,6 +690,9 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       if (channel.readyState === "open") onOpen();
     });
 
+    // 两条通道都在首次 offer 前创建：视频通道失败不能影响主通道协商。
+    this.prepareVideoChannel(session, peer);
+
     // 先建好 SocketProtocol/ChannelClient，确保 DataChannel open 后不会丢掉
     // 对端立即发送的 Initialize 响应；但只有 Initialize 到达后才发布 services。
     this.prepareRpcClient(session, channel, socketFactory);
@@ -682,10 +714,46 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
     if (!this.isCurrent(session)) return;
 
     session.ready = true;
+    session.videoProvider.setEnabled(true);
     this.clearSessionTimers(session);
     // 清除协商/初始化计时器后启动心跳；心跳计时器同样归 session.timers 管理。
     this.startHeartbeat(session);
     this.publishComposed();
+  }
+
+  private prepareVideoChannel(session: RtcSession, peer: RtcPeerConnectionLike): void {
+    let channel: RtcDataChannelLike;
+    try {
+      channel = peer.createDataChannel(PHONE_CONNECT_VIDEO_CHANNEL_LABEL, { ordered: true });
+    } catch {
+      // 浏览器拒绝创建视频通道时保持任意 RPC 通路与 HTTP 拉流回退。
+      return;
+    }
+    session.videoChannel = channel;
+    const transport = createDataChannelTransport(channel);
+    session.videoTransport = transport;
+    const onOpen = (): void => {
+      if (session.tearingDown || session.videoTransport !== transport) return;
+      session.videoProvider.setChannel(transport);
+    };
+    const onClose = (): void => {
+      if (session.videoTransport !== transport) return;
+      session.videoProvider.setChannel(null);
+    };
+    const onError = (): void => {
+      if (session.videoTransport !== transport) return;
+      session.videoProvider.setChannel(null);
+      try {
+        if (channel.readyState !== "closed") channel.close();
+      } catch {
+        // 视频通道已经关闭；不影响 RPC 主通道。
+      }
+    };
+    session.videoChannelListeners.push(["open", onOpen], ["close", onClose], ["error", onError]);
+    channel.addEventListener("open", onOpen);
+    channel.addEventListener("close", onClose);
+    channel.addEventListener("error", onError);
+    if (channel.readyState === "open") onOpen();
   }
 
   /**
@@ -762,8 +830,13 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
     });
     const services = new RemoteServiceAccess(client, {
       cliProxyQuota: this.options.cliProxyQuota === true,
-      // 与 WS 链路同语义：远控浏览器经 DataChannel 消费同一窗口 Host 的手机互联服务。
+      // 与 WS 链路同语义：远控浏览器经 DataChannel 消费同一窗口 Host 的手机互联服务；
+      // 状态与控制走 RPC，画面优先走独立视频数据通道，断开会回退 HTTP 拉流。
       phoneConnect: true,
+      phoneConnectVideo: {
+        ...this.options.phoneConnectVideo,
+        channelProvider: session.videoProvider,
+      },
     });
     session.socket = socket;
     session.protocol = protocol;
@@ -945,7 +1018,21 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       session.channel?.removeEventListener?.(type, listener);
     }
     session.channelListeners.length = 0;
+    for (const [type, listener] of session.videoChannelListeners) {
+      session.videoChannel?.removeEventListener?.(type, listener);
+    }
+    session.videoChannelListeners.length = 0;
 
+    try {
+      session.services?.dispose();
+    } catch {
+      // 视频拉流清理失败不能阻断后续资源回收。
+    }
+    try {
+      session.videoProvider.dispose();
+    } catch {
+      // 同上。
+    }
     try {
       session.client?.dispose(error);
     } catch {
@@ -967,6 +1054,11 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       // 同上。
     }
     try {
+      session.videoChannel?.close();
+    } catch {
+      // 同上。
+    }
+    try {
       session.peer?.close();
     } catch {
       // 同上。
@@ -977,6 +1069,8 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
     session.protocol = null;
     session.socket = null;
     session.channel = null;
+    session.videoChannel = null;
+    session.videoTransport = null;
     session.peer = null;
     session.signal = null;
     session.resolveRpcInitialize = null;
@@ -1003,10 +1097,14 @@ export async function connectViaWebRtcManaged(
   const canUseRtc = peerFactory !== null && hasWebRtcSignaling(options);
   const rtcIds = canUseRtc ? createFallbackRtcIdTracker(options, signalFactory) : null;
 
-  // 没有能力时不包装 fallback 工厂，也不追加任何 rtcId。
-  const fallbackOptions = rtcIds
-    ? { ...options, webSocketFactory: rtcIds.webSocketFactory }
-    : options;
+  // fallback 只走独立 HTTP 拉流；视频数据通道只能来自当前 RTC session。
+  const fallbackOptions: WebRtcConnectionOptions = {
+    ...options,
+    phoneConnectVideo: options.phoneConnectVideo
+      ? { ...options.phoneConnectVideo, channelProvider: null }
+      : undefined,
+    ...(rtcIds ? { webSocketFactory: rtcIds.webSocketFactory } : {}),
+  };
   const fallback = await connectViaWebSocketManaged(wsUrl, fallbackOptions);
   const connection = new OpportunityWebRtcConnection(
     fallback,

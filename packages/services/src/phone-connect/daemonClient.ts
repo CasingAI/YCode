@@ -17,15 +17,20 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFile, rm } from "node:fs/promises";
 import type { Readable } from "node:stream";
+import {
+  AU_HEADER_SIZE,
+  AU_KIND_META,
+  AU_KIND_VIDEO,
+  AuStreamAssembler,
+  type AuStreamFrame,
+} from "@zcode/shared";
 import type { PhoneConnectInputAction } from "./phoneConnect.js";
+
+/** daemon watcher 与共享帧协议沿用同一套常量、类型与装配器。 */
+export { AU_HEADER_SIZE, AU_KIND_META, AU_KIND_VIDEO, AuStreamAssembler, type AuStreamFrame };
 
 /** control 命令的一问一答超时：daemon 侧也有对应上限，两边取同一量级。 */
 const CONTROL_TIMEOUT_MS = 15_000;
-/** AU 帧头字节数：kind(1) + flags(1) + seq(8) + len(4)。 */
-export const AU_HEADER_SIZE = 14;
-/** AU 帧类型：1 = 视频 access unit（flags bit0 = keyframe），2 = meta JSON。 */
-export const AU_KIND_VIDEO = 1;
-export const AU_KIND_META = 2;
 
 /** control 端点：Windows 是 loopback TCP + token 行，Unix 是 socket 文件。 */
 export interface ControlEndpoint {
@@ -346,50 +351,6 @@ export function decodeDevicesReply(reply: ControlReply): DaemonDiscoveredDevice[
 export async function listDaemonDevices(timeoutMs?: number): Promise<DaemonDiscoveredDevice[]> {
   const reply = await commandDaemon(JSON.stringify({ command: "devices" }), timeoutMs);
   return decodeDevicesReply(reply);
-}
-
-/** 组装好的一帧 AU / meta。 */
-export interface AuStreamFrame {
-  kind: number;
-  flags: number;
-  seq: number;
-  payload: Uint8Array;
-}
-
-/**
- * stream 端点的 TCP 分帧装配器。
- *
- * daemon 的 write_message 用 `[len u32 BE]` 定长帧，TCP 流任意切片都必须
- * 先攒够头部再攒够 payload；解析出完整帧后清掉已消费字节。
- */
-export class AuStreamAssembler {
-  private buffer = new Uint8Array(0);
-
-  /** 喂入一段 TCP 数据，把装配完成的帧逐个交给 `onFrame`。 */
-  push(chunk: Uint8Array, onFrame: (frame: AuStreamFrame) => void): void {
-    const merged = new Uint8Array(this.buffer.length + chunk.length);
-    merged.set(this.buffer);
-    merged.set(chunk, this.buffer.length);
-    let offset = 0;
-    while (merged.length - offset >= AU_HEADER_SIZE) {
-      const view = new DataView(merged.buffer, merged.byteOffset + offset, AU_HEADER_SIZE);
-      const kind = view.getUint8(0);
-      const flags = view.getUint8(1);
-      // seq 是 u64：Number 精度到 2^53，daemon 的 seq 是单调 u64 计数，实际不会到达。
-      const seq = view.getBigUint64(2, true);
-      const length = view.getUint32(10, false);
-      if (merged.length - offset - AU_HEADER_SIZE < length) break;
-      const payload = merged.slice(offset + AU_HEADER_SIZE, offset + AU_HEADER_SIZE + length);
-      offset += AU_HEADER_SIZE + length;
-      onFrame({ kind, flags, seq: Number(seq), payload });
-    }
-    this.buffer = merged.slice(offset);
-  }
-
-  /** 丢弃已装配的半帧（重连时清状态）。 */
-  reset(): void {
-    this.buffer = new Uint8Array(0);
-  }
 }
 
 /** spawn 出来的 daemon 进程句柄；Host 据此监听意外退出与清理。 */

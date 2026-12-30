@@ -7,7 +7,7 @@ import test from "node:test";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const mainSource = readFileSync(resolve(HERE, "../src/main.tsx"), "utf-8");
 
-test("WebRTC 直连只在宿主能力、非 remote、安全上下文与 API 可用时启用", () => {
+test("WebRTC 直连在宿主能力、非 remote 与 API 可用时启用，不要求安全上下文", () => {
   assert.match(
     mainSource,
     /capability: bootstrap\.webRtcDirectAvailable === true/,
@@ -18,11 +18,7 @@ test("WebRTC 直连只在宿主能力、非 remote、安全上下文与 API 可�
     /isRemoteRoute: params\.get\("remote"\) !== null/,
     "?remote= 路由不能自动启用直连",
   );
-  assert.match(
-    mainSource,
-    /isSecureContext: window\.isSecureContext === true/,
-    "HTTP 非安全上下文必须保持原 WSS",
-  );
+  assert.doesNotMatch(mainSource, /isSecureContext/, "普通 HTTP 局域网页面也必须尝试 WebRTC 直连");
   assert.match(
     mainSource,
     /hasPeerConnection: typeof RTCPeerConnection === "function"/,

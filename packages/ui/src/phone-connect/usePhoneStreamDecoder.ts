@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { IPhoneConnectService } from "@zcode/services";
+import { PHONE_CONNECT_VIDEO_ERROR_BRIDGE, type PhoneConnectVideoErrorBridge } from "@zcode/shared";
 import { useDocumentVisible } from "@/hooks/useDocumentVisible.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 
@@ -99,11 +100,19 @@ export function usePhoneStreamDecoder(options: {
       if (disposed) return;
       decoder.decode(seq, keyframe, data);
     });
+    // 远端独立视频通道的致命错误（如 HTTP 401/404）不经 openStream 拒绝到达界面。
+    const errorBridge = (
+      service as unknown as Partial<Record<symbol, PhoneConnectVideoErrorBridge>>
+    )[PHONE_CONNECT_VIDEO_ERROR_BRIDGE];
+    const errorSubscription = errorBridge?.subscribe((message) => {
+      if (!disposed) setDecodeError(message);
+    });
     void service.openStream(subscriptionId).catch((cause: unknown) => {
       if (!disposed) setDecodeError(cause instanceof Error ? cause.message : String(cause));
     });
     return () => {
       disposed = true;
+      errorSubscription?.dispose();
       subscription.dispose();
       decoder.dispose();
       if (decoderRef.current === decoder) decoderRef.current = null;

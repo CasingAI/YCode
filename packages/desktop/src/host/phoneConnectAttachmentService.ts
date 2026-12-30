@@ -7,7 +7,8 @@
  * 连接使用相同标识时互相误关。
  */
 import { randomUUID } from "node:crypto";
-import type { IPhoneConnectService } from "@zcode/services";
+import { Emitter } from "@zcode/rpc";
+import type { IPhoneConnectService, PhoneConnectVideoChunk } from "@zcode/services";
 import { createServiceLogger } from "@zcode/services/node";
 
 const logger = createServiceLogger("phone-connect");
@@ -17,14 +18,25 @@ export interface ScopedPhoneConnectService {
   dispose(): Promise<void>;
 }
 
+export interface ScopePhoneConnectServiceOptions {
+  /**
+   * 远端浏览器 attachment 不再从普通 RPC 通道收视频帧：画面改走独立视频通道，
+   * 因此这里给 `onVideo` 挂一个永不触发的事件。桌面本地 attachment 保持原事件。
+   */
+  hideVideo?: boolean;
+}
+
 export function scopePhoneConnectServiceForAttachment(
   base: IPhoneConnectService,
+  options: ScopePhoneConnectServiceOptions = {},
 ): ScopedPhoneConnectService {
   const prefix = randomUUID();
   const subscriptions = new Set<string>();
   const anonymous: string[] = [];
   let autoSequence = 0;
   let disposed = false;
+  // 远端 attachment 只隐藏视频事件；事件函数本身仍存在，ProxyChannel 可正常注册 listen。
+  const hiddenVideo = options.hideVideo ? new Emitter<PhoneConnectVideoChunk>() : undefined;
 
   const globalId = (localId: string): string => `${prefix}:${localId}`;
 
@@ -53,6 +65,7 @@ export function scopePhoneConnectServiceForAttachment(
     get(target, property, receiver) {
       if (property === "openStream") return handleOpen;
       if (property === "closeStream") return handleClose;
+      if (property === "onVideo" && hiddenVideo) return hiddenVideo.event;
       return Reflect.get(target, property, receiver);
     },
   });
@@ -62,6 +75,7 @@ export function scopePhoneConnectServiceForAttachment(
     async dispose() {
       if (disposed) return;
       disposed = true;
+      hiddenVideo?.dispose();
       const ids = [...subscriptions];
       subscriptions.clear();
       anonymous.length = 0;

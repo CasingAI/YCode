@@ -8,7 +8,7 @@
 
 范围限定为**窗口级**：一个桌面窗口一个远控服务，随窗口销毁而停止。不做"桌面关闭后仍可远控"，不做多窗口共享。
 
-公网 HTTPS 入口支持机会性 WebRTC DataChannel 直连：先由现有 WebSocket 完成鉴权并提供可用服务，再尝试加密直连；失败或断开回退同一条 WebSocket，不创建另一套 Agent 或会话。信令、代次、关闭与验收规则见 `mobile-remote-webrtc.md`。
+局域网 HTTP 与公网 HTTPS 入口都支持机会性 WebRTC DataChannel 直连：先由现有 WebSocket 完成鉴权并提供可用服务，再尝试加密直连；失败或断开回退同一条 WebSocket，不创建另一套 Agent 或会话。信令、代次、关闭与验收规则见 `mobile-remote-webrtc.md`。手机互联的预览画面走独立视频通道（WebRTC 直连可用时走视频专用数据通道，否则走独立 HTTP 拉流），不混入普通业务通道，规则见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)。
 
 ## 产品规则
 
@@ -28,7 +28,7 @@
 - App 重启后自动恢复：Host 初始化完成即调用 `resumeIfEnabled()`，沿用落盘的端口与 token 重新监听，远端链接因此不变。
 - **端口固定**：首次开启选定并落盘，之后不再变化。固定端口被占用时（另一个 YCode 窗口、或别的程序）本次临时让位到空闲端口，但**不覆盖落盘值**——占用者释放后下次启动仍回到原端口。绑定失败且不是 `EADDRINUSE`（权限、地址不可用等）则如实报 `start-failed`。
 - **Token 固定**：只有 `resetToken()` 会换 token。运行中换 token 必须按同端口重建监听（token 在建立监听时就绑定了），因此旧链接、旧 cookie 立即失效，已连接的设备被断开；未运行时只落盘，下次开启生效。
-- 鉴权复用服务端既有的 lite token + cookie 机制：`?token=<token>` 首次访问种 cookie，其后 `/api/*` 与 `/ws` 走 cookie/查询参数校验；无 token 访问返回 401。Cookie 按共享 Web 鉴权规格保存一年，关闭浏览器后同一 origin 可继续使用；清除站点数据、Cookie 过期或重置 Token 仍需重新打开有效链接。共享规则见 `web-lite-token-auth.md`。
+- 鉴权复用服务端既有的 lite token + cookie 机制：`?token=<token>` 首次访问种 cookie，其后 `/api/*` 与 `/ws` 走 cookie/查询参数校验；无 token 访问返回 401。Cookie 按共享 Web 鉴权规格保存一年，关闭浏览器后同一 origin 可继续使用；清除站点数据、Cookie 过期或重置 Token 仍需重新打开有效链接。共享规则见 `web-lite-token-auth.md`。手机互联视频拉流入口 `/api/phone-connect/stream` 同样受 `/api/*` 的 Cookie 鉴权保护，不要求 URL 携带主 token。
 - 远控首屏链接只表达「连到哪个 Host」，不表达「打开哪个页面」：链接固定是 `/?token=<token>`，会话深链等页面路由见 `web-url-routing.md`。手机与电脑浏览器共用同一套 `packages/web` 页面路由，不按设备分叉。
 - 远控通道自身不对远端暴露（否则远端可以关掉自己所在的开关）。
 - 未构建 web 产物（`ZCODE_MOBILE_WEB_ROOT` 指向的目录不存在或缺少 `index.html`）时，`start()` 返回明确的构建提示错误，不崩溃、不监听端口。
@@ -92,6 +92,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
   - **换票**：仅接受网页端预览打开（聊天链接来源）的请求；拒绝携带 `workspaceRemoteSessionId` 的请求（远程工作区文件不在本机，明确报不支持）；请求凭 Cookie 鉴权，与其它 `/api/*` 一致。
   - **下载**：ticket 模式查表校验过期；workspace 模式校验 `workspacePath` 属于本机已注册工作区（防止传 `/` 等任意目录绕过）且文件 `realpath` 包含于工作区内（resolve + realpath 防穿越）。流式发送（`Readable.toWeb(createReadStream(...))`），响应头固定 `Content-Type: application/octet-stream`、`Content-Disposition: attachment`（RFC 5987 `filename*` 转义并去除文件名中的控制字符）、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store` 与 stat 得到的 `Content-Length`；v1 不做 Range/断点续传。
   - **日志**：换票与下载经 Host 注入 logger 记 info（事件、字节数、结果），不落完整路径与文件内容。
+- 手机互联视频拉流路由（2026-12）：`packages/desktop/src/host/phoneConnectVideoHttp.ts` 经同一个 `configureApp` 注册 `GET /api/phone-connect/stream`（token 中间件之后、静态 fallback 之前），凭页面 Cookie 鉴权；响应为独立长连接的二进制帧流（流信息 + 画面 AU 帧，格式见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。路由为每个请求创建独立视频会话并登记一条手机画面订阅；请求取消/断开、远控停止、令牌轮换或监听重建时结束活动响应并释放订阅。活动会话表存活于监听闭包内，随监听重建作废；无可用手机互联服务时返回 404。WebRTC 直连成功时浏览器改走视频专用数据通道，本路由作为回退通道。
 
 ## 已知限制
 
@@ -268,6 +269,7 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 - **公网可达性未验证**：两个 Provider 的公网域名在部分网络环境（含中国大陆）的可达性需要真机实测。这是本方案最大的不确定项。
 - **Cookie 缺 `Secure` 属性**：`packages/server/src/http.ts` 的 `setLiteTokenCookie` 未设 `Secure`。走 HTTPS 公网隧道时该属性应当补上；本次不改鉴权实现，仅在此登记为待办。
 - **静态首页匿名可访问**：`isTokenProtectedPath` 只保护 `/ws` 与 `/api/*`。局域网场景可接受，公网暴露前应收紧；本次不改，仅登记为待办。
+- **视频拉流入口无独立凭证**：`/api/phone-connect/stream` 复用远控 Cookie 鉴权，不再签发 ticket；与远控页面同 origin，不单独控制单条流的权限。
 
 ## 验收场景
 

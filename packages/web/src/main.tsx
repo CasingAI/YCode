@@ -545,12 +545,11 @@ async function bootstrapWebApp() {
   let connection: WebSocketConnection | undefined;
   try {
     markBootStage("connecting");
-    // 机会性 WebRTC 直连只对公网安全上下文、非 `?remote=` 路由且宿主声明能力时启用；
-    // 其余情况（含 HTTP 局域网）继续沿用原有 managed WSS 行为。
+    // 机会性 WebRTC 直连对非 `?remote=` 路由且宿主声明能力的页面启用；
+    // 普通 HTTP 的局域网页面同样尝试，浏览器不支持时自然保持原 managed WSS 行为。
     const useWebRtcDirect = shouldAttemptWebRtcDirect({
       capability: bootstrap.webRtcDirectAvailable === true,
       isRemoteRoute: params.get("remote") !== null,
-      isSecureContext: window.isSecureContext === true,
       hasPeerConnection: typeof RTCPeerConnection === "function",
     });
     connection = useWebRtcDirect

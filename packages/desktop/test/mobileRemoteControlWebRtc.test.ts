@@ -207,6 +207,7 @@ function createController(
     maxPeers?: number;
     factory?: (callbacks: WebRtcPeerCallbacks) => Promise<WebRtcPeer>;
     attachDataChannel?: (socket: ISocket) => void;
+    attachVideoDataChannel?: (channel: DataChannelTransport) => { close(): void } | void;
     logger?: { warn(message: string, details?: Record<string, unknown>): void };
   } = {},
 ): ControllerHarness {
@@ -219,6 +220,9 @@ function createController(
       ((socket) => {
         dataSockets.push(socket);
       }),
+    ...(options.attachVideoDataChannel
+      ? { attachVideoDataChannel: options.attachVideoDataChannel }
+      : {}),
     logger: options.logger ?? silentLogger,
     ...(options.negotiationTimeoutMs !== undefined
       ? { negotiationTimeoutMs: options.negotiationTimeoutMs }
@@ -737,6 +741,88 @@ describe("mobile remote WebRTC controller 订阅释放", () => {
     assert.equal(signaling.activeCloseListeners, 0);
     // fallback socket 由 registry 负责关闭，控制器只释放自己的订阅。
     assert.equal(fallback.disposed, false);
+  });
+});
+
+describe("mobile remote WebRTC controller 视频数据通道", () => {
+  it("视频通道独立附着，重复通道被关闭，peer 回收时释放视频附件与通道", async () => {
+    let attachCalls = 0;
+    let attachmentClosed = 0;
+    const harness = createController(
+      { kind: "answer" },
+      {
+        attachVideoDataChannel: () => {
+          attachCalls += 1;
+          return {
+            close: () => {
+              attachmentClosed += 1;
+            },
+          };
+        },
+      },
+    );
+    const { fallback, channel, dataSocket } = await establishReadyRtc(harness);
+    const peer = harness.peers.at(-1);
+    assert.ok(peer);
+
+    const video = new FakeDataChannel();
+    peer.callbacks.onVideoDataChannel?.(video);
+    assert.equal(attachCalls, 1);
+    assert.equal(video.closeCalls, 0);
+
+    const duplicate = new FakeDataChannel();
+    peer.callbacks.onVideoDataChannel?.(duplicate);
+    assert.equal(attachCalls, 1);
+    assert.equal(duplicate.closeCalls, 1);
+
+    // 视频通道正常关闭不影响 RPC 数据通道与 fallback。
+    video.close();
+    assert.equal(channel.readyState, "open");
+    assert.equal(channel.closeCalls, 0);
+    assert.equal(fallback.disposed, false);
+    assert.equal(peer.closed, false);
+    assert.ok(dataSocket);
+
+    harness.controller.closeAll();
+    assert.equal(attachmentClosed, 1);
+    assert.equal(video.closeCalls, 2);
+  });
+
+  it("视频通道附着失败只关闭视频通道，不回收 peer 与 RPC", async () => {
+    let shouldThrow = true;
+    let attached = 0;
+    const harness = createController(
+      { kind: "answer" },
+      {
+        attachVideoDataChannel: () => {
+          if (shouldThrow) throw new Error("v=0 secret");
+          attached += 1;
+          return { close: () => undefined };
+        },
+      },
+    );
+    const { fallback, signaling, channel } = await establishReadyRtc(harness);
+    const peer = harness.peers.at(-1);
+    assert.ok(peer);
+
+    const failed = new FakeDataChannel();
+    peer.callbacks.onVideoDataChannel?.(failed);
+    assert.equal(failed.closeCalls, 1);
+    assert.equal(channel.readyState, "open");
+    assert.equal(channel.closeCalls, 0);
+    assert.equal(fallback.disposed, false);
+    assert.equal(peer.closed, false);
+    assert.equal(harness.controller.activePeerCount, 1);
+
+    // RPC 仍能正常收发：视频通道失败不会连带关闭主通道。
+    signaling.receive({ version: 1, type: "ping" });
+    assert.deepEqual(pongs(signaling), [{ version: 1, type: "pong" }]);
+
+    shouldThrow = false;
+    const retried = new FakeDataChannel();
+    peer.callbacks.onVideoDataChannel?.(retried);
+    assert.equal(attached, 1);
+    assert.equal(retried.closeCalls, 0);
   });
 });
 

@@ -10,6 +10,14 @@ import {
 } from "@zcode/rpc";
 import { ISettingService } from "@zcode/services";
 import {
+  AU_KIND_CONTROL,
+  AuStreamAssembler,
+  encodePhoneConnectVideoFrame,
+  encodePhoneConnectVideoMeta,
+  parsePhoneConnectVideoControl,
+  type PhoneConnectVideoControl,
+} from "@zcode/shared";
+import {
   connectViaWebRtcManaged,
   shouldAttemptWebRtcDirect,
   type RtcPeerConnectionLike,
@@ -415,6 +423,27 @@ function flush(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("timeout waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function decodeVideoControls(chunks: Uint8Array[]): PhoneConnectVideoControl[] {
+  const assembler = new AuStreamAssembler();
+  const controls: PhoneConnectVideoControl[] = [];
+  for (const chunk of chunks) {
+    assembler.push(chunk, (frame) => {
+      if (frame.kind !== AU_KIND_CONTROL) return;
+      const control = parsePhoneConnectVideoControl(frame.payload);
+      if (control) controls.push(control);
+    });
+  }
+  return controls;
+}
+
 /** 可手动推进的计时器，避免合并窗口与过期边界依赖真实等待。 */
 function createManualTimers(options: { leakCleared?: boolean } = {}): {
   now: () => number;
@@ -580,12 +609,11 @@ async function bootReadyRtc(
   };
 }
 
-test("能力开关要求 capability、非 remote、安全上下文与 RTCPeerConnection 同时满足", () => {
+test("能力开关要求 capability、非 remote 与 RTCPeerConnection 同时满足，不限制安全上下文", () => {
   assert.equal(
     shouldAttemptWebRtcDirect({
       capability: true,
       isRemoteRoute: false,
-      isSecureContext: true,
       hasPeerConnection: true,
     }),
     true,
@@ -594,7 +622,6 @@ test("能力开关要求 capability、非 remote、安全上下文与 RTCPeerCon
     shouldAttemptWebRtcDirect({
       capability: false,
       isRemoteRoute: false,
-      isSecureContext: true,
       hasPeerConnection: true,
     }),
     false,
@@ -603,7 +630,6 @@ test("能力开关要求 capability、非 remote、安全上下文与 RTCPeerCon
     shouldAttemptWebRtcDirect({
       capability: true,
       isRemoteRoute: true,
-      isSecureContext: true,
       hasPeerConnection: true,
     }),
     false,
@@ -612,16 +638,6 @@ test("能力开关要求 capability、非 remote、安全上下文与 RTCPeerCon
     shouldAttemptWebRtcDirect({
       capability: true,
       isRemoteRoute: false,
-      isSecureContext: false,
-      hasPeerConnection: true,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldAttemptWebRtcDirect({
-      capability: true,
-      isRemoteRoute: false,
-      isSecureContext: true,
       hasPeerConnection: false,
     }),
     false,
@@ -2007,6 +2023,169 @@ test("RTC 旧过期回调迟到不能清除新样本", async () => {
     assert.equal(connection.getSnapshot().latency, undefined);
   } finally {
     connection?.dispose();
+    restore();
+  }
+});
+
+test("RTC 双通道：视频通道优先，关闭后回退 HTTP 且 RPC 保持可用", async () => {
+  const restore = installFakeWebSocket();
+  let connection: Awaited<ReturnType<typeof connectViaWebRtcManaged>> | undefined;
+  try {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const fetchVideo = async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      signals.push(init?.signal);
+      const stream = new ReadableStream<Uint8Array>({
+        start() {
+          // 保持流打开，等待客户端取消。
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const harness = await bootReadyRtc({
+      phoneConnectVideo: { fetch: fetchVideo, retryDelaysMs: [0, 0] },
+    });
+    connection = harness.connection;
+    assert.deepEqual(
+      harness.peer.channels.map((channel) => channel.label),
+      ["zcode-rpc", "zcode-phone-video"],
+    );
+    const videoChannel = harness.peer.channels[1];
+    assert.ok(videoChannel);
+    assert.equal(videoChannel.init?.ordered, true);
+
+    const rtcServices = connection.getSnapshot().services;
+    assert.ok(rtcServices?.phoneConnectService);
+    assert.notEqual(rtcServices, harness.fallbackServices);
+
+    const chunks: Array<[number, boolean, Uint8Array]> = [];
+    const subscription = rtcServices.phoneConnectService.onVideo((chunk) => chunks.push(chunk));
+    // 视频通道尚未打开时先用独立 HTTP 拉流。
+    await rtcServices.phoneConnectService.openStream("preview");
+    await waitUntil(() => signals.length === 1);
+    assert.equal(signals[0]?.aborted, false);
+
+    const sent: Uint8Array[] = [];
+    videoChannel.addEventListener("send", (event) => {
+      sent.push((event as { data: Uint8Array }).data.slice());
+    });
+    videoChannel.open();
+    await waitUntil(() => sent.length === 1);
+    assert.deepEqual(decodeVideoControls(sent), [{ op: "subscribe" }]);
+    assert.equal(signals[0]?.aborted, true);
+
+    videoChannel.receive(encodePhoneConnectVideoMeta({ codec: "h264", width: 360, height: 800 }));
+    videoChannel.receive(encodePhoneConnectVideoFrame(1, false, new Uint8Array([1])));
+    videoChannel.receive(encodePhoneConnectVideoFrame(2, true, new Uint8Array([2])));
+    await waitUntil(() => chunks.length === 1);
+    assert.equal(chunks[0]?.[0], 2);
+    assert.equal(chunks[0]?.[1], true);
+
+    // 关闭视频通道只影响画面：RPC 主通道仍可用，画面回退 HTTP。
+    videoChannel.close();
+    await waitUntil(() => signals.length === 2);
+    assert.equal(signals[1]?.aborted, false);
+    assert.equal(await rtcServices.settingService.get(), "rtc-ok");
+
+    await rtcServices.phoneConnectService.closeStream("preview");
+    assert.equal(signals[1]?.aborted, true);
+    subscription.dispose();
+  } finally {
+    connection?.dispose();
+    restore();
+  }
+});
+
+test("普通 HTTP 非安全上下文也会尝试 WebRTC 直连", async () => {
+  const restore = installFakeWebSocket();
+  const previousSecure = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext");
+  let connection: Awaited<ReturnType<typeof connectViaWebRtcManaged>> | undefined;
+  try {
+    Object.defineProperty(globalThis, "isSecureContext", {
+      configurable: true,
+      value: false,
+    });
+    Object.defineProperty(globalThis, "RTCPeerConnection", {
+      configurable: true,
+      value: FakePeerConnection,
+    });
+    const pending = connectViaWebRtcManaged("ws://test/ws", {
+      initializeTimeoutMs: 500,
+      negotiationTimeoutMs: 500,
+      retryDelaysMs: [0],
+      trafficPublishIntervalMs: 0,
+      webSocketFactory: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      dataChannelSocketFactory: createTransportSocket,
+      rtcIdFactory: () => RTC_ID,
+    });
+    const fallback = FakeWebSocket.instances.find(isFallbackSocket);
+    assert.ok(fallback);
+    fallback.open();
+    attachFallbackServer(fallback);
+    connection = await pending;
+    await flush();
+    const signal = FakeWebSocket.instances.find(isSignalSocket);
+    assert.ok(signal, "非安全上下文也必须发起直连信令");
+    signal.open();
+    await flush();
+    const peer = FakePeerConnection.instances[0];
+    assert.ok(peer);
+    const channel = peer.channels[0];
+    assert.ok(channel);
+    await completeRtcUpgrade(signal, peer, channel);
+    assert.equal(connection.getSnapshot().connectionInfo?.transport, "webrtc");
+  } finally {
+    connection?.dispose();
+    restore();
+    if (previousSecure) {
+      Object.defineProperty(globalThis, "isSecureContext", previousSecure);
+    } else {
+      delete (globalThis as { isSecureContext?: unknown }).isSecureContext;
+    }
+  }
+});
+
+test("缺少 randomUUID 时用安全随机数生成合法临时标识", async () => {
+  const restore = installFakeWebSocket();
+  const previousCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  let connection: Awaited<ReturnType<typeof connectViaWebRtcManaged>> | undefined;
+  try {
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      value: {
+        getRandomValues(array: Uint8Array) {
+          for (let index = 0; index < array.length; index += 1) array[index] = index;
+          return array;
+        },
+      },
+    });
+    const pending = connectViaWebRtcManaged("ws://test/ws", {
+      initializeTimeoutMs: 500,
+      negotiationTimeoutMs: 500,
+      retryDelaysMs: [0],
+      trafficPublishIntervalMs: 0,
+      webSocketFactory: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      peerConnectionFactory: (config) =>
+        new FakePeerConnection(config) as unknown as RtcPeerConnectionLike,
+      dataChannelSocketFactory: createTransportSocket,
+    });
+    const fallback = FakeWebSocket.instances.find(isFallbackSocket);
+    assert.ok(fallback);
+    const expectedRtcId = "00010203-0405-4607-8809-0a0b0c0d0e0f";
+    assert.equal(new URL(fallback.url).searchParams.get("rtcId"), expectedRtcId);
+    fallback.open();
+    attachFallbackServer(fallback);
+    connection = await pending;
+    await flush();
+    const signal = FakeWebSocket.instances.find(isSignalSocket);
+    assert.ok(signal, "生成临时标识后应尝试直连信令");
+    assert.equal(new URL(signal.url).searchParams.get("rtcId"), expectedRtcId);
+  } finally {
+    connection?.dispose();
+    if (previousCrypto) {
+      Object.defineProperty(globalThis, "crypto", previousCrypto);
+    } else {
+      delete (globalThis as { crypto?: unknown }).crypto;
+    }
     restore();
   }
 });

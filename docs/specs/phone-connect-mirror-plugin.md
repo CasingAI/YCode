@@ -8,7 +8,7 @@
 
 ## 已决事项（与 PRD 一致）
 
-- 传输纯 TCP：公网链路（Cloudflare tunnel/localtunnel）不支持 UDP，画面与控制全部走既有远控链路（TLS + 配对 token）。
+- 传输纯 TCP：手机配套软件与 daemon 之间走 TCP；桌面本地窗口的画面与控制经本地进程内通道，远端浏览器经既有远控鉴权后从独立视频通道取画面、从控制通道收发控制与状态（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
 - 编码支持 H.264 与 HEVC（手机实际协商哪个都可用；视频编码只服务预览/转发），AV1 后置（无硬编需求）。
 - daemon 转发视频编码流时零解码零重编码：手机编码的 H.264/HEVC Annex-B AU 原样转发，前端 WebCodecs 解码。
 - AI 看到的画面走独立的原始画面通道（手机共享采集核心直接读取原生显示分辨率的 RGBA 帧，传输只做无损压缩，daemon 解压还原原始像素后直接编码 PNG），与视频编码流、串流参数、关键帧/GOP、编码缓冲和预览连接完全独立；修改串流参数、预览隐藏/重连、编码器缓冲变化都不得影响 AI 截图和操作。默认预览画面为较低档 360×800，帧率可调范围 1～60，由手机配套软件采集编码。
@@ -194,7 +194,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `openStream(subscriptionId)` / `closeStream(subscriptionId)` | 每次可见预览用自己的订阅标识登记/释放（重复打开同一标识幂等；同一连接内多个可见预览共用一条 watcher，最后一个订阅释放即断开 watcher TCP 并取消自动重连）。连接断开/页面崩溃时 Host 自动释放该连接的全部订阅。`openStream` 失败不抛错、不回滚订阅（daemon 后起属于标准时序，watcher 由 Host 状态刷新按需补连）                                                                                                                                                                                                                                      |
 | `getAccount()`                                               | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态                                                                                                                                                                                                                   |
 | `startLogin()` / `cancelLogin()`                             | 扫码登录：spawn `mcl login`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。cancel 杀进程。同一时刻只允许一个登录流程                                                                                                                                                                                                                                                                        |
-| `onVideo`                                                    | AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）                                                                                                                                                                                                                                                                                                                                    |
+| `onVideo`                                                    | 桌面本地窗口经本地通道消费的 AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）。远端 attachment 隐藏该事件，浏览器端改从独立视频通道取画面（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）                                                                                                                                                          |
 | `onDidChangeStatus`                                          | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `onDidChangeLogin`                                           | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, expiresAt?, errorCode?, error?}`；`waiting` 携带登录链接（`Login URL:` 行，即二维码内容本体）与 `expiresAt`（解析 `expires in Ns` 行，收到行时刻 + N 秒），UI 在**面板内**自绘二维码并显示剩余时长，不跳外部浏览器；`failed` 携带人话分类 `errorCode`（`qr-expired`/`cancelled`/`generic`），原始输出降级为 `error` 技术详情；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon，**在投屏则置 `pendingDaemonRestart`，停止投屏后再重启**（避免复用旧身份的 daemon） |
 
@@ -205,6 +205,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
                                        │ daemon 进程轴的唯一所有者（spawn/退出监听/清理）
                                        │ 不保存投屏业务状态：会话/流事实一律透传 daemon status
   预览可见性（前端）                    │ stream watcher：可见预览订阅驱动，归零断开；连接断开自动回收订阅
+                                       │ 远端浏览器经独立视频通道（HTTP 拉流 / WebRTC 视频数据通道）登记与释放订阅
                                        ▼
                      mcl mirror-serve（daemon，会话唯一所有者）
 ```
@@ -223,7 +224,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - 状态刷新投影不继承旧错误的 `errorCode/error`（只保留 `state/streaming/stream/errorCode/error` 的有效组合：错误字段只在 `state === "error"` 时存在）。
 - 流参数投影引用稳定：`projectDaemonReply` 在 codec/width/height 值未变时复用旧 `stream` 对象引用——`refreshFromDaemon` 每次 publish 新状态对象，UI 解码器 effect 按值（codec/width/height 原语）判断 reconfigure，无谓换引用不会重置解码器，丢掉后续 delta 帧直到下一个 IDR。UI 侧 `PhoneScreenDecoder.onStreamMeta` 同样值相同幂等跳过（纵深防御）。`PhoneConnectStatus` 额外透传 `controlOwner?`（daemon `control.client`）与 `locked?`（daemon `locked`）。
 - 流转发无 Host 侧缓存：watcher 连接的第一帧总是当前 GOP 的 IDR（crates/mc-mirror ring 的 `collect_after(0)` 语义），前端解码器随 meta 变化（分辨率/编码）reconfigure。补连后同样从 IDR 冷启动，无需 Host 侧重放。
-- 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。
+- 过载控制（弱网三层策略）后置到流传输调优里程碑；一期接受 TCP 缓冲语义。远端浏览器视频通道在 HTTP 拉流与 WebRTC 视频数据通道各自执行有界背压：写不动时丢帧并回到等待关键帧，不无限堆积；规则见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)。
 - daemon 二进制经 `ZCODE_PHONE_CONNECT_BINARY` 环境变量下发（main 的 `buildHostProcessEnv` 同款模式）；未解析到时 `ensureDaemon()` 明确报 `binary-missing`，不崩溃。命令路径（`listDevices`/`runCommand`）在 daemon 未就绪时必须抛出该真实根因，不得继续 `sendCommand` 让"端点文件不存在"的第二个错误掩盖它。内置产物分发见 M4「daemon 源码仓库化 / 产物分发」。
 
 ### 投屏码流完整性（RTP / TS / PES）
@@ -247,7 +248,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 1. `packages/shared/src/channels.ts`：`ServiceChannels.PhoneConnect`。
 2. `packages/services/src/index.ts` 导出契约；`packages/services/src/node.ts` 导出 daemonClient（control 客户端、AU 帧装配器、daemon spawn）。
 3. `packages/services/src/accessor.ts`：`phoneConnectService?`（可选，缺失时入口隐藏）。
-4. `packages/client/src/remoteServiceAccess.ts`：`options.phoneConnect` 条件 proxy；桌面 renderer（main.tsx）传 true；远控 WebSocket / WebRTC 连接传 true（远端浏览器经既有远控链路看到同一画面并可注入）。
+4. `packages/client/src/remoteServiceAccess.ts`：`options.phoneConnect` 条件 proxy；桌面 renderer（main.tsx）传 true；远控 WebSocket / WebRTC 连接传 true，但远端浏览器经独立视频通道（WebRTC 视频数据通道优先，否则独立 HTTP 拉流）取画面、控制与状态仍走 RPC，不从 RPC 订阅 `onVideo`；桌面本地窗口保持原 `onVideo` 事件。
 5. `packages/desktop/src/host/`：runtime `phoneConnectService.ts` + `index.ts` 注册（`initializedServices.register`）；remote workspace attachment 的 `excludeChannelNames` 追加该 channel（桌面窗口级能力不进远程 workspace attachment）。
 6. UI：`usePhoneConnect` hook + `PhoneConnectDialog`（WebCodecs `VideoDecoder`，`format:"annexb"`，H.264 codec string `avc1.640029`、HEVC `hev1.1.6.L93.B0`）+ **设置页 "Computer Use" 分类入口**（attachment 提供该服务时渲染）。分类名字面使用 "Computer Use"，不译作「电脑控制」。
 
@@ -286,7 +287,7 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
 - **关 Tab 即夺权**：关闭 Tab 先调用 `revokeSandboxControl(sessionId)`（host 校验归属后以 `sandbox-<sessionId>` 名义发 `lease-release`，投屏流不断），成功后才删 Tab 壳——对齐 browser Tab「先授权后删壳」的关闭模式。AI 的下一个手机操作立即失败并按 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「用户夺权与 AI 行为规则」先报告再问，不自动重抢。
 - **生命周期由归属变化驱动**（单一事实源是 daemon 的 `control.client`，UI 不存第二份租约事实）：`controlOwner` 从空/其他值变为 `sandbox-<sid>` 且该会话已知 → 建 Tab；从 `sandbox-<sid>` 变出（AI 释放/会话结束/手机断开）→ 自动删 Tab，无需夺权命令。同一归属持续期间用户手动关掉的 Tab 不重建。
 - **Tab 出现的感知链路（host 侧补两条既有缺口）**：① daemon 存在性守望——host 未感知 daemon 时每 3 秒检查端点文件，出现即 ping 转入 running（覆盖 JSVM 自动拉起/用户手工启动的实例）；② 心跳归属发布——daemon 心跳 `status` 回复的 `control.client` 与当前投影不同时走既有 `refreshFromDaemon` 发布（epoch 防串台），不新增轮询路径。Tab 最迟在 AI 拿到控制权后约一个心跳周期（10 秒）出现。
-- **桌面与 Web 同构**：Tab 派生/关闭逻辑在共享 UI（`packages/ui`），手机互联服务在桌面 MessagePort 与远控 WS/WebRTC 链路上都已可用，Web 远控天然获得同一行为；夺权命令走手机互联服务（两端都有），不依赖桌面独有桥接。
+- **桌面与 Web 同构**：Tab 派生/关闭逻辑在共享 UI（`packages/ui`），手机互联服务在桌面 MessagePort 与远控 WS/WebRTC 链路上都已可用，Web 远控天然获得同一行为；夺权命令走手机互联服务（两端都有），不依赖桌面独有桥接；Web 端画面走独立视频通道，不从 RPC 事件取帧（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
 
 ## 插件形态（M4）
 
@@ -320,7 +321,7 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
    - 会话结束回归：投屏中在手机端断开/锁屏/断网 → daemon 清空流 meta → 面板自动退出画面回到设备列表（不再永远停在「投屏中 + 冻结画面」）；再次点选设备可重新建会话；手机拒绝投屏授权/握手失败/断网导致会话非正常结束时，设备列表上方出现「手机未响应操作」错误横幅并展示原因，横幅重试重连上次选中的设备（不再静默无反应），横幅展示期间轮询暂停（不被 ensureDaemon 恢复静默冲掉）；
    - daemon 崩溃回归：投屏中 daemon 意外退出 → 流投影归零（streaming=false、无 stream）、面板退出画面回设备列表并显示「手机互联服务异常」错误（可重试重新拉起 daemon），不再停留在冻结画面；
    - 注入不扰动回归：投屏中连续点击/滑动时画面连续更新（每次注入不得重置解码器、不得 flash 黑屏或冻结；单次注入被 daemon 拒绝只记日志，不改写状态徽章）；
-   - 远端浏览器（既有远控链路）看到同一画面并可注入；
+   - 远端浏览器经独立视频通道（WebRTC 视频数据通道优先，否则独立 HTTP 拉流）看到同一画面并可注入；控制通道不承载画面帧；
    - 面板关闭不停止后端会话（解耦验证）；
    - 断流重连后画面从最新 IDR 恢复，控制不中断；
    - 设置页 "Computer Use" 分类可见、小米手机控制入口可打开面板；chrome「更多」菜单快捷入口可打开同一面板；

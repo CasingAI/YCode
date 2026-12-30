@@ -46,6 +46,11 @@ export interface MobileRemoteWebRtcLogger {
   warn(message: string, details?: Record<string, unknown>): void;
 }
 
+/** 视频通道附着物：peer 回收时必须释放手机画面订阅与通道监听。 */
+export interface MobileRemoteWebRtcVideoAttachment {
+  close(): void;
+}
+
 export interface MobileRemoteWebRtcControllerOptions {
   createPeer: WebRtcPeerFactory;
   /**
@@ -55,6 +60,13 @@ export interface MobileRemoteWebRtcControllerOptions {
    * 同一条浏览器的 WSS 与 RTC 是同一逻辑连接。
    */
   attachDataChannel: (socket: ISocket) => void;
+  /**
+   * 手机互联视频专有通道；视频通道失败只影响视频路径，不得触发 RPC 或整条连接失败。
+   * 未提供时到达的视频通道直接关闭。
+   */
+  attachVideoDataChannel?: (
+    channel: DataChannelTransport,
+  ) => MobileRemoteWebRtcVideoAttachment | void;
   logger?: MobileRemoteWebRtcLogger;
   negotiationTimeoutMs?: number;
   signalingIdleTimeoutMs?: number;
@@ -105,6 +117,8 @@ interface Session {
   state: "idle" | "negotiating" | "answered" | "closed";
   peer?: WebRtcPeer;
   dataSocket?: ISocket;
+  videoChannel?: DataChannelTransport;
+  videoAttachment?: MobileRemoteWebRtcVideoAttachment;
   timer?: ReturnType<typeof setTimeout>;
   closed: boolean;
 }
@@ -165,6 +179,21 @@ export function createMobileRemoteWebRtcController(
     }
 
     // 先摘掉引用再关闭，避免 peer/socket 的关闭事件递归回到这里。
+    const videoAttachment = session.videoAttachment;
+    session.videoAttachment = undefined;
+    try {
+      videoAttachment?.close();
+    } catch {
+      // 视频会话释放失败不能阻塞其余资源回收。
+    }
+    const videoChannel = session.videoChannel;
+    session.videoChannel = undefined;
+    try {
+      videoChannel?.close();
+    } catch {
+      // 已经关闭。
+    }
+
     const peer = session.peer;
     session.peer = undefined;
     try {
@@ -226,6 +255,35 @@ export function createMobileRemoteWebRtcController(
     }
   };
 
+  const handleVideoDataChannel = (session: Session, channel: DataChannelTransport): void => {
+    // 视频通道与 RPC 各自独立：迟到、重复或附着失败只关闭视频通道，不回收 RTC。
+    const attachVideo = options.attachVideoDataChannel;
+    if (session.closed || session.state !== "answered" || session.videoChannel || !attachVideo) {
+      try {
+        channel.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    session.videoChannel = channel;
+    try {
+      session.videoAttachment = attachVideo(channel) ?? undefined;
+    } catch (error) {
+      // 只记录异常类型：底层异常文本可能包含 SDP / token / 地址，不能写入日志。
+      options.logger?.warn("mobile remote WebRTC video channel attach failed", {
+        rtcId: session.rtcId,
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      session.videoChannel = undefined;
+      try {
+        channel.close();
+      } catch {
+        // already closed
+      }
+    }
+  };
+
   const handleOffer = async (session: Session, offerSdp: string): Promise<void> => {
     session.state = "negotiating";
     clearTimer(session);
@@ -238,6 +296,7 @@ export function createMobileRemoteWebRtcController(
     try {
       peer = await options.createPeer({
         onDataChannel: (channel) => handleDataChannel(session, channel),
+        onVideoDataChannel: (channel) => handleVideoDataChannel(session, channel),
         onFailure: () => {
           // answer 已发出后不再追加 error 帧，浏览器会直接回退 WSS。
           failSession(session, session.state === "negotiating" ? "negotiation-failed" : undefined);

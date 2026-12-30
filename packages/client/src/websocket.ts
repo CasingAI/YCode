@@ -12,6 +12,7 @@ import {
 import type { IServiceAccessor } from "@zcode/services";
 import type { WebConnectionInfo, WebConnectionLatency } from "@zcode/shared";
 import { createForegroundWatch, type ForegroundWatch } from "./foreground-watch.js";
+import type { PhoneConnectVideoClientOptions } from "./phoneConnectVideoClient.js";
 import { RemoteServiceAccess, type RemoteServiceAccessOptions } from "./remoteServiceAccess.js";
 
 export interface WebSocketConnectionCloseEvent {
@@ -84,6 +85,8 @@ export interface WebSocketConnectionOptions {
   clearTimeout?: (handle: ReturnType<typeof setTimeout>) => void;
   /** 服务端通过已鉴权 server-info 声明该 WebSocket 可调用只读额度通道。 */
   cliProxyQuota?: boolean;
+  /** 远端手机预览的独立视频通道配置；未提供时使用默认同源 HTTP 拉流。 */
+  phoneConnectVideo?: PhoneConnectVideoClientOptions;
   /**
    * 仅流量变化的快照发布合并间隔。
    *
@@ -468,8 +471,9 @@ class ManagedWebSocketConnection implements WebSocketConnection {
     });
     const services = new RemoteServiceAccess(client, {
       cliProxyQuota: this.options.cliProxyQuota === true,
-      // 远控浏览器也消费手机互联：同一窗口 Host 的 AU 流经这条 WS 转发。
+      // 远控浏览器也消费手机互联：状态与控制走 RPC，画面走独立 HTTP/WebRTC 视频通道。
       phoneConnect: true,
+      phoneConnectVideo: this.options.phoneConnectVideo ?? {},
     });
     const active: ActiveConnection = {
       raw,
@@ -657,6 +661,7 @@ class ManagedWebSocketConnection implements WebSocketConnection {
       this.cancel(active.heartbeatTimer);
       active.heartbeatTimer = null;
     }
+    active.services.dispose();
     active.client.dispose(error);
     active.protocol.dispose();
     closeWebSocket(active.raw);

@@ -6,21 +6,25 @@
  * 原有 WebSocket fallback 完全不受影响。
  */
 import { Emitter, type DataChannelTransport } from "@zcode/rpc";
+import { PHONE_CONNECT_VIDEO_CHANNEL_LABEL } from "@zcode/shared";
 
 /** 协商期间等待 ICE 收集完成的上限；没有 STUN/TURN 时应远快于此。 */
 const ICE_GATHERING_TIMEOUT_MS = 15_000;
 
 /**
- * 浏览器端唯一合法的 RPC 通道。
+ * 浏览器端唯一合法的 RPC 通道与视频专用通道。
  *
- * 只接受可靠、有序、无部分重传/生存期限制且子协议为空的二进制通道。
- * 客户端若能发任意 DataChannel，必须在这里拒绝，不能把不可靠流交给 SocketProtocol。
+ * 两条都必须可靠、有序、无部分重传/生存期限制且子协议为空；客户端若能发
+ * 任意 DataChannel，必须在这里拒绝，不能把不可靠流交给 SocketProtocol 或视频会话。
  */
 const RPC_DATA_CHANNEL_LABEL = "zcode-rpc";
 
-function isReliableOrderedRpcChannel(channel: import("werift").RTCDataChannel): boolean {
+function isReliableOrderedChannel(
+  channel: import("werift").RTCDataChannel,
+  label: string,
+): boolean {
   return (
-    channel.label === RPC_DATA_CHANNEL_LABEL &&
+    channel.label === label &&
     channel.protocol === "" &&
     channel.ordered === true &&
     channel.maxRetransmits === null &&
@@ -29,8 +33,10 @@ function isReliableOrderedRpcChannel(channel: import("werift").RTCDataChannel): 
 }
 
 export interface WebRtcPeerCallbacks {
-  /** 对端创建并打开 DataChannel 后回调；此刻可以开始跑 RPC 帧。 */
+  /** 对端创建并打开 RPC DataChannel 后回调；此刻可以开始跑 RPC 帧。 */
   onDataChannel(channel: DataChannelTransport): void;
+  /** 对端创建并打开手机互联视频 DataChannel 后回调（可选）。 */
+  onVideoDataChannel?(channel: DataChannelTransport): void;
   /** 连接失败/底层关闭；控制器负责回收关联的信令与 socket。 */
   onFailure(error: Error): void;
 }
@@ -198,6 +204,7 @@ export function createWeriftPeerFactory(options: WeriftPeerFactoryOptions = {}):
     cleanups.push(() => connectionSub.unSubscribe());
 
     let mainChannelSeen = false;
+    let videoChannelSeen = false;
     /**
      * 关闭被拒绝的通道。
      *
@@ -242,14 +249,24 @@ export function createWeriftPeerFactory(options: WeriftPeerFactoryOptions = {}):
         rejectDataChannel(channel);
         return;
       }
-      // 只接受唯一一条可靠有序的 zcode-rpc 通道。额外通道（任意 label/protocol/
-      // 部分可靠）就地关闭，不注册回调，也不触发 onFailure——否则恶意追加的
-      // 通道可以借关闭事件把合法主通道一起带挂。
-      if (mainChannelSeen || !isReliableOrderedRpcChannel(channel)) {
+      // 只接受各一条可靠有序的 zcode-rpc 与 zcode-phone-video 通道。额外通道
+      // （任意 label/protocol/部分可靠）就地关闭，不注册回调，也不触发
+      // onFailure——否则恶意追加的通道可以借关闭事件把合法主通道一起带挂。
+      const isRpc =
+        channel.label === RPC_DATA_CHANNEL_LABEL &&
+        isReliableOrderedChannel(channel, RPC_DATA_CHANNEL_LABEL);
+      const isVideo =
+        channel.label === PHONE_CONNECT_VIDEO_CHANNEL_LABEL &&
+        isReliableOrderedChannel(channel, PHONE_CONNECT_VIDEO_CHANNEL_LABEL);
+      if (isRpc && !mainChannelSeen) {
+        mainChannelSeen = true;
+      } else if (isVideo && !videoChannelSeen) {
+        videoChannelSeen = true;
+      } else {
         rejectDataChannel(channel);
         return;
       }
-      mainChannelSeen = true;
+      const callback = isRpc ? callbacks.onDataChannel : callbacks.onVideoDataChannel;
       const deliver = (): void => {
         if (closed) {
           channel.close();
@@ -257,7 +274,7 @@ export function createWeriftPeerFactory(options: WeriftPeerFactoryOptions = {}):
         }
         const adapted = adaptDataChannel(channel);
         channelDisposers.add(adapted.dispose);
-        callbacks.onDataChannel(adapted.transport);
+        callback?.(adapted.transport);
       };
       if (channel.readyState === "open") {
         deliver();

@@ -31,6 +31,8 @@ export class PhoneScreenDecoder {
   private configuredKey = "";
   private pendingKey = false;
   private fatal = false;
+  /** 流信息晚于首个关键帧到达时先保留它，参数就绪后立即配置解码。 */
+  private bufferedKeyframe: { seq: number; data: Uint8Array } | null = null;
 
   constructor(private readonly callbacks: PhoneScreenDecoderCallbacks) {}
 
@@ -40,12 +42,14 @@ export class PhoneScreenDecoder {
     if (!codecString) {
       this.configuredKey = "";
       this.pendingKey = false;
+      this.bufferedKeyframe = null;
       this.decoder?.close();
       this.decoder = null;
       this.callbacks.onError(`不支持的编码：${codec}`);
       this.fatal = true;
       return;
     }
+    const hadConfig = this.configuredKey !== "";
     const key = `${codecString}:${width}x${height}`;
     // 值未变且解码器仍在运行：幂等跳过。重复的 meta（状态刷新、meta 帧
     // 重发）不能重置解码器——close 后要等下一个 IDR，画面会无谓冻结。
@@ -57,11 +61,22 @@ export class PhoneScreenDecoder {
     this.decoder?.close();
     this.decoder = null;
     this.fatal = false;
+    const buffered = hadConfig ? null : this.bufferedKeyframe;
+    this.bufferedKeyframe = null;
+    if (buffered) this.decode(buffered.seq, true, buffered.data);
   }
 
   /** 喂入一帧 AU；`keyframe` 来自 daemon 帧头 flags。 */
   decode(seq: number, keyframe: boolean, data: Uint8Array): void {
     if (this.fatal) return;
+    if (!this.configuredKey) {
+      // 参数元信息可能晚于首个关键帧到达；先保留最近一个关键帧，
+      // 等 onStreamMeta 就绪后立即解码，避免画面一直空白。
+      if (keyframe) {
+        this.bufferedKeyframe = { seq, data: data.slice() };
+      }
+      return;
+    }
     if (this.pendingKey) {
       if (!keyframe) {
         // 等 IDR：meta 变化后 delta 帧无法独立解码。
@@ -132,5 +147,6 @@ export class PhoneScreenDecoder {
     this.decoder?.close();
     this.decoder = null;
     this.pendingKey = true;
+    this.bufferedKeyframe = null;
   }
 }

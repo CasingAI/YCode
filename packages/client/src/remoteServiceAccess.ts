@@ -53,6 +53,11 @@ import {
   type CliProxyQuotaService,
   type IServiceAccessor,
 } from "@zcode/services";
+import {
+  createPhoneConnectVideoClient,
+  type PhoneConnectVideoClient,
+  type PhoneConnectVideoClientOptions,
+} from "./phoneConnectVideoClient.js";
 
 /**
  * RemoteServiceAccess — 通过 ChannelClient 自动创建类型安全的服务代理
@@ -64,6 +69,13 @@ export interface RemoteServiceAccessOptions {
   mobileRemoteControl?: boolean;
   /** 该 attachment 是否注册了手机互联 channel；桌面本地窗口 Host 与其远控链接为 true。 */
   phoneConnect?: boolean;
+  /**
+   * 远端连接上的手机画面传输覆盖。
+   *
+   * 存在时 openStream/closeStream/onVideo 由浏览器本地视频通道管理接管，
+   * 状态与控制方法仍走原 RPC；桌面本地窗口不传，保持原进程内通道。
+   */
+  phoneConnectVideo?: PhoneConnectVideoClientOptions;
   /** 该 attachment 是否注册了 CLI Proxy 管理 channel；仅桌面 Renderer 本地连接为 true。 */
   cliProxy?: boolean;
   /** 本地桌面账户管理能力，与 CLI Proxy 插件无关。 */
@@ -141,6 +153,7 @@ export class RemoteServiceAccess implements IServiceAccessor {
   readonly promptAttachmentTransferService: IPromptAttachmentTransferService;
   /** 宿主进程资源采样（资源管理器数据源）；旧宿主没有该服务，调用会失败。 */
   readonly resourceUsageService: IResourceUsageService;
+  private phoneConnectVideoClient: PhoneConnectVideoClient | null = null;
 
   constructor(channelClient: IChannelClient, options?: RemoteServiceAccessOptions) {
     this.resourceUsageService = ProxyChannel.toService<IResourceUsageService>(
@@ -190,9 +203,18 @@ export class RemoteServiceAccess implements IServiceAccessor {
       );
     }
     if (options?.phoneConnect === true) {
-      this.phoneConnectService = ProxyChannel.toService<IPhoneConnectService>(
+      const phoneConnectService = ProxyChannel.toService<IPhoneConnectService>(
         channelClient.getChannel(IPhoneConnectService.channelName),
       );
+      if (options.phoneConnectVideo) {
+        this.phoneConnectVideoClient = createPhoneConnectVideoClient(
+          phoneConnectService,
+          options.phoneConnectVideo,
+        );
+        this.phoneConnectService = this.phoneConnectVideoClient.service;
+      } else {
+        this.phoneConnectService = phoneConnectService;
+      }
     }
     if (options?.chatGPTPlan === true) {
       this.chatGPTPlanService = ProxyChannel.toService<IChatGPTPlanService>(
@@ -308,5 +330,10 @@ export class RemoteServiceAccess implements IServiceAccessor {
     this.promptAttachmentTransferService = ProxyChannel.toService<IPromptAttachmentTransferService>(
       channelClient.getChannel(IPromptAttachmentTransferService.channelName),
     );
+  }
+
+  dispose(): void {
+    this.phoneConnectVideoClient?.dispose();
+    this.phoneConnectVideoClient = null;
   }
 }
