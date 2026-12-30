@@ -164,6 +164,7 @@ export * from "./desktopMenu.js";
 export * from "./desktopMenuContext.js";
 export * from "./hostFileDownload.js";
 export * from "./phoneConnectVideo.js";
+export * from "./browserPreviewVideo.js";
 export * from "./uiCommands.js";
 export * from "./feedback.js";
 export * from "./e2e-test-bridge.js";

@@ -828,6 +828,7 @@ const enUS: Record<string, string> = {
   "sidePane.workflowScript": "Script steps",
   "sidePane.workflowArtifact": "Artifact",
   "sidePane.phoneUse": "Operating phone",
+  "sidePane.browserPreview": "Operating browser",
   "planDirectory.title": "Plans",
   "planDirectory.loading": "Loading plans…",
   "planDirectory.unavailable": "Plan directory unavailable",
@@ -7468,6 +7469,12 @@ const enUS: Record<string, string> = {
   "phoneConnect.error.busy": "The phone is being controlled by another client",
   "phoneUse.viewOnlyHint": "AI is operating your phone — this view is watch-only",
   "phoneUse.closeHint": "Closing this tab takes control back; the AI stops and explains first",
+  "browserPreview.viewOnlyHint": "AI is operating this browser — this view is watch-only",
+  "browserPreview.followHint":
+    "The view follows the tab the AI is operating; pick any other tab to watch it",
+  "browserPreview.followAi": "Follow AI",
+  "browserPreview.operating": "AI operating",
+  "browserPreview.noTabs": "No open tabs in the desktop browser",
   "phoneStreamDebug.title": "Stream settings",
   "phoneStreamDebug.hint":
     "Changes reconnect the phone picture and briefly interrupt it; settings only live in the running phone service.",

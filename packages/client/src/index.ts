@@ -1,10 +1,14 @@
 export { RemoteServiceAccess } from "./remoteServiceAccess.js";
 export type { RemoteServiceAccessOptions } from "./remoteServiceAccess.js";
-export { createPhoneConnectVideoClient } from "./phoneConnectVideoClient.js";
+export {
+  createPhoneConnectVideoClient,
+  createBrowserPreviewVideoClient,
+} from "./phoneConnectVideoClient.js";
 export type {
   PhoneConnectVideoClient,
   PhoneConnectVideoClientOptions,
   PhoneConnectVideoFetch,
+  PhoneConnectVideoStreamMeta,
   PhoneConnectVideoTransportProvider,
 } from "./phoneConnectVideoClient.js";
 export {

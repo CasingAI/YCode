@@ -9,6 +9,7 @@ import {
   PhoneConnectVideoFrameGate,
   type PhoneConnectVideoFetch,
   type PhoneConnectVideoFrame,
+  type PhoneConnectVideoStreamMeta,
 } from "./phoneConnectVideoTransport.js";
 
 export interface PhoneConnectVideoHttpSourceOptions {
@@ -19,6 +20,8 @@ export interface PhoneConnectVideoHttpSourceOptions {
   readonly cancel: (handle: ReturnType<typeof setTimeout>) => void;
   isActive(): boolean;
   onFrame(frame: PhoneConnectVideoFrame): void;
+  /** 流信息帧（画面流里 in-band）；浏览器预览界面据此设置画布尺寸。 */
+  onMeta?(meta: PhoneConnectVideoStreamMeta): void;
   onFatalError(message: string): void;
 }
 
@@ -47,7 +50,7 @@ export class PhoneConnectVideoHttpSource {
       resolveRetry: null,
       reader: null,
       attempt: 0,
-      gate: new PhoneConnectVideoFrameGate(),
+      gate: new PhoneConnectVideoFrameGate(this.options.onMeta),
     };
     this.state = state;
     void this.run(state);

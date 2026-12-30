@@ -22,7 +22,10 @@ import {
   type BrowserViewResidencyReportPayload,
   type BrowserViewResidencyTransitionPayload,
   type BrowserViewRestoredTabShell,
+  type BrowserPreviewStatus,
+  type BrowserPreviewTabInfo,
   type BrowserViewportSize,
+  BROWSER_PREVIEW_CAPTURE_LIMITS,
 } from "@zcode/shared";
 import {
   installGuestRendererPriority,
@@ -33,6 +36,7 @@ import { executeBrowserCommandOnView, type ControlledView } from "./browserComma
 import { executeIabPlaywrightLocator } from "./browserPlaywrightLocatorExecutor.js";
 import { recordBrowserVideo, type BrowserWebmRecorderFactory } from "./browserVideoRecorder.js";
 import { normalizePlaywrightTimeout } from "./browserPlaywrightTimeout.js";
+import { readJpegSize, type BrowserPreviewCaptureSession } from "./browserPreviewCapture.js";
 import type {
   BrowserScreenshotSurfaceCoordinator,
   BrowserScreenshotSurfaceLease,
@@ -114,6 +118,16 @@ interface GuestWebContents {
 interface GuestDownloadItem {
   getSavePath(): string;
   once(event: "done", listener: (event: unknown, state: string) => void): void;
+}
+
+/** 预览采集会话的内部持有物：表面租约 + guest 绑定 + 采集命令；释放必须全部回收。 */
+interface ManagedPreviewCaptureSession {
+  readonly tabId: string;
+  readonly controller: AbortController;
+  lease?: BrowserScreenshotSurfaceLease;
+  guest?: GuestWebContents;
+  titleListener?: { guest: GuestWebContents; listener: () => void };
+  captureOnce?: () => Promise<{ payload: Uint8Array; width: number; height: number } | null>;
 }
 
 export interface BrowserGuestExecutionContext {
@@ -458,6 +472,199 @@ export class BrowserGuestManager {
   }
   /** close 后只保留 opaque id tombstone，拒绝迟到的 renderer attach，不保留 owner/guest。 */
   private readonly closedTabIds = new Set<string>();
+
+  // ==========================================================================
+  // 浏览器画面预览采集（订阅驱动；规则见 docs/specs/browser-use-preview-stream.md）
+  // ==========================================================================
+
+  /** 预览租约与订阅同寿命：watchdog 只兜底泄漏，不给活跃订阅设短超时（有界不限时）。 */
+  private static readonly PREVIEW_ACTIVITY_TIMEOUT_MS = 2_147_483_647;
+
+  /** 观看端状态投影：标签列表 + 最近被 AI 操作标签。标题与地址只进已鉴权的观看连接。 */
+  getPreviewStatus(): BrowserPreviewStatus {
+    const tabs: BrowserPreviewTabInfo[] = [];
+    for (const tab of this.tabs.values()) {
+      if (tab.lifecycle === "closed") continue;
+      const info = this.userTabInfo(tab);
+      tabs.push({
+        tabId: tab.tabId,
+        title: info.title ?? "",
+        url: info.url ?? "",
+        // 用户标签与受控标签的"当前展示"事实都在 tab.active 上；activeTabByScope
+        // 只覆盖 AI 选中路径，会把用户当前标签投影成非激活。
+        active: tab.active,
+      });
+      if (tabs.length >= 256) break;
+    }
+    return { tabs, lastOperatedTabId: this.lastOperatedTabId };
+  }
+
+  private markTabOperated(tabId: string): void {
+    if (this.lastOperatedTabId === tabId) return;
+    this.lastOperatedTabId = tabId;
+    this.onPreviewStatusDirty?.();
+  }
+
+  /**
+   * 获取（或复用）目标标签的长租采集会话：ensure guest → 表面租约（复用截图
+   * 握手与保活泵，后台/遮挡可出帧）→ 采集占用登记（不被挂起、CDP 命令与截图
+   * 同一安全通道）。同标签重复获取返回现有会话；标签不可用返回 null。
+   */
+  async acquirePreviewCapture(tabId: string): Promise<BrowserPreviewCaptureSession | null> {
+    const existing = this.previewCaptureSessions.get(tabId);
+    if (existing) {
+      if (!existing.controller.signal.aborted) return this.toPreviewSession(existing);
+      this.releasePreviewCapture(tabId);
+    }
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.lifecycle === "closed") return null;
+    const coordinator = this.screenshotSurfaceCoordinator;
+    if (!coordinator) return null;
+    const controller = new AbortController();
+    const session: ManagedPreviewCaptureSession = { tabId, controller };
+    this.previewCaptureSessions.set(tabId, session);
+    this.refreshRuntimeProtection(tabId);
+    let lease: BrowserScreenshotSurfaceLease | undefined;
+    try {
+      const guest = await this.ensureGuest(tab, controller.signal);
+      if (!guest || safeBool(() => guest.isDestroyed(), true) || controller.signal.aborted) {
+        throw new Error("browser guest unavailable for preview capture");
+      }
+      const viewport = await this.readTabViewport(tab);
+      // 与截图同一约束：表面准备必须在轮到本次 viewport 临界区之后才开始。
+      await this.enqueueViewportMutation(tab, async () => {
+        lease = await coordinator.prepare({
+          requestId: `preview:${tabId}:${randomUUID()}`,
+          windowId: tab.owner.windowId,
+          workspaceKey: tab.owner.workspaceKey,
+          sessionId: tab.owner.sessionId,
+          browserId: tab.owner.browserId,
+          browserGeneration: tab.owner.browserGeneration,
+          tabId,
+          webContentsId: guest.id,
+          viewport,
+          viewportMode:
+            tab.viewportOverride || tab.backgroundViewportFallback ? "emulated" : "natural",
+          signal: controller.signal,
+          activityTimeoutMs: BrowserGuestManager.PREVIEW_ACTIVITY_TIMEOUT_MS,
+        });
+      });
+      if (!lease || lease.webContentsId !== guest.id || controller.signal.aborted) {
+        throw new Error("browser guest changed while preparing preview surface");
+      }
+      const invalidationError = readScreenshotSurfaceInvalidation(lease.invalidated);
+      if (invalidationError) throw invalidationError;
+      session.lease = lease;
+      session.guest = guest;
+      // 观看期间标题变化也要进状态广播（Web 端标签列表实时显示标题）。
+      const titleListener = (): void => this.onPreviewStatusDirty?.();
+      guest.on?.("page-title-updated", titleListener);
+      session.titleListener = { guest, listener: titleListener };
+      lease.invalidated?.addEventListener(
+        "abort",
+        () => this.releasePreviewCapture(tabId),
+        { once: true },
+      );
+      const limits = BROWSER_PREVIEW_CAPTURE_LIMITS;
+      const captureOnce = async (): Promise<{
+        payload: Uint8Array;
+        width: number;
+        height: number;
+      } | null> => {
+        if (controller.signal.aborted) {
+          throw new Error("browser preview capture session released");
+        }
+        const boundGuest = session.guest;
+        const boundTab = this.tabs.get(tabId);
+        if (
+          !boundGuest ||
+          !boundTab ||
+          boundTab.guest !== boundGuest ||
+          boundTab.lifecycle === "closed" ||
+          safeBool(() => boundGuest.isDestroyed(), true)
+        ) {
+          throw new Error("browser preview guest changed");
+        }
+        if (boundTab.guestLifecycle === "detaching") {
+          throw new Error("browser guest is detaching");
+        }
+        const surfaceViewport = lease.viewport;
+        const scale = Math.min(
+          1,
+          limits.maxWidth / surfaceViewport.width,
+          limits.maxHeight / surfaceViewport.height,
+        );
+        // 与命令路径同一恢复式 re-attach：空闲释放后的节拍采集会自动重放会话态。
+        if (
+          !safeBool(() => boundGuest.debugger.isAttached(), false) ||
+          boundTab.guestCdpRestoreFlight
+        ) {
+          await this.ensureGuestCdpAttached(boundTab, boundGuest);
+        }
+        const result = (await this.sendGuestCdpCommand(
+          boundTab,
+          boundGuest,
+          "Page.captureScreenshot",
+          {
+            format: "jpeg",
+            quality: limits.quality,
+            clip: {
+              x: 0,
+              y: 0,
+              width: surfaceViewport.width,
+              height: surfaceViewport.height,
+              scale,
+            },
+          },
+        )) as { data?: string } | undefined;
+        const data = typeof result?.data === "string" ? result.data : undefined;
+        if (!data) return null;
+        const payload = Buffer.from(data, "base64");
+        if (payload.byteLength === 0) return null;
+        // 实际出图尺寸以 JPEG SOF 为准；解析失败按 clip 意图估算兜底。
+        const dims = readJpegSize(payload) ?? {
+          width: Math.max(1, Math.round(surfaceViewport.width * scale)),
+          height: Math.max(1, Math.round(surfaceViewport.height * scale)),
+        };
+        return { payload, width: dims.width, height: dims.height };
+      };
+      session.captureOnce = captureOnce;
+      this.log?.(`[browser-use] preview capture started tabId=${tabId}`);
+      return this.toPreviewSession(session);
+    } catch (error) {
+      this.previewCaptureSessions.delete(tabId);
+      this.refreshRuntimeProtection(tabId);
+      lease?.release();
+      this.warn("browser preview capture unavailable", error);
+      return null;
+    }
+  }
+
+  private toPreviewSession(session: ManagedPreviewCaptureSession): BrowserPreviewCaptureSession {
+    return {
+      captureOnce: () => session.captureOnce?.() ?? Promise.resolve(null),
+      invalidated: session.controller.signal,
+      release: () => this.releasePreviewCapture(session.tabId),
+    };
+  }
+
+  /** 释放采集占用：拆标题监听、中止会话、释放表面租约并刷新挂起保护。幂等。 */
+  private releasePreviewCapture(tabId: string): void {
+    const session = this.previewCaptureSessions.get(tabId);
+    if (!session) return;
+    this.previewCaptureSessions.delete(tabId);
+    if (session.titleListener) {
+      session.titleListener.guest.removeListener?.(
+        "page-title-updated",
+        session.titleListener.listener,
+      );
+    }
+    session.controller.abort(new DOMException("browser preview capture released", "AbortError"));
+    session.lease?.release();
+    this.refreshRuntimeProtection(tabId);
+    this.log?.(`[browser-use] preview capture stopped tabId=${tabId}`);
+  }
+
   private readonly activeTabByScope = new Map<string, string>();
   private readonly defaultTabByScope = new Map<string, string>();
   private readonly waiters = new Map<string, PendingWaiter[]>();
@@ -491,6 +698,13 @@ export class BrowserGuestManager {
   /** 同一 tab 的 attach/rebind 只允许一个 flight，避免并发命令各自重建 webview。 */
   private readonly guestAttachFlights = new Map<string, Promise<GuestWebContents | null>>();
   private readonly restoredTabClaims = new Map<string, number>();
+  /**
+   * 浏览器画面预览的采集占用（tabId → 会话）。登记期间该标签按“采集占用中”参与
+   * 既有判定：不被挂起回收（isTabCaptureActive），与截图/录制同等待遇。
+   */
+  private readonly previewCaptureSessions = new Map<string, ManagedPreviewCaptureSession>();
+  /** 最近被 AI 操作的标签（预览状态投影用；跨 scope 取全局最近一次）。 */
+  private lastOperatedTabId: string | null = null;
 
   constructor(
     private readonly log?: (msg: string) => void,
@@ -534,9 +748,11 @@ export class BrowserGuestManager {
       lower?: GuestRendererPriorityLower;
     } = {},
     // 设置页 embeddedBrowserProxy 读取口（main 注入，返回当前配置的代理地址）。
-    // newTab proxy:true 时用于前置校验：拿不到地址即报 proxy_not_configured，不静默直连。
-    private readonly resolveEmbeddedBrowserProxy?: () => Promise<string | undefined>,
-  ) {
+  // newTab proxy:true 时用于前置校验：拿不到地址即报 proxy_not_configured，不静默直连。
+  private readonly resolveEmbeddedBrowserProxy?: () => Promise<string | undefined>,
+  // 标签事实（关闭/被操作/观看期间标题变化）驱动 Web 端预览状态广播；不注入时状态保持静态。
+  private readonly onPreviewStatusDirty?: () => void,
+) {
     this.residencyCoordinator = new BrowserTabResidencyCoordinator({
       tabLimit: residencyOptions.tabLimit,
       now: residencyOptions.now,
@@ -803,6 +1019,8 @@ export class BrowserGuestManager {
       this.residencyCoordinator.markAttached(tabId, options?.active === true);
     }
     void this.persistShell(tab);
+    // attach 让预览标签集合/激活态发生变化；桥接层做比较去重，重复通知无害。
+    this.onPreviewStatusDirty?.();
     return { ok: true, guestGeneration: tab.guestGeneration };
   }
 
@@ -1189,6 +1407,8 @@ export class BrowserGuestManager {
       // 激活必须先原子更新 main selected 状态，再通知 origin renderer；renderer 仅在该 scope
       // 正处前台时展开对应 view，后台对话只能记录激活态，不能抢用户当前会话。
       this.selectTab(tab, true);
+      // 激活也是 AI 操作：Web 端预览默认跟随最近被操作的标签。
+      this.markTabOperated(tab.tabId);
       return this.withMeta(
         {
           ok: true,
@@ -1216,6 +1436,8 @@ export class BrowserGuestManager {
         );
       }
       const tab = this.claimTab(candidate, context);
+      // 认领用户标签即开始操作：预览默认跟随该标签。
+      this.markTabOperated(tab.tabId);
       return this.withMeta(
         {
           ok: true,
@@ -1273,6 +1495,7 @@ export class BrowserGuestManager {
       }
       const tab = this.createTab(context, undefined, false, command.proxy === true);
       running.tabId = tab.tabId;
+      this.markTabOperated(tab.tabId);
       this.refreshRuntimeProtection(tab.tabId);
       const guest = await this.ensureGuest(tab, running.controller.signal);
       if (!guest) {
@@ -1311,6 +1534,7 @@ export class BrowserGuestManager {
       );
     }
     running.tabId = tab.tabId;
+    this.markTabOperated(tab.tabId);
     this.refreshRuntimeProtection(tab.tabId);
 
     if (command.method === "recordingStart") {
@@ -2748,6 +2972,8 @@ export class BrowserGuestManager {
       });
     }
     this.activeTabByScope.set(key, tab.tabId);
+    // 激活态是 Web 端标签列表的展示事实；切换后广播让观看端即时跟上。
+    this.onPreviewStatusDirty?.();
     if (!notifyRenderer) return;
     this.visibilityByScope.set(key, true);
     this.onVisibilityChanged?.(true, tab.owner, tab.tabId);
@@ -3026,6 +3252,8 @@ export class BrowserGuestManager {
   private releaseGuestCdpAfterIdle(tab: ManagedTab, reason: string): void {
     const guest = tab.guest;
     if (!guest || tab.guestLifecycle !== "attached") return;
+    // 预览采集占用期间调试通道是采集通道本身（节拍命令自带保活），不参与闲置回收。
+    if (this.previewCaptureSessions.has(tab.tabId)) return;
     void (async () => {
       // 在途 CDP 命令（playwright cdp.send / viewport override / dialog 处理）结束后再断开，
       // 避免中途拆掉正在使用的管线；超时兜底与 runGuestTeardown 共用同一预算。
@@ -3040,6 +3268,10 @@ export class BrowserGuestManager {
       if (this.tabs.get(tab.tabId) !== tab || tab.guest !== guest) return;
       if (tab.guestLifecycle !== "attached") return;
       if (tab.pendingCdpCommands > 0) return;
+      // 等待期间开启了预览占用也放弃：采集节拍命令自带保活，回收会立刻被
+      // 下一拍 re-attach 抵消，白拆一次通道（测试实测 attach 期陈旧释放与
+      // 首次采集相撞，多付一轮 Page.enable 恢复）。
+      if (this.previewCaptureSessions.has(tab.tabId)) return;
       if (safeBool(() => guest.isDestroyed(), true)) return;
       try {
         if (!guest.debugger.isAttached()) {
@@ -3106,6 +3338,9 @@ export class BrowserGuestManager {
     }
     for (const tab of this.tabs.values()) {
       if (tab.owner.windowId !== windowId) continue;
+      // closeWindow 走快速路径不经过 closeTab；预览占用同样要在这里拆掉，并广播标签消失。
+      this.releasePreviewCapture(tab.tabId);
+      this.onPreviewStatusDirty?.();
       this.detachAndCloseGuest(tab);
       this.residencyCoordinator.remove(tab.tabId);
       this.restoredTabClaims.delete(tab.tabId);
@@ -3134,6 +3369,9 @@ export class BrowserGuestManager {
   private closeTab(tab: ManagedTab, notifyRenderer = true): void {
     if (tab.lifecycle === "closed") return;
     this.abortRecordings((entry) => entry.tabId === tab.tabId, "tab closed");
+    // 标签关闭必须同时拆掉预览采集占用（表面租约/标题监听），并广播状态让观看端改看默认标签。
+    this.releasePreviewCapture(tab.tabId);
+    this.onPreviewStatusDirty?.();
     tab.lifecycle = "closed";
     this.closedTabIds.add(tab.tabId);
     // tab 已不可再执行命令；不必为一个可能永久不回包的旧 CDP capture 保留 manager 引用。
@@ -4083,6 +4321,8 @@ export class BrowserGuestManager {
   private isTabCaptureActive(tab: ManagedTab): boolean {
     return (
       this.inFlightScreenshots.has(tab.tabId) ||
+      // 预览采集占用与截图/录制同等待遇：登记期间标签不被挂起回收。
+      this.previewCaptureSessions.has(tab.tabId) ||
       [...this.recordings.values()].some(
         (entry) => entry.tabId === tab.tabId && entry.status === "running",
       ) ||

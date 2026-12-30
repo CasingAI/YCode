@@ -6,27 +6,39 @@
  * docs/specs/phone-connect-video-channel.md。
  */
 import { randomUUID } from "node:crypto";
-import type { PhoneConnectStatus, PhoneConnectStreamInfo } from "@zcode/services";
 import { encodePhoneConnectVideoFrame, encodePhoneConnectVideoMeta } from "@zcode/shared";
 
 /** 主动请求关键帧的最小间隔，避免参数变化/背压抖动引发请求风暴。 */
 const REQUEST_IDR_MIN_INTERVAL_MS = 250;
+
+/** 流信息（结构最小集）：手机是 h264/hevc，浏览器固定 mjpeg。 */
+export interface VideoStreamInfo {
+  codec: string;
+  width: number;
+  height: number;
+}
+
+/** 流状态投影（结构最小集）：PhoneConnectStatus 与浏览器目标投影都满足。 */
+export interface VideoStreamStatus {
+  streaming: boolean;
+  stream?: VideoStreamInfo | null;
+}
 
 export interface PhoneConnectVideoLogger {
   info(message: string, details?: Record<string, unknown>): void;
   warn(message: string, details?: Record<string, unknown>): void;
 }
 
-/** 会话只需要手机互联服务中与画面流相关的部分（便于测试注入替身）。 */
+/** 会话只需要流源服务中与画面流相关的部分（便于测试注入替身与跨流复用）。 */
 export interface PhoneConnectVideoService {
-  getStatus(): Promise<PhoneConnectStatus>;
+  getStatus(): Promise<VideoStreamStatus>;
   openStream(subscriptionId?: string): Promise<void>;
   closeStream(subscriptionId?: string): Promise<void>;
   requestIdr(): Promise<void>;
   readonly onVideo: (listener: (chunk: [number, boolean, Uint8Array]) => void) => {
     dispose(): void;
   };
-  readonly onDidChangeStatus: (listener: (status: PhoneConnectStatus) => void) => {
+  readonly onDidChangeStatus: (listener: (status: VideoStreamStatus) => void) => {
     dispose(): void;
   };
 }
@@ -63,14 +75,14 @@ export interface PhoneConnectVideoSession {
   readonly closed: boolean;
 }
 
-function normalizeMeta(status: PhoneConnectStatus): PhoneConnectStreamInfo | null {
+function normalizeMeta(status: VideoStreamStatus): VideoStreamInfo | null {
   const stream = status.streaming ? status.stream : undefined;
   if (!stream) return null;
   if (stream.codec === "" || stream.width <= 0 || stream.height <= 0) return null;
   return { codec: stream.codec, width: stream.width, height: stream.height };
 }
 
-function metaKey(meta: PhoneConnectStreamInfo): string {
+function metaKey(meta: VideoStreamInfo): string {
   return `${meta.codec}:${meta.width}x${meta.height}`;
 }
 
@@ -85,7 +97,7 @@ export function createPhoneConnectVideoSession(
   const subscriptionId = options.subscriptionId ?? `video-${transport}-${randomUUID()}`;
   let closed = false;
   let started = false;
-  let currentMeta: PhoneConnectStreamInfo | null = null;
+  let currentMeta: VideoStreamInfo | null = null;
   let sentMetaKey: string | null = null;
   let awaitingKeyframe = true;
   let backpressured = false;
@@ -194,7 +206,7 @@ export function createPhoneConnectVideoSession(
     return stillWritable && !backpressured;
   };
 
-  const applyStatus = (status: PhoneConnectStatus): void => {
+  const applyStatus = (status: VideoStreamStatus): void => {
     if (closed) return;
     const next = normalizeMeta(status);
     const previousKey = currentMeta ? metaKey(currentMeta) : null;

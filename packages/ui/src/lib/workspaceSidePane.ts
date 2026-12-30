@@ -488,6 +488,23 @@ export interface PhoneUseSidePaneTab {
 }
 
 /**
+ * Web 端「正在操作浏览器」只观看 tab（docs/specs/browser-use-preview-stream.md）。
+ *
+ * 与 phone-use 同款的只读预览壳：不保活、可随时重建，内容是流订阅解码的只读画面
+ * 加标签切换。生命周期由浏览器预览状态派生（桌面有可看标签才存在，标签清空即删，
+ * 手动关闭后不再重建直到清空重来）。桌面浏览器是机器全局事实，不归属单个会话；
+ * 只在创建它的 workspace + 远端会话范围内可见，避免多远端串台。
+ */
+export interface BrowserPreviewSidePaneTab {
+  id: string;
+  type: "browser-preview";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  remoteSessionId?: string | null;
+  openedAt?: number;
+}
+
+/**
  * 一个 dwf **产物**的全尺寸查看 tab。
  *
  * ⚠ 术语：这里的 artifact 是脚本经 `artifact.*` 发布给用户看的产出（一个文件 / 一段 markdown /
@@ -628,6 +645,7 @@ export type WorkspaceSidePaneTab =
   | TerminalSidePaneTab
   | BrowserUseSidePaneTab
   | PhoneUseSidePaneTab
+  | BrowserPreviewSidePaneTab
   | SubagentSessionSidePaneTab
   | SubagentDirectorySidePaneTab
   | SelectionSideChatPaneTab
@@ -1369,6 +1387,11 @@ function getVisibleSidePaneTabsByScope(
       if (!sidePaneTabMatchesRemoteSession(tab, scope.remoteSessionId)) return false;
       return tab.sessionId === scope.ownerTaskId;
     }
+    if (tab.type === "browser-preview") {
+      // 桌面浏览器不属于单个会话：同一 workspace + 同一远端会话的所有对话都可见。
+      if (!sidePaneTabMatchesRemoteSession(tab, scope.remoteSessionId)) return false;
+      return true;
+    }
     if (
       tab.type === "subagent-session" ||
       tab.type === "subagent-directory" ||
@@ -1794,6 +1817,56 @@ export function prunePhoneUseSidePane(
   const kept = current.tabs.filter(
     (tab) => tab.type !== "phone-use" || tab.sessionId === ownerSessionId,
   );
+  if (kept.length === current.tabs.length) return current;
+  if (kept.length === 0) return null;
+  const activeKept = kept.some((tab) => tab.id === current.activeTabId);
+  return {
+    tabs: kept,
+    activeTabId: activeKept ? current.activeTabId : kept[kept.length - 1]!.id,
+  };
+}
+
+/** 浏览器预览 tab 的固定单例 id（桌面浏览器一台机器只有一个）。 */
+export const BROWSER_PREVIEW_SIDE_PANE_TAB_ID = "browser-preview:desktop";
+
+/**
+ * 「正在操作浏览器」tab 出现：远端浏览器预览状态出现可看标签时由 useAppPanels 调用。
+ *
+ * 只追加不激活（同 phone-use 的「只出现，不展开」）；已存在时原样返回，重复状态刷新幂等。
+ */
+export function upsertBrowserPreviewSidePane(
+  current: WorkspaceSidePaneState | null,
+  options: { workspaceKey?: string | null; remoteSessionId?: string | null },
+): WorkspaceSidePaneState | null {
+  if (
+    current?.tabs.some(
+      (tab) => tab.type === "browser-preview" && tab.id === BROWSER_PREVIEW_SIDE_PANE_TAB_ID,
+    )
+  ) {
+    return current;
+  }
+  const tab: BrowserPreviewSidePaneTab = {
+    id: BROWSER_PREVIEW_SIDE_PANE_TAB_ID,
+    type: "browser-preview",
+    ownerTaskId: null,
+    workspaceKey: options.workspaceKey ?? null,
+    ...(options.remoteSessionId ? { remoteSessionId: options.remoteSessionId } : {}),
+    openedAt: Date.now(),
+  };
+  if (!current) {
+    return { tabs: [tab], activeTabId: "" };
+  }
+  return { ...current, tabs: [...current.tabs, tab] };
+}
+
+/**
+ * 「正在操作浏览器」tab 消失：桌面没有可看标签时删壳；激活命中时回退到最后一个保留 tab。
+ */
+export function pruneBrowserPreviewSidePane(
+  current: WorkspaceSidePaneState | null,
+): WorkspaceSidePaneState | null {
+  if (!current) return null;
+  const kept = current.tabs.filter((tab) => tab.type !== "browser-preview");
   if (kept.length === current.tabs.length) return current;
   if (kept.length === 0) return null;
   const activeKept = kept.some((tab) => tab.id === current.activeTabId);

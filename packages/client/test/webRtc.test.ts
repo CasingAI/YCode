@@ -2027,7 +2027,7 @@ test("RTC 旧过期回调迟到不能清除新样本", async () => {
   }
 });
 
-test("RTC 双通道：视频通道优先，关闭后回退 HTTP 且 RPC 保持可用", async () => {
+test("RTC 三通道：视频通道优先，关闭后回退 HTTP 且 RPC 保持可用", async () => {
   const restore = installFakeWebSocket();
   let connection: Awaited<ReturnType<typeof connectViaWebRtcManaged>> | undefined;
   try {
@@ -2045,13 +2045,17 @@ test("RTC 双通道：视频通道优先，关闭后回退 HTTP 且 RPC 保持�
       phoneConnectVideo: { fetch: fetchVideo, retryDelaysMs: [0, 0] },
     });
     connection = harness.connection;
+    // 首次协商前同时创建控制、手机画面、浏览器画面三条通道。
     assert.deepEqual(
       harness.peer.channels.map((channel) => channel.label),
-      ["zcode-rpc", "zcode-phone-video"],
+      ["zcode-rpc", "zcode-phone-video", "zcode-browser-video"],
     );
     const videoChannel = harness.peer.channels[1];
     assert.ok(videoChannel);
     assert.equal(videoChannel.init?.ordered, true);
+    const browserChannel = harness.peer.channels[2];
+    assert.ok(browserChannel);
+    assert.equal(browserChannel.init?.ordered, true);
 
     const rtcServices = connection.getSnapshot().services;
     assert.ok(rtcServices?.phoneConnectService);
@@ -2088,6 +2092,67 @@ test("RTC 双通道：视频通道优先，关闭后回退 HTTP 且 RPC 保持�
 
     await rtcServices.phoneConnectService.closeStream("preview");
     assert.equal(signals[1]?.aborted, true);
+    subscription.dispose();
+  } finally {
+    connection?.dispose();
+    restore();
+  }
+});
+
+test("RTC 浏览器画面通道：订阅与目标切换走专用通道，画面帧经通道输出", async () => {
+  const restore = installFakeWebSocket();
+  let connection: Awaited<ReturnType<typeof connectViaWebRtcManaged>> | undefined;
+  try {
+    const harness = await bootReadyRtc({});
+    connection = harness.connection;
+    // 直连会话注入浏览器预览服务；纯回退连接同样经 WS 注入但只走 HTTP 拉流。
+    const rtcServices = connection.getSnapshot().services;
+    assert.ok(rtcServices?.browserPreviewService);
+    assert.ok(harness.fallbackServices?.browserPreviewService);
+
+    const browserChannel = harness.peer.channels[2];
+    assert.ok(browserChannel);
+    assert.equal(browserChannel.init?.ordered, true);
+
+    const chunks: Array<[number, boolean, Uint8Array]> = [];
+    const subscription = rtcServices.browserPreviewService.onVideo((chunk) => chunks.push(chunk));
+    const view = rtcServices.browserPreviewService as unknown as {
+      openStream(subscriptionId?: string): Promise<void>;
+      closeStream(subscriptionId?: string): Promise<void>;
+      setVideoTarget(target: string | null): void;
+    };
+
+    const sent: Uint8Array[] = [];
+    browserChannel.addEventListener("send", (event) => {
+      sent.push((event as { data: Uint8Array }).data.slice());
+    });
+    // 通道先于订阅打开：openStream 直接走通道，不触发 HTTP 拉流。
+    browserChannel.open();
+    await view.openStream("browser-preview");
+    await waitUntil(() => sent.length === 1);
+    assert.deepEqual(decodeVideoControls(sent), [{ op: "subscribe" }]);
+
+    // 切换观看目标：同通道退订后重发携带目标的订阅。
+    view.setVideoTarget("tab-9");
+    assert.deepEqual(decodeVideoControls(sent), [
+      { op: "subscribe" },
+      { op: "unsubscribe" },
+      { op: "subscribe", target: "tab-9" },
+    ]);
+
+    browserChannel.receive(
+      encodePhoneConnectVideoMeta({ codec: "mjpeg", width: 800, height: 600 }),
+    );
+    browserChannel.receive(encodePhoneConnectVideoFrame(5, true, new Uint8Array([5])));
+    await waitUntil(() => chunks.length === 1);
+    assert.equal(chunks[0]?.[0], 5);
+    assert.equal(chunks[0]?.[1], true);
+
+    // RPC 主通道不受画面通道影响。
+    assert.equal(await rtcServices.settingService.get(), "rtc-ok");
+
+    await view.closeStream("browser-preview");
+    assert.deepEqual(decodeVideoControls(sent)[3], { op: "unsubscribe" });
     subscription.dispose();
   } finally {
     connection?.dispose();

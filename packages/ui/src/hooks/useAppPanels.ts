@@ -44,6 +44,8 @@ import {
   BROWSER_USE_OPERATION_INDICATOR_DURATION_MS,
   upsertPhoneUseSidePane,
   prunePhoneUseSidePane,
+  upsertBrowserPreviewSidePane,
+  pruneBrowserPreviewSidePane,
   openCodeViewerSidePane,
   openCodeViewerSidePanes,
   activateGitSidePane,
@@ -443,6 +445,52 @@ export function useAppPanels(options: {
       return next;
     });
   }, [phoneUseOwnerSessionId, sidePaneOwnerId, commitSidePaneState, workspaceRemoteSessionId]);
+
+  // ============================================================
+  // 「正在操作浏览器」侧边 tab 派生（仅远端 Web；规格：browser-use-preview-stream.md）
+  // ============================================================
+  // 浏览器预览服务只由远端 attachment 注入（桌面本地窗口没有该服务，tab 自然
+  // 不出现）。桌面有可看标签才建 tab（桌面浏览器全关即删）；用户手动关闭后
+  // 不再重建，直到标签清空重来。桌面浏览器是机器全局事实，不归属单个会话。
+  const browserPreviewService = useOptionalServices()?.browserPreviewService;
+  const [browserPreviewHasTabs, setBrowserPreviewHasTabs] = useState(false);
+  const browserPreviewClosedRef = useRef(false);
+  useEffect(() => {
+    if (!browserPreviewService) {
+      setBrowserPreviewHasTabs(false);
+      return;
+    }
+    let mounted = true;
+    const subscription = browserPreviewService.onDidChangeStatus((next) => {
+      if (mounted) setBrowserPreviewHasTabs(next.tabs.length > 0);
+    });
+    void browserPreviewService.getStatus().then(
+      (next) => {
+        if (mounted) setBrowserPreviewHasTabs(next.tabs.length > 0);
+      },
+      () => {
+        // 服务暂不可达：保持当前值，后续状态事件会补上。
+      },
+    );
+    return () => {
+      mounted = false;
+      subscription.dispose();
+    };
+  }, [browserPreviewService]);
+  useEffect(() => {
+    // 手动关闭记忆在标签清空时重置：桌面浏览器重新有可看内容即再给入口。
+    if (!browserPreviewHasTabs) browserPreviewClosedRef.current = false;
+    commitSidePaneState((current) => {
+      let next = pruneBrowserPreviewSidePane(current);
+      if (browserPreviewHasTabs && !browserPreviewClosedRef.current) {
+        next = upsertBrowserPreviewSidePane(next, {
+          workspaceKey: activeWorkspaceKeyRef.current,
+          remoteSessionId: workspaceRemoteSessionId ?? null,
+        });
+      }
+      return next;
+    });
+  }, [browserPreviewHasTabs, commitSidePaneState, workspaceRemoteSessionId]);
 
   const handleOpenCodeViewer = useCallback(
     (source: CodeViewerSource) => {
@@ -1504,7 +1552,9 @@ export function useAppPanels(options: {
       (tab) =>
         tab.type !== "selection-side-chat" &&
         tab.type !== "browser-use" &&
-        tab.type !== "phone-use",
+        tab.type !== "phone-use" &&
+        // 浏览器预览由状态派生，不属于「关闭后可恢复」的语义。
+        tab.type !== "browser-preview",
     );
     if (restorableTabs.length === 0) {
       return;
@@ -1596,6 +1646,10 @@ export function useAppPanels(options: {
       if (closingTab?.type === "selection-side-chat") {
         closeSelectionSideChatRuntime(closingTab);
       }
+      // 浏览器预览壳手动关闭后不再由状态重建，直到桌面标签清空重来。
+      if (closingTab?.type === "browser-preview") {
+        browserPreviewClosedRef.current = true;
+      }
       revokePhoneUseTabsWithAuthority(closingTab ? [closingTab] : []);
       void closeBrowserTabsWithAuthority(closingTab ? [closingTab] : []).then((authorized) => {
         if (!authorized) return;
@@ -1647,6 +1701,8 @@ export function useAppPanels(options: {
         if (!authorized) return;
         for (const tab of closingTabs) {
           if (tab.type === "selection-side-chat") closeSelectionSideChatRuntime(tab);
+          // 同单关：批量关闭时预览壳也不再由状态重建。
+          if (tab.type === "browser-preview") browserPreviewClosedRef.current = true;
         }
         // 保活：批量关闭其他 tab 时，回收其中 terminal tab 的常驻 PTY/xterm。
         for (const tab of closingTabs) {

@@ -168,6 +168,11 @@ export const ServiceChannels = {
   MobileRemoteControl: "mobile-remote-control",
   /** 桌面 Host 的小米手机互联（phone-connect）服务：投屏流与注入转发（窗口级） */
   PhoneConnect: "phone-connect",
+  /**
+   * 桌面 Host 的浏览器画面预览（browser-use 只读观看）服务：标签事实投影。
+   * 画面帧只走独立视频通道（HTTP 拉流 / WebRTC 数据通道），不经本服务。
+   */
+  BrowserPreview: "browser-preview",
   /** 桌面 Host 的 CLI Proxy 二进制插件运行时（窗口级） */
   CliProxy: "cli-proxy",
   /** CLI Proxy 的只读额度查询；手机远控可用，不含登录与管理操作。 */
@@ -555,6 +560,10 @@ export const HostMessageTypes = {
   OffPeakRun: "off-peak-run",
   /** main → host：browser-use 命令执行结果（CDP 执行完回传，按 requestId 关联） */
   BrowserExecuteResult: "browser-execute-result",
+  /** main → host：浏览器画面预览的一帧（payload 为完整编码位图） */
+  BrowserPreviewFrame: "browser-preview-frame",
+  /** main → host：浏览器标签事实快照（标签列表 + 最近被 AI 操作标签） */
+  BrowserPreviewStatus: "browser-preview-status",
   /** main → host：本地视频 canonical path 授权结果 */
   LocalMediaPreviewPathAuthorizeResult: "local-media-preview-path-authorize-result",
   /** Main → Host：全局前台 ZCode 窗口派生的 producer focus fact。 */
@@ -659,6 +668,8 @@ export const HostResponseTypes = {
   OffPeakSchedulerWakeRequest: "off-peak-scheduler-wake-request",
   /** host → main：执行一条 browser-use 命令（main 用 WebContentsView+CDP 执行，按 requestId 关联） */
   BrowserExecuteRequest: "browser-execute-request",
+  /** host → main：浏览器画面预览订阅控制（subscribe/unsubscribe，可选目标标签） */
+  BrowserPreviewControl: "browser-preview-control",
   /** host → main：请求授权 Agent 已精确校验的本地视频路径 */
   LocalMediaPreviewPathAuthorizeRequest: "local-media-preview-path-authorize-request",
   /** host → main：RPC 网络遥测批次（channel.command 成功率/耗时） */

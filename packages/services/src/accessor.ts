@@ -46,6 +46,7 @@ import type { IPromptAttachmentTransferService } from "./prompt-attachment-trans
 import type { IWindowControllerService } from "./window-controller/windowController.js";
 import type { IMobileRemoteControlService } from "./mobile-remote-control/mobileRemoteControl.js";
 import type { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
+import type { IBrowserPreviewService } from "./browser-preview/browserPreview.js";
 import type { ICliProxyQuotaService, ICliProxyService } from "./cli-proxy/cliProxy.js";
 import type { IConversationShareService } from "./conversation-share/conversationShare.js";
 
@@ -79,6 +80,13 @@ export interface IServiceAccessor {
    * 远程 workspace attachment 不暴露，入口据此自动隐藏。
    */
   readonly phoneConnectService?: IPhoneConnectService;
+  /**
+   * 浏览器操控画面预览（远端观看入口）。
+   *
+   * 与手机互联同款可选模式：只在远端 attachment（WebSocket / WebRTC 数据通道）上
+   * 注入，桌面本地窗口继续渲染真实网页、不注入；入口据此自动隐藏。
+   */
+  readonly browserPreviewService?: IBrowserPreviewService;
   /**
    * CLI Proxy 二进制插件运行时（桌面本地窗口 Host 能力）。
    *

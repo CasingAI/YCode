@@ -9,6 +9,7 @@ import {
   BugIcon,
   FileCode2Icon,
   FileDiffIcon,
+  GlobeIcon,
   MapIcon,
   MessageSquareTextIcon,
   ListTreeIcon,
@@ -356,6 +357,11 @@ export function SidePaneTabIcon({ tab }: { tab: WorkspaceSidePaneTab }) {
     return <SmartphoneIcon className="size-3.5" />;
   }
 
+  // 浏览器预览 tab 同样无 source；地球图标与浏览器类 tab 一致。
+  if (tab.type === "browser-preview") {
+    return <GlobeIcon className="size-3.5" />;
+  }
+
   if (tab.source.type === "patch") {
     const fileDisplayTarget = getPatchFileDisplayTarget(tab.source);
     if (fileDisplayTarget) {
@@ -577,6 +583,11 @@ export function getSidePaneTabTitle(
   // 同上——phone-use tab 无 source 字段，不在此拦截会 fallthrough 崩溃。
   if (tab.type === "phone-use") {
     return formatMessage({ id: "sidePane.phoneUse" });
+  }
+
+  // 浏览器预览 tab 同样无 source 字段，不在此拦截会 fallthrough 崩溃。
+  if (tab.type === "browser-preview") {
+    return formatMessage({ id: "sidePane.browserPreview" });
   }
 
   return tab.source.title || formatMessage({ id: "codeViewer.title" });

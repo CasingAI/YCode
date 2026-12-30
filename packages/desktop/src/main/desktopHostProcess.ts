@@ -29,6 +29,7 @@ import {
   LAUNCH_MARKS_QUERY_KEY,
   RUNTIME_ZCODE_DEBUG,
   serializeLaunchMarks,
+  type HostBrowserPreviewControlResponse,
   type RemoteTarget,
   type WorkspacePurpose,
   ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED_ENV,
@@ -227,6 +228,16 @@ export function spawnHostProcess(
       sessionContext?: "live" | "cached";
       command: unknown;
     }) => Promise<{ ok: boolean; [k: string]: unknown }>;
+    // 浏览器画面预览订阅控制（host → main）；帧与状态快照由 main 回推该 child。
+    handleBrowserPreviewControl?: (
+      child: ElectronUtilityProcess,
+      control: Pick<
+        HostBrowserPreviewControlResponse,
+        "op" | "target" | "requestId"
+      >,
+    ) => void;
+    /** Host 进程退出后的引用清理（预览观看订阅等 per-child 状态）。 */
+    onHostProcessExited?: (child: ElectronUtilityProcess) => void;
     /** Host 已完成附件授权后，由 Main 将本地视频 realpath 加入精确协议授权集合。 */
     authorizeLocalMediaPreviewPath?: (path: string) => Promise<string>;
   },
@@ -485,6 +496,12 @@ export function spawnHostProcess(
       return;
     }
 
+    if (result.data.type === HostResponseTypes.BrowserPreviewControl) {
+      // 浏览器画面预览：订阅控制交给 main 采集桥；帧与状态由桥回推该 child。
+      dependencies.handleBrowserPreviewControl?.(child, result.data);
+      return;
+    }
+
     if (result.data.type === HostResponseTypes.AgentProcessSpawned) {
       registerHostAgentProcess(label, {
         pid: result.data.pid,
@@ -629,6 +646,7 @@ export function spawnHostProcess(
     exitedHostProcesses.add(child);
     // Host exit 是 fail-hidden 权威边界；不能依赖即将退出的 Host 再补发 inactive。
     dependencies.onCuaOperationStateSourceExited?.(child);
+    dependencies.onHostProcessExited?.(child);
     hostLogRelay.flushRawLogs();
     dependencies.logger.info(`[spawnHostProcess] host process (${label}) exited with code ${code}`);
     dependencies.hostRunningTaskCountMap.delete(child);

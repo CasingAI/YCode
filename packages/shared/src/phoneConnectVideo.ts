@@ -39,8 +39,15 @@ export interface PhoneConnectVideoMeta {
   height: number;
 }
 
-/** WebRTC 视频通道控制帧。 */
-export type PhoneConnectVideoControl = { op: "subscribe" } | { op: "unsubscribe" };
+/**
+ * WebRTC 视频通道控制帧。
+ *
+ * `target` 是浏览器操控画面通道的可选目标标签（subscribe 才有意义）；
+ * 手机画面通道不带该字段，解析端对两种形态都兼容。
+ */
+export type PhoneConnectVideoControl =
+  | { op: "subscribe"; target?: string }
+  | { op: "unsubscribe" };
 
 /**
  * 远端视频服务把拉流错误交给界面的桥接标识。
@@ -104,7 +111,13 @@ export function encodePhoneConnectVideoMeta(meta: PhoneConnectVideoMeta): Uint8A
 
 /** 编码控制帧（seq/flags 固定 0）。 */
 export function encodePhoneConnectVideoControl(control: PhoneConnectVideoControl): Uint8Array {
-  const payload = new TextEncoder().encode(JSON.stringify({ op: control.op }));
+  const payload = new TextEncoder().encode(
+    JSON.stringify(
+      control.op === "subscribe" && control.target
+        ? { op: control.op, target: control.target }
+        : { op: control.op },
+    ),
+  );
   return encodeAuStreamFrame({ kind: AU_KIND_CONTROL, payload });
 }
 
@@ -131,14 +144,29 @@ export function parsePhoneConnectVideoMeta(payload: Uint8Array): PhoneConnectVid
   }
 }
 
-/** 解析控制 payload；仅接受 subscribe/unsubscribe。 */
+/**
+ * 解析控制 payload；仅接受 subscribe/unsubscribe。
+ *
+ * subscribe 允许携带可选非空 `target`（浏览器画面通道的目标标签）；
+ * 手机画面通道不带该字段，行为不变。其余字段一律忽略。
+ */
 export function parsePhoneConnectVideoControl(
   payload: Uint8Array,
 ): PhoneConnectVideoControl | null {
   try {
-    const raw = JSON.parse(new TextDecoder().decode(payload)) as { op?: unknown };
-    if (raw.op === "subscribe" || raw.op === "unsubscribe") {
-      return { op: raw.op };
+    const raw = JSON.parse(new TextDecoder().decode(payload)) as {
+      op?: unknown;
+      target?: unknown;
+    };
+    if (raw.op === "subscribe") {
+      const control: PhoneConnectVideoControl = { op: "subscribe" };
+      if (typeof raw.target === "string" && raw.target.length > 0) {
+        control.target = raw.target;
+      }
+      return control;
+    }
+    if (raw.op === "unsubscribe") {
+      return { op: "unsubscribe" };
     }
     return null;
   } catch {

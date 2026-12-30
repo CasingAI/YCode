@@ -15,8 +15,8 @@
  */
 import { stat } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { Emitter, type IChannelServer } from "@zcode/rpc";
-import { createLanHttpServer, type LanHttpServer } from "@zcode/server";
+import { Emitter, type DataChannelTransport, type IChannelServer } from "@zcode/rpc";
+import { createLanHttpServer, type LanHttpConfigureApp, type LanHttpServer } from "@zcode/server";
 import {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   IMobileRemoteControlService,
@@ -52,7 +52,10 @@ import {
   createMobileAttachmentRegistry,
   readMobileClientBuildFromUrl,
 } from "./mobileRemoteControlAttachment.js";
-import { createMobileRemoteWebRtcController } from "./mobileRemoteControlWebRtc.js";
+import {
+  createMobileRemoteWebRtcController,
+  type MobileRemoteWebRtcVideoAttachment,
+} from "./mobileRemoteControlWebRtc.js";
 import {
   createWeriftPeerFactory,
   type WebRtcPeerFactory,
@@ -117,6 +120,19 @@ export interface MobileRemoteControlRuntimeOptions {
    * 生产路径不传，按需加载 werift。
    */
   webRtcPeerFactory?: WebRtcPeerFactory;
+  /**
+   * 浏览器画面预览的独立 HTTP 拉流路由；由 Host 注入（预览核心在远控 runtime 之外）。
+   *
+   * 返回的 closeAll 挂到当前 listener，监听重建/远控停止时与手机拉流一起整体作废。
+   */
+  registerBrowserPreviewRoutes?: (
+    app: Parameters<LanHttpConfigureApp>[0],
+  ) => () => void;
+  /**
+   * 浏览器画面预览的 WebRTC 专有通道；由 Host 注入。
+   * 隔离规则与手机视频通道一致：故障只关通道，不回收 RPC 或整条连接。
+   */
+  attachBrowserVideoDataChannel?: (channel: DataChannelTransport) => MobileRemoteWebRtcVideoAttachment | void;
 }
 
 export interface MobileRemoteControlRuntime {
@@ -162,6 +178,8 @@ interface ListeningAdmission {
   revoked: boolean;
   /** 该 listener 上全部活动 HTTP 视频拉流会话的关闭入口（重建监听时整体作废）。 */
   closeVideoSessions?: () => void;
+  /** 该 listener 上全部活动浏览器预览拉流会话的关闭入口（同上）。 */
+  closeBrowserPreviewSessions?: () => void;
 }
 
 export function createMobileRemoteControlRuntime(
@@ -337,6 +355,7 @@ export function createMobileRemoteControlRuntime(
         getService: () => options.getServices()?.getOptional(IPhoneConnectService) ?? null,
         logger: options.logger,
       }),
+    attachBrowserVideoDataChannel: options.attachBrowserVideoDataChannel,
     logger: options.logger,
   });
 
@@ -371,6 +390,7 @@ export function createMobileRemoteControlRuntime(
     const activeListener = admittedListener;
     revokeListenerAdmission();
     activeListener?.closeVideoSessions?.();
+    activeListener?.closeBrowserPreviewSessions?.();
     const nextLan = lan;
     lan = undefined;
     webRtc.closeAll();
@@ -458,6 +478,11 @@ export function createMobileRemoteControlRuntime(
             logger: options.logger,
           });
           listener.closeVideoSessions = () => videoRoutes.closeAll();
+          // 浏览器画面预览拉流：同属本次监听的路由表，一并随监听作废。
+          const closeBrowserPreviewRoutes = options.registerBrowserPreviewRoutes?.(app);
+          if (closeBrowserPreviewRoutes) {
+            listener.closeBrowserPreviewSessions = closeBrowserPreviewRoutes;
+          }
         },
         serverInfo: {
           // authRequired 必须显式给：createServerInfo 默认读的是 ZCODE_SERVER_TOKEN 环境变量，
@@ -529,6 +554,7 @@ export function createMobileRemoteControlRuntime(
         };
       } catch (error) {
         attempt.listener.closeVideoSessions?.();
+        attempt.listener.closeBrowserPreviewSessions?.();
         await attempt.server.close().catch(() => {});
         return { ok: false, error };
       }

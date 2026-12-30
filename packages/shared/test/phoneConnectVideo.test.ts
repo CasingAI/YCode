@@ -192,3 +192,30 @@ test("控制帧编码与严格解析", () => {
   assert.equal(parsePhoneConnectVideoControl(new TextEncoder().encode("not-json")), null);
   assert.equal(parsePhoneConnectVideoControl(new TextEncoder().encode("null")), null);
 });
+
+test("控制帧可选 target 字段：浏览器画面通道携带，手机通道不受影响", () => {
+  // 携带目标标签的 subscribe 往返保留 target。
+  const withTarget = encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-42" });
+  const frames = collectFrames(new AuStreamAssembler(), [withTarget]);
+  assert.deepEqual(parsePhoneConnectVideoControl(frames[0].payload), {
+    op: "subscribe",
+    target: "tab-42",
+  });
+  // 空 target 视为缺省目标，不进入解析结果。
+  const emptyTarget = parsePhoneConnectVideoControl(
+    new TextEncoder().encode(JSON.stringify({ op: "subscribe", target: "" })),
+  );
+  assert.deepEqual(emptyTarget, { op: "subscribe" });
+  // 非 target 字段被忽略，解析结果不携带未知字段。
+  const unknownField = parsePhoneConnectVideoControl(
+    new TextEncoder().encode(JSON.stringify({ op: "subscribe", quality: 99 })),
+  );
+  assert.deepEqual(unknownField, { op: "subscribe" });
+  // 手机通道形态不变：subscribe/unsubscribe 不携带 target。
+  for (const op of ["subscribe", "unsubscribe"] as const) {
+    const phoneFrames = collectFrames(new AuStreamAssembler(), [
+      encodePhoneConnectVideoControl({ op }),
+    ]);
+    assert.deepEqual(parsePhoneConnectVideoControl(phoneFrames[0].payload), { op });
+  }
+});

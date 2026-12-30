@@ -87,6 +87,8 @@ export interface WebSocketConnectionOptions {
   cliProxyQuota?: boolean;
   /** 远端手机预览的独立视频通道配置；未提供时使用默认同源 HTTP 拉流。 */
   phoneConnectVideo?: PhoneConnectVideoClientOptions;
+  /** 远端浏览器画面预览的独立视频通道配置；未提供时使用默认同源 HTTP 拉流。 */
+  browserPreviewVideo?: PhoneConnectVideoClientOptions;
   /**
    * 仅流量变化的快照发布合并间隔。
    *
@@ -474,6 +476,9 @@ class ManagedWebSocketConnection implements WebSocketConnection {
       // 远控浏览器也消费手机互联：状态与控制走 RPC，画面走独立 HTTP/WebRTC 视频通道。
       phoneConnect: true,
       phoneConnectVideo: this.options.phoneConnectVideo ?? {},
+      // 浏览器画面预览（只读观看）与手机画面同构：状态走 RPC，画面走独立视频通道。
+      browserPreview: true,
+      browserPreviewVideo: this.options.browserPreviewVideo ?? {},
     });
     const active: ActiveConnection = {
       raw,

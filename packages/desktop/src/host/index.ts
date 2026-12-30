@@ -48,6 +48,7 @@ import {
   IWindowControllerService,
   IMobileRemoteControlService,
   IPhoneConnectService,
+  IBrowserPreviewService,
   ICliProxyQuotaService,
   createCliProxyQuotaService,
   ICliProxyService,
@@ -64,6 +65,9 @@ import {
   collectServiceMemoryDiagnostics,
 } from "@zcode/services";
 import { createMobileRemoteControlRuntime } from "./mobileRemoteControlService.js";
+import { createBrowserPreviewRuntime } from "./browserPreviewService.js";
+import { attachBrowserPreviewVideoChannel } from "./browserPreviewVideoChannel.js";
+import { registerBrowserPreviewVideoRoutes } from "./browserPreviewHttp.js";
 import { createPhoneConnectRuntime } from "./phoneConnectService.js";
 import { scopePhoneConnectServiceForAttachment } from "./phoneConnectAttachmentService.js";
 import {
@@ -1982,12 +1986,38 @@ const windowHostControllerRuntime = createWindowHostControllerRuntime({
  * 与 renderer 的 MessagePort attachment 平级：同一份 activeServices、不同的 transport。
  * web 产物根由 main 通过 ZCODE_MOBILE_WEB_ROOT 注入；未构建时 start() 明确失败而不是崩溃。
  */
+/**
+ * 浏览器画面预览 runtime（窗口级）。
+ *
+ * 帧与标签事实来自 main（parentPort 转发的 BrowserPreviewFrame/Status），
+ * 订阅控制回发 main 的采集桥；本进程内是唯一所有者，HTTP 拉流与 WebRTC
+ * 通道都从这里领取观看连接。规则见 docs/specs/browser-use-preview-stream.md。
+ */
+const browserPreviewRuntime = createBrowserPreviewRuntime({
+  postControl: (control) => {
+    parentPort?.postMessage({
+      type: HostResponseTypes.BrowserPreviewControl,
+      // 桥不区分请求，仅协议要求消息带 id；每次控制一个独立 id 即可。
+      requestId: randomUUID(),
+      op: control.op,
+      ...(control.target ? { target: control.target } : {}),
+    });
+  },
+  logger,
+});
+
 const mobileRemoteControlRuntime = createMobileRemoteControlRuntime({
   getServices: () => activeServices,
   resolveWebRoot: () => process.env.ZCODE_MOBILE_WEB_ROOT,
   // 内置 cloudflared 由 main 解析后经环境变量下发；解析不到就是"没内置"，
   // Host 侧给明确提示而不是崩溃。
   resolveTunnelBinaryPath: () => process.env.ZCODE_CLOUDFLARED_BINARY,
+  registerBrowserPreviewRoutes: (app) => {
+    const routes = registerBrowserPreviewVideoRoutes(app, { runtime: browserPreviewRuntime, logger });
+    return () => routes.closeAll();
+  },
+  attachBrowserVideoDataChannel: (channel) =>
+    attachBrowserPreviewVideoChannel(channel, { runtime: browserPreviewRuntime, logger }),
   exposeServices: (server, services) => {
     const built = buildAttachmentOverrides(services, {
       clientMode: "web-remote-replayable",
@@ -2415,7 +2445,12 @@ function buildAttachmentOverrides(
   }
   return {
     overrides,
-    excludeChannelNames: params.excludeChannelNames ?? [],
+    // 浏览器画面预览只面向 Web 观看面（web-remote-replayable）：桌面本地窗口直接看
+    // 真实网页，远端 workspace attachment 看不到本窗口的浏览器，一律不暴露该频道。
+    excludeChannelNames:
+      clientMode === "web-remote-replayable"
+        ? (params.excludeChannelNames ?? [])
+        : [...(params.excludeChannelNames ?? []), IBrowserPreviewService.channelName],
     connectionScope,
     disposeAttachmentServices: () => {
       storageScope?.dispose();
@@ -2583,6 +2618,9 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
     await phoneConnectRuntime.dispose().catch((error: unknown) => {
       logger.warn("failed to dispose phone-connect", error);
     });
+    // 浏览器画面预览：先于远控 suspend 之后收口即可——suspend 已随监听回收
+    // 全部拉流会话与视频通道订阅；这里清掉剩余连接并退订 main 侧采集。
+    browserPreviewRuntime.dispose();
     for (const key of Array.from(cronRunSubscriptions.keys())) {
       disposeCronRunSubscription(key);
     }
@@ -2741,6 +2779,15 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
   const port = e.ports[0];
   if (msg.type === HostMessageTypes.DiskIoMonitoringActive) {
     setHostDiskIoMonitoringActive(msg.active, msg.intervalMs);
+    return;
+  }
+  if (msg.type === HostMessageTypes.BrowserPreviewFrame) {
+    // 浏览器画面预览：main 采集泵的高频帧，走独立视频通道消费，不进日志。
+    browserPreviewRuntime.handleFrame(msg);
+    return;
+  }
+  if (msg.type === HostMessageTypes.BrowserPreviewStatus) {
+    browserPreviewRuntime.handleStatus(msg);
     return;
   }
   if (msg.type === HostMessageTypes.StorageResult) {
@@ -3370,6 +3417,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
             );
             // 手机互联同法：同一实例，renderer 与远控浏览器经 RPC 消费流转发与注入。
             initializedServices.register(IPhoneConnectService, phoneConnectRuntime.service);
+            // 浏览器画面预览同法：只承载标签事实（画面只走独立视频通道）；
+            // 非 Web 观看面在 buildAttachmentOverrides 里按 clientMode 排除。
+            initializedServices.register(IBrowserPreviewService, browserPreviewRuntime.service);
             // 注册 CLI Proxy 运行时：同一实例，renderer 经 RPC 消费快照。
             initializedServices.register(ICliProxyService, cliProxyRuntime);
             initializedServices.register(

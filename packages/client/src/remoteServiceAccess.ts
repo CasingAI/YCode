@@ -47,6 +47,7 @@ import {
   IWindowControllerService,
   IMobileRemoteControlService,
   IPhoneConnectService,
+  IBrowserPreviewService,
   ICliProxyQuotaService,
   ICliProxyService,
   IChatGPTPlanService,
@@ -55,6 +56,7 @@ import {
 } from "@zcode/services";
 import {
   createPhoneConnectVideoClient,
+  createBrowserPreviewVideoClient,
   type PhoneConnectVideoClient,
   type PhoneConnectVideoClientOptions,
 } from "./phoneConnectVideoClient.js";
@@ -76,6 +78,15 @@ export interface RemoteServiceAccessOptions {
    * 状态与控制方法仍走原 RPC；桌面本地窗口不传，保持原进程内通道。
    */
   phoneConnectVideo?: PhoneConnectVideoClientOptions;
+  /** 该 attachment 是否注册了浏览器画面预览 channel；与手机互联同款可选模式。 */
+  browserPreview?: boolean;
+  /**
+   * 远端连接上的浏览器画面传输覆盖（只读观看）。
+   *
+   * 存在时标签事实仍走原 RPC，画面由浏览器本地视频通道管理接管（HTTP 拉流或
+   * WebRTC 专用数据通道）；桌面本地窗口不传，本地继续看真实网页。
+   */
+  browserPreviewVideo?: PhoneConnectVideoClientOptions;
   /** 该 attachment 是否注册了 CLI Proxy 管理 channel；仅桌面 Renderer 本地连接为 true。 */
   cliProxy?: boolean;
   /** 本地桌面账户管理能力，与 CLI Proxy 插件无关。 */
@@ -108,6 +119,12 @@ export class RemoteServiceAccess implements IServiceAccessor {
    * 远程 workspace attachment 与独立 web server 不暴露，入口据此自动隐藏。
    */
   readonly phoneConnectService?: IPhoneConnectService;
+  /**
+   * 浏览器画面预览与手机互联同款可选模式：只在桌面本地窗口 Host（及其远控链接）
+   * 上注册，远程 workspace attachment 与独立 web server 不暴露，入口据此自动隐藏。
+   * 服务投影经本地视频通道管理包装，画面走独立视频通道。
+   */
+  readonly browserPreviewService?: IBrowserPreviewService;
   /**
    * CLI Proxy 二进制插件运行时（桌面本地窗口 Host 能力）。
    *
@@ -154,6 +171,7 @@ export class RemoteServiceAccess implements IServiceAccessor {
   /** 宿主进程资源采样（资源管理器数据源）；旧宿主没有该服务，调用会失败。 */
   readonly resourceUsageService: IResourceUsageService;
   private phoneConnectVideoClient: PhoneConnectVideoClient | null = null;
+  private browserPreviewVideoClient: PhoneConnectVideoClient<IBrowserPreviewService> | null = null;
 
   constructor(channelClient: IChannelClient, options?: RemoteServiceAccessOptions) {
     this.resourceUsageService = ProxyChannel.toService<IResourceUsageService>(
@@ -215,6 +233,18 @@ export class RemoteServiceAccess implements IServiceAccessor {
       } else {
         this.phoneConnectService = phoneConnectService;
       }
+    }
+    if (options?.browserPreview === true) {
+      const browserPreviewService = ProxyChannel.toService<IBrowserPreviewService>(
+        channelClient.getChannel(IBrowserPreviewService.channelName),
+      );
+      // 远端连接必然带画面传输覆盖（WS 与 RTC 注入时都给了对象）：包装后
+      // 画面走本地视频通道管理，标签事实仍走原 RPC。
+      this.browserPreviewVideoClient = createBrowserPreviewVideoClient(
+        browserPreviewService,
+        options.browserPreviewVideo ?? {},
+      );
+      this.browserPreviewService = this.browserPreviewVideoClient.service;
     }
     if (options?.chatGPTPlan === true) {
       this.chatGPTPlanService = ProxyChannel.toService<IChatGPTPlanService>(
@@ -335,5 +365,7 @@ export class RemoteServiceAccess implements IServiceAccessor {
   dispose(): void {
     this.phoneConnectVideoClient?.dispose();
     this.phoneConnectVideoClient = null;
+    this.browserPreviewVideoClient?.dispose();
+    this.browserPreviewVideoClient = null;
   }
 }

@@ -8,6 +8,7 @@ import {
 } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
 import {
+  BROWSER_PREVIEW_CHANNEL_LABEL,
   PHONE_CONNECT_VIDEO_CHANNEL_LABEL,
   WEB_RTC_SIGNAL_VERSION,
   webRtcSignalSchema,
@@ -25,6 +26,7 @@ import {
   type WebSocketFactory,
 } from "./websocket.js";
 import { PhoneConnectVideoChannelProvider } from "./phoneConnectVideoTransport.js";
+import type { PhoneConnectVideoClientOptions } from "./phoneConnectVideoClient.js";
 import { RemoteServiceAccess } from "./remoteServiceAccess.js";
 import { createDataChannelTransport, type RtcDataChannelLike } from "./webRtcTransport.js";
 
@@ -78,6 +80,8 @@ export interface WebRtcConnectionOptions extends WebSocketConnectionOptions {
    * 保持 RTC 期间必须有应用层心跳，默认 20 秒，测试可注入更短间隔。
    */
   signalingHeartbeatMs?: number;
+  /** 浏览器画面预览客户端选项；RTC 会话按需注入浏览器画面数据通道。 */
+  browserPreviewVideo?: PhoneConnectVideoClientOptions;
 }
 
 export interface WebRtcDirectAvailability {
@@ -108,6 +112,9 @@ interface RtcSession {
   videoChannel: RtcDataChannelLike | null;
   videoTransport: DataChannelTransport | null;
   readonly videoProvider: PhoneConnectVideoChannelProvider;
+  browserVideoChannel: RtcDataChannelLike | null;
+  browserVideoTransport: DataChannelTransport | null;
+  readonly browserVideoProvider: PhoneConnectVideoChannelProvider;
   socket: ISocket | null;
   protocol: SocketProtocol | null;
   client: ChannelClient | null;
@@ -119,6 +126,7 @@ interface RtcSession {
   signalErrorHandler: (() => void) | null;
   readonly channelListeners: [string, (event: unknown) => void][];
   readonly videoChannelListeners: [string, (event: unknown) => void][];
+  readonly browserVideoChannelListeners: [string, (event: unknown) => void][];
   rpcInitialized: boolean;
   rpcInitializePromise: Promise<void>;
   resolveRpcInitialize: (() => void) | null;
@@ -553,6 +561,9 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       videoChannel: null,
       videoTransport: null,
       videoProvider: new PhoneConnectVideoChannelProvider(),
+      browserVideoChannel: null,
+      browserVideoTransport: null,
+      browserVideoProvider: new PhoneConnectVideoChannelProvider(),
       socket: null,
       protocol: null,
       client: null,
@@ -564,6 +575,7 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       signalErrorHandler: null,
       channelListeners: [],
       videoChannelListeners: [],
+      browserVideoChannelListeners: [],
       rpcInitialized: false,
       rpcInitializePromise: Promise.resolve(),
       resolveRpcInitialize: null,
@@ -690,8 +702,9 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       if (channel.readyState === "open") onOpen();
     });
 
-    // 两条通道都在首次 offer 前创建：视频通道失败不能影响主通道协商。
+    // 三条通道都在首次 offer 前创建：任一画面通道失败不能影响主通道协商。
     this.prepareVideoChannel(session, peer);
+    this.prepareBrowserVideoChannel(session, peer);
 
     // 先建好 SocketProtocol/ChannelClient，确保 DataChannel open 后不会丢掉
     // 对端立即发送的 Initialize 响应；但只有 Initialize 到达后才发布 services。
@@ -715,6 +728,7 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
 
     session.ready = true;
     session.videoProvider.setEnabled(true);
+    session.browserVideoProvider.setEnabled(true);
     this.clearSessionTimers(session);
     // 清除协商/初始化计时器后启动心跳；心跳计时器同样归 session.timers 管理。
     this.startHeartbeat(session);
@@ -750,6 +764,46 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       }
     };
     session.videoChannelListeners.push(["open", onOpen], ["close", onClose], ["error", onError]);
+    channel.addEventListener("open", onOpen);
+    channel.addEventListener("close", onClose);
+    channel.addEventListener("error", onError);
+    if (channel.readyState === "open") onOpen();
+  }
+
+  /** 浏览器画面预览专用通道：与手机画面通道同规则，故障只影响预览回退 HTTP 拉流。 */
+  private prepareBrowserVideoChannel(session: RtcSession, peer: RtcPeerConnectionLike): void {
+    let channel: RtcDataChannelLike;
+    try {
+      channel = peer.createDataChannel(BROWSER_PREVIEW_CHANNEL_LABEL, { ordered: true });
+    } catch {
+      // 浏览器拒绝创建预览通道时保持任意 RPC 通路与 HTTP 拉流回退。
+      return;
+    }
+    session.browserVideoChannel = channel;
+    const transport = createDataChannelTransport(channel);
+    session.browserVideoTransport = transport;
+    const onOpen = (): void => {
+      if (session.tearingDown || session.browserVideoTransport !== transport) return;
+      session.browserVideoProvider.setChannel(transport);
+    };
+    const onClose = (): void => {
+      if (session.browserVideoTransport !== transport) return;
+      session.browserVideoProvider.setChannel(null);
+    };
+    const onError = (): void => {
+      if (session.browserVideoTransport !== transport) return;
+      session.browserVideoProvider.setChannel(null);
+      try {
+        if (channel.readyState !== "closed") channel.close();
+      } catch {
+        // 预览通道已经关闭；不影响 RPC 主通道。
+      }
+    };
+    session.browserVideoChannelListeners.push(
+      ["open", onOpen],
+      ["close", onClose],
+      ["error", onError],
+    );
     channel.addEventListener("open", onOpen);
     channel.addEventListener("close", onClose);
     channel.addEventListener("error", onError);
@@ -836,6 +890,12 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       phoneConnectVideo: {
         ...this.options.phoneConnectVideo,
         channelProvider: session.videoProvider,
+      },
+      // 浏览器画面预览（只读观看）与手机画面同构：状态走 RPC，画面走专用数据通道。
+      browserPreview: true,
+      browserPreviewVideo: {
+        ...this.options.browserPreviewVideo,
+        channelProvider: session.browserVideoProvider,
       },
     });
     session.socket = socket;
@@ -1022,6 +1082,10 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       session.videoChannel?.removeEventListener?.(type, listener);
     }
     session.videoChannelListeners.length = 0;
+    for (const [type, listener] of session.browserVideoChannelListeners) {
+      session.browserVideoChannel?.removeEventListener?.(type, listener);
+    }
+    session.browserVideoChannelListeners.length = 0;
 
     try {
       session.services?.dispose();
@@ -1059,6 +1123,11 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
       // 同上。
     }
     try {
+      session.browserVideoChannel?.close();
+    } catch {
+      // 同上。
+    }
+    try {
       session.peer?.close();
     } catch {
       // 同上。
@@ -1071,6 +1140,8 @@ class OpportunityWebRtcConnection implements WebSocketConnection {
     session.channel = null;
     session.videoChannel = null;
     session.videoTransport = null;
+    session.browserVideoChannel = null;
+    session.browserVideoTransport = null;
     session.peer = null;
     session.signal = null;
     session.resolveRpcInitialize = null;
@@ -1102,6 +1173,9 @@ export async function connectViaWebRtcManaged(
     ...options,
     phoneConnectVideo: options.phoneConnectVideo
       ? { ...options.phoneConnectVideo, channelProvider: null }
+      : undefined,
+    browserPreviewVideo: options.browserPreviewVideo
+      ? { ...options.browserPreviewVideo, channelProvider: null }
       : undefined,
     ...(rtcIds ? { webSocketFactory: rtcIds.webSocketFactory } : {}),
   };

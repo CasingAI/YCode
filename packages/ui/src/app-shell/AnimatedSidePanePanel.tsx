@@ -22,6 +22,7 @@ import { WorkspaceSidePaneToggleButton } from "@/WorkspaceSidePaneToggleButton.j
 import { DesktopWindowControls } from "@/DesktopWindowControls.js";
 import { BrowserUseSidePaneContent } from "@/browser-use/BrowserUseSidePaneContent.js";
 import { PhoneUseSidePaneContent } from "@/phone-connect/PhoneUseSidePaneContent.js";
+import { BrowserPreviewSidePaneContent } from "@/browser-preview/BrowserPreviewSidePaneContent.js";
 import { findScreenshotSurfaceTabForRender } from "@/browser-use/useBrowserScreenshotSurfaceRequest.js";
 import { HumanBrowserView } from "@/browser-use/HumanBrowserView.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
@@ -876,6 +877,7 @@ export function AnimatedSidePanePanel({
         terminalTitle: intl.formatMessage({ id: "terminal.title" }),
         sandboxConsoleTitle: intl.formatMessage({ id: "sandboxConsole.tabTitle" }),
         phoneUseTitle: intl.formatMessage({ id: "sidePane.phoneUse" }),
+        browserPreviewTitle: intl.formatMessage({ id: "sidePane.browserPreview" }),
         subagentTypeLabel: intl.formatMessage({ id: "sidePane.subagent" }),
         builtInSubagentTypeTexts: {
           "general-purpose": intl.formatMessage({
@@ -1295,6 +1297,12 @@ export function AnimatedSidePanePanel({
                           // AI 正在操作手机的只读画面：只在侧栏展开且当前选中时
                           // 可见；隐藏时内部释放订阅/解码并清空画布。
                           <PhoneUseSidePaneContent
+                            visible={isVisible && tab.id === visibleActiveTabId}
+                          />
+                        ) : tab.type === "browser-preview" ? (
+                          // Web 端只读观看桌面浏览器（预览流）：可见性语义同
+                          // phone-use——折叠或切走即停订阅，本地窗口没有该服务。
+                          <BrowserPreviewSidePaneContent
                             visible={isVisible && tab.id === visibleActiveTabId}
                           />
                         ) : tab.type === "terminal" ? (

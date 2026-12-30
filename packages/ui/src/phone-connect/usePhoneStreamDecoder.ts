@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import type { IPhoneConnectService } from "@zcode/services";
-import { PHONE_CONNECT_VIDEO_ERROR_BRIDGE, type PhoneConnectVideoErrorBridge } from "@zcode/shared";
+import type { IBrowserPreviewService, IPhoneConnectService } from "@zcode/services";
+import {
+  BROWSER_PREVIEW_ERROR_BRIDGE,
+  PHONE_CONNECT_VIDEO_ERROR_BRIDGE,
+  type PhoneConnectVideoErrorBridge,
+} from "@zcode/shared";
 import { useDocumentVisible } from "@/hooks/useDocumentVisible.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 
@@ -11,13 +15,27 @@ import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 let previewSubscriptionSequence = 0;
 
 /**
- * 手机画面流消费：只有调用方可见且页面/窗口可见时才 openStream 订阅；
- * 隐藏时释放解码器、关闭订阅并清空画布，重新可见后等待新关键帧。
+ * 流消费所需的投影面：手机互联服务与浏览器预览的通道选择包装都满足。
+ * 浏览器预览服务没有 requestIdr（每帧独立完整，无需重同步），故可缺席。
+ */
+interface StreamViewService {
+  openStream(subscriptionId?: string): Promise<void>;
+  closeStream(subscriptionId?: string): Promise<void>;
+  requestIdr?(): Promise<void>;
+  onVideo(listener: (chunk: [number, boolean, Uint8Array]) => void): { dispose(): void };
+}
+
+/**
+ * 画面流消费（手机互联与浏览器画面预览共用）：只有调用方可见且页面/窗口可见时
+ * 才 openStream 订阅；隐藏时释放解码器、关闭订阅并清空画布。浏览器预览实例
+ * 传入预览服务与 BROWSER_PREVIEW_ERROR_BRIDGE；流编码 mjpeg 走位图解码。
  */
 export function usePhoneStreamDecoder(options: {
   /** 预览所在界面是否可见（侧栏展开且当前选中、面板打开且显示画面）。 */
   open: boolean;
-  service: IPhoneConnectService | undefined;
+  service: IPhoneConnectService | IBrowserPreviewService | undefined;
+  /** 远端独立视频通道的错误桥符号；浏览器预览实例传 BROWSER_PREVIEW_ERROR_BRIDGE。 */
+  errorBridgeSymbol?: symbol;
   codec?: string;
   width?: number;
   height?: number;
@@ -26,7 +44,7 @@ export function usePhoneStreamDecoder(options: {
   hasFrame: boolean;
   decodeError: string | null;
 } {
-  const { open, service, codec, width, height } = options;
+  const { open, service, errorBridgeSymbol, codec, width, height } = options;
   const pageVisible = useDocumentVisible();
   const active = open && pageVisible;
   const [decodeError, setDecodeError] = useState<string | null>(null);
@@ -63,6 +81,7 @@ export function usePhoneStreamDecoder(options: {
       setHasFrame(false);
       return;
     }
+    const view = service as unknown as StreamViewService;
     const subscriptionId = `preview-${++previewSubscriptionSequence}`;
     let disposed = false;
     setDecodeError(null);
@@ -82,8 +101,9 @@ export function usePhoneStreamDecoder(options: {
       onError: (message) => {
         if (disposed) return;
         setDecodeError(message);
-        // 异步解码错误后解码器已重置并等待下一个 IDR，向 daemon 请求重同步。
-        void service.requestIdr();
+        // 异步解码错误后解码器已重置并等待下一个 IDR，向 daemon 请求重同步；
+        // 浏览器预览没有该入口（每帧独立），缺席即跳过。
+        if (typeof view.requestIdr === "function") void view.requestIdr();
       },
     });
     decoderRef.current = decoder;
@@ -96,18 +116,18 @@ export function usePhoneStreamDecoder(options: {
         if (canvas.height !== currentMeta.height) canvas.height = currentMeta.height;
       }
     }
-    const subscription = service.onVideo(([seq, keyframe, data]) => {
+    const subscription = view.onVideo(([seq, keyframe, data]) => {
       if (disposed) return;
       decoder.decode(seq, keyframe, data);
     });
     // 远端独立视频通道的致命错误（如 HTTP 401/404）不经 openStream 拒绝到达界面。
     const errorBridge = (
       service as unknown as Partial<Record<symbol, PhoneConnectVideoErrorBridge>>
-    )[PHONE_CONNECT_VIDEO_ERROR_BRIDGE];
+    )[errorBridgeSymbol ?? PHONE_CONNECT_VIDEO_ERROR_BRIDGE];
     const errorSubscription = errorBridge?.subscribe((message) => {
       if (!disposed) setDecodeError(message);
     });
-    void service.openStream(subscriptionId).catch((cause: unknown) => {
+    void view.openStream(subscriptionId).catch((cause: unknown) => {
       if (!disposed) setDecodeError(cause instanceof Error ? cause.message : String(cause));
     });
     return () => {
@@ -117,9 +137,9 @@ export function usePhoneStreamDecoder(options: {
       decoder.dispose();
       if (decoderRef.current === decoder) decoderRef.current = null;
       clearCanvas();
-      void service.closeStream(subscriptionId).catch(() => undefined);
+      void view.closeStream(subscriptionId).catch(() => undefined);
     };
-  }, [active, service, markHasFrame, clearCanvas]);
+  }, [active, service, errorBridgeSymbol, markHasFrame, clearCanvas]);
 
   // 隐藏期间（active 变 false）也要确保旧画布位图被清掉。
   useEffect(() => {

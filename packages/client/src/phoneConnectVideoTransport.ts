@@ -63,9 +63,21 @@ export interface PhoneConnectVideoFrame {
   readonly payload: Uint8Array;
 }
 
+/** 流信息（编码/分辨率）；浏览器预览流的分辨率只随流内 meta 帧到达。 */
+export interface PhoneConnectVideoStreamMeta {
+  readonly codec: string;
+  readonly width: number;
+  readonly height: number;
+}
+
 /** 丢弃连接/参数变化后的首个关键帧之前的所有画面帧。 */
 export class PhoneConnectVideoFrameGate {
   private awaitingKeyframe = true;
+
+  constructor(
+    /** 流信息帧经此上报（画面流里 in-band，不经状态广播）；手机链路无人订阅。 */
+    private readonly onMeta?: (meta: PhoneConnectVideoStreamMeta) => void,
+  ) {}
 
   reset(): void {
     this.awaitingKeyframe = true;
@@ -73,7 +85,11 @@ export class PhoneConnectVideoFrameGate {
 
   accept(frame: AuStreamFrame): PhoneConnectVideoFrame | null {
     if (frame.kind === AU_KIND_META) {
-      if (parsePhoneConnectVideoMeta(frame.payload)) this.awaitingKeyframe = true;
+      const meta = parsePhoneConnectVideoMeta(frame.payload);
+      if (meta) {
+        this.awaitingKeyframe = true;
+        this.onMeta?.(meta);
+      }
       return null;
     }
     if (frame.kind !== AU_KIND_VIDEO) return null;

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Emitter, type DataChannelTransport, type IDisposable } from "@zcode/rpc";
-import type { IPhoneConnectService } from "@zcode/services";
+import type { IBrowserPreviewService, IPhoneConnectService } from "@zcode/services";
 import {
   AU_KIND_CONTROL,
   AuStreamAssembler,
+  BROWSER_PREVIEW_ERROR_BRIDGE,
+  BROWSER_PREVIEW_STREAM_PATH,
   PHONE_CONNECT_VIDEO_ERROR_BRIDGE,
   PHONE_CONNECT_VIDEO_STREAM_PATH,
   encodePhoneConnectVideoFrame,
@@ -15,6 +17,7 @@ import {
 } from "@zcode/shared";
 import {
   createPhoneConnectVideoClient,
+  createBrowserPreviewVideoClient,
   type PhoneConnectVideoClientOptions,
   type PhoneConnectVideoFetch,
   type PhoneConnectVideoTransportProvider,
@@ -414,5 +417,160 @@ describe("浏览器手机互联视频通道", () => {
     client.dispose();
     assert.deepEqual(video.controls(), [{ op: "subscribe" }, { op: "unsubscribe" }]);
     assert.equal(video.readyState, "open");
+  });
+});
+
+/** 浏览器画面投影在原服务之上追加的本地观看入口（openStream/closeStream/setVideoTarget/onStreamMeta）。 */
+interface BrowserPreviewView extends IBrowserPreviewService {
+  openStream(subscriptionId?: string): Promise<void>;
+  closeStream(subscriptionId?: string): Promise<void>;
+  setVideoTarget(target: string | null): void;
+  onStreamMeta(listener: (meta: { codec: string; width: number; height: number }) => void): {
+    dispose(): void;
+  };
+}
+
+function createBrowserClient(options: Partial<PhoneConnectVideoClientOptions> = {}): {
+  client: ReturnType<typeof createBrowserPreviewVideoClient<IBrowserPreviewService>>;
+  view: BrowserPreviewView;
+  chunks: Array<[number, boolean, Uint8Array]>;
+  metas: Array<{ codec: string; width: number; height: number }>;
+} {
+  const onStatus = new Emitter<unknown>();
+  const base = {
+    getStatus: () => Promise.resolve({ tabs: [], lastOperatedTabId: null }),
+    onDidChangeStatus: onStatus.event,
+  } as unknown as IBrowserPreviewService;
+  const client = createBrowserPreviewVideoClient<IBrowserPreviewService>(base, {
+    retryDelaysMs: [0, 0],
+    ...options,
+  });
+  const chunks: Array<[number, boolean, Uint8Array]> = [];
+  client.service.onVideo((chunk) => chunks.push(chunk));
+  const view = client.service as unknown as BrowserPreviewView;
+  const metas: Array<{ codec: string; width: number; height: number }> = [];
+  view.onStreamMeta((meta) => metas.push(meta));
+  return { client, view, chunks, metas };
+}
+
+describe("浏览器画面预览通道", () => {
+  it("缺省目标走跟随拉流（URL 不带 tab）；错误桥用预览符号，手机符号不可见", async () => {
+    const records: FetchRecord[] = [];
+    const fetchVideo: PhoneConnectVideoFetch = async (input, init) => {
+      records.push({ input: String(input), signal: init?.signal });
+      return createStreamResponse().response;
+    };
+    const { client, view } = createBrowserClient({ fetch: fetchVideo });
+    try {
+      await view.openStream("browser");
+      await waitUntil(() => records.length === 1);
+      assert.equal(records[0]?.input, BROWSER_PREVIEW_STREAM_PATH);
+
+      // 401 经预览错误桥交付界面；手机错误桥上没有订阅者也不该收到。
+      const failing: PhoneConnectVideoFetch = async () => new Response(null, { status: 401 });
+      const { client: failingClient, view: failingView } = createBrowserClient({
+        fetch: failing,
+      });
+      try {
+        const errors: string[] = [];
+        const bridge = (
+          failingClient.service as unknown as Record<
+            symbol,
+            PhoneConnectVideoErrorBridge | undefined
+          >
+        )[BROWSER_PREVIEW_ERROR_BRIDGE];
+        bridge?.subscribe((message) => errors.push(message));
+        const phoneBridge = (
+          failingClient.service as unknown as Record<
+            symbol,
+            PhoneConnectVideoErrorBridge | undefined
+          >
+        )[PHONE_CONNECT_VIDEO_ERROR_BRIDGE];
+        assert.ok(bridge);
+        assert.equal(phoneBridge, undefined);
+        await failingView.openStream("browser");
+        await waitUntil(() => errors.length === 1);
+        assert.match(errors[0] ?? "", /401/);
+      } finally {
+        failingClient.dispose();
+      }
+
+      await view.closeStream("browser");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("切换目标即换流：HTTP 拉流按新目标带 ?tab= 重建并中止旧流", async () => {
+    const records: FetchRecord[] = [];
+    const streams: ControlledResponse[] = [];
+    const fetchVideo: PhoneConnectVideoFetch = async (input, init) => {
+      records.push({ input: String(input), signal: init?.signal });
+      const stream = createStreamResponse();
+      streams.push(stream);
+      return stream.response;
+    };
+    const { client, view } = createBrowserClient({ fetch: fetchVideo });
+    try {
+      await view.openStream("browser");
+      await waitUntil(() => records.length === 1);
+      assert.equal(records[0]?.input, BROWSER_PREVIEW_STREAM_PATH);
+
+      view.setVideoTarget("tab-2");
+      await waitUntil(() => records.length === 2);
+      assert.equal(records[0]?.signal?.aborted, true);
+      assert.equal(records[1]?.input, `${BROWSER_PREVIEW_STREAM_PATH}?tab=tab-2`);
+
+      // 同目标重复设置不换流；回跟随目标回到不带 tab 的地址。
+      view.setVideoTarget("tab-2");
+      await delay(20);
+      assert.equal(records.length, 2);
+      view.setVideoTarget(null);
+      await waitUntil(() => records.length === 3);
+      assert.equal(records[2]?.input, BROWSER_PREVIEW_STREAM_PATH);
+      assert.equal(records[1]?.signal?.aborted, true);
+
+      await view.closeStream("browser");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("通道模式下切换目标复用同一通道并重发带目标的订阅控制帧，画面照常输出", async () => {
+    const provider = new FakeProvider();
+    const video = new FakeTransport();
+    const { client, view, chunks, metas } = createBrowserClient({ channelProvider: provider });
+    try {
+      await view.openStream("browser");
+      provider.set(video);
+      assert.deepEqual(video.controls(), [{ op: "subscribe" }]);
+
+      video.receive(encodePhoneConnectVideoMeta({ codec: "mjpeg", width: 800, height: 600 }));
+      video.receive(encodePhoneConnectVideoFrame(1, true, new Uint8Array([1])));
+      await waitUntil(() => chunks.length === 1);
+      assert.equal(chunks[0]?.[0], 1);
+      // 流内 meta 帧经包装服务透出（浏览器画面的分辨率只在这里）。
+      assert.deepEqual(metas, [{ codec: "mjpeg", width: 800, height: 600 }]);
+
+      // 目标变化必须换流：退订旧目标后重发携带目标的订阅；通道本身保持打开。
+      view.setVideoTarget("tab-2");
+      assert.deepEqual(video.controls(), [
+        { op: "subscribe" },
+        { op: "unsubscribe" },
+        { op: "subscribe", target: "tab-2" },
+      ]);
+      assert.equal(video.readyState, "open");
+
+      video.receive(encodePhoneConnectVideoMeta({ codec: "mjpeg", width: 800, height: 600 }));
+      video.receive(encodePhoneConnectVideoFrame(2, true, new Uint8Array([2])));
+      await waitUntil(() => chunks.length === 2);
+      assert.equal(chunks[1]?.[0], 2);
+
+      await view.closeStream("browser");
+      assert.deepEqual(video.controls()[3], { op: "unsubscribe" });
+      assert.equal(video.readyState, "open");
+    } finally {
+      client.dispose();
+    }
   });
 });

@@ -27,6 +27,7 @@ import {
   registerLocalMediaPreviewScheme,
 } from "./localMediaPreviewProtocol.js";
 import { createDesktopBrowserScreenshotSurfaceCoordinator } from "./browserView/browserScreenshotSurfaceCoordinatorWiring.js";
+import { createBrowserPreviewBridge } from "./browserPreviewBridge.js";
 import {
   EMBEDDED_BROWSER_PARTITION,
   EMBEDDED_BROWSER_PROXY_PARTITION,
@@ -479,7 +480,18 @@ const browserGuestManager = new BrowserGuestManager(
       return undefined;
     }
   },
+  // 标签事实变化 → 刷新预览状态快照并广播给有订阅的窗口 Host（Web 端标签列表）。
+  () => browserPreviewBridge.notifyStatusDirty(),
 );
+// Web 端浏览器预览：main 采集泵 ↔ 窗口 Host 预览服务的桥（订阅控制/帧/状态快照）。
+const browserPreviewBridge = createBrowserPreviewBridge({
+  source: {
+    acquirePreviewCapture: (tabId) => browserGuestManager.acquirePreviewCapture(tabId),
+    getPreviewStatus: () => browserGuestManager.getPreviewStatus(),
+  },
+  log: (message) => logger.debug(message),
+  warn: (message) => logger.warn(message),
+});
 setBrowserUseGuestWebContentsIdsProvider(() => browserGuestManager.listGuestWebContentsIds());
 
 // browser-use：带诊断日志地执行 browser 命令（两处 spawnHostProcess wiring 共用）。
@@ -1077,6 +1089,7 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
   markForceQuit(reason);
   windowsCuaOperationIndicator.dispose();
   browserScreenshotSurfaceCoordinator.dispose();
+  browserPreviewBridge.dispose();
   // Bug 根因：资源样本改为 5 分钟窗口后，退出仍直接 stop 会清空未满窗口的数据。
   // 退出时只排空已存在的角色 / Agent 内存窗口，不启动新采样、目录扫描或外部探针。
   stopDesktopResourceTelemetry({ flushPendingWindows: true });
@@ -1815,6 +1828,10 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
           // browser-use：main 用 WebContentsView+CDP 执行命令。
           handleBrowserExecuteRequest: ({ win: browserWin, ...request }) =>
             runBrowserCommandOnView({ win: browserWin, ...request }),
+          // 浏览器画面预览：订阅控制进采集桥，帧与状态快照回推该 Host。
+          handleBrowserPreviewControl: (child, control) =>
+            browserPreviewBridge.handleControl(child, control),
+          onHostProcessExited: (child) => browserPreviewBridge.detachChild(child),
         },
         {
           taskRealtime: {

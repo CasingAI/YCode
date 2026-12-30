@@ -30,12 +30,16 @@ export interface PhoneConnectVideoChannelAttachment {
   close(): void;
 }
 
+/** 视频数据通道附着物：手机与浏览器预览通道共用同一形状。 */
+export type VideoChannelAttachment = PhoneConnectVideoChannelAttachment;
+
 function readBufferedAmount(channel: DataChannelTransport): number {
   const value = channel.bufferedAmount;
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function createDataChannelSink(channel: DataChannelTransport): PhoneConnectVideoSink {
+/** 把 DataChannel 适配成视频会话 sink；手机与浏览器预览通道共用。 */
+export function createDataChannelSink(channel: DataChannelTransport): PhoneConnectVideoSink {
   let disposed = false;
   let blocked = false;
   const writableListeners = new Set<() => void>();

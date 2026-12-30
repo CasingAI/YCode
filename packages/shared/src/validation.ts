@@ -414,6 +414,50 @@ export const hostBrowserExecuteResultMessageSchema = z.object({
   result: browserCommandResultSchema,
 });
 
+// main → host：浏览器画面预览的一帧（payload 为完整编码位图，经结构化克隆传二进制）。
+export const hostBrowserPreviewFrameMessageSchema = z
+  .object({
+    type: z.literal("browser-preview-frame"),
+    tabId: nonEmptyStringSchema,
+    seq: z.number().int().nonnegative(),
+    keyframe: z.boolean(),
+    payload: z.instanceof(Uint8Array),
+    // 与该帧同期的流信息；采集参数不变时主进程只在首帧携带。
+    meta: z
+      .object({
+        codec: nonEmptyStringSchema,
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type HostBrowserPreviewFrameMessage = z.infer<typeof hostBrowserPreviewFrameMessageSchema>;
+
+// main → host：浏览器标签事实快照（标题与地址只进已鉴权的观看连接，不落日志）。
+export const hostBrowserPreviewStatusMessageSchema = z
+  .object({
+    type: z.literal("browser-preview-status"),
+    tabs: z
+      .array(
+        z
+          .object({
+            tabId: nonEmptyStringSchema,
+            title: z.string().max(2048),
+            url: z.string().max(8192),
+            active: z.boolean(),
+          })
+          .strict(),
+      )
+      .max(256),
+    lastOperatedTabId: nonEmptyStringSchema.nullable(),
+  })
+  .strict();
+export type HostBrowserPreviewStatusMessage = z.infer<
+  typeof hostBrowserPreviewStatusMessageSchema
+>;
+
 export const hostLocalMediaPreviewPathAuthorizeResultMessageSchema = z
   .object({
     type: z.literal("local-media-preview-path-authorize-result"),
@@ -545,6 +589,8 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
   hostCronRunMessageSchema,
   hostOffPeakRunMessageSchema,
   hostBrowserExecuteResultMessageSchema,
+  hostBrowserPreviewFrameMessageSchema,
+  hostBrowserPreviewStatusMessageSchema,
   hostLocalMediaPreviewPathAuthorizeResultMessageSchema,
   hostCuaPipFocusChangedMessageSchema,
   hostProviderProvisioningExecuteMessageSchema,
@@ -951,6 +997,19 @@ export const hostBrowserExecuteRequestResponseSchema = z.object({
   command: browserCommandSchema,
 });
 
+// host → main：浏览器画面预览订阅控制（订阅/退订某个目标标签；target 缺省=最近被操作标签）。
+export const hostBrowserPreviewControlResponseSchema = z
+  .object({
+    type: z.literal("browser-preview-control"),
+    requestId: nonEmptyStringSchema,
+    op: z.enum(["subscribe", "unsubscribe"]),
+    target: nonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type HostBrowserPreviewControlResponse = z.infer<
+  typeof hostBrowserPreviewControlResponseSchema
+>;
+
 export const hostLocalMediaPreviewPathAuthorizeRequestResponseSchema = z
   .object({
     type: z.literal("local-media-preview-path-authorize-request"),
@@ -1107,6 +1166,7 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   hostSessionMessageDeliverResultResponseSchema,
   hostFeedbackLogArchiveRequestResponseSchema,
   hostBrowserExecuteRequestResponseSchema,
+  hostBrowserPreviewControlResponseSchema,
   hostLocalMediaPreviewPathAuthorizeRequestResponseSchema,
   hostNetworkTelemetryBatchResponseSchema,
   hostProviderProvisioningSourceChangedResponseSchema,

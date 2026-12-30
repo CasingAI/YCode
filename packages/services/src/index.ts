@@ -143,6 +143,7 @@ export type {
   MobileRemoteControlStatus,
 } from "./mobile-remote-control/mobileRemoteControl.js";
 export { validateRemoteControlConfigPatch } from "./mobile-remote-control/mobileRemoteControl.js";
+export { IBrowserPreviewService } from "./browser-preview/browserPreview.js";
 export { IPhoneConnectService } from "./phone-connect/phoneConnect.js";
 export type {
   PhoneConnectAccount,

@@ -17,6 +17,7 @@ export interface SidePaneTabPresentationLabels {
   terminalTitle: string;
   sandboxConsoleTitle: string;
   phoneUseTitle: string;
+  browserPreviewTitle: string;
   subagentTypeLabel: string;
   builtInSubagentTypeTexts: BuiltInSubagentTypeTexts;
   subagentDirectoryTitle: string;
@@ -70,6 +71,9 @@ export function getSidePaneTabSearchHint(tab: WorkspaceSidePaneTab): string {
   if (tab.type === "phone-use") {
     // 会话 id 进搜索面：排查「AI 正在操作哪部手机」时手里往往只有它。
     return `${tab.sessionId} phone use`;
+  }
+  if (tab.type === "browser-preview") {
+    return "browser preview remote";
   }
   if (tab.type === "git") return "git diff";
   if (tab.type === "treemapping") return "file activity diff map treemapping";
@@ -138,6 +142,7 @@ export function getSidePaneTabTypeLabel(
   if (tab.type === "subagent-directory") return labels.subagentDirectoryTitle;
   if (tab.type === "browser" || tab.type === "browser-use") return labels.browserTitle;
   if (tab.type === "phone-use") return labels.phoneUseTitle;
+  if (tab.type === "browser-preview") return labels.browserPreviewTitle;
   if (tab.type === "git") return labels.reviewTitle;
   if (tab.type === "treemapping") return labels.treemappingTitle;
   if (tab.type === "whiteboard") return labels.whiteboardTitle;

@@ -9,11 +9,14 @@ import {
   AuStreamAssembler,
   encodePhoneConnectVideoControl,
   parsePhoneConnectVideoMeta,
+  HostMessageTypes,
   type AuStreamFrame,
 } from "@zcode/shared";
 import { createWeriftPeerFactory } from "../src/host/mobileRemoteControlWebRtcPeer.js";
 import type { WebRtcPeer } from "../src/host/mobileRemoteControlWebRtcPeer.js";
 import { attachPhoneConnectVideoChannel } from "../src/host/phoneConnectVideoChannel.js";
+import { attachBrowserPreviewVideoChannel } from "../src/host/browserPreviewVideoChannel.js";
+import { createBrowserPreviewRuntime } from "../src/host/browserPreviewService.js";
 
 /** 只使用 loopback host candidate，不访问外部 STUN/TURN，也不扫描局域网。 */
 function loopbackPeer(): RTCPeerConnection {
@@ -474,6 +477,163 @@ describe("werift DataChannel 真实协商", () => {
     } finally {
       serverPeer.close();
       for (const channel of channels) channel.close();
+      await offerer.close();
+    }
+  });
+
+  it("三通道协商：浏览器预览通道按标签出流，重复预览通道被拒，主通道不受影响", async () => {
+    const offerer = loopbackPeer();
+    const mainChannel = offerer.createDataChannel("zcode-rpc", { ordered: true });
+    const phoneChannel = offerer.createDataChannel("zcode-phone-video", { ordered: true });
+    const browserChannel = offerer.createDataChannel("zcode-browser-video", { ordered: true });
+    const duplicateBrowser = offerer.createDataChannel("zcode-browser-video", { ordered: true });
+
+    const onVideo = new Emitter<[number, boolean, Uint8Array]>();
+    const phoneStatus: PhoneConnectStatus = {
+      state: "running",
+      streaming: true,
+      stream: { codec: "h264", width: 1080, height: 2400 },
+    };
+    const phoneConnect = {
+      getStatus: () => Promise.resolve(phoneStatus),
+      openStream: () => Promise.resolve(),
+      closeStream: () => Promise.resolve(),
+      requestIdr: () => Promise.resolve(),
+      onVideo: onVideo.event,
+      onDidChangeStatus: () => ({ dispose: () => undefined }),
+    } as unknown as IPhoneConnectService;
+
+    const browserControls: string[] = [];
+    const browserRuntime = createBrowserPreviewRuntime({
+      postControl: (control) => {
+        browserControls.push(`${control.op}:${control.target ?? ""}`);
+      },
+      logger: { info: () => undefined, warn: () => undefined },
+    });
+    browserRuntime.handleStatus({
+      type: HostMessageTypes.BrowserPreviewStatus,
+      tabs: [
+        { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+        { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+      ],
+      lastOperatedTabId: "tab-1",
+    });
+
+    const mainDeliveries: DataChannelTransport[] = [];
+    const phoneDeliveries: DataChannelTransport[] = [];
+    const browserDeliveries: DataChannelTransport[] = [];
+    const failures: Error[] = [];
+    const attachments: Array<{ close(): void }> = [];
+    let serverPeer: WebRtcPeer | undefined;
+
+    try {
+      const offer = await offerer.createOffer();
+      await offerer.setLocalDescription(offer);
+      await waitForIceGathering(offerer);
+      const offerSdp = offerer.localDescription?.sdp;
+      assert.ok(offerSdp, "offer SDP missing");
+
+      serverPeer = await createWeriftPeerFactory()({
+        onDataChannel(channel) {
+          mainDeliveries.push(channel);
+        },
+        onVideoDataChannel(channel) {
+          attachments.push(
+            attachPhoneConnectVideoChannel(channel, {
+              getService: () => phoneConnect,
+              logger: { info: () => undefined, warn: () => undefined },
+            }),
+          );
+          phoneDeliveries.push(channel);
+        },
+        onBrowserVideoDataChannel(channel) {
+          attachments.push(
+            attachBrowserPreviewVideoChannel(channel, {
+              runtime: browserRuntime,
+              logger: { info: () => undefined, warn: () => undefined },
+            }),
+          );
+          browserDeliveries.push(channel);
+        },
+        onFailure(error) {
+          failures.push(error);
+        },
+      });
+      const answerSdp = await serverPeer.acceptOffer(offerSdp);
+      await offerer.setRemoteDescription({ type: "answer", sdp: answerSdp });
+      await waitFor(
+        () =>
+          mainChannel.readyState === "open" &&
+          phoneChannel.readyState === "open" &&
+          browserChannel.readyState === "open"
+            ? true
+            : undefined,
+        "three data channels open",
+      );
+
+      // 重复的浏览器预览通道被就地关闭，合法通道不受影响。
+      await waitFor(
+        () => (duplicateBrowser.readyState === "closed" ? true : undefined),
+        "duplicate browser channel closed",
+      );
+      assert.equal(browserDeliveries.length, 1);
+      assert.equal(failures.length, 0);
+
+      // 浏览器端订阅：显式目标 tab-2，随标签事实订阅并出流。
+      const browserFrames: AuStreamFrame[] = [];
+      const browserAssembler = new AuStreamAssembler();
+      browserChannel.onmessage = (event) => {
+        browserAssembler.push(toBuffer(event.data), (frame) => browserFrames.push(frame));
+      };
+      browserChannel.send(
+        Buffer.from(encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-2" })),
+      );
+      await waitFor(
+        () => (browserControls.includes("subscribe:tab-2") ? true : undefined),
+        "browser subscription resolved",
+      );
+
+      browserRuntime.handleFrame({
+        type: HostMessageTypes.BrowserPreviewFrame,
+        tabId: "tab-2",
+        seq: 3,
+        keyframe: true,
+        payload: pattern(64 * 1024),
+        meta: { codec: "mjpeg", width: 1280, height: 720 },
+      });
+      await waitFor(
+        () => (browserFrames.length >= 2 ? true : undefined),
+        "browser meta + keyframe reassembled",
+      );
+      assert.equal(browserFrames[0].kind, AU_KIND_META);
+      assert.deepEqual(parsePhoneConnectVideoMeta(browserFrames[0].payload), {
+        codec: "mjpeg",
+        width: 1280,
+        height: 720,
+      });
+      assert.equal(browserFrames[1].kind, AU_KIND_VIDEO);
+      assert.equal(browserFrames[1].seq, 3);
+      assert.equal(browserFrames[1].flags, 1);
+
+      // 主通道同时可用：浏览器预览通道故障面与控制通道完全隔离。
+      const mainReceived: Uint8Array[] = [];
+      mainChannel.onmessage = (event) => {
+        mainReceived.push(new Uint8Array(toBuffer(event.data)));
+      };
+      const mainTransport = await waitFor(() => mainDeliveries[0], "main transport");
+      mainTransport.send(pattern(32 * 1024));
+      await waitFor(
+        () => (mainReceived.length > 0 ? true : undefined),
+        "main channel payload",
+      );
+      assert.equal(phoneChannel.readyState, "open");
+    } finally {
+      for (const attachment of attachments) attachment.close();
+      browserRuntime.dispose();
+      for (const channel of [mainChannel, phoneChannel, browserChannel, duplicateBrowser]) {
+        channel.close();
+      }
+      serverPeer?.close();
       await offerer.close();
     }
   });

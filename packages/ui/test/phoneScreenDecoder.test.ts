@@ -178,3 +178,158 @@ test("配置变化重置解码器，等下一个关键帧后再恢复输出", ()
     restore();
   }
 });
+
+// 浏览器预览流固定 mjpeg：每帧独立完整 JPEG，走位图解码，不经 WebCodecs。
+
+class FakeBitmap {
+  closed = false;
+  constructor(
+    readonly blobType: string,
+    readonly blobSize: number,
+  ) {}
+  close(): void {
+    this.closed = true;
+  }
+}
+
+function installFakeCreateImageBitmap(options: { failFirst?: Error } = {}): {
+  instances: FakeBitmap[];
+  restore: () => void;
+} {
+  const instances: FakeBitmap[] = [];
+  let calls = 0;
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    writable: true,
+    value: (image: Blob): Promise<FakeBitmap> => {
+      calls += 1;
+      if (calls === 1 && options.failFirst) {
+        return Promise.reject(options.failFirst);
+      }
+      const bitmap = new FakeBitmap(image.type, image.size);
+      instances.push(bitmap);
+      return Promise.resolve(bitmap);
+    },
+  });
+  return {
+    instances,
+    restore: () => {
+      if (previous) {
+        Object.defineProperty(globalThis, "createImageBitmap", previous);
+      } else {
+        delete (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+      }
+    },
+  };
+}
+
+/** decodeMjpeg 是异步位图解码：等微任务队列清空后再断言输出。 */
+async function settle(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+test("mjpeg：逐帧独立位图解码输出，不经 WebCodecs 解码器", async () => {
+  const { instances, restore } = installFakeCreateImageBitmap();
+  try {
+    const painted: { bitmap: unknown; closedDuringPaint: boolean }[] = [];
+    const errors: string[] = [];
+    const decoder = new PhoneScreenDecoder({
+      onFrame: (frame) =>
+        painted.push({ bitmap: frame, closedDuringPaint: (frame as FakeBitmap).closed }),
+      onError: (message) => errors.push(message),
+    });
+
+    decoder.onStreamMeta("mjpeg", 800, 600);
+    assert.equal(FakeVideoDecoder.instances.length, 0, "mjpeg 不创建 WebCodecs 解码器");
+
+    // 关键帧/序号概念都不存在，逐帧直接解码。
+    decoder.decode(1, true, new Uint8Array([1, 2, 3]));
+    decoder.decode(2, false, new Uint8Array([4, 5]));
+    await settle();
+    assert.deepEqual(errors, []);
+    assert.equal(painted.length, 2);
+    const firstPaint = painted[0];
+    const first = firstPaint?.bitmap as FakeBitmap;
+    assert.equal(first.blobType, "image/jpeg");
+    assert.equal(first.blobSize, 3);
+    assert.equal(firstPaint?.closedDuringPaint, false, "绘制时位图还未关闭");
+    assert.equal(first.closed, true, "画完即关");
+    assert.equal(instances.length, 2);
+    decoder.dispose();
+  } finally {
+    restore();
+  }
+});
+
+test("mjpeg：单帧解码失败只报告，后续帧继续输出", async () => {
+  const { restore } = installFakeCreateImageBitmap({ failFirst: new Error("坏帧") });
+  try {
+    const painted: unknown[] = [];
+    const errors: string[] = [];
+    const decoder = new PhoneScreenDecoder({
+      onFrame: (frame) => painted.push(frame),
+      onError: (message) => errors.push(message),
+    });
+    decoder.onStreamMeta("mjpeg", 800, 600);
+
+    decoder.decode(1, true, new Uint8Array([1]));
+    await settle();
+    assert.equal(errors.length, 1);
+    assert.match(errors[0] ?? "", /画面解码失败：坏帧/);
+
+    decoder.decode(2, true, new Uint8Array([2]));
+    await settle();
+    assert.equal(painted.length, 1, "失败不致命，下一帧照常输出");
+    decoder.dispose();
+  } finally {
+    restore();
+  }
+});
+
+test("mjpeg：释放后仍在解码的帧直接丢弃并关闭位图", async () => {
+  const { instances, restore } = installFakeCreateImageBitmap();
+  try {
+    const painted: unknown[] = [];
+    const errors: string[] = [];
+    const decoder = new PhoneScreenDecoder({
+      onFrame: (frame) => painted.push(frame),
+      onError: (message) => errors.push(message),
+    });
+    decoder.onStreamMeta("mjpeg", 800, 600);
+    decoder.decode(1, true, new Uint8Array([1]));
+    decoder.dispose();
+    await settle();
+    assert.equal(painted.length, 0);
+    assert.equal(errors.length, 0);
+    assert.equal(instances[0]?.closed, true, "丢弃的位图也要释放");
+  } finally {
+    restore();
+  }
+});
+
+test("mjpeg 切回手机编码后等关键帧重建 WebCodecs 解码器", async () => {
+  const { restore: restoreBitmap } = installFakeCreateImageBitmap();
+  const restore = installFakeWebCodecs();
+  try {
+    const painted: unknown[] = [];
+    const decoder = new PhoneScreenDecoder({
+      onFrame: (frame) => painted.push(frame),
+      onError: () => undefined,
+    });
+    decoder.onStreamMeta("mjpeg", 800, 600);
+    decoder.decode(1, true, new Uint8Array([1]));
+    await settle();
+    assert.equal(painted.length, 1);
+
+    decoder.onStreamMeta("h264", 360, 800);
+    decoder.decode(2, false, new Uint8Array([2]));
+    assert.equal(FakeVideoDecoder.instances.length, 0, "切换后的 delta 不能启动解码器");
+    decoder.decode(3, true, new Uint8Array([3]));
+    assert.equal(FakeVideoDecoder.instances.length, 1);
+    decoder.dispose();
+  } finally {
+    restore();
+    restoreBitmap();
+  }
+});

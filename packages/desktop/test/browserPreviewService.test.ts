@@ -1,0 +1,496 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { Event } from "@zcode/rpc";
+import {
+  AU_KIND_META,
+  AU_KIND_VIDEO,
+  AuStreamAssembler,
+  encodePhoneConnectVideoControl,
+  parsePhoneConnectVideoMeta,
+  type AuStreamFrame,
+} from "@zcode/shared";
+import {
+  createBrowserPreviewRuntime,
+  type BrowserPreviewConnection,
+} from "../src/host/browserPreviewService.js";
+import { attachBrowserPreviewVideoChannel } from "../src/host/browserPreviewVideoChannel.js";
+
+const silentLogger = { info: () => undefined, warn: () => undefined };
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface RecordedControl {
+  op: "subscribe" | "unsubscribe";
+  target?: string;
+}
+
+function createHarness() {
+  const controls: RecordedControl[] = [];
+  const runtime = createBrowserPreviewRuntime({
+    postControl: (control) => {
+      controls.push({ ...control });
+    },
+    logger: silentLogger,
+  });
+  const decoded: AuStreamFrame[][] = [];
+  const statuses: Array<{ streaming: boolean; stream?: { codec: string; width: number; height: number } | null }> = [];
+
+  /** 订阅一条连接的投影事件并按通道装配帧。 */
+  const watch = (conn: BrowserPreviewConnection, slot: number): void => {
+    decoded[slot] = [];
+    statuses[slot] = { streaming: false };
+    const assembler = new AuStreamAssembler();
+    conn.service.onVideo(([seq, keyframe, payload]) => {
+      // 视频会话发出的 AU 需要套回信封才能过装配器，保持与真实消费面一致。
+      assembler.push(encodeFrameForAssembly(seq, keyframe, payload), (frame) =>
+        decoded[slot].push(frame),
+      );
+    });
+    conn.service.onDidChangeStatus((status) => {
+      statuses[slot] = status;
+    });
+  };
+
+  return { runtime, controls, decoded, statuses, watch };
+}
+
+/** 组一个完整 AU 帧流（信封：kind/flags/seq/len），供装配器解回。 */
+function encodeFrameForAssembly(seq: number, keyframe: boolean, payload: Uint8Array): Uint8Array {
+  const header = new Uint8Array(14);
+  const view = new DataView(header.buffer);
+  view.setUint8(0, AU_KIND_VIDEO);
+  view.setUint8(1, keyframe ? 1 : 0);
+  view.setBigUint64(2, BigInt(seq), true);
+  view.setUint32(10, payload.byteLength, false);
+  const out = new Uint8Array(header.byteLength + payload.byteLength);
+  out.set(header, 0);
+  out.set(payload, header.byteLength);
+  return out;
+}
+
+function statusMessage(tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>, lastOperatedTabId: string | null) {
+  return {
+    type: "browser-preview-status" as const,
+    tabs,
+    lastOperatedTabId,
+  };
+}
+
+function frameMessage(params: {
+  tabId: string;
+  seq: number;
+  keyframe?: boolean;
+  payload?: Uint8Array;
+  meta?: { codec: string; width: number; height: number };
+}) {
+  return {
+    type: "browser-preview-frame" as const,
+    tabId: params.tabId,
+    seq: params.seq,
+    keyframe: params.keyframe ?? true,
+    payload: params.payload ?? new Uint8Array([1, 2, 3]),
+    ...(params.meta ? { meta: params.meta } : {}),
+  };
+}
+
+describe("浏览器画面预览宿主核心", () => {
+  it("跟随模式：标签事实到达后解析最近被操作的标签并发起订阅；流信息帧先于画面帧重投", async () => {
+    const { runtime, controls, decoded, statuses, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", null);
+    watch(conn, 0);
+
+    // 尚无任何标签事实：不发出订阅。
+    await delay(0);
+    assert.equal(controls.length, 0);
+
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+          { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+        ],
+        "tab-2",
+      ),
+    );
+    await delay(0);
+    // 跟随最近被 AI 操作的标签（而非激活标签）。
+    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-2" }]);
+    // 流信息未到：投影状态仍是未出流。
+    assert.equal(statuses[0].streaming, false);
+
+    runtime.handleFrame(
+      frameMessage({
+        tabId: "tab-2",
+        seq: 1,
+        meta: { codec: "mjpeg", width: 800, height: 600 },
+      }),
+    );
+    runtime.handleFrame(frameMessage({ tabId: "tab-2", seq: 2, keyframe: false }));
+    await delay(0);
+    // 先流信息后画面帧，画面帧按原序号与关键帧标记到达。
+    assert.equal(decoded[0].length, 2);
+    assert.deepEqual(decoded[0][0], { kind: AU_KIND_VIDEO, flags: 1, seq: 1, payload: new Uint8Array([1, 2, 3]) });
+    assert.equal(decoded[0][1].seq, 2);
+    assert.equal(decoded[0][1].flags, 0);
+    assert.deepEqual(statuses[0], {
+      streaming: true,
+      stream: { codec: "mjpeg", width: 800, height: 600 },
+    });
+    conn.close();
+  });
+
+  it("显式目标只收该标签的帧；多条连接按各自解析目标扇出", async () => {
+    const { runtime, controls, decoded, watch } = createHarness();
+    const follow = runtime.createConnection("conn-follow", null);
+    const pinned = runtime.createConnection("conn-pinned", "tab-1");
+    watch(follow, 0);
+    watch(pinned, 1);
+
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+          { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+        ],
+        "tab-2",
+      ),
+    );
+    await delay(0);
+    // 跟随连接订 tab-2，显式连接订 tab-1。
+    assert.deepEqual(controls, [
+      { op: "subscribe", target: "tab-2" },
+      { op: "subscribe", target: "tab-1" },
+    ]);
+
+    runtime.handleFrame(frameMessage({ tabId: "tab-1", seq: 1 }));
+    runtime.handleFrame(frameMessage({ tabId: "tab-2", seq: 2 }));
+    await delay(0);
+    assert.equal(decoded[0].length, 1);
+    assert.equal(decoded[0][0].seq, 2);
+    assert.equal(decoded[1].length, 1);
+    assert.equal(decoded[1][0].seq, 1);
+    follow.close();
+    pinned.close();
+  });
+
+  it("AI 换标签后跟随连接重定目标：退订旧目标、订阅新目标并重投状态", async () => {
+    const { runtime, controls, statuses, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", null);
+    watch(conn, 0);
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+          { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+        ],
+        "tab-1",
+      ),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+
+    runtime.handleFrame(
+      frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
+    );
+    await delay(0);
+    assert.equal(statuses[0].streaming, true);
+
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: false },
+          { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: true },
+        ],
+        "tab-2",
+      ),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+      { op: "subscribe", target: "tab-2" },
+    ]);
+    // 已缓存 meta 只属于旧标签：新目标尚未出流，状态如实回落。
+    assert.equal(statuses[0].streaming, false);
+
+    runtime.handleFrame(
+      frameMessage({ tabId: "tab-2", seq: 5, meta: { codec: "mjpeg", width: 1024, height: 768 } }),
+    );
+    await delay(0);
+    assert.deepEqual(statuses[0], {
+      streaming: true,
+      stream: { codec: "mjpeg", width: 1024, height: 768 },
+    });
+    conn.close();
+  });
+
+  it("显式目标不存在时不订阅；目标出现后自动接上", async () => {
+    const { runtime, controls, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", "tab-9");
+    watch(conn, 0);
+    runtime.handleStatus(
+      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], null),
+    );
+    await delay(0);
+    assert.equal(controls.length, 0);
+
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+          { tabId: "tab-9", title: "新标签", url: "https://x.example/", active: false },
+        ],
+        null,
+      ),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-9" }]);
+    conn.close();
+  });
+
+  it("关闭连接退订当前目标且幂等；同键重建先关旧连接", async () => {
+    const { runtime, controls, decoded, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", null);
+    watch(conn, 0);
+    runtime.handleStatus(
+      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+
+    conn.close();
+    conn.close();
+    assert.deepEqual(controls, [
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+    ]);
+    // 关闭后不再收帧。
+    runtime.handleFrame(frameMessage({ tabId: "tab-1", seq: 3 }));
+    await delay(0);
+    assert.equal(decoded[0].length, 0);
+
+    // 同键重建：新连接重新订阅，旧事件监听不再收到帧。
+    const reborn = runtime.createConnection("conn-1", null);
+    watch(reborn, 1);
+    runtime.handleFrame(
+      frameMessage({ tabId: "tab-1", seq: 4, meta: { codec: "mjpeg", width: 640, height: 480 } }),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+      { op: "subscribe", target: "tab-1" },
+    ]);
+    assert.equal(decoded[0].length, 0);
+    assert.equal(decoded[1].length, 1);
+    reborn.close();
+  });
+
+  it("RPC 服务投影只承载标签事实；dispose 收口全部连接", async () => {
+    const { runtime, controls } = createHarness();
+    const statusEvents: Array<{ tabs: unknown[]; lastOperatedTabId: string | null }> = [];
+    const listener: Event<{ tabs: unknown[]; lastOperatedTabId: string | null }> = (event) => {
+      statusEvents.push(event);
+    };
+    runtime.service.onDidChangeStatus(listener);
+    const conn = runtime.createConnection("conn-1", null);
+    runtime.handleStatus(
+      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+    );
+    assert.deepEqual(await runtime.service.getStatus(), {
+      tabs: [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+      lastOperatedTabId: "tab-1",
+    });
+    assert.equal(statusEvents.length, 1);
+
+    runtime.dispose();
+    assert.deepEqual(controls, [
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+    ]);
+  });
+});
+
+describe("浏览器预览 WebRTC 数据通道附着", () => {
+  /** 与手机视频通道测试同一套假通道：记录发送字节、支持注入接收与错误。 */
+  class FakeTransport {
+    readyState: "open" | "closed" = "open";
+    readonly sent: Uint8Array[] = [];
+    private readonly listeners: Array<(data: Uint8Array) => void> = [];
+    private readonly closeListeners: Array<() => void> = [];
+    private readonly errorListeners: Array<() => void> = [];
+
+    get bufferedAmount(): number {
+      return 0;
+    }
+    get bufferedAmountLowThreshold(): number {
+      return 0;
+    }
+    set bufferedAmountLowThreshold(_value: number) {}
+
+    send(data: Uint8Array): void {
+      if (this.readyState === "closed") throw new Error("channel closed");
+      this.sent.push(data.slice());
+    }
+    close(): void {
+      if (this.readyState === "closed") return;
+      this.readyState = "closed";
+      for (const listener of [...this.closeListeners]) listener();
+    }
+    receive(data: Uint8Array): void {
+      for (const listener of [...this.listeners]) listener(data);
+    }
+    fireError(): void {
+      for (const listener of [...this.errorListeners]) listener();
+    }
+    get onMessage(): Event<Uint8Array> {
+      return (listener) => {
+        this.listeners.push(listener);
+        return { dispose: () => void this.listeners.splice(this.listeners.indexOf(listener), 1) };
+      };
+    }
+    get onClose(): Event<void> {
+      return (listener) => {
+        this.closeListeners.push(listener);
+        return { dispose: () => void this.closeListeners.splice(this.closeListeners.indexOf(listener), 1) };
+      };
+    }
+    get onError(): Event<void> {
+      return (listener) => {
+        this.errorListeners.push(listener);
+        return { dispose: () => void this.errorListeners.splice(this.errorListeners.indexOf(listener), 1) };
+      };
+    }
+    get onBufferedAmountLow(): Event<void> {
+      return () => ({ dispose: () => undefined });
+    }
+  }
+
+  function decodeSent(transport: FakeTransport): AuStreamFrame[] {
+    const assembler = new AuStreamAssembler();
+    const frames: AuStreamFrame[] = [];
+    for (const chunk of transport.sent) assembler.push(chunk, (frame) => frames.push(frame));
+    return frames;
+  }
+
+  it("subscribe 后按标签事实订阅并发帧；显式换目标走关旧开新", async () => {
+    const controls: RecordedControl[] = [];
+    const runtime = createBrowserPreviewRuntime({
+      postControl: (control) => {
+        controls.push({ ...control });
+      },
+      logger: silentLogger,
+    });
+    const transport = new FakeTransport();
+    const attachment = attachBrowserPreviewVideoChannel(transport, {
+      runtime,
+      logger: silentLogger,
+    });
+    try {
+      // 缺省 target：尚未有标签事实，不发起订阅。
+      transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
+      await delay(0);
+      assert.equal(controls.length, 0);
+
+      runtime.handleStatus(
+        statusMessage(
+          [
+            { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+            { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+          ],
+          "tab-1",
+        ),
+      );
+      await delay(0);
+      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+
+      runtime.handleFrame(
+        frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
+      );
+      runtime.handleFrame(frameMessage({ tabId: "tab-1", seq: 2, keyframe: false }));
+      await delay(0);
+      // 流信息 + 关键帧（seq 1）+ 后续帧（seq 2）。
+      const frames = decodeSent(transport);
+      assert.equal(frames.length, 3);
+      assert.equal(frames[0].kind, AU_KIND_META);
+      assert.deepEqual(parsePhoneConnectVideoMeta(frames[0].payload), {
+        codec: "mjpeg",
+        width: 800,
+        height: 600,
+      });
+      assert.equal(frames[1].kind, AU_KIND_VIDEO);
+      assert.equal(frames[1].seq, 1);
+      assert.equal(frames[1].flags, 1);
+      assert.equal(frames[2].kind, AU_KIND_VIDEO);
+      assert.equal(frames[2].seq, 2);
+      assert.equal(frames[2].flags, 0);
+
+      // 显式换目标：关旧会话退订旧目标，再订阅新目标。
+      transport.receive(encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-2" }));
+      await delay(0);
+      assert.deepEqual(controls, [
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+        { op: "subscribe", target: "tab-2" },
+      ]);
+      // 同目标重复 subscribe 幂等。
+      transport.receive(encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-2" }));
+      await delay(0);
+      assert.equal(controls.length, 3);
+    } finally {
+      attachment.close();
+      runtime.dispose();
+    }
+  });
+
+  it("unsubscribe 与通道关闭都释放订阅并退订；关闭后不再写帧", async () => {
+    const controls: RecordedControl[] = [];
+    const runtime = createBrowserPreviewRuntime({
+      postControl: (control) => {
+        controls.push({ ...control });
+      },
+      logger: silentLogger,
+    });
+    const transport = new FakeTransport();
+    const attachment = attachBrowserPreviewVideoChannel(transport, {
+      runtime,
+      logger: silentLogger,
+    });
+    try {
+      runtime.handleStatus(
+        statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+      );
+      transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
+      await delay(0);
+      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+
+      transport.receive(encodePhoneConnectVideoControl({ op: "unsubscribe" }));
+      await delay(0);
+      assert.deepEqual(controls, [
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+      ]);
+      const sentAfterUnsubscribe = transport.sent.length;
+      runtime.handleFrame(frameMessage({ tabId: "tab-1", seq: 3 }));
+      await delay(0);
+      assert.equal(transport.sent.length, sentAfterUnsubscribe);
+
+      // 重新订阅后直接关闭通道：会话与连接一并收口。
+      transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
+      await delay(0);
+      assert.equal(controls.length, 3);
+      attachment.close();
+      assert.equal(transport.readyState, "closed");
+      assert.deepEqual(controls, [
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+      ]);
+    } finally {
+      runtime.dispose();
+    }
+  });
+});
