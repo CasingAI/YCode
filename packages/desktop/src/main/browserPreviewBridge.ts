@@ -115,9 +115,17 @@ export function createBrowserPreviewBridge(input: {
     handleControl(child, control) {
       if (control.op === "subscribe") {
         latestStatus = input.source.getPreviewStatus();
-        const target = resolveTarget(control.target ?? undefined);
         const refs = refsByChild.get(child) ?? new Map<string, number>();
         refsByChild.set(child, refs);
+        if (!control.target) {
+          // 不带目标的订阅 = 事实登记（spec 冷启动契约）：只登记并立即回推当前
+          // 标签事实，不启动采集。跟随目标由宿主依事实解析后以带目标订阅发起；
+          // 若这里擅自跟随采集，宿主侧尚无事实的登记会引发无主采集。
+          refs.set(NO_TAB_TARGET, (refs.get(NO_TAB_TARGET) ?? 0) + 1);
+          pushStatusToChild(child);
+          return;
+        }
+        const target = resolveTarget(control.target);
         const key = target ?? NO_TAB_TARGET;
         const next = (refs.get(key) ?? 0) + 1;
         refs.set(key, next);

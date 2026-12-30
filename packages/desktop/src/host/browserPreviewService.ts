@@ -89,6 +89,23 @@ export function createBrowserPreviewRuntime(options: {
   const connections = new Map<string, ConnectionEntry>();
   const onDidChangeStatus = new Emitter<BrowserPreviewStatus>();
 
+  // 冷启动契约（spec）：main 只向有登记的宿主推送标签事实；宿主若等解析出标签再订阅，
+  // 两侧从零开始互相等待，标签事实永远过不来。首次观看连接时发一次不带目标的
+  // 登记订阅（与宿主同生命周期；宿主退出由 main 全量清理），此后事实自动流转。
+  let factsRegistered = false;
+  const ensureFactsRegistration = (): void => {
+    if (factsRegistered) return;
+    factsRegistered = true;
+    try {
+      postControl({ op: "subscribe" });
+    } catch (error) {
+      factsRegistered = false;
+      logger.warn("browser preview facts registration failed", {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  };
+
   const resolveTarget = (conn: Connection): string | null => {
     if (conn.target) {
       return status.tabs.some((tab) => tab.tabId === conn.target) ? conn.target : null;
@@ -170,6 +187,7 @@ export function createBrowserPreviewRuntime(options: {
   const createConnection = (key: string, target: string | null): BrowserPreviewConnection => {
     // 同 key 重复创建先关旧连接，保证一条观看连接只有一个订阅。
     connections.get(key)?.close();
+    ensureFactsRegistration();
     const conn: Connection = {
       target,
       resolvedTarget: null,

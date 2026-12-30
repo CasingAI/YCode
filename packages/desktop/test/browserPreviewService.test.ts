@@ -101,9 +101,9 @@ describe("浏览器画面预览宿主核心", () => {
     const conn = runtime.createConnection("conn-1", null);
     watch(conn, 0);
 
-    // 尚无任何标签事实：不发出订阅。
+    // 尚无任何标签事实：也必须先发事实登记（冷启动契约），否则两侧互相等待。
     await delay(0);
-    assert.equal(controls.length, 0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
 
     runtime.handleStatus(
       statusMessage(
@@ -115,8 +115,11 @@ describe("浏览器画面预览宿主核心", () => {
       ),
     );
     await delay(0);
-    // 跟随最近被 AI 操作的标签（而非激活标签）。
-    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-2" }]);
+    // 跟随最近被 AI 操作的标签（而非激活标签）；登记保持，叠加采集订阅。
+    assert.deepEqual(controls, [
+      { op: "subscribe" },
+      { op: "subscribe", target: "tab-2" },
+    ]);
     // 流信息未到：投影状态仍是未出流。
     assert.equal(statuses[0].streaming, false);
 
@@ -158,8 +161,9 @@ describe("浏览器画面预览宿主核心", () => {
       ),
     );
     await delay(0);
-    // 跟随连接订 tab-2，显式连接订 tab-1。
+    // 登记先发一次；跟随连接订 tab-2，显式连接订 tab-1。
     assert.deepEqual(controls, [
+      { op: "subscribe" },
       { op: "subscribe", target: "tab-2" },
       { op: "subscribe", target: "tab-1" },
     ]);
@@ -189,7 +193,7 @@ describe("浏览器画面预览宿主核心", () => {
       ),
     );
     await delay(0);
-    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+    assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
 
     runtime.handleFrame(
       frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
@@ -208,6 +212,7 @@ describe("浏览器画面预览宿主核心", () => {
     );
     await delay(0);
     assert.deepEqual(controls, [
+      { op: "subscribe" },
       { op: "subscribe", target: "tab-1" },
       { op: "unsubscribe", target: "tab-1" },
       { op: "subscribe", target: "tab-2" },
@@ -234,7 +239,8 @@ describe("浏览器画面预览宿主核心", () => {
       statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], null),
     );
     await delay(0);
-    assert.equal(controls.length, 0);
+    // 登记已发；显式目标不在事实里时只登记、不采集。
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
 
     runtime.handleStatus(
       statusMessage(
@@ -246,7 +252,7 @@ describe("浏览器画面预览宿主核心", () => {
       ),
     );
     await delay(0);
-    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-9" }]);
+    assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-9" }]);
     conn.close();
   });
 
@@ -258,11 +264,13 @@ describe("浏览器画面预览宿主核心", () => {
       statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
     );
     await delay(0);
-    assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+    assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
 
     conn.close();
     conn.close();
+    // 登记与宿主同生命周期：关连接只退订采集目标，不撤登记。
     assert.deepEqual(controls, [
+      { op: "subscribe" },
       { op: "subscribe", target: "tab-1" },
       { op: "unsubscribe", target: "tab-1" },
     ]);
@@ -279,6 +287,7 @@ describe("浏览器画面预览宿主核心", () => {
     );
     await delay(0);
     assert.deepEqual(controls, [
+      { op: "subscribe" },
       { op: "subscribe", target: "tab-1" },
       { op: "unsubscribe", target: "tab-1" },
       { op: "subscribe", target: "tab-1" },
@@ -286,6 +295,45 @@ describe("浏览器画面预览宿主核心", () => {
     assert.equal(decoded[0].length, 0);
     assert.equal(decoded[1].length, 1);
     reborn.close();
+  });
+
+  it("冷启动：登记只在首次观看连接时发一次，不随连接重复；空事实不产生采集订阅", async () => {
+    const { runtime, controls } = createHarness();
+    const conn1 = runtime.createConnection("conn-1", null);
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    // 第二条连接不重复登记。
+    const conn2 = runtime.createConnection("conn-2", null);
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    // 空事实回推不产生任何采集订阅。
+    runtime.handleStatus(statusMessage([], null));
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    // 标签出现后两条跟随连接各自发起采集订阅。
+    runtime.handleStatus(
+      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [
+      { op: "subscribe" },
+      { op: "subscribe", target: "tab-1" },
+      { op: "subscribe", target: "tab-1" },
+    ]);
+
+    conn1.close();
+    conn2.close();
+    // 关闭只退订采集，登记保留（宿主退出由主进程全量清理）。
+    assert.deepEqual(controls, [
+      { op: "subscribe" },
+      { op: "subscribe", target: "tab-1" },
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+    ]);
   });
 
   it("RPC 服务投影只承载标签事实；dispose 收口全部连接", async () => {
@@ -306,7 +354,9 @@ describe("浏览器画面预览宿主核心", () => {
     assert.equal(statusEvents.length, 1);
 
     runtime.dispose();
+    // dispose 收口全部连接的采集订阅；登记与宿主同生命周期，不在此撤。
     assert.deepEqual(controls, [
+      { op: "subscribe" },
       { op: "subscribe", target: "tab-1" },
       { op: "unsubscribe", target: "tab-1" },
     ]);
@@ -389,10 +439,10 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
       logger: silentLogger,
     });
     try {
-      // 缺省 target：尚未有标签事实，不发起订阅。
+      // 缺省 target：先发事实登记（冷启动契约），无标签事实时没有采集订阅。
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
       await delay(0);
-      assert.equal(controls.length, 0);
+      assert.deepEqual(controls, [{ op: "subscribe" }]);
 
       runtime.handleStatus(
         statusMessage(
@@ -404,7 +454,7 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
         ),
       );
       await delay(0);
-      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+      assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
 
       runtime.handleFrame(
         frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
@@ -431,6 +481,7 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-2" }));
       await delay(0);
       assert.deepEqual(controls, [
+        { op: "subscribe" },
         { op: "subscribe", target: "tab-1" },
         { op: "unsubscribe", target: "tab-1" },
         { op: "subscribe", target: "tab-2" },
@@ -438,7 +489,7 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
       // 同目标重复 subscribe 幂等。
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe", target: "tab-2" }));
       await delay(0);
-      assert.equal(controls.length, 3);
+      assert.equal(controls.length, 4);
     } finally {
       attachment.close();
       runtime.dispose();
@@ -464,11 +515,12 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
       );
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
       await delay(0);
-      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+      assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
 
       transport.receive(encodePhoneConnectVideoControl({ op: "unsubscribe" }));
       await delay(0);
       assert.deepEqual(controls, [
+        { op: "subscribe" },
         { op: "subscribe", target: "tab-1" },
         { op: "unsubscribe", target: "tab-1" },
       ]);
@@ -480,10 +532,11 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
       // 重新订阅后直接关闭通道：会话与连接一并收口。
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
       await delay(0);
-      assert.equal(controls.length, 3);
+      assert.equal(controls.length, 4);
       attachment.close();
       assert.equal(transport.readyState, "closed");
       assert.deepEqual(controls, [
+        { op: "subscribe" },
         { op: "subscribe", target: "tab-1" },
         { op: "unsubscribe", target: "tab-1" },
         { op: "subscribe", target: "tab-1" },

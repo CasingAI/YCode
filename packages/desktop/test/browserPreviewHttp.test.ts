@@ -129,8 +129,8 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
       assert.equal(response.status, 200);
       assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
       assert.equal(response.headers.get("Cache-Control"), "no-store");
-      // HTTP 单向不能送控制帧：目标经查询参数在创建连接时已订阅。
-      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+      // HTTP 单向不能送控制帧：目标经查询参数在创建连接时已订阅；登记先于订阅。
+      assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
 
       runtime.handleFrame(
         frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
@@ -156,6 +156,7 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
       controller.abort();
       await waitUntil(() => read.done());
       assert.deepEqual(controls, [
+        { op: "subscribe" },
         { op: "subscribe", target: "tab-1" },
         { op: "unsubscribe", target: "tab-1" },
       ]);
@@ -179,7 +180,7 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
         },
       });
       assert.equal(response.status, 200);
-      assert.deepEqual(controls, [{ op: "subscribe", target: "tab-1" }]);
+      assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
       controller.abort();
       await delay(10);
     } finally {
@@ -210,12 +211,13 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
       // closeAll 后流结束，订阅释放。
       await waitUntil(() => read.done());
       assert.deepEqual(controls, [
+        { op: "subscribe" },
         { op: "subscribe", target: "tab-1" },
         { op: "unsubscribe", target: "tab-1" },
       ]);
       // 幂等：再 closeAll 不抛错、不重复退订。
       routeList.closeAll();
-      assert.equal(controls.length, 2);
+      assert.equal(controls.length, 3);
     } finally {
       routeList.closeAll();
       runtime.dispose();

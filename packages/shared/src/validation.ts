@@ -997,7 +997,9 @@ export const hostBrowserExecuteRequestResponseSchema = z.object({
   command: browserCommandSchema,
 });
 
-// host → main：浏览器画面预览订阅控制（订阅/退订某个目标标签；target 缺省=最近被操作标签）。
+// host → main：浏览器画面预览订阅控制。target 缺省 = 事实登记（只登记并回推当前
+// 标签事实，不启动采集；冷启动契约见 docs/specs/browser-use-preview-stream.md）；
+// 带目标 = 采集订阅该标签。
 export const hostBrowserPreviewControlResponseSchema = z
   .object({
     type: z.literal("browser-preview-control"),
