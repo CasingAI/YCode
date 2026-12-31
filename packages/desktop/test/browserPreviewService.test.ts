@@ -297,7 +297,7 @@ describe("浏览器画面预览宿主核心", () => {
     reborn.close();
   });
 
-  it("冷启动：登记只在首次观看连接时发一次，不随连接重复；空事实不产生采集订阅", async () => {
+  it("冷启动：首次观看连接登记一次，不随连接重复；空事实不产生采集订阅", async () => {
     const { runtime, controls } = createHarness();
     const conn1 = runtime.createConnection("conn-1", null);
     await delay(0);
@@ -334,6 +334,43 @@ describe("浏览器画面预览宿主核心", () => {
       { op: "unsubscribe", target: "tab-1" },
       { op: "unsubscribe", target: "tab-1" },
     ]);
+  });
+
+  it("冷启动：尚无观看连接时，远端订阅状态事件即登记并收到后续标签事实", async () => {
+    const { runtime, controls } = createHarness();
+    const statusEvents: Array<{ tabs: unknown[]; lastOperatedTabId: string | null }> = [];
+    runtime.service.onDidChangeStatus((event) => {
+      statusEvents.push(event);
+    });
+    await delay(0);
+    // 网页端打开页面先监听状态再查询，监听本身必须触发登记（不能等观看连接）。
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    // 没有观看连接时查询状态只读事实，不重复登记、不产生采集订阅。
+    assert.deepEqual(await runtime.service.getStatus(), { tabs: [], lastOperatedTabId: null });
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    runtime.handleStatus(
+      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+    );
+    assert.deepEqual(await runtime.service.getStatus(), {
+      tabs: [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+      lastOperatedTabId: "tab-1",
+    });
+    assert.equal(statusEvents.length, 1);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+  });
+
+  it("冷启动：未订阅状态事件时，远端首次查询状态也触发登记且只登记一次", async () => {
+    const { runtime, controls } = createHarness();
+    assert.deepEqual(await runtime.service.getStatus(), { tabs: [], lastOperatedTabId: null });
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
+
+    await runtime.service.getStatus();
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }]);
   });
 
   it("RPC 服务投影只承载标签事实；dispose 收口全部连接", async () => {

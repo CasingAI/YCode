@@ -90,8 +90,10 @@ export function createBrowserPreviewRuntime(options: {
   const onDidChangeStatus = new Emitter<BrowserPreviewStatus>();
 
   // 冷启动契约（spec）：main 只向有登记的宿主推送标签事实；宿主若等解析出标签再订阅，
-  // 两侧从零开始互相等待，标签事实永远过不来。首次观看连接时发一次不带目标的
-  // 登记订阅（与宿主同生命周期；宿主退出由 main 全量清理），此后事实自动流转。
+  // 两侧从零开始互相等待，标签事实永远过不来。网页端打开页面时先读取状态、
+  // 拿到标签后才建立观看连接，所以首次读取状态/订阅状态事件就要登记，不能等到
+  // 观看连接。登记发一次不带目标的订阅（与宿主同生命周期；宿主退出由 main 全量清理），
+  // 此后事实自动流转。
   let factsRegistered = false;
   const ensureFactsRegistration = (): void => {
     if (factsRegistered) return;
@@ -236,8 +238,15 @@ export function createBrowserPreviewRuntime(options: {
 
   return {
     service: {
-      getStatus: async () => status,
-      onDidChangeStatus: onDidChangeStatus.event,
+      getStatus: async () => {
+        // 远端查看状态即触发登记：入口按标签事实出现，观看连接要等入口出现后才建立。
+        ensureFactsRegistration();
+        return status;
+      },
+      onDidChangeStatus: (listener) => {
+        ensureFactsRegistration();
+        return onDidChangeStatus.event(listener);
+      },
     },
     createConnection,
     handleFrame,

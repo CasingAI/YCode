@@ -44,6 +44,37 @@ test("upsert：已有面板时追加且不改激活；重复状态刷新幂等",
   assert.equal(twice, once);
 });
 
+test("upsert：首次出现带 activate 时落到激活位（入口自动浮现）", () => {
+  // 远控网页侧栏从未展开时整条标签栏不渲染，首次写入必须同时激活才能被看到。
+  const fresh = upsertBrowserPreviewSidePane(null, {
+    workspaceKey: "/repo",
+    remoteSessionId: "r1",
+    activate: true,
+  });
+  assert.equal(fresh?.activeTabId, BROWSER_PREVIEW_SIDE_PANE_TAB_ID);
+
+  const appended = upsertBrowserPreviewSidePane(EXISTING, {
+    workspaceKey: "/repo",
+    activate: true,
+  });
+  assert.equal(appended?.tabs.length, 2);
+  assert.equal(appended?.activeTabId, BROWSER_PREVIEW_SIDE_PANE_TAB_ID);
+});
+
+test("upsert：已存在时即便要求激活也原样返回（不打扰用户当前视图）", () => {
+  const present = upsertBrowserPreviewSidePane(EXISTING, { workspaceKey: "/repo" });
+  const viewingOtherTab: WorkspaceSidePaneState = {
+    ...present!,
+    activeTabId: "code-viewer:/repo/README.md",
+  };
+  const again = upsertBrowserPreviewSidePane(viewingOtherTab, {
+    workspaceKey: "/repo",
+    activate: true,
+  });
+  assert.equal(again, viewingOtherTab);
+  assert.equal(again?.activeTabId, "code-viewer:/repo/README.md");
+});
+
 test("prune：标签清空删壳，其他 tab 与激活位保留", () => {
   const withPreview = upsertBrowserPreviewSidePane(EXISTING, { workspaceKey: "/repo" });
   const pruned = pruneBrowserPreviewSidePane(withPreview);

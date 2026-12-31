@@ -480,17 +480,26 @@ export function useAppPanels(options: {
   useEffect(() => {
     // 手动关闭记忆在标签清空时重置：桌面浏览器重新有可看内容即再给入口。
     if (!browserPreviewHasTabs) browserPreviewClosedRef.current = false;
+    let firstAppearance = false;
     commitSidePaneState((current) => {
+      // 入口自动浮现（spec：browser-use-preview-stream.md）：远控网页侧栏从未
+      // 展开时整条标签栏不渲染，这个 tab 没有任何可见入口。首次写入时随写入
+      // 激活并在提交后展开面板，用户打开链接即见画面；tab 已在（状态刷新）
+      // 或用户手动关闭过时只常规同步，不抢激活、不打扰当前视图。
+      const existed = current?.tabs.some((tab) => tab.type === "browser-preview") ?? false;
       let next = pruneBrowserPreviewSidePane(current);
       if (browserPreviewHasTabs && !browserPreviewClosedRef.current) {
+        firstAppearance = firstAppearance || !existed;
         next = upsertBrowserPreviewSidePane(next, {
           workspaceKey: activeWorkspaceKeyRef.current,
           remoteSessionId: workspaceRemoteSessionId ?? null,
+          activate: !existed,
         });
       }
       return next;
     });
-  }, [browserPreviewHasTabs, commitSidePaneState, workspaceRemoteSessionId]);
+    if (firstAppearance) revealSidePaneForCurrentOwner();
+  }, [browserPreviewHasTabs, commitSidePaneState, revealSidePaneForCurrentOwner, workspaceRemoteSessionId]);
 
   const handleOpenCodeViewer = useCallback(
     (source: CodeViewerSource) => {

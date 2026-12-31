@@ -1832,11 +1832,18 @@ export const BROWSER_PREVIEW_SIDE_PANE_TAB_ID = "browser-preview:desktop";
 /**
  * 「正在操作浏览器」tab 出现：远端浏览器预览状态出现可看标签时由 useAppPanels 调用。
  *
- * 只追加不激活（同 phone-use 的「只出现，不展开」）；已存在时原样返回，重复状态刷新幂等。
+ * 默认只追加不激活（同 phone-use 的「只出现，不展开」）；已存在时原样返回，重复状态刷新幂等。
+ * `activate` 供首次出现时的入口自动浮现（spec：browser-use-preview-stream.md）——远控网页
+ * 侧栏从未展开时整条标签栏不渲染，tab 必须随首次写入落到激活位，配合面板展开让用户打开
+ * 链接即见画面；已存在时依旧原样返回，状态刷新不会把用户正在看的视图抢走。
  */
 export function upsertBrowserPreviewSidePane(
   current: WorkspaceSidePaneState | null,
-  options: { workspaceKey?: string | null; remoteSessionId?: string | null },
+  options: {
+    workspaceKey?: string | null;
+    remoteSessionId?: string | null;
+    activate?: boolean;
+  },
 ): WorkspaceSidePaneState | null {
   if (
     current?.tabs.some(
@@ -1853,10 +1860,11 @@ export function upsertBrowserPreviewSidePane(
     ...(options.remoteSessionId ? { remoteSessionId: options.remoteSessionId } : {}),
     openedAt: Date.now(),
   };
+  const activeTabId = options.activate ? tab.id : current ? current.activeTabId : "";
   if (!current) {
-    return { tabs: [tab], activeTabId: "" };
+    return { tabs: [tab], activeTabId };
   }
-  return { ...current, tabs: [...current.tabs, tab] };
+  return { ...current, tabs: [...current.tabs, tab], activeTabId };
 }
 
 /**
