@@ -3,7 +3,8 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatCompactTokenNumber } from "@/lib/tokenNumberFormat.js";
 
 export interface ComposerSessionUsageSummaryValue {
-  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
   cacheHitRate: number | null;
 }
 
@@ -16,46 +17,52 @@ function nonNegativeTokenCount(value: number | undefined): number {
 
 /**
  * 会话累计消耗展示口径（docs/specs/composer-session-token-usage.md）：
- * 总消耗 = cumulative.inputTokens + cumulative.outputTokens；
- * 平均缓存命中率沿用 contextWindow.cache.hitRate（cacheRead / input 加权总体值）。
+ * 分别展示输入 Token、输出 Token；平均缓存率沿用 contextWindow.cache.hitRate
+ * （cacheRead / input 加权总体值）。
  */
 export function resolveComposerSessionUsageSummary(
   usage: SessionUsageState | null | undefined,
 ): ComposerSessionUsageSummaryValue | null {
   if (!usage) return null;
-  const totalTokens =
-    nonNegativeTokenCount(usage.cumulative?.inputTokens) +
-    nonNegativeTokenCount(usage.cumulative?.outputTokens);
-  if (totalTokens <= 0) return null;
+  const inputTokens = nonNegativeTokenCount(usage.cumulative?.inputTokens);
+  const outputTokens = nonNegativeTokenCount(usage.cumulative?.outputTokens);
+  if (inputTokens <= 0 && outputTokens <= 0) return null;
   const rawHitRate = usage.contextWindow?.cache?.hitRate;
   const cacheHitRate =
     typeof rawHitRate === "number" && Number.isFinite(rawHitRate) ? Math.max(0, rawHitRate) : null;
-  return { totalTokens, cacheHitRate };
+  return { inputTokens, outputTokens, cacheHitRate };
 }
 
 export function ComposerSessionUsageSummary({ usage }: { usage: SessionUsageState | null }) {
   const { intl, locale } = useZCodeIntl();
   const summary = resolveComposerSessionUsageSummary(usage);
   if (!summary) return null;
-  const tokens = formatCompactTokenNumber(locale, summary.totalTokens);
+  const input = formatCompactTokenNumber(locale, summary.inputTokens);
+  const output = formatCompactTokenNumber(locale, summary.outputTokens);
   const rate =
     summary.cacheHitRate === null
-      ? null
+      ? "--"
       : new Intl.NumberFormat(locale, {
           maximumFractionDigits: 1,
           style: "percent",
         }).format(summary.cacheHitRate);
-  const text =
-    rate === null
-      ? intl.formatMessage({ id: "chat.composer.sessionUsage.total" }, { tokens })
-      : intl.formatMessage({ id: "chat.composer.sessionUsage.totalWithCache" }, { tokens, rate });
+  const text = intl.formatMessage(
+    { id: "chat.composer.sessionUsage.summary" },
+    { input, output, rate },
+  );
   return (
-    <span
-      className="block min-w-0 truncate whitespace-nowrap text-right text-ui-sm tabular-nums text-foreground-subtle"
-      data-testid="v4-composer-session-usage"
-      title={text}
+    // 贴在输入卡片下方、dock 现有底部留白内的绝对定位行，不参与文档流，避免撑高输入区。
+    <div
+      className="pointer-events-none absolute inset-x-0 top-full z-10 flex h-4 min-w-0 items-center px-1"
+      data-composer-session-usage-slot
     >
-      {text}
-    </span>
+      <span
+        className="block min-w-0 flex-1 truncate whitespace-nowrap text-left text-ui-sm leading-4 tabular-nums text-foreground-subtle"
+        data-testid="v4-composer-session-usage"
+        title={text}
+      >
+        {text}
+      </span>
+    </div>
   );
 }

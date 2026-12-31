@@ -2225,10 +2225,10 @@ function ConversationComposerImpl({
   const composerPhase = snapshot?.control.phase ?? null;
   const composerSessionUsage = useMemo(
     () =>
-      resolveComposerSessionUsageSummary(composerUsage) ? (
+      !centered && resolveComposerSessionUsageSummary(composerUsage) ? (
         <ComposerSessionUsageSummary usage={composerUsage} />
       ) : null,
-    [composerUsage],
+    [centered, composerUsage],
   );
   const handleSelectModelTrace = useCallback(
     (nextProvider: string, nextModel: string, sourceModel: ModelSelectionSource | null) =>
@@ -2410,7 +2410,7 @@ function ConversationComposerImpl({
       aria-hidden={isBlockedByInteraction ? true : undefined}
       style={isBlockedByInteraction ? { display: "none" } : undefined}
       className={cn(
-        "chat-composer-region z-20 w-full shrink-0 @container/composer",
+        "chat-composer-region relative z-20 w-full shrink-0 @container/composer",
         centered && "max-w-2xl",
       )}
     >
@@ -2506,7 +2506,6 @@ function ConversationComposerImpl({
           onCommandMentionChange={onCommandMentionChange}
           enableMentionPanel
           leadingActions={leadingActionsNode}
-          toolbarSummary={composerSessionUsage}
           submitControl={submitControlNode}
           className="p-0"
           onChange={handleEditorChange}
@@ -2523,6 +2522,7 @@ function ConversationComposerImpl({
           </p>
         ) : null}
       </div>
+      {composerSessionUsage}
       {unsupportedAttachmentNotice ? (
         // 放在输入壳之外、dock 底部留白里：不打断输入区，也不给每条消息加噪音。
         // 字号用 text-ui-sm（12px）：text-ui-xs 是 10px，只留给徽标与极弱元信息，

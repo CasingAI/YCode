@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -62,33 +63,48 @@ function renderUsage(usage: SessionUsageState | null, locale: "zh-CN" | "en-US" 
   );
 }
 
-test("resolveComposerSessionUsageSummary：总消耗为输入+输出，缓存率沿用上下文命中率", () => {
-  const resolved = resolveComposerSessionUsageSummary(
-    makeUsage({ inputTokens: 150_000, outputTokens: 50_000, hitRate: 0.456 }),
+test("resolveComposerSessionUsageSummary：分别保留输入/输出 Token 与缓存率", () => {
+  assert.deepEqual(
+    resolveComposerSessionUsageSummary(
+      makeUsage({ inputTokens: 150_000, outputTokens: 50_000, hitRate: 0.456 }),
+    ),
+    { inputTokens: 150_000, outputTokens: 50_000, cacheHitRate: 0.456 },
   );
-  assert.deepEqual(resolved, { totalTokens: 200_000, cacheHitRate: 0.456 });
 
   // 0% 是有效值，不当作缺失。
   assert.deepEqual(
     resolveComposerSessionUsageSummary(
       makeUsage({ inputTokens: 100, outputTokens: 20, hitRate: 0 }),
     ),
-    { totalTokens: 120, cacheHitRate: 0 },
+    { inputTokens: 100, outputTokens: 20, cacheHitRate: 0 },
   );
-  // 缓存命中率缺失或非法时只保留总消耗。
+  // 缓存命中率缺失或非法时保留占位，不伪造未知值。
   assert.deepEqual(
     resolveComposerSessionUsageSummary(
       makeUsage({ inputTokens: 100, outputTokens: 20, hitRate: null }),
     ),
-    { totalTokens: 120, cacheHitRate: null },
+    { inputTokens: 100, outputTokens: 20, cacheHitRate: null },
   );
   assert.deepEqual(
     resolveComposerSessionUsageSummary(
       makeUsage({ inputTokens: 100, outputTokens: 20, hitRate: Number.NaN }),
     ),
-    { totalTokens: 120, cacheHitRate: null },
+    { inputTokens: 100, outputTokens: 20, cacheHitRate: null },
   );
-  // 总消耗为 0 或缺失时不展示；非法负数按 0 计。
+  // 单边为 0 仍展示三个位置；输入输出同时为 0 或缺失时不展示。
+  assert.deepEqual(
+    resolveComposerSessionUsageSummary(
+      makeUsage({ inputTokens: 0, outputTokens: 20, hitRate: 0.5 }),
+    ),
+    { inputTokens: 0, outputTokens: 20, cacheHitRate: 0.5 },
+  );
+  // 非法负数按 0 计。
+  assert.deepEqual(
+    resolveComposerSessionUsageSummary(
+      makeUsage({ inputTokens: -10, outputTokens: 20, hitRate: 0.5 }),
+    ),
+    { inputTokens: 0, outputTokens: 20, cacheHitRate: 0.5 },
+  );
   assert.equal(resolveComposerSessionUsageSummary(null), null);
   assert.equal(resolveComposerSessionUsageSummary(makeUsage({})), null);
   assert.equal(
@@ -99,35 +115,59 @@ test("resolveComposerSessionUsageSummary：总消耗为输入+输出，缓存率
   );
 });
 
-test("中文界面：万单位 Token 与一位小数缓存率，灰色小字单行截断", () => {
+test("中文界面：输入、输出与平均缓存率三个数值，定位在输入卡片下方现有留白", () => {
   const markup = renderUsage(
     makeUsage({ inputTokens: 150_000, outputTokens: 50_000, hitRate: 0.456 }),
   );
-  assert.match(markup, /总消耗 20万 Token · 平均缓存命中率 45\.6%/);
+  assert.match(markup, /输入 15万 · 输出 5万 · 平均缓存率 45\.6%/);
   assert.match(markup, /data-testid="v4-composer-session-usage"/);
+  assert.match(markup, /data-composer-session-usage-slot/);
+  assert.match(markup, /absolute/);
+  assert.match(markup, /inset-x-0/);
+  assert.match(markup, /top-full/);
+  assert.match(markup, /pointer-events-none/);
+  assert.match(markup, /h-4/);
   assert.match(markup, /text-ui-sm/);
+  assert.match(markup, /leading-4/);
   assert.match(markup, /text-foreground-subtle/);
   assert.match(markup, /tabular-nums/);
   assert.match(markup, /truncate/);
   assert.match(markup, /whitespace-nowrap/);
-  assert.match(markup, /title="总消耗 20万 Token · 平均缓存命中率 45\.6%"/);
+  assert.match(markup, /title="输入 15万 · 输出 5万 · 平均缓存率 45\.6%"/);
 });
 
 test("英文界面：K/M/B 单位且 0% 缓存率照常显示", () => {
   const markup = renderUsage(
-    makeUsage({ inputTokens: 1_000_000, outputTokens: 500_000, hitRate: 0 }),
+    makeUsage({ inputTokens: 1_200_000, outputTokens: 500_000, hitRate: 0 }),
     "en-US",
   );
-  assert.match(markup, /Total 1\.5M tokens · Average cache hit rate 0%/);
+  assert.match(markup, /Input 1\.2M · Output 500K · Avg cache hit rate 0%/);
 });
 
-test("缓存命中率缺失时只显示总消耗，总消耗为 0 时不渲染", () => {
+test("缓存率缺失时展示占位，单项为 0 时显示 0，输入输出均为 0 时不渲染", () => {
   const withoutCache = renderUsage(
     makeUsage({ inputTokens: 2_400, outputTokens: 600, hitRate: null }),
   );
-  assert.match(withoutCache, />总消耗 3000 Token</);
-  assert.doesNotMatch(withoutCache, /平均缓存命中率/);
+  assert.match(withoutCache, />输入 2400 · 输出 600 · 平均缓存率 --</);
+
+  const zeroInput = renderUsage(makeUsage({ inputTokens: 0, outputTokens: 600, hitRate: 0.5 }));
+  assert.match(zeroInput, />输入 0 · 输出 600 · 平均缓存率 50%</);
 
   assert.equal(renderUsage(makeUsage({ inputTokens: 0, outputTokens: 0 })), "");
   assert.equal(renderUsage(null), "");
+});
+
+test("摘要挂在输入壳下方，不再占据底栏控件插槽", () => {
+  const read = (path: string) =>
+    readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const composer = read("../src/v4/ConversationComposer.tsx");
+  const editor = read("../src/prompt-editor/ChatPromptEditor.tsx");
+  assert.doesNotMatch(editor, /toolbarSummary|data-composer-leading-summary/);
+  assert.doesNotMatch(composer, /toolbarSummary=/);
+  assert.match(composer, /"chat-composer-region relative z-20/);
+  assert.match(composer, /\{composerSessionUsage\}/);
+  assert.ok(
+    composer.indexOf("{composerSessionUsage}") > composer.indexOf("chat-composer-input-surface"),
+    "展示必须放在输入壳之后，而不是底栏内部",
+  );
 });

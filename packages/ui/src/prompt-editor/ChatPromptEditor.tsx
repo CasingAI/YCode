@@ -63,7 +63,6 @@ export function ChatPromptEditor({
   dragAttachmentHint,
   topContent,
   leadingActions,
-  toolbarSummary,
   attachmentAction,
   betweenCancelAndSubmitAction,
   cancelPosition = "beforeBetween",
@@ -126,11 +125,6 @@ export function ChatPromptEditor({
   dragAttachmentHint?: string;
   topContent?: ReactNode;
   leadingActions?: ReactNode;
-  /**
-   * 主输入框底栏右侧控件组之前的只读摘要插槽：占据 leading 与 trailing 之间的现有空白，
-   * 不新增行高；行内编辑卡（trailingFlexible）与其它复用方不传。
-   */
-  toolbarSummary?: ReactNode;
   attachmentAction?: {
     label: string;
     onSelect: () => void;
@@ -494,14 +488,6 @@ export function ChatPromptEditor({
                 <span ref={onModeSwitchContainerChange} className="flex shrink-0 items-center" />
               ) : null}
             </div>
-            {!trailingFlexible && toolbarSummary ? (
-              <div
-                className="ml-auto hidden min-w-0 flex-1 items-center justify-end pl-3 @min-[520px]/composer:flex"
-                data-composer-leading-summary
-              >
-                {toolbarSummary}
-              </div>
-            ) : null}
           </div>
           <div
             className={cn(
