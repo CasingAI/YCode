@@ -143,8 +143,8 @@ pub fn draw_pointer_bgra(bgra: &mut [u8], width: u32, height: u32, x: u32, y: u3
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod platform {
-    use std::path::Path;
     use std::sync::OnceLock;
+    use std::time::Instant;
 
     use rust_h265::{Decoder, Frame, PixelData, parse_annex_b};
     use windows::Win32::Media::MediaFoundation::{
@@ -177,6 +177,11 @@ pub mod platform {
     /// (The `windows` crate does not export this HRESULT constant.)
     const MF_E_NOT_ACCEPTING: HRESULT = HRESULT(0xC00D_36B5_u32.cast_signed());
 
+    /// 软排水连续无产出的容忍次数：超过后粘性停用常驻解码器。系统 H.264
+    /// 解码器实测把画面攒到流结束标记才给出，两次兜底即确认该后端不支持
+    /// 常驻增量，避免每张截图都白喂一遍常驻解码器。
+    const SOFT_DRAIN_FAILURE_LIMIT: u32 = 2;
+
     /// One decoded picture in planar NV12, tightly packed (no stride padding).
     struct Nv12Frame {
         width: u32,
@@ -204,58 +209,394 @@ pub mod platform {
         })
     }
 
-    /// Decodes the buffered GOP and writes the newest picture to `out` as PNG.
-    ///
-    /// `width`/`height` come from the stream metadata (the RTSP negotiation);
-    /// the software H.264 MFT needs the frame size up front.
-    pub fn decode_gop_to_png(
-        frames: &[AuFrame],
-        is_h264: bool,
+    /// 一帧已解码画面（BGRA，紧密排列，`4 * width * height` 字节）。
+    pub struct Picture {
         width: u32,
         height: u32,
-        out: &Path,
-    ) -> Result<(), String> {
-        let (png, _, _) = decode_gop_to_png_bytes(frames, is_h264, width, height, None)?;
-        std::fs::write(out, png)
-            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+        bgra: Vec<u8>,
     }
 
-    /// Decodes the buffered GOP to the last frame in `frames` and returns the
-    /// PNG bytes plus the decoded picture dimensions. `pointer` overlays the
-    /// arrow at that hotspot when present.
-    pub fn decode_gop_to_png_bytes(
+    /// 解码后端抽象：真实实现是系统 MFT（H.264）与 `rust_h265`（HEVC）；
+    /// 测试注入假后端以验证续帧、重建与缓存规则。
+    trait GopDecoder: Send {
+        /// 增量喂入一帧并软排水（不发流结束标记，只取已完成的画面）。
+        fn feed(&mut self, frame: &AuFrame) -> Result<Vec<Picture>, String>;
+        /// 发流结束标记并抽出全部缓存画面（终结该解码器会话）。
+        fn flush_eos(&mut self) -> Result<Vec<Picture>, String>;
+        /// 取出并清空最近一次记录的解码错误（无错误返回 `None`）。
+        fn take_error(&mut self) -> Option<String>;
+    }
+
+    /// H.264 后端：包一层系统 MFT，NV12 画面转成 BGRA。
+    struct H264GopDecoder {
+        inner: MftDecoder,
+    }
+
+    impl GopDecoder for H264GopDecoder {
+        fn feed(&mut self, frame: &AuFrame) -> Result<Vec<Picture>, String> {
+            // Synthetic monotonically increasing timestamps: the inbox
+            // decoders only use them for B-frame reordering, which the phone
+            // stream does not use.
+            let time = i64::try_from(frame.seq)
+                .map_err(|_| "frame sequence overflow".to_owned())?
+                * 3_000;
+            let pictures = self
+                .inner
+                .decode(&frame.data, time)
+                .map_err(|error| format!("the screenshot decoder failed: {error}"))?;
+            Ok(pictures.iter().map(nv12_picture).collect())
+        }
+
+        fn flush_eos(&mut self) -> Result<Vec<Picture>, String> {
+            // 截图用的 GOP 是完整的一批帧，必须发结束流并抽出解码器缓存的画面；
+            // 只逐帧 ProcessOutput 时，系统 H.264 解码器会把画面攒到结束标记才给出。
+            let pictures = self
+                .inner
+                .finish()
+                .map_err(|error| format!("the screenshot decoder failed: {error}"))?;
+            Ok(pictures.iter().map(nv12_picture).collect())
+        }
+
+        fn take_error(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    /// NV12 画面转成流水线用的 BGRA [`Picture`]。
+    fn nv12_picture(frame: &Nv12Frame) -> Picture {
+        Picture {
+            width: frame.width,
+            height: frame.height,
+            bgra: nv12_to_bgra(frame),
+        }
+    }
+
+    /// HEVC 后端：bundled 纯 Rust 解码器，截图不依赖 Windows 的 HEVC MFT。
+    struct HevcGopDecoder {
+        inner: Decoder,
+        error: Option<String>,
+    }
+
+    impl HevcGopDecoder {
+        /// 抽出当前已完成的全部画面（不发结束标记）。
+        fn pump(&mut self) -> Result<Vec<Picture>, String> {
+            let mut out = Vec::new();
+            while let Some(frame) = self.inner.next_output() {
+                out.push(hevc_picture(&frame)?);
+            }
+            Ok(out)
+        }
+    }
+
+    impl GopDecoder for HevcGopDecoder {
+        fn feed(&mut self, frame: &AuFrame) -> Result<Vec<Picture>, String> {
+            for nal in parse_annex_b(&frame.data) {
+                if let Err(error) = self.inner.decode_nal(&nal) {
+                    self.error = Some(error.to_string());
+                }
+            }
+            self.pump()
+        }
+
+        fn flush_eos(&mut self) -> Result<Vec<Picture>, String> {
+            let mut out = self.pump()?;
+            while let Some(frame) = self.inner.flush() {
+                out.push(hevc_picture(&frame)?);
+            }
+            if let Some(error) = self.inner.next_error() {
+                self.error = Some(error.to_string());
+            }
+            Ok(out)
+        }
+
+        fn take_error(&mut self) -> Option<String> {
+            self.error.take()
+        }
+    }
+
+    /// 一帧 HEVC 画面转成流水线用的 BGRA [`Picture`]。
+    fn hevc_picture(frame: &Frame) -> Result<Picture, String> {
+        let (bgra, width, height) = hevc_frame_to_bgra(frame)?;
+        Ok(Picture {
+            width,
+            height,
+            bgra,
+        })
+    }
+
+    /// 解码器工厂：按当前 GOP（提取序列头）、编码与协商尺寸创建后端。
+    type DecoderFactory = Box<
+        dyn Fn(&[AuFrame], bool, u32, u32) -> Result<Box<dyn GopDecoder>, String> + Send,
+    >;
+
+    /// 真实解码器工厂：H.264 走系统 MFT（需要 GOP 里的序列头），HEVC 走
+    /// bundled 纯 Rust 解码器。
+    fn real_decoder_factory(
         frames: &[AuFrame],
         is_h264: bool,
         width: u32,
         height: u32,
-        pointer: Option<(u32, u32)>,
-    ) -> Result<(Vec<u8>, u32, u32), String> {
-        let Some(last) = frames.last() else {
-            return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
-        };
-        if width == 0 || height == 0 {
-            return Err("stream size is not known yet; try again once streaming starts".to_owned());
-        }
-        let is_h264 = last.is_h264 || is_h264;
-        let (mut bgra, picture_width, picture_height) = if is_h264 {
-            let frame = decode_h264_gop_to_nv12(frames, width, height)?;
-            let bgra = nv12_to_bgra(&frame);
-            (bgra, frame.width, frame.height)
+    ) -> Result<Box<dyn GopDecoder>, String> {
+        if is_h264 {
+            mf_runtime();
+            let sequence_header = h264_sequence_header(frames);
+            let inner = MftDecoder::new(true, width, height, sequence_header.as_deref())
+                .map_err(|error| format!("cannot create the screenshot decoder: {error}"))?;
+            Ok(Box::new(H264GopDecoder { inner }))
         } else {
-            decode_hevc_gop_to_bgra(frames)?
-        };
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            Ok(Box::new(HevcGopDecoder {
+                inner: Decoder::new().with_display_order().with_threads(threads),
+                error: None,
+            }))
+        }
+    }
+
+    /// 最近一次解码画面及其编码产物，供无新帧的重复截图即时复用。
+    struct CachedPicture {
+        /// 画面对应的最新帧序号（帧序号全局递增，不重置）。
+        seq: u64,
+        is_h264: bool,
+        /// 产生该画面时的协商流尺寸（尺寸变化即失效）。
+        stream_size: (u32, u32),
+        width: u32,
+        height: u32,
+        /// 未叠指针的原始画面。
+        bgra: Vec<u8>,
+        /// 上次编码结果与当时的指针位置（指针未变时直接复用）。
+        last_png: Vec<u8>,
+        last_pointer: Option<(u32, u32)>,
+    }
+
+    /// 一次截图渲染结果；`decode_ms`/`encode_ms` 供阶段计时与慢截图日志。
+    #[derive(Debug)]
+    pub struct CaptureRender {
+        /// 编码好的 PNG 字节（已叠指针）。
+        pub png: Vec<u8>,
+        /// 解码画面的实际宽度（像素，对齐裁剪后）。
+        pub width: u32,
+        /// 解码画面的实际高度（像素，对齐裁剪后）。
+        pub height: u32,
+        /// 解码阶段耗时（毫秒；缓存命中为 0）。
+        pub decode_ms: u64,
+        /// 叠层 + 编码阶段耗时（毫秒；指针与上次一致时为 0）。
+        pub encode_ms: u64,
+        /// 是否命中画面缓存（未发生解码）。
+        pub cache_hit: bool,
+    }
+
+    /// 会话级截图解码流水线：常驻增量解码器 + 最近画面缓存。
+    ///
+    /// 每个投屏会话一份（放在 `StreamShared` 的互斥锁后），同一会话的截图
+    /// 在此串行；缓存命中时完全不重解码，新帧只增量喂入。
+    pub struct CapturePipeline {
+        make_decoder: DecoderFactory,
+        decoder: Option<Box<dyn GopDecoder>>,
+        decoder_is_h264: bool,
+        decoder_size: (u32, u32),
+        last_fed_seq: u64,
+        soft_drain_failures: u32,
+        persistence_disabled: bool,
+        cache: Option<CachedPicture>,
+    }
+
+    impl Default for CapturePipeline {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl CapturePipeline {
+        /// 使用真实解码器工厂创建流水线。
+        #[must_use]
+        pub fn new() -> Self {
+            Self::with_factory(Box::new(real_decoder_factory))
+        }
+
+        /// 测试注入：用给定工厂创建流水线。
+        fn with_factory(make_decoder: DecoderFactory) -> Self {
+            Self {
+                make_decoder,
+                decoder: None,
+                decoder_is_h264: false,
+                decoder_size: (0, 0),
+                last_fed_seq: 0,
+                soft_drain_failures: 0,
+                persistence_disabled: false,
+                cache: None,
+            }
+        }
+
+        /// 从当前 GOP 取最新画面并编码 PNG；`pointer` 叠加指针箭头。
+        ///
+        /// `width`/`height` 是协商流尺寸（解码器需要的上端输入），返回尺寸
+        /// 是解码画面的实际尺寸（对齐裁剪后）。
+        pub fn capture_png(
+            &mut self,
+            frames: &[AuFrame],
+            is_h264: bool,
+            width: u32,
+            height: u32,
+            pointer: Option<(u32, u32)>,
+        ) -> Result<CaptureRender, String> {
+            let Some(last) = frames.last() else {
+                return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
+            };
+            if width == 0 || height == 0 {
+                return Err("stream size is not known yet; try again once streaming starts".to_owned());
+            }
+            let is_h264 = last.is_h264 || is_h264;
+            let newest = last.seq;
+            // 画面缓存命中：投屏流没有新帧时完全不重解码；指针未变时连
+            // 编码也复用上次的 PNG。
+            if self.cache.as_ref().is_some_and(|cached| {
+                cached.seq == newest
+                    && cached.is_h264 == is_h264
+                    && cached.stream_size == (width, height)
+            }) {
+                let cached = self.cache.as_mut().expect("cache checked above");
+                let (png, encode_ms) = compose_png(cached, pointer)?;
+                return Ok(CaptureRender {
+                    png,
+                    width: cached.width,
+                    height: cached.height,
+                    decode_ms: 0,
+                    encode_ms,
+                    cache_hit: true,
+                });
+            }
+            let decode_started = Instant::now();
+            let mut pictures = self.decode_newest(frames, is_h264, width, height)?;
+            let decode_ms = elapsed_ms(decode_started);
+            let Some(picture) = pictures.pop() else {
+                // decode_newest 的两条路径都以「无产出即报错」收尾，这里只是防御。
+                return Err("the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay".to_owned());
+            };
+            let (picture_width, picture_height) = (picture.width, picture.height);
+            let mut cached = CachedPicture {
+                seq: newest,
+                is_h264,
+                stream_size: (width, height),
+                width: picture.width,
+                height: picture.height,
+                bgra: picture.bgra,
+                last_png: Vec::new(),
+                last_pointer: None,
+            };
+            let (png, encode_ms) = compose_png(&mut cached, pointer)?;
+            self.cache = Some(cached);
+            Ok(CaptureRender {
+                png,
+                width: picture_width,
+                height: picture_height,
+                decode_ms,
+                encode_ms,
+                cache_hit: false,
+            })
+        }
+
+        /// 取最新画面：优先常驻解码器增量续帧 + 软排水；序号断档、编码或
+        /// 尺寸变化时重建解码器；软排水连续无产出则粘性停用常驻，改走
+        /// 整段解码兜底（画面缓存仍然生效）。
+        fn decode_newest(
+            &mut self,
+            frames: &[AuFrame],
+            is_h264: bool,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<Picture>, String> {
+            if !self.persistence_disabled {
+                let stale = match &self.decoder {
+                    None => true,
+                    Some(_) => self.decoder_is_h264 != is_h264 || self.decoder_size != (width, height),
+                };
+                // 帧序号断档说明环被 IDR 清空或逐出跳过了未解码帧，必须重建。
+                let gapped = self.last_fed_seq != 0
+                    && frames.first().is_some_and(|frame| frame.seq > self.last_fed_seq + 1);
+                if stale || gapped {
+                    self.decoder = Some((self.make_decoder)(frames, is_h264, width, height)?);
+                    self.decoder_is_h264 = is_h264;
+                    self.decoder_size = (width, height);
+                    self.last_fed_seq = 0;
+                }
+                let mut pictures = Vec::new();
+                let fed_upto = self.last_fed_seq;
+                let decoder = self.decoder.as_mut().expect("decoder rebuilt above");
+                for frame in frames.iter().filter(|frame| frame.seq > fed_upto) {
+                    pictures.extend(decoder.feed(frame)?);
+                    self.last_fed_seq = frame.seq;
+                }
+                if !pictures.is_empty() {
+                    self.soft_drain_failures = 0;
+                    return Ok(pictures);
+                }
+                // 软排水无产出：系统解码器可能把画面攒到流结束标记才给出，
+                // 连续两次即确认该后端不支持常驻增量，粘性停用。
+                self.soft_drain_failures += 1;
+                if self.soft_drain_failures >= SOFT_DRAIN_FAILURE_LIMIT {
+                    self.persistence_disabled = true;
+                }
+            }
+            self.decode_full(frames, is_h264, width, height)
+        }
+
+        /// 整段解码兜底：新建解码器喂入全部帧，无产出时发流结束标记强制抽出。
+        fn decode_full(
+            &mut self,
+            frames: &[AuFrame],
+            is_h264: bool,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<Picture>, String> {
+            let mut decoder = (self.make_decoder)(frames, is_h264, width, height)?;
+            let mut pictures = Vec::new();
+            for frame in frames {
+                pictures.extend(decoder.feed(frame)?);
+            }
+            if pictures.is_empty() {
+                pictures = decoder.flush_eos()?;
+            }
+            if pictures.is_empty() {
+                return Err(match decoder.take_error() {
+                    Some(error) => format!("the screenshot decoder failed: {error}"),
+                    None => "the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay".to_owned(),
+                });
+            }
+            Ok(pictures)
+        }
+    }
+
+    /// 由缓存画面合成 PNG：指针与上次一致时直接复用编码结果；否则克隆
+    /// 原始画面重绘叠层并重新编码（不动已缓存的原始画面）。
+    fn compose_png(
+        cached: &mut CachedPicture,
+        pointer: Option<(u32, u32)>,
+    ) -> Result<(Vec<u8>, u64), String> {
+        if cached.last_pointer == pointer && !cached.last_png.is_empty() {
+            return Ok((cached.last_png.clone(), 0));
+        }
+        let started = Instant::now();
+        let mut bgra = cached.bgra.clone();
         if let Some((x, y)) = pointer {
             super::draw_pointer_bgra(
                 &mut bgra,
-                picture_width,
-                picture_height,
+                cached.width,
+                cached.height,
                 x,
                 y,
-                super::pointer_size_for(picture_height),
+                super::pointer_size_for(cached.height),
             );
         }
-        let png = encode_png_bytes(&bgra, picture_width, picture_height)?;
-        Ok((png, picture_width, picture_height))
+        let png = encode_png_bytes(&bgra, cached.width, cached.height)?;
+        let returned = png.clone();
+        cached.last_png = png;
+        cached.last_pointer = pointer;
+        Ok((returned, elapsed_ms(started)))
+    }
+
+    /// 毫秒级耗时（溢出时封顶）。
+    fn elapsed_ms(started: Instant) -> u64 {
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// 从 Annex-B 帧里提取第一组 SPS/PPS，作为解码器输入类型的序列头。
@@ -314,83 +655,8 @@ pub mod platform {
         Some(header)
     }
 
-    /// Decodes an H.264 GOP through the inbox Media Foundation decoder MFT.
-    fn decode_h264_gop_to_nv12(
-        frames: &[AuFrame],
-        width: u32,
-        height: u32,
-    ) -> Result<Nv12Frame, String> {
-        mf_runtime();
-        let sequence_header = h264_sequence_header(frames);
-        let mut decoder = MftDecoder::new(true, width, height, sequence_header.as_deref())
-            .map_err(|error| format!("cannot create the screenshot decoder: {error}"))?;
-        let mut newest: Option<Nv12Frame> = None;
-        for frame in frames {
-            // Synthetic monotonically increasing timestamps: the inbox
-            // decoders only use them for B-frame reordering, which the phone
-            // stream does not use.
-            let time = i64::try_from(frame.seq)
-                .map_err(|_| "frame sequence overflow".to_owned())?
-                * 3_000;
-            let pictures = decoder
-                .decode(&frame.data, time)
-                .map_err(|error| format!("the screenshot decoder failed: {error}"))?;
-            for picture in pictures {
-                newest = Some(picture);
-            }
-        }
-        // 截图用的 GOP 是完整的一批帧，必须发结束流并抽出解码器缓存的画面；
-        // 只逐帧 ProcessOutput 时，系统 H.264 解码器会把画面攒到结束标记才给出。
-        for picture in decoder
-            .finish()
-            .map_err(|error| format!("the screenshot decoder failed: {error}"))?
-        {
-            newest = Some(picture);
-        }
-        newest.ok_or_else(|| {
-            "the decoder produced no picture; dump the GOP as .h264 and inspect it with ffplay"
-                .to_owned()
-        })
-    }
-
-    /// Decodes an HEVC GOP with the bundled pure-Rust decoder, so screenshots
-    /// do not depend on a Windows HEVC decoder MFT or store extension.
-    fn decode_hevc_gop_to_bgra(frames: &[AuFrame]) -> Result<(Vec<u8>, u32, u32), String> {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let mut decoder = Decoder::new().with_display_order().with_threads(threads);
-        let mut newest: Option<Frame> = None;
-        let mut decode_error: Option<String> = None;
-        for frame in frames {
-            for nal in parse_annex_b(&frame.data) {
-                if let Err(error) = decoder.decode_nal(&nal) {
-                    decode_error = Some(error.to_string());
-                }
-            }
-            while let Some(picture) = decoder.next_output() {
-                newest = Some(picture);
-            }
-        }
-        while let Some(picture) = decoder.flush() {
-            newest = Some(picture);
-        }
-        if let Some(error) = decoder.next_error() {
-            decode_error = Some(error.to_string());
-        }
-        let Some(frame) = newest else {
-            return Err(match decode_error {
-                Some(error) => format!("the screenshot decoder failed: {error}"),
-                None => {
-                    "the decoder produced no picture; dump the GOP as .hevc and inspect it with ffplay"
-                        .to_owned()
-                }
-            });
-        };
-        let bgra = hevc_frame_to_bgra(&frame)?;
-        Ok((bgra, frame.width, frame.height))
-    }
-
-    /// Converts one decoded HEVC frame to packed BGRA.
-    fn hevc_frame_to_bgra(frame: &Frame) -> Result<Vec<u8>, String> {
+    /// Decodes an HEVC frame to packed BGRA (width/height come from the frame).
+    fn hevc_frame_to_bgra(frame: &Frame) -> Result<(Vec<u8>, u32, u32), String> {
         let width = frame.width as usize;
         let height = frame.height as usize;
         if width == 0 || height == 0 {
@@ -406,14 +672,15 @@ pub mod platform {
                 Some(hevc_plane_to_8bit(&frame.v, shift)),
             )
         };
-        yuv_planes_to_bgra(
+        let bgra = yuv_planes_to_bgra(
             &y_plane,
             u_plane.as_deref(),
             v_plane.as_deref(),
             width,
             height,
             frame.chroma_format_idc,
-        )
+        )?;
+        Ok((bgra, frame.width, frame.height))
     }
 
     /// Scales a 10/12-bit plane down to 8 bits; 8-bit planes pass through.
@@ -506,6 +773,12 @@ pub mod platform {
         /// Whether the MFT allocates its own output samples.
         provides_samples: bool,
     }
+
+    // SAFETY: IMFTransform 是 COM 接口指针，进程已按 MTA
+    // （COINIT_MULTITHREADED）初始化，接口在多线程单元内可跨线程调用；
+    // 常驻解码器又由 `CapturePipeline` 外层互斥锁保证同一时刻只有一个
+    // 线程使用，因此把 MftDecoder 移入锁内是安全的。
+    unsafe impl Send for MftDecoder {}
 
     impl MftDecoder {
         /// Creates a system-memory decoder MFT for `codec` at the given size.
@@ -988,8 +1261,200 @@ pub mod platform {
             pts_90khz: None,
             recv_mono_ms: 0,
         };
-        let error = decode_hevc_gop_to_bgra(&[frame]).unwrap_err();
+        let error = CapturePipeline::new()
+            .capture_png(&[frame], false, 100, 100, None)
+            .unwrap_err();
         assert!(error.contains("no picture"), "{error}");
+    }
+
+    // —— 假解码后端：只记录行为并产出固定灰图，验证续帧 / 重建 / 缓存规则 ——
+
+    type FedLog = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
+    type FactoryLogRef = std::sync::Arc<std::sync::Mutex<FactoryLog>>;
+
+    /// 假解码器：记录喂入的帧序号；`emit_on_feed` 模拟「软排水即出画」的
+    /// 后端（真 HEVC），关闭时只有 `flush_eos` 才出画（真系统 H.264 MFT）。
+    struct FakeDecoder {
+        id: u64,
+        emit_on_feed: bool,
+        fed_log: FedLog,
+        flushed: bool,
+    }
+
+    impl GopDecoder for FakeDecoder {
+        fn feed(&mut self, frame: &AuFrame) -> Result<Vec<Picture>, String> {
+            self.fed_log
+                .lock()
+                .expect("fed log")
+                .push((self.id, frame.seq));
+            Ok(if self.emit_on_feed {
+                vec![grey_picture()]
+            } else {
+                Vec::new()
+            })
+        }
+
+        fn flush_eos(&mut self) -> Result<Vec<Picture>, String> {
+            if self.flushed {
+                return Ok(Vec::new());
+            }
+            self.flushed = true;
+            Ok(vec![grey_picture()])
+        }
+
+        fn take_error(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    fn grey_picture() -> Picture {
+        Picture {
+            width: 4,
+            height: 4,
+            bgra: vec![10_u8; 4 * 4 * 4],
+        }
+    }
+
+    #[derive(Default)]
+    struct FactoryLog {
+        builds: usize,
+        next_id: u64,
+        emit_on_feed: bool,
+        last_key: Option<(bool, u32, u32)>,
+        fed_log: FedLog,
+    }
+
+    /// 组装被测流水线与其工厂记录。
+    fn fake_pipeline(emit_on_feed: bool) -> (CapturePipeline, FactoryLogRef) {
+        let log: FactoryLogRef = std::sync::Arc::new(std::sync::Mutex::new(FactoryLog {
+            emit_on_feed,
+            ..Default::default()
+        }));
+        let make_decoder: DecoderFactory = {
+            let log = std::sync::Arc::clone(&log);
+            Box::new(
+                move |_frames: &[AuFrame], is_h264: bool, width: u32, height: u32| {
+                    let mut state = log.lock().expect("factory log");
+                    state.builds += 1;
+                    state.next_id += 1;
+                    state.last_key = Some((is_h264, width, height));
+                    Ok(Box::new(FakeDecoder {
+                        id: state.next_id,
+                        emit_on_feed: state.emit_on_feed,
+                        fed_log: std::sync::Arc::clone(&state.fed_log),
+                        flushed: false,
+                    }) as Box<dyn GopDecoder>)
+                },
+            )
+        };
+        (CapturePipeline::with_factory(make_decoder), log)
+    }
+
+    /// 读取喂帧记录（decoder id, frame seq）的便捷快照。
+    fn fed(fed_log: &FedLog) -> Vec<(u64, u64)> {
+        fed_log.lock().expect("fed log").clone()
+    }
+
+    fn au(seq: u64, keyframe: bool, is_h264: bool) -> AuFrame {
+        AuFrame {
+            seq,
+            is_h264,
+            keyframe,
+            data: Vec::new(),
+            pts_90khz: None,
+            recv_mono_ms: 0,
+        }
+    }
+
+    /// 一个从 `seq` 起的 GOP：首帧关键帧。
+    fn gop(start: u64, count: u64) -> Vec<AuFrame> {
+        (start..start + count)
+            .map(|seq| au(seq, seq == start, true))
+            .collect()
+    }
+
+    #[test]
+    fn repeat_capture_without_new_frames_hits_the_picture_cache() {
+        let (mut pipeline, log) = fake_pipeline(true);
+        let frames = gop(1, 3);
+        let first = pipeline.capture_png(&frames, true, 100, 100, None).unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(log.lock().expect("log").builds, 1);
+        // 无新帧的重复截图：不重建解码器、不补喂帧、命中缓存。
+        let second = pipeline.capture_png(&frames, true, 100, 100, None).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.decode_ms, 0);
+        let state = log.lock().expect("log");
+        assert_eq!(state.builds, 1);
+        assert_eq!(fed(&state.fed_log).len(), 3);
+        drop(state);
+        // 指针变化也只重绘编码，不触发解码。
+        let moved = pipeline
+            .capture_png(&frames, true, 100, 100, Some((2, 2)))
+            .unwrap();
+        assert!(moved.cache_hit);
+        assert_eq!(log.lock().expect("log").builds, 1);
+    }
+
+    #[test]
+    fn new_frames_feed_incrementally_into_the_same_decoder() {
+        let (mut pipeline, log) = fake_pipeline(true);
+        pipeline.capture_png(&gop(1, 3), true, 100, 100, None).unwrap();
+        pipeline
+            .capture_png(&gop(1, 5), true, 100, 100, None)
+            .unwrap();
+        let state = log.lock().expect("log");
+        assert_eq!(state.builds, 1);
+        assert_eq!(fed(&state.fed_log), vec![(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]);
+    }
+
+    #[test]
+    fn sequence_gap_rebuilds_from_the_new_idr() {
+        let (mut pipeline, log) = fake_pipeline(true);
+        pipeline.capture_png(&gop(1, 3), true, 100, 100, None).unwrap();
+        // 环被新 IDR 清空且序号断档：重建解码器并整段喂入新 GOP。
+        pipeline.capture_png(&gop(10, 2), true, 100, 100, None).unwrap();
+        let state = log.lock().expect("log");
+        assert_eq!(state.builds, 2);
+        assert_eq!(fed(&state.fed_log), vec![(1, 1), (1, 2), (1, 3), (2, 10), (2, 11)]);
+    }
+
+    #[test]
+    fn size_or_codec_change_rebuilds_the_decoder() {
+        let (mut pipeline, log) = fake_pipeline(true);
+        pipeline.capture_png(&gop(1, 3), true, 100, 100, None).unwrap();
+        // 协商尺寸变化：即便帧序号连续也重建。
+        pipeline.capture_png(&gop(1, 3), true, 200, 100, None).unwrap();
+        assert_eq!(log.lock().expect("log").builds, 2);
+        // 编码切换（帧携带 HEVC 标记）：同样重建。
+        let hevc = vec![au(4, true, false), au(5, false, false)];
+        pipeline.capture_png(&hevc, false, 200, 100, None).unwrap();
+        let state = log.lock().expect("log");
+        assert_eq!(state.builds, 3);
+        assert_eq!(state.last_key, Some((false, 200, 100)));
+    }
+
+    #[test]
+    fn soft_drain_failures_fall_back_then_disable_persistence() {
+        // emit_on_feed=false：模拟系统 H.264 MFT「软排水无产出，EOS 才出画」。
+        let (mut pipeline, log) = fake_pipeline(false);
+        pipeline.capture_png(&gop(1, 3), true, 100, 100, None).unwrap();
+        // 第一次：常驻解码器建立并喂帧（无产出）→ 兜底整段解码。
+        assert_eq!(log.lock().expect("log").builds, 2);
+        pipeline
+            .capture_png(&gop(1, 4), true, 100, 100, None)
+            .unwrap();
+        // 第二次：软排水仍无产出 → 达到容忍次数，粘性停用常驻。
+        assert_eq!(log.lock().expect("log").builds, 3);
+        pipeline
+            .capture_png(&gop(1, 5), true, 100, 100, None)
+            .unwrap();
+        // 之后每次截图只走整段解码兜底，不再白喂常驻解码器。
+        assert_eq!(log.lock().expect("log").builds, 4);
+        pipeline
+            .capture_png(&gop(1, 6), true, 100, 100, None)
+            .unwrap();
+        assert_eq!(log.lock().expect("log").builds, 5);
     }
 
     #[test]
@@ -1042,31 +1507,40 @@ pub mod platform {
 #[cfg(not(windows))]
 /// Windows-only screenshot decoding; other platforms report the gap.
 pub mod platform {
-    use std::path::Path;
-
     use crate::mirror_serve::AuFrame;
 
-    /// Screenshots need a decoder for the phone's H.264/HEVC stream; the
-    /// Windows Media Foundation implementation is the only one so far.
-    pub fn decode_gop_to_png(
-        _frames: &[AuFrame],
-        _is_h264: bool,
-        _width: u32,
-        _height: u32,
-        _out: &Path,
-    ) -> Result<(), String> {
-        Err("PNG screenshots are Windows-only for now; dump the GOP as .h264 instead".to_owned())
+    /// 一次截图渲染结果（与 Windows 实现同形）。
+    pub struct CaptureRender {
+        pub png: Vec<u8>,
+        pub width: u32,
+        pub height: u32,
+        pub decode_ms: u64,
+        pub encode_ms: u64,
+        /// 是否命中画面缓存（未发生解码）。
+        pub cache_hit: bool,
     }
 
-    /// PNG bytes variant of [`decode_gop_to_png`]; Windows-only as well.
-    pub fn decode_gop_to_png_bytes(
-        _frames: &[AuFrame],
-        _is_h264: bool,
-        _width: u32,
-        _height: u32,
-        _pointer: Option<(u32, u32)>,
-    ) -> Result<(Vec<u8>, u32, u32), String> {
-        Err("PNG screenshots are Windows-only for now; dump the GOP as .h264 instead".to_owned())
+    /// 会话级截图解码流水线：非 Windows 平台暂无解码实现，恒报错。
+    pub struct CapturePipeline;
+
+    impl CapturePipeline {
+        /// Creates the pipeline (no decoding available on this platform).
+        pub fn new() -> Self {
+            Self
+        }
+
+        /// Screenshots need a decoder for the phone's H.264/HEVC stream; the
+        /// Windows Media Foundation implementation is the only one so far.
+        pub fn capture_png(
+            &mut self,
+            _frames: &[AuFrame],
+            _is_h264: bool,
+            _width: u32,
+            _height: u32,
+            _pointer: Option<(u32, u32)>,
+        ) -> Result<CaptureRender, String> {
+            Err("PNG screenshots are Windows-only for now; dump the GOP as .h264 instead".to_owned())
+        }
     }
 }
 

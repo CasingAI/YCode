@@ -319,6 +319,9 @@ pub struct StreamShared {
     telemetry: Mutex<StreamTelemetry>,
     /// Watcher 在缺少关键帧时请求控制循环向手机要一个 IDR。
     keyframe_requested: AtomicBool,
+    /// 会话级截图解码流水线（常驻解码器 + 画面缓存）；解码在此串行，
+    /// 不与帧环锁叠加，等待/解码期间新帧照常入环。
+    capture_pipeline: Mutex<crate::mirror_screenshot::platform::CapturePipeline>,
     settle_margin_ms: i64,
 }
 
@@ -346,6 +349,7 @@ impl StreamShared {
             offsets: Mutex::new(VecDeque::new()),
             telemetry: Mutex::new(StreamTelemetry::default()),
             keyframe_requested: AtomicBool::new(false),
+            capture_pipeline: Mutex::new(crate::mirror_screenshot::platform::CapturePipeline::new()),
             settle_margin_ms: SETTLE_MARGIN_MS,
         }
     }
@@ -3109,6 +3113,7 @@ fn handle_command(
                             "out": out.to_string_lossy(),
                             "width": capture.width,
                             "height": capture.height,
+                            "duration_ms": capture.duration_ms,
                         }),
                         Err(error) => json!({
                             "ok": false,
@@ -3545,6 +3550,30 @@ struct WfdCapture {
     height: u32,
     pts_90k: Option<u64>,
     fresh: bool,
+    /// 从进入本函数到 PNG 就绪的总耗时（毫秒），随回复透出。
+    duration_ms: u64,
+}
+
+/// 慢截图阈值：超过该耗时的截图追加到 `mirror-capture.log`（mcl 日志同目录）。
+const SLOW_CAPTURE_LOG_MS: u64 = 1_500;
+
+/// mcl 日志目录：`MCL_LOG_DIR` 优先，其次 Windows 本地应用数据目录，最后
+/// 回落用户主目录下的 `Library/Logs/mcl`（macOS 约定）。`mirror-capture.log`
+/// 与 `mcl.log` 同目录；服务安装模块的 `log_path()` 也基于此。
+#[must_use]
+pub fn log_dir() -> std::path::PathBuf {
+    if let Some(directory) = std::env::var_os("MCL_LOG_DIR") {
+        return std::path::PathBuf::from(directory);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local).join("mcl");
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
+        .join("Library")
+        .join("Logs")
+        .join("mcl")
 }
 
 fn wfd_capture_png(
@@ -3554,7 +3583,10 @@ fn wfd_capture_png(
     timeout_ms: u64,
     pointer: bool,
 ) -> Result<WfdCapture, String> {
+    let started = Instant::now();
+    let wait_started = Instant::now();
     let (frames, target_pts, fresh) = shared.wait_gop_capture(barrier_90k, timeout_ms)?;
+    let wait_ms = elapsed_ms(wait_started);
     let (meta, _, _) = shared.stats();
     if meta.width == 0 || meta.height == 0 {
         return Err("mirror stream resolution is not negotiated yet".to_owned());
@@ -3569,21 +3601,77 @@ fn wfd_capture_png(
     } else {
         None
     };
-    let (png, width, height) = crate::mirror_screenshot::platform::decode_gop_to_png_bytes(
-        &frames,
-        is_h264,
-        meta.width,
-        meta.height,
-        pointer_position,
-    )?;
-    let pts_90k = target_pts.or_else(|| frames.last().and_then(|frame| frame.pts_90khz));
-    Ok(WfdCapture {
-        png,
-        width,
-        height,
-        pts_90k,
+    // 解码经会话级流水线串行：缓存命中时不重解码，新帧只增量喂入；
+    // 不持有帧环锁与控制锁，其他客户端的等待与状态查询不受阻塞。
+    let render = {
+        let mut pipeline = shared
+            .capture_pipeline
+            .lock()
+            .expect("capture pipeline mutex");
+        pipeline.capture_png(&frames, is_h264, meta.width, meta.height, pointer_position)?
+    };
+    let duration = elapsed_ms(started);
+    let capture = WfdCapture {
+        png: render.png,
+        width: render.width,
+        height: render.height,
+        pts_90k: target_pts.or_else(|| frames.last().and_then(|frame| frame.pts_90khz)),
         fresh,
-    })
+        duration_ms: duration,
+    };
+    log_slow_capture(
+        &capture,
+        wait_ms,
+        render.decode_ms,
+        render.encode_ms,
+        render.cache_hit,
+        frames.len(),
+        pointer_position.is_some(),
+    );
+    Ok(capture)
+}
+
+/// 毫秒级耗时（溢出时封顶）。
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 超过 [`SLOW_CAPTURE_LOG_MS`] 的截图在 mcl 日志同目录的
+/// `mirror-capture.log` 追加一行最小记录（各阶段耗时、fresh、帧数、尺寸、
+/// 是否命中画面缓存），便于定位慢截图；写入失败静默忽略，不影响截图。
+fn log_slow_capture(
+    capture: &WfdCapture,
+    wait_ms: u64,
+    decode_ms: u64,
+    encode_ms: u64,
+    cache_hit: bool,
+    frame_count: usize,
+    pointer: bool,
+) {
+    if capture.duration_ms <= SLOW_CAPTURE_LOG_MS {
+        return;
+    }
+    let path = log_dir().join("mirror-capture.log");
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    let line = format!(
+        "{unix_ms} total={}ms wait={}ms decode={}ms encode={}ms cache={} fresh={} frames={frame_count} {}x{} png={}B pointer={pointer}\n",
+        capture.duration_ms,
+        wait_ms,
+        decode_ms,
+        encode_ms,
+        if cache_hit { "hit" } else { "miss" },
+        capture.fresh,
+        capture.width,
+        capture.height,
+        capture.png.len(),
+    );
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
 }
 
 /// 投屏协商尺寸是 AI 坐标唯一基准：优先最近一次 Streaming 事件上报的
@@ -3627,6 +3715,7 @@ fn capture_reply(
             "height": capture.height,
             "pts_90k": capture.pts_90k,
             "fresh": capture.fresh,
+            "duration_ms": capture.duration_ms,
         }),
         Err(error) => json!({"ok": false, "error": error}),
     }

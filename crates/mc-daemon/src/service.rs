@@ -19,6 +19,7 @@ pub use mc_daemon::{AUTOSTART_VALUE, RUN_KEY};
 
 /// The user's home directory (`$HOME`, falling back to `%USERPROFILE%` on
 /// Windows), or the current directory when it is unknown.
+#[cfg(unix)]
 #[must_use]
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -38,21 +39,13 @@ pub fn agent_path() -> PathBuf {
 
 /// Path of the daemon log file.
 ///
-/// `MCL_LOG_DIR` relocates it, which lets a checkout run the service without
-/// writing into the user's real log directory.
+/// The directory logic lives in the library (`mirror_serve::log_dir`) so the
+/// in-library slow-capture log lands next to this file; `MCL_LOG_DIR`
+/// relocates both, which lets a checkout run the service without writing into
+/// the user's real log directory.
 #[must_use]
 pub fn log_path() -> PathBuf {
-    if let Some(directory) = std::env::var_os("MCL_LOG_DIR") {
-        return PathBuf::from(directory).join("mcl.log");
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("mcl").join("mcl.log");
-    }
-    home_dir()
-        .join("Library")
-        .join("Logs")
-        .join("mcl")
-        .join("mcl.log")
+    mc_daemon::mirror_serve::log_dir().join("mcl.log")
 }
 
 /// Renders the autostart command line stored in the Run key (Windows).
