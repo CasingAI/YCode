@@ -30,10 +30,8 @@ hmac.workspace = true
 ring.workspace = true
 signal-hook.workspace = true
 tempfile = "3"
-# 原始画面 PNG 编码与指针叠层跨平台通用。
+# 投屏流 GOP 解码 PNG 编码与指针叠层跨平台通用。
 image = { version = "0.25", default-features = false, features = ["png"] }
-# 手机原始画面 zlib 无损解压（原始像素逐字节还原）。
-flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Software screenshot decoding for the mirror-serve `screenshot` command.

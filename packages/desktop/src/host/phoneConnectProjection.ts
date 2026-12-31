@@ -80,7 +80,8 @@ export function parseStreamConfigReply(
     effective: raw.effective === true,
     applying: raw.applying === true,
     error: typeof raw.error === "string" ? raw.error : null,
-    source: raw.source === "companion" ? "companion" : "wfd",
+    // 画面只有投屏一路，daemon 恒回报 "wfd"。
+    source: "wfd",
   };
 }
 

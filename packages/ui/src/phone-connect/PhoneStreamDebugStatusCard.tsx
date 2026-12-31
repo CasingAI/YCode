@@ -26,6 +26,26 @@ export function PhoneStreamDebugStatusCard({
       : intl.formatMessage({ id: "phoneStreamDebug.codec.auto" });
   const actual = configStatus?.actual;
   const measured = configStatus?.measured;
+  const targetText =
+    target.width === 0 && target.height === 0
+      ? intl.formatMessage(
+          { id: "phoneStreamDebug.targetFollow" },
+          {
+            codec: codecLabel(target.codec),
+            fps: target.fps,
+            bitrate: targetBitrate,
+          },
+        )
+      : intl.formatMessage(
+          { id: "phoneStreamDebug.targetValue" },
+          {
+            width: target.width,
+            height: target.height,
+            codec: codecLabel(target.codec),
+            fps: target.fps,
+            bitrate: targetBitrate,
+          },
+        );
   const actualText = actual
     ? intl.formatMessage(
         { id: "phoneStreamDebug.actualValue" },
@@ -52,18 +72,7 @@ export function PhoneStreamDebugStatusCard({
         <span className="w-14 shrink-0 text-foreground-subtlest">
           {intl.formatMessage({ id: "phoneStreamDebug.targetLabel" })}
         </span>
-        <span className="min-w-0 break-words text-foreground">
-          {intl.formatMessage(
-            { id: "phoneStreamDebug.targetValue" },
-            {
-              width: target.width,
-              height: target.height,
-              codec: codecLabel(target.codec),
-              fps: target.fps,
-              bitrate: targetBitrate,
-            },
-          )}
-        </span>
+        <span className="min-w-0 break-words text-foreground">{targetText}</span>
       </div>
       <div className="flex items-start gap-2">
         <span className="w-14 shrink-0 text-foreground-subtlest">

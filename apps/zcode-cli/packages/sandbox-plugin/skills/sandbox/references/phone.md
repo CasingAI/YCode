@@ -56,7 +56,7 @@ const cleared = await Phone.clearNotifications({ scope: "key", key: notification
 
 ## Installing the companion app on a new phone
 
-A new phone can be connected before「YCode 互联」is installed: discovery, mirroring, input injection and (on Windows) mirror-stream screenshots work without it. Only raw native-resolution captures, `startApp`, `recentApps`, settings, notifications and wake-up need the paired companion app. Install it yourself with the phone's mirror + input injection:
+A new phone can be connected before「YCode 互联」is installed: discovery, mirroring, input injection and (on Windows) mirror-stream screenshots work without it. Only `startApp`, `recentApps`, settings, notifications and wake-up need the paired companion app. Install it yourself with the phone's mirror + input injection:
 
 ```js
 const { url } = await Phone.installServer(); // e.g. http://192.168.1.20:53412/phonekeeper/
@@ -67,9 +67,9 @@ const { url } = await Phone.installServer(); // e.g. http://192.168.1.20:53412/p
 3. `typeText(url)` + `pressKey("enter")` and confirm the「YCode 互联」install page opens.
 4. Tap the download button（「下载安装包」）, confirm the download, allow unknown-source installation if asked, and install the APK.
 5. Return to the browser page (or switch back with `nav("recents")`) and tap「完成配对」. It opens `ycode-phonekeeper://pair?key=…` in「YCode 互联」and writes the pairing key. Never print, copy, or inspect the `key` parameter; you only need `url`.
-6. In「YCode 互联」open the「权限」page and enable all listed items: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. Allow screen recording / MediaProjection when prompted. The page shows「权限已齐全」when done.
+6. In「YCode 互联」open the「权限」page and enable all listed items: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. The page shows「权限已齐全」when done.
 7. If a mostly black screen with the faint hint「现在处在屏保模式」appears, tap anywhere to exit it.
-8. Verify `screenshot()` / `getSettings()` now work through the companion app and continue the task.
+8. Verify `screenshot()` still works and `getSettings()` now returns the phone's settings, then continue the task.
 
 Common blockers: browser welcome/consent page (dismiss), download confirmation dialog, unknown-source authorization, installer「完成」button, pairing button not opening the app (open「YCode 互联」manually and check「配对」), and the 15-second idle screensaver (tap to exit). The same `url` stays valid for the process lifetime.
 
@@ -92,11 +92,11 @@ The companion app「YCode 互联」owns a JSON settings file on the phone. `awai
 | `screensaver.brightnessPercent` | integer 0–100 | `6` | Screensaver brightness percentage |
 | `screensaver.showHint` | boolean | `true` | Show a faint grey "现在处在屏保模式" hint that moves to a random position every 5 seconds (`false` = pure black) |
 
-Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. Screenshots, raw captures, and future internal audio capture are unaffected. The screensaver only appears when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it, and during the screensaver a screenshot shows a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`. The user can edit the same settings with graphical controls in the phone app (the screensaver page includes an immediate preview button); neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
+Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. The mirrored picture and screenshots are unaffected. The screensaver only appears when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it, and during the screensaver a screenshot shows a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`. The user can edit the same settings with graphical controls in the phone app (the screensaver page includes an immediate preview button); neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
 
 ### Images
 
-`image` is a `TinyImage` instance built from the raw PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's native display resolution; run `await image.ocr()` / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)` (at most 4 images per eval):
+`image` is a `TinyImage` instance built from the decoded mirror-stream PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's negotiated mirror resolution; run `await image.ocr()` / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)` (at most 4 images per eval):
 
 ```js
 const { image, position } = await phone.movePointer(540, 1200);
@@ -116,13 +116,13 @@ if (before.text.includes("目标")) hits.push({ box: before.lines[0].box });
 return hits;
 ```
 
-OCR line boxes are in phone display pixels relative to the original capture (not preview-stream resolution). Capture again after actions; OCR does not change the control lease or pointer handles.
+OCR line boxes are in mirror-stream pixels relative to the returned capture. Capture again after actions; OCR does not change the control lease or pointer handles.
 
 ### Freshness
 
 `fresh` tells you how the result image was obtained:
 
-- `true`: a frame at or after the input barrier was decoded.
+- `true`: no barrier was given, or a frame at or after the input barrier was decoded.
 - `false`: waiting timed out; the latest available frame was returned.
 
 If `fresh` is `false` closely after an input, capture again with `screenshot()` or the next action instead of assuming the effect is visible.

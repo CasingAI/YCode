@@ -15,9 +15,9 @@
 - 目标手机为小米 HyperOS，需登录与桌面相同的小米账号、开启互联/跨屏协作、与电脑同网。
 - 允许在手机上安装配套 APK「YCode 互联」（源码 `apps/phonekeeper/`）：首次安装后打开 App 自动检测并引导开启权限；权限齐全后屏幕亮灭遵循系统规则：按电源键息屏后保持熄灭、未插电息屏不自动点亮；插电且无触控达到系统屏幕超时后进入纯黑屏保（轻触退出、不弹锁屏），屏保期间按电源键或拔电立即退出并保持熄灭；投屏/协同期间不自动点亮或常亮当前应用，用户或 AI 明确发起投屏连接时经受认证的唤醒命令显式唤醒，设备列表查询、后台探测和预览轮询不会点亮屏幕；重启后保活，后续不再需要 ADB 自动唤醒手机。配套 APK 同时提供受认证的拉起应用命令与显式唤醒命令（TCP 45879，密钥由桌面身份证书包派生并在首次安装时经 ADB 配对）：拉起应用用于在手机主画面启动任意已安装应用，未配对、未安装或无启动入口时拒绝；显式唤醒只退出屏保、刷新活动计时并仅在熄屏时短暂点亮屏幕，不启动或切换应用。
 - AI 接管时配套 APK 按手机端设置自动降低屏幕亮度并把全部声音调到设定值，AI 接管结束、超时或服务销毁后恢复原值；手机端设置 JSON 由配套 APK 唯一持有，沙盒通过 `Phone.getSettings()` / `Phone.updateSettings(patch)` 读取与提交部分修改，daemon 校验控制权持有者后经配对签名命令转发且不缓存；详细规则见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
-- 配套 APK 还提供独立认证的原始画面服务（TCP 45881，同一配对密钥）：`SIZE` 返回手机原生显示分辨率，`CAPTURE` 从共享采集核心直接读取最新原始 RGBA 帧（可按手机时间戳等待屏障），传输时做 zlib 无损压缩、daemon 解压还原原始像素，不依赖视频编码连接、串流参数、关键帧或码流缓冲；未启动投屏/无预览时只要授权有效也能取原始画面。视频编码只是共享采集核心的可替换消费者，默认 360×800，帧率 1～60。
+- 画面与配套 APK 无关：AI 截图全部来自小米互联投屏流（WFD）当前 GOP 解码，「真新帧」屏障基于流 PTS 偏移窗口；配套 APK 不采集屏幕、不持有 MediaProjection、不请求录屏授权。截图能力随平台：PNG 解码目前仅 Windows 提供（H.264 走 Media Foundation，HEVC 走内置纯 Rust 解码器），其他平台明确报错并支持导出 `.h264/.hevc` 调试。预览与 AI 截图共用同一路投屏流，串流目标参数只在下次连接会话时作为尺寸提示下发。
 - 配套 APK 另提供独立认证的通知服务（TCP 45882，同一配对密钥，签名域 `notif`，持久多命令连接）：读取手机当前通知（包名、应用显示名、标题/正文/副标题/大文本、到达与展示时间、是否可清除）与清除通知，依赖系统「通知使用权」（权限清单第 8 项）；与小米互联锁屏通知同步无关，详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md)。
-- 共享采集核心必须自检画面管线是否仍在更新。小米互联/协同会话结束（`synergy_mode` 由 1 变为 0）、采集显示被系统移除或失效、手机亮屏、启动应用，或带屏障请求在超时前一直收不到新帧时，配套软件要主动重建采集显示（在不结束当前屏幕录制授权的前提下优先复用现有授权），让系统重新建立镜像输出，不要求用户重新确认授权或人工重连。静屏本身没有新帧不属于故障；只有存在应产生新画面的活动却持续收不到新帧、或采集显示已失效时才判定管线失效并重建。系统移除虚拟显示后对象可能仍存在但已无输出，取帧前必须识别并排除其中的陈旧纹理。重建后仍收不到新帧时，后续取帧返回明确错误，不能把旧帧当作当前画面继续返回。
+- 投屏流没有新帧（手机熄屏/锁屏/断开、会话结束）时，带屏障的 `capture` 按超时返回最新可解码帧并标 `fresh: false`，完全无可解码 GOP 时返回明确错误；不得把旧帧当作当前画面标 `fresh: true` 继续返回。
 - 配套 APK 只负责保活、显式唤醒与插电闲置屏保，不解除锁屏；锁屏解锁不考虑。
 - `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 互联」确认所有权限已开启；首次安装优先走局域网安装服务（AI 自安装），也仍允许使用一次 ADB。
 
@@ -40,7 +40,7 @@
 - 事件顺序（进程内串行锁，并发调用共用一次尝试）：
   1. 锁内先探测（短超时 `status`）：可达即复用现有实例（含桌面面板或用户手工启动的），不 spawn；
   2. 端点不存在或确认连接被拒绝（确无监听者）才继续；若端点能连上但状态回复超时/异常，按“服务正在运行但暂未响应”报错，不删除端点、不 spawn 第二个 daemon，也不清现有租约；
-  3. 不预先删除端点文件，直接 detached spawn `mcl mirror-serve`（stdio ignore，`unref`，不带宽高参数，由 daemon 使用默认 360×800 预览参数）：daemon 是用户级常驻服务，不随 JSVM 会话或 CLI 进程退出而停止；新 daemon 绑定端点时仅在确认原端点无人监听时替换陈旧文件；
+  3. 不预先删除端点文件，直接 detached spawn `mcl mirror-serve`（stdio ignore，`unref`，不带宽高参数，投屏尺寸由会话与手机协商确定）：daemon 是用户级常驻服务，不随 JSVM 会话或 CLI 进程退出而停止；新 daemon 绑定端点时仅在确认原端点无人监听时替换陈旧文件；
   4. 轮询探测直到端点就绪（默认 10 秒超时、200ms 间隔）。
 - 失败语义：spawn 失败（含二进制缺失之外的 ENOENT）或等待超时，抛出带原因的中文错误（仍提示可在桌面端面板手动连接），并进入 30 秒冷却期；冷却期内的后续命令直接报错，不再尝试 spawn，避免坏二进制被反复拉起形成崩溃循环。
 - 所有权与边界：CLI 拉起的 daemon 不被任何 YCode 组件长期持有——CLI 不保存进程句柄、不在会话结束时停止它；桌面端按既有外部实例语义处理（面板复用、`stopDaemon` 拒绝、登录后的重启逻辑不适用）。桌面 `PhoneConnectService` 不感知本能力；JSVM 不读桌面状态、不向 UI 发布状态。
@@ -78,36 +78,36 @@
   - `nav(which)` → `{ image, fresh }`；白名单：`home`、`back`、`recents`（`recents` 映射 daemon 的 `menu` 导航）。
   - `startApp(pkg)` → `{ image, fresh }`；包名必须是非空字符串。
   - `recentApps()` → `Array<{ name: string; package: string }>`。
-  - `screenshot()` → `{ image, fresh }`；无屏障直接经原始画面通道取当前帧。
+  - `screenshot()` → `{ image, fresh }`；无屏障直接从投屏流当前 GOP 解码取当前帧。
   - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number, "screensaver.enabled": boolean, "screensaver.brightnessPercent": number, "screensaver.showHint": boolean }`；读取手机配套软件设置文件的完整配置，不缓存。
   - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键与三个 `screensaver.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音、屏保行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
-- `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为手机原生显示分辨率（原始画面通道），不是预览编码流分辨率。
-- `fresh` 语义：`true` 表示该帧确实达到请求屏障，或对无屏障请求表示采集管线经自检确认处于实时状态（当前画面就是手机最新画面，不要求静屏期间有新帧）；`false` 表示带屏障等待手机新帧超时，返回的是未达到屏障的最新原始帧。采集管线冻结且重建后仍无新帧时不得返回 `fresh: true` 的旧帧：带屏障请求按超时返回 `fresh: false`，无屏障请求返回明确错误（画面采集未恢复），由模型/宿主重试或向用户报告。原始画面不再走视频编解码降级路径，不出现 `"degraded"`。
+- `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为投屏协商尺寸（daemon `status.display`），即投屏流解码分辨率。
+- `fresh` 语义：`true` 表示该帧确实达到请求屏障（无屏障请求立即取当前最新可解码帧，恒为 `true`）；`false` 表示带屏障等待投屏流新帧超时，返回的是未达到屏障的最新可解码帧。投屏流无可解码 GOP（等下一个 IDR 超时）时报明确错误，不得返回 `fresh: true` 的旧帧，由模型/宿主重试或向用户报告。不存在 `"degraded"` 降级路径。
 - 不允许直接以坐标点击：只有先 `movePointer` 得到句柄后，才能以句柄触发点击/长按/滑动。
 
 ### 指针句柄（宿主侧）
 
 - 每次成功的 `movePointer(x, y)` 生成随机 16 字节（32 位小写 hex）句柄，绑定 `{ deviceHash, resolution, x, y, expiresAt }`；TTL 60 秒，过期即失效。
 - 句柄只在本 `JSVM` 会话内有效；不同手机、不同会话不共享。
-- 解析句柄前与动作执行时现查 daemon `status` 的原始显示分辨率 `display.width/height`：
-  - 原始显示分辨率变化（与句柄绑定的分辨率不同）时清空本会话全部句柄，旧句柄操作报错提示重新 `movePointer`；仅修改预览编码流分辨率不清空句柄、不改变坐标；
+- 解析句柄前与动作执行时现查 daemon `status` 的投屏协商尺寸 `display.width/height`：
+  - 投屏协商尺寸变化（与句柄绑定的分辨率不同）时清空本会话全部句柄，旧句柄操作报错提示重新 `movePointer`；运行中调串流目标不改变当前画面与协商尺寸，不清空句柄、不改变坐标；
   - 句柄不存在、已过期或绑定设备不匹配同样报错提示重新 `movePointer`。
 - `swipe` 要求起点与终点句柄都有效且同设备、同分辨率；执行时 `pointer-move` 把指针移动到终点，再采集结果帧。
 - 释放控制权（`stop`、实例销毁、同一会话重新 `new Phone`）时清空全部句柄。
 
 ### 动作编排与真新帧
 
-- 需要真新帧的动作统一走「注入输入 → 用 `input` 回复的 `fresh_barrier_90k` → `capture { barrier_90k, pointer: true }`（默认 `timeout_ms=2000`）」，并把 `capture` 的 `fresh` 原样交回。屏障由 daemon 在完成输入注入后向手机原始服务取手机时钟并加稳定余量生成，手机原始服务等待画面帧时间戳达到屏障，因此长按/滑动的屏障覆盖整个手势结束后的新画面；原始画面通道与视频编码流完全独立，调串流参数/清空编码缓冲/隐藏预览都不影响该编排：
+- 需要真新帧的动作统一走「注入输入 → 用 `input` 回复的 `fresh_barrier_90k` → `capture { barrier_90k, pointer: true }`（默认 `timeout_ms=2000`）」，并把 `capture` 的 `fresh` 原样交回。屏障由 daemon 在完成输入注入（含长按/滑动耗时）后按流 PTS 偏移窗口加稳定余量生成，`capture` 等待投屏流出现 `pts >= barrier` 的帧并从当前 GOP 的 IDR 起解码，因此长按/滑动的屏障覆盖整个手势结束后的新画面；画面只有投屏流一路，预览隐藏/重连与调串流目标都不影响该编排：
   - `clickPointer`：`input { kind: "tap", x, y }`；
   - `longPressPointer`：`input { kind: "long-press", x, y, ms? }`；
   - `swipe`：`input { kind: "swipe", x1, y1, x2, y2, ms? }`，随后 `pointer-move` 到终点；
   - `typeText`：`input { kind: "text", text }`；
   - `pressKey`：`input { kind: "key", code }`（映射见下表）；
   - `nav`：`input { kind: "nav", which }`。
-- `startApp(pkg)`：`start-app { package }` 由 daemon 通过配套 APK 在手机当前投屏主画面启动指定应用并等待其回复；失败时以明确错误上抛（配套 APK 未配对/未运行、包名非法、未安装或无启动入口），成功后执行不带屏障的 `capture`（原始画面通道立即取当前帧，`fresh: true`，不等视频关键帧）；返回画面应为目标应用界面。
+- `startApp(pkg)`：`start-app { package }` 由 daemon 通过配套 APK 在手机当前投屏主画面启动指定应用并等待其回复；失败时以明确错误上抛（配套 APK 未配对/未运行、包名非法、未安装或无启动入口），成功后执行不带屏障的 `capture`（立即从投屏流当前 GOP 解码取当前帧，`fresh: true`）；返回画面应为目标应用界面。
 - `screenshot()`：不带屏障直接 `capture`（并不叠指针句柄之外的新状态；`pointer: true` 使画面保留当前指针位置）。
-- `movePointer(x, y)`：先取得原始显示分辨率并校验 `0 <= x < width && 0 <= y < height`，发送 `pointer-move` 后再 `capture { pointer: true }` 得到带叠层画面与句柄；返回值不含 `fresh`。
+- `movePointer(x, y)`：先取得投屏协商尺寸并校验 `0 <= x < width && 0 <= y < height`，发送 `pointer-move` 后再 `capture { pointer: true }` 得到带叠层画面与句柄；返回值不含 `fresh`。
 - 按键映射：`enter=66`、`backspace=67`、`delete=112`、`dpad-up=19`、`dpad-down=20`、`dpad-left=21`、`dpad-right=22`、`dpad-center=23`。
 
 ### 控制权租约与生命周期
@@ -119,8 +119,8 @@
   - `stop(token)`：匹配当前租约（或已释放）时发送 `lease-release`（带 `client`），清心跳与句柄；幂等，不断开投屏流。
   - `dispose()`：同步清理定时器/句柄/租约状态，并在存在活动租约时异步发出一次 `lease-release`（不等待网络回复）。
 - 释放时机：`stop()`、实例 `dispose()`（实例销毁、reset、堆硬顶、坏 VM、会话关闭 `disposeSandboxSession`）。宿主不替 daemon 判断租约过期；租约 TTL 与 busy 判定仍以 daemon 为准。daemon 会话结束（`Stopped`）时由 daemon 清除租约，宿主心跳观察到后同步收口。
-- 分辨率查询：通过 `status` 读取原始显示分辨率 `display.width` / `display.height`；为 0（原始服务探测尚未完成）时每 100ms 重试，默认 5 秒超时，超时抛「等待手机投屏就绪超时」。`open` 成功后不阻塞等待分辨率，首次需要分辨率的动作再解析。
-- 重开会话：同一设备存活会话再次 `mirror-start` 幂等复用，不清空当前串流参数、编码流或原始通道；`open` 前先释放旧租约也只改变控制权归属，不重置预览参数。
+- 分辨率查询：通过 `status` 读取投屏协商尺寸 `display.width` / `display.height`；为 0（投屏会话尚未上报流 meta）时每 100ms 重试，默认 5 秒超时，超时抛「等待手机投屏就绪超时」。`open` 成功后不阻塞等待分辨率，首次需要分辨率的动作再解析。
+- 重开会话：同一设备存活会话再次 `mirror-start` 幂等复用，不清空当前串流目标与编码流；`open` 前先释放旧租约也只改变控制权归属，不影响画面。
 
 ### 宿主编排接口与 Worker 操作
 
@@ -153,19 +153,19 @@ sequenceDiagram
   G->>W: movePointer(x, y)
   W->>I: phone.action [token, "movePointer", [x, y]]
   I->>H: action(...)
-  H->>D: status（取原始 display 分辨率，必要时重试）
+  H->>D: status（取投屏协商尺寸，必要时重试）
   H->>D: pointer-move { x, y, client }
-  H->>D: capture { pointer:true, client }（原始通道）
+  H->>D: capture { pointer:true, client }
   H->>H: 生成 32-hex position 句柄（TTL 60s，绑定分辨率）
   H-->>G: { image, position }
   G->>W: clickPointer(position)
   W->>I: phone.action [token, "clickPointer", [position]]
   I->>H: action(...)
-  H->>D: status（分辨率变化则清空句柄并报错）
+  H->>D: status（协商尺寸变化则清空句柄并报错）
   H->>D: input { kind:"tap", x, y, client }
-  D->>D: 原始服务 TIME 取手机时钟（不依赖编码流）
+  D->>D: 按流 PTS 偏移窗口生成屏障
   D-->>H: { fresh_barrier_90k }
-  H->>D: capture { barrier_90k, pointer:true, client }（原始通道）
+  H->>D: capture { barrier_90k, pointer:true, client }
   D-->>H: { png_b64, width, height, fresh }
   H-->>G: { image, fresh }
   G->>W: emitImage(image)
@@ -173,7 +173,7 @@ sequenceDiagram
 
 | 状态 | 所有者 |
 | --- | --- |
-| 当前控制权租约、指针位置、原始画面通道/显示尺寸/真新帧屏障、PNG 生成 | daemon（唯一裁定者，视频串流参数不参与原始画面） |
+| 当前控制权租约、指针位置、投屏协商尺寸/PTS 真新帧屏障、GOP 解码与 PNG 生成 | daemon（唯一裁定者） |
 | `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份） |
 | daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
 | VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
@@ -189,17 +189,17 @@ sequenceDiagram
 3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
 3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。
 3c. **会话结束收口**：daemon 因手机断开/锁屏发 `Stopped` 后租约被清除；宿主心跳收到 `status.control` 不再属于本 client 时清空本地租约与句柄，后续动作报「控制权已释放」。
-3d. **原始截图/捕获**：真机 `screenshot`/`capture` 经独立原始通道返回原生显示分辨率 PNG，颜色/方向正确，`emitImage` 后模型可看到画面；修改串流分辨率/编码/码率/帧率（含 1fps）、清空编码缓冲或隐藏预览期间仍成功，不报视频缓冲/关键帧错误；改串流分辨率不改变 AI 坐标与旧句柄，只有原始显示分辨率变化才报 `PHONE_RESOLUTION_CHANGED`。
+3d. **投屏流截图/捕获**：真机 `screenshot`/`capture` 从投屏流 GOP 解码返回 PNG，颜色/方向正确，`emitImage` 后模型可看到画面；隐藏预览/重连 watcher、调串流目标期间仍成功，不报视频缓冲/关键帧错误；运行中调串流目标不改变 AI 坐标与旧句柄，只有投屏协商尺寸变化才报 `PHONE_RESOLUTION_CHANGED`。
 4. **句柄校验**：未知/伪造句柄、过期（超过 60s）、其他手机的句柄、分辨率变化后的旧句柄均被拒绝且不发出 `input`；分辨率变化时清空全部句柄。
 5. **滑动**：`swipe(from, to)` 校验两个句柄同设备同分辨率，发送 `input(swipe)`、`pointer-move(to)` 后以屏障采集。
 6. **其余动作**：`typeText`/`pressKey`/`nav` 走 `input` + 屏障 `capture`；`pressKey` 越界键名被拒；`startApp` 先 `start-app` 再无屏障 `capture`；`recentApps` 返回 `[{name, package}]`；`screenshot` 直接 `capture`。
 7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`recent-apps`/`request-idr` 与其余受限命令一样由 daemon 校验 owner；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
 8. **图片交付**：动作返回的 `image` 是 `TinyImage`（属性只读且冻结，`bytes` 为副本），只有显式传给 `emitImage(image)` 时才交付，且按当前 PNG 字节不重编码；不主动发图时动作图片与 OCR 循环结果都不进入模型图片交付；可再对其 `ocr()` / `crop()` / `resize()`，原实例不变。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
-10. **自动拉起**：命令遇到 `PHONE_DAEMON_UNAVAILABLE` 且环境变量存在时，宿主先拉起再重试原命令一次，`devices()` 最终返回设备列表；并发命令共用同一次拉起（串行锁），锁内探测可达时不重复 spawn。`PHONE_DAEMON_PROTOCOL` 不触发拉起；默认拉起命令为 `mcl mirror-serve`（不传宽高，默认 360×800）。
+10. **自动拉起**：命令遇到 `PHONE_DAEMON_UNAVAILABLE` 且环境变量存在时，宿主先拉起再重试原命令一次，`devices()` 最终返回设备列表；并发命令共用同一次拉起（串行锁），锁内探测可达时不重复 spawn。`PHONE_DAEMON_PROTOCOL` 不触发拉起；默认拉起命令为 `mcl mirror-serve`（不传宽高，投屏尺寸随会话协商）。
 11. **无二进制回退**：`ZCODE_PHONE_CONNECT_BINARY` 缺失时不尝试 spawn，错误与旧版一致（提示在桌面端打开手机互联面板）。
 12. **拉起失败冷却**：spawn 失败或端点等待超时时抛出带原因的错误并进入 30 秒冷却；冷却期内的后续命令直接报错且不再 spawn（测试注入 `now` 验证时间推进后恢复尝试）。端点能连上但状态超时/格式异常时只报“服务暂未响应”，不 spawn、不预删端点、不清本地租约，后续命令仍可重试。
-12a. **控制面不阻塞**：`capture` 等待原始画面/传输/编码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
+12a. **控制面不阻塞**：`capture` 等待投屏流屏障/解码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
 13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
 13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
@@ -210,8 +210,8 @@ sequenceDiagram
 
 以下项目依赖真实 HyperOS 手机与真机投屏链路，安排真机后逐项验收：
 
-1. **原始通道与串流解耦**：连续执行 `movePointer` 与 `clickPointer`，确认 `input` 回复带数值 `fresh_barrier_90k`、`capture` 返回 `fresh: true`；修改预览分辨率为 360×800 和帧率 1，再切换编码/码率/分辨率并隐藏预览重连，期间 AI 截图/点击继续成功且画面正确，不出现视频未缓冲/等关键帧错误；局域网传输走无损压缩，截图在数秒内返回且原始像素与手机屏幕一致。
-2. **默认预览与 1 帧**：连接真机后预览默认实际输出 360×800、自动编码/码率、60fps；调到 1fps 后状态实际帧率为 1、画面可更新；恢复到默认后仍由配套软件采集编码。
-3. **动作后画面**：连续点击/滑动后 `capture` 等屏障新帧；静屏无新帧时超时返回最新原始帧并标 `fresh: false`，不得标成 `true`。模拟或真机触发系统移除虚拟显示镜像输出（如小米互联会话结束）后，下一次截图或动作能自动重建采集显示并返回真实当前画面，不需要用户重新授权；恢复失败的无屏障截图返回明确错误，不返回陈旧旧帧冒充 `fresh: true`。
+1. **投屏流截图与预览解耦**：连续执行 `movePointer` 与 `clickPointer`，确认 `input` 回复带数值 `fresh_barrier_90k`、`capture` 返回 `fresh: true`；隐藏预览/重连 watcher、切换串流目标（分辨率/编码/码率/帧率）期间 AI 截图/点击继续成功且画面正确，不出现视频未缓冲/等关键帧错误；截图内容与手机屏幕当前画面一致。
+2. **默认目标与下次连接生效**：连接真机后默认目标为跟随系统投屏（`effective: true`）；设置自定义目标（如 1080×2400）运行中不改当前画面、立即回报 `effective:false` 与原因；断开后重新连接，新会话按下发尺寸提示协商，协商结果与目标一致时 `effective` 回到 true；`reset-stream-config` 恢复默认。
+3. **动作后画面**：连续点击/滑动后 `capture` 等屏障新帧；静屏无新帧时超时返回最新可解码帧并标 `fresh: false`，不得标成 `true`；投屏会话结束/无可解码 GOP 时返回明确错误，不返回陈旧旧帧冒充 `fresh: true`。
 4. **租约与重开保留参数**：桌面面板与 JSVM 同时操作同一台手机，后到方收到 `busy`；AI 重新接管同一设备保留当前串流参数；停止/实例销毁后另一方立即可获取；超过 30 秒无活动按 TTL 过期。
-5. **指针与分辨率切换**：真机横竖屏或原始显示分辨率切换后旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；仅改预览编码分辨率不清空句柄；确认 `image` 是 `TinyImage`，直接传入 `emitImage` 后模型能看到带指针叠层的画面，且 `await image.ocr()` 返回原图坐标的识别结果。
+5. **指针与分辨率切换**：真机横竖屏或投屏协商尺寸切换后旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；运行中调串流目标不清空句柄；确认 `image` 是 `TinyImage`，直接传入 `emitImage` 后模型能看到带指针叠层的画面，且 `await image.ocr()` 返回原图坐标的识别结果。

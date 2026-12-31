@@ -28,7 +28,7 @@ The phone-connect daemon starts automatically: when it is not running, the host 
 
 ## Installing the companion app on a new phone
 
-A brand-new phone does not need the companion app to be connected first: mDNS discovery, mirroring, input injection, and (on Windows) mirror-stream screenshots work without it. Only the raw native-resolution channel, `startApp`, `recentApps`, settings, notifications, and wake-up require the paired companion app. `Phone.installServer()` starts a local LAN HTTP server (all routes under `/phonekeeper/`) and returns `{ url }`; it needs no control lease and never exposes the pairing key to you. Use the phone's mirror + input injection to install the app yourself:
+A brand-new phone does not need the companion app to be connected first: mDNS discovery, mirroring, input injection, and (on Windows) mirror-stream screenshots work without it. Only `startApp`, `recentApps`, settings, notifications, and wake-up require the paired companion app. `Phone.installServer()` starts a local LAN HTTP server (all routes under `/phonekeeper/`) and returns `{ url }`; it needs no control lease and never exposes the pairing key to you. Use the phone's mirror + input injection to install the app yourself:
 
 1. Connect as usual (`devices()` → `await new Phone(hash)`). Confirm you can see the phone screen with `screenshot()` / `movePointer()`.
 2. Call `const { url } = await Phone.installServer();` and keep `url` (for example `http://192.168.1.20:53412/phonekeeper/`).
@@ -36,7 +36,7 @@ A brand-new phone does not need the companion app to be connected first: mDNS di
 4. `typeText(url)` and press `enter`. Verify the page titled「YCode 互联」loads.
 5. Tap the download button (「下载安装包」). When the browser warns about the APK or unknown apps, confirm download; in the system installer allow installing from this source if prompted, then tap install (「安装」). If a Play Protect / security warning appears, choose to continue installing.
 6. After installation, return to the browser page (or switch back with `nav("recents")`) and tap the pairing button (「完成配对」). It opens `ycode-phonekeeper://pair?key=…` in「YCode 互联」and saves the pairing key automatically. Do not print, copy, or read the `key` query parameter; you only need the `url`. If the app shows paired, continue.
-7. In「YCode 互联」open the「权限」page and enable every item the page lists, tapping「去开启」and confirming in the system/MIUI screen, then returning: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. When the app requests screen recording / MediaProjection on first capture, allow it. The page shows「权限已齐全」when done.
+7. In「YCode 互联」open the「权限」page and enable every item the page lists, tapping「去开启」and confirming in the system/MIUI screen, then returning: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. The page shows「权限已齐全」when done.
 8. If a mostly black screen with the faint hint「现在处在屏保模式」appears, tap anywhere to exit it and continue.
 9. Call `await phone.stop()` then `await new Phone(hash)` (or keep using the same session after the companion connects) and verify `screenshot()` / `getSettings()` work through the companion app.
 
@@ -66,7 +66,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | --- | --- |
 | `await devices()` | List discovered and remembered phones as `{ hash, name, status, lastConnectedMs? }` (no `did`; `status`: `online` / `standby` / `offline`; `lastConnectedMs`: epoch ms of the most recent successful connection, absent when never connected) |
 | `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
-| `await phone.movePointer(x, y)` | Validate phone native-display pixel coordinates, move the pointer, return `{ image, position }` |
+| `await phone.movePointer(x, y)` | Validate phone display (mirror-stream) pixel coordinates, move the pointer, return `{ image, position }` |
 | `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |
 | `await phone.longPressPointer(position, ms?)` | Long-press at the handle; optional duration in milliseconds |
 | `await phone.swipe(fromPosition, toPosition, ms?)` | Swipe between two handles on the same device and resolution |
@@ -99,7 +99,7 @@ The phone companion app「YCode 互联」stores one JSON settings object in its 
 
 - `updateSettings(patch)` accepts a plain JSON object (not an array/null) with any subset of the keys and returns the full seven-key object. Invalid keys, wrong types, non-integer or out-of-range percentages fail with `PHONE_INVALID_ARGUMENT` and change nothing; read the error text and correct the patch instead of guessing.
 - The screensaver appears only when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it. When taking a screenshot during the screensaver you will see a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`.
-- While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect screenshots, raw captures, or future internal audio capture.
+- While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect the mirrored picture or screenshots.
 - The user can change these settings with graphical controls in the phone app (the screensaver page also has an immediate preview button); the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
 - Read or update settings only when it serves the user's request (for example changing how AI takeover behaves); do not change them silently as a side effect of unrelated phone work.
 
@@ -131,21 +131,21 @@ const { cleared, skipped } = await Phone.clearNotifications({
 ### Images and freshness
 
 - `image` is `{ bytes: Uint8Array, mimeType: "image/png", width, height }`. Pass it straight to `emitImage(image)`.
-- `fresh` is `true` when the frame is the current raw display frame (no barrier) or at/after the input barrier, and `false` when waiting timed out and the newest raw frame was returned. Captures come from the raw uncompressed display channel, independent of the preview stream, codec parameters, or keyframes.
+- `fresh` is `true` when no input barrier was given or the returned frame is at/after the input barrier, and `false` when the barrier wait timed out and the newest buffered frame was returned. Captures come from decoding the mirror stream's current GOP; the picture is negotiated by the mirroring session, so there is no separate raw capture channel.
 - If `fresh` is `false` for a just-performed action, capture again or repeat the action rather than assuming the old frame shows the result.
 
 ### Pointer handles
 
 - Coordinates cannot be tapped directly. Call `movePointer(x, y)` first to get `position` (an opaque 32-hex string), then pass it to `clickPointer`, `longPressPointer`, or `swipe`.
 - A handle expires after 60 seconds and is bound to the session, device, and resolution.
-- Native display resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`); changing only the preview stream resolution does not affect coordinates or existing handles. Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
+- Mirror display resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`). Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
 - `swipe` requires two handles from the same device and resolution.
 - `pressKey` supports `enter`, `backspace`, `delete`, `dpad-up`, `dpad-down`, `dpad-left`, `dpad-right`, `dpad-center`.
 
 ## Operating rules
 
 - Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
-- Coordinates are phone native-display pixels. Use the returned image's `width` and `height` to scale from a normalized position.
+- Coordinates are mirror-stream pixels (the phone's negotiated display resolution). Use the returned image's `width` and `height` to scale from a normalized position.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
 - If `new Phone(hash)` fails with `PHONE_DEVICE_OFFLINE`, the remembered phone is unreachable; surface the error and ask the user to check that the phone is powered on and on the same Wi-Fi. Do not automatically retry waking it.
 - If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 互联」and confirm it is enabled. Do not automatically retry in a loop.

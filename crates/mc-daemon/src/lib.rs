@@ -17,7 +17,6 @@ use serde::Serialize;
 
 pub mod ai_takeover;
 pub mod companion;
-pub mod companion_capture;
 pub mod config;
 pub mod control;
 pub mod known_devices;
@@ -29,7 +28,6 @@ pub mod native_mirror;
 pub mod native_send;
 pub mod notif_client;
 pub mod platform;
-pub mod raw_capture;
 pub mod receive_probe;
 
 /// Registry Run key that launches user processes at logon (Windows).

@@ -59,7 +59,7 @@
 
 ### 与手机、emitImage 的衔接
 
-- 手机动作返回的 `image` 直接是 `TinyImage`（原始画面通道的 PNG），构造失败时该动作失败并带明确错误，不返回半成品。
+- 手机动作返回的 `image` 直接是 `TinyImage`（投屏流 GOP 解码的 PNG），构造失败时该动作失败并带明确错误，不返回半成品。
 - `TinyImage` 构造、`crop`/`resize`/`ocr` 以及手机动作的 `image` 都只停留在 guest 内，**不会自动交付给模型**；只有脚本显式调用 `emitImage` 才进入本次 eval 的图片交付。OCR 批量翻页/长列表搜索应只累积识别文字与坐标，不保存图片、不在循环里调用 `emitImage`，最后只返回文字或命中结果；需要视觉确认时最多发一张最终图片。
 - `emitImage(image)` 额外接受 `TinyImage` 实例；原有 `Uint8Array`、`{ bytes }`、`{ base64 }`、data URL 入参保持兼容。`emitImage` 仍按原规则做 mime、8 MiB、单次 eval 前 4 张交付限制（超出的图片丢弃计数、不中断脚本）和主线程规范化。
 - 对 `TinyImage` 调 `emitImage` 不重新编码，直接使用其当前字节与格式。

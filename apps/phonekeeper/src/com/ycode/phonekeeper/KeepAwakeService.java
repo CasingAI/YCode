@@ -7,7 +7,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.pm.ServiceInfo;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.net.wifi.WifiManager;
@@ -40,9 +39,6 @@ public class KeepAwakeService extends Service {
   private CompanionServer companion;
   private PhoneSettings settingsStore;
   private AiTakeoverController takeover;
-  private ScreenCaptureEngine captureEngine;
-  private CaptureStreamServer captureServer;
-  private RawCaptureServer rawServer;
   private NotificationServer notifServer;
   private PowerManager.WakeLock wakeLock;
   private PowerManager.WakeLock screenLock;
@@ -58,8 +54,6 @@ public class KeepAwakeService extends Service {
   private final Runnable loop = new Runnable() {
     @Override public void run() {
       try {
-        // 协同投屏会话切换会让系统移除已存在虚拟显示的镜像输出，需要通知采集引擎自检重建。
-        if (captureEngine != null) captureEngine.refreshSynergyMode();
         if (takeover != null) takeover.reconcile();
         ensureTouchWatcher();
         // HyperOS 协同/挂起状态下 isInteractive() 可能为 false 但屏幕仍点亮，按显示状态判断。
@@ -76,7 +70,6 @@ public class KeepAwakeService extends Service {
       String action = intent == null ? null : intent.getAction();
       if (Intent.ACTION_SCREEN_ON.equals(action)) {
         noteUserActivity();
-        if (captureEngine != null) captureEngine.onScreenTurnedOn();
         Log.i(TAG, "screen on");
       } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
         // 屏幕熄灭时 Activity 可能已经先 onStop 把 showing 置为 false，必须按界面实例是否仍存在判断。
@@ -342,36 +335,12 @@ public class KeepAwakeService extends Service {
     }
   }
 
-  /** 远程查看原始画面或建立预览前调用：退出屏保并重置闲置计时，避免把屏保当成当前界面。 */
-  void dismissScreensaverForRemote(long waitMs) {
-    noteUserActivity();
-    if (!ScreensaverActivity.hasInstance()) return;
-    ScreensaverActivity.finishIfShowing();
-    long deadline = SystemClock.uptimeMillis() + waitMs;
-    while (ScreensaverActivity.hasInstance() && SystemClock.uptimeMillis() < deadline) {
-      try { Thread.sleep(20); } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        break;
-      }
-    }
-    try { Thread.sleep(80); } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    }
-    noteUserActivity();
-  }
-
-  /** 启动应用等预期产生新画面的操作，交给采集引擎在无新帧时自检重建。 */
-  void onExpectedScreenChange(String reason) {
-    if (captureEngine != null) captureEngine.onExpectedScreenChange(reason);
-  }
-
   /** 由伴生命令服务调用：只退出屏保、刷新活动并仅熄屏时显式亮屏，不启动或切换应用。 */
   boolean wakeFromCompanion() {
     try {
       noteUserActivity();
       if (ScreensaverActivity.hasInstance()) ScreensaverActivity.finishIfShowing();
       if (!isScreenOn()) wakeScreen((PowerManager) getSystemService(POWER_SERVICE));
-      onExpectedScreenChange("wake");
       Log.i(TAG, "companion wake");
       return true;
     } catch (Throwable t) {
@@ -395,29 +364,6 @@ public class KeepAwakeService extends Service {
     }
   }
 
-  /** 由采集引擎调用：拉起系统屏幕录制授权界面。 */
-  void requestCaptureConsent() {
-    handler.post(new Runnable() {
-      @Override public void run() {
-        try {
-          Intent intent = new Intent(KeepAwakeService.this, CaptureConsentActivity.class);
-          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-          startActivity(intent);
-        } catch (Throwable t) {
-          Log.e(TAG, "capture consent start error", t);
-          deliverCaptureConsent(android.app.Activity.RESULT_CANCELED, null);
-        }
-      }
-    });
-  }
-
-  static void deliverCaptureConsent(int resultCode, Intent data) {
-    KeepAwakeService current = instance;
-    if (current != null && current.captureEngine != null) {
-      current.captureEngine.deliverConsent(resultCode, data);
-    }
-  }
-
   @Override public void onCreate() {
     super.onCreate();
     instance = this;
@@ -434,11 +380,7 @@ public class KeepAwakeService extends Service {
       .setContentText("电源键正常息屏；插电闲置超时进入低亮度屏保")
       .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
       .setOngoing(true);
-    if (Build.VERSION.SDK_INT >= 29) {
-      startForeground(1, nb.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-    } else {
-      startForeground(1, nb.build());
-    }
+    startForeground(1, nb.build());
 
     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
     wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ycode:partial");
@@ -471,11 +413,6 @@ public class KeepAwakeService extends Service {
     takeover.reconcile(); // 恢复过期接管或续上服务重启前仍有效的接管状态
     companion = new CompanionServer(this);
     companion.start();
-    captureEngine = new ScreenCaptureEngine(this);
-    rawServer = new RawCaptureServer(this, captureEngine);
-    rawServer.start();
-    captureServer = new CaptureStreamServer(this, captureEngine);
-    captureServer.start();
     notifServer = new NotificationServer(this);
     notifServer.start();
     ensureTouchWatcher();
@@ -510,21 +447,9 @@ public class KeepAwakeService extends Service {
       takeover = null;
     }
     settingsStore = null;
-    if (rawServer != null) {
-      rawServer.stop();
-      rawServer = null;
-    }
-    if (captureServer != null) {
-      captureServer.stop();
-      captureServer = null;
-    }
     if (notifServer != null) {
       notifServer.stop();
       notifServer = null;
-    }
-    if (captureEngine != null) {
-      captureEngine.shutdown();
-      captureEngine = null;
     }
     ScreensaverActivity.finishIfShowing();
     try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}

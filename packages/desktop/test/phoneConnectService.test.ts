@@ -2138,13 +2138,13 @@ describe("scopePhoneConnectServiceForAttachment 预览订阅回收", () => {
 describe("画面参数调试", () => {
   function streamConfig(overrides: Record<string, unknown> = {}) {
     return {
-      target: { width: 360, height: 800, bitrate_kbps: 0, codec: "auto", fps: 60 },
-      actual: { width: 360, height: 800, codec: "hevc", fps: 60, bitrate_kbps: null },
+      target: { width: 0, height: 0, bitrate_kbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 1080, height: 2400, codec: "h264", fps: null, bitrate_kbps: null },
       measured: { fps: 60.6, bitrate_kbps: 2881.5 },
       effective: true,
       applying: false,
       error: null,
-      source: "companion",
+      source: "wfd",
       ...overrides,
     };
   }
@@ -2158,26 +2158,25 @@ describe("画面参数调试", () => {
     };
     const first = projectDaemonReply(reply);
     assert.deepEqual(first.streamConfig, {
-      target: { width: 360, height: 800, bitrateKbps: 0, codec: "auto", fps: 60 },
-      actual: { width: 360, height: 800, codec: "hevc", fps: 60, bitrateKbps: null },
+      target: { width: 0, height: 0, bitrateKbps: 0, codec: "auto", fps: 60 },
+      actual: { width: 1080, height: 2400, codec: "h264", fps: null, bitrateKbps: null },
       measured: { fps: 60.6, bitrateKbps: 2881.5 },
       effective: true,
       applying: false,
       error: null,
-      source: "companion",
+      source: "wfd",
     });
     const reused = projectDaemonReply(reply, first.stream, first.streamConfig);
     assert.equal(reused.streamConfig, first.streamConfig);
 
+    // 自定义目标与投屏协商结果不一致：effective=false 并带「下次连接时生效」原因。
     const changed = projectDaemonReply(
       {
         ...reply,
         stream_config: streamConfig({
           target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
-          actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
           effective: false,
-          error: "手机未按目标参数输出画面",
-          source: "companion",
+          error: "投屏画面参数由会话协商确定，下次连接时生效",
         }),
       },
       first.stream,
@@ -2185,9 +2184,10 @@ describe("画面参数调试", () => {
     );
     assert.notEqual(changed.streamConfig, first.streamConfig);
     assert.equal(changed.streamConfig?.target.width, 720);
+    assert.equal(changed.streamConfig?.actual?.width, 1080);
     assert.equal(changed.streamConfig?.effective, false);
-    assert.equal(changed.streamConfig?.error, "手机未按目标参数输出画面");
-    assert.equal(changed.streamConfig?.source, "companion");
+    assert.equal(changed.streamConfig?.error, "投屏画面参数由会话协商确定，下次连接时生效");
+    assert.equal(changed.streamConfig?.source, "wfd");
 
     const missing = projectDaemonReply({
       ok: true,
@@ -2223,10 +2223,9 @@ describe("画面参数调试", () => {
     assert.equal(projectDaemonReply({ ok: true, running: true }).display, undefined);
   });
 
-  it("applyStreamConfig 发送目标参数并刷新实际值与实测值，保留控制权", async () => {
+  it("applyStreamConfig 发送目标参数并刷新目标与生效状态，保留控制权与现有画面", async () => {
     const commands: string[] = [];
     let config = streamConfig();
-    let stream = { codec: "hevc", width: 1080, height: 2400 };
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
       ports: {
@@ -2237,12 +2236,13 @@ describe("画面参数调试", () => {
             return Promise.resolve({
               ok: true,
               running: true,
-              stream,
+              stream: { codec: "h264", width: 1080, height: 2400 },
               stream_config: config,
               control: { client: "desktop-host", last_seen_ms: 1 },
             } as ControlReply);
           }
           if (line.includes('"apply-stream-config"')) {
+            // 运行中应用只记录目标，不改当前画面：effective=false 并带下次生效原因。
             const parsed = JSON.parse(line) as {
               width: number;
               height: number;
@@ -2250,7 +2250,6 @@ describe("画面参数调试", () => {
               codec: string;
               fps: number;
             };
-            stream = { codec: parsed.codec, width: parsed.width, height: parsed.height };
             config = streamConfig({
               target: {
                 width: parsed.width,
@@ -2259,16 +2258,8 @@ describe("画面参数调试", () => {
                 codec: parsed.codec,
                 fps: parsed.fps,
               },
-              actual: {
-                width: parsed.width,
-                height: parsed.height,
-                codec: parsed.codec,
-                fps: parsed.fps,
-                bitrate_kbps: parsed.bitrate_kbps,
-              },
-              measured: { fps: 29.7, bitrate_kbps: 1985.4 },
-              effective: true,
-              source: "companion",
+              effective: false,
+              error: "投屏画面参数由会话协商确定，下次连接时生效",
             });
             return Promise.resolve({ ok: true } as ControlReply);
           }
@@ -2305,12 +2296,11 @@ describe("画面参数调试", () => {
         codec: "hevc",
         fps: 30,
       });
-      assert.equal(result.streamConfig?.actual?.width, 720);
-      assert.equal(result.streamConfig?.actual?.codec, "hevc");
-      assert.equal(result.streamConfig?.measured?.fps, 29.7);
-      assert.equal(result.streamConfig?.measured?.bitrateKbps, 1985.4);
-      assert.equal(result.streamConfig?.effective, true);
-      assert.equal(result.streamConfig?.source, "companion");
+      assert.equal(result.streamConfig?.actual?.width, 1080);
+      assert.equal(result.streamConfig?.measured?.fps, 60.6);
+      assert.equal(result.streamConfig?.effective, false);
+      assert.equal(result.streamConfig?.error, "投屏画面参数由会话协商确定，下次连接时生效");
+      assert.equal(result.streamConfig?.source, "wfd");
     } finally {
       await runtime.dispose();
     }
@@ -2320,9 +2310,8 @@ describe("画面参数调试", () => {
     const restoredError = "应用画面参数失败，已恢复原参数：手机未响应";
     const oldConfig = streamConfig({
       target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
-      actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+      actual: { width: 720, height: 1600, codec: "hevc", fps: null, bitrate_kbps: null },
       effective: true,
-      source: "companion",
     });
     let config = oldConfig;
     const runtime = createPhoneConnectRuntime({
@@ -2381,9 +2370,8 @@ describe("画面参数调试", () => {
     const commands: string[] = [];
     let config = streamConfig({
       target: { width: 720, height: 1600, bitrate_kbps: 2000, codec: "hevc", fps: 30 },
-      actual: { width: 720, height: 1600, codec: "hevc", fps: 30, bitrate_kbps: 2000 },
+      actual: { width: 720, height: 1600, codec: "hevc", fps: null, bitrate_kbps: null },
       effective: true,
-      source: "companion",
     });
     const runtime = createPhoneConnectRuntime({
       resolveBinaryPath: () => "C:/nonexistent/mcl.exe",
@@ -2420,13 +2408,13 @@ describe("画面参数调试", () => {
       assert.equal(result.streaming, true);
       assert.equal(result.controlOwner, "sandbox-s1");
       assert.deepEqual(result.streamConfig?.target, {
-        width: 360,
-        height: 800,
+        width: 0,
+        height: 0,
         bitrateKbps: 0,
         codec: "auto",
         fps: 60,
       });
-      assert.equal(result.streamConfig?.source, "companion");
+      assert.equal(result.streamConfig?.source, "wfd");
       assert.deepEqual(result.display, { width: 1080, height: 2400 });
     } finally {
       await runtime.dispose();

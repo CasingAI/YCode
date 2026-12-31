@@ -27,8 +27,8 @@ import org.json.JSONObject;
  * 当前通知。列表与清除结果用「一行头 + 定长 UTF-8 JSON 体」回复，避开单行
  * 长度上限；通知使用权未授予（监听未连接）时回复 ERR no_listener。
  *
- * 与 45881 原始画面服务一样是持久多命令连接、逐命令回复；与 45879 的一次性
- * 命令连接（设置读取走单行 SETTINGS hex）区分开，因为通知列表体积不可控。
+ * 与 45879 的一次性命令连接（设置读取走单行 SETTINGS hex）不同，这里采用
+ * 持久多命令连接、逐命令回复，因为通知列表体积不可控。
  */
 final class NotificationServer {
   static final int PORT = 45882;

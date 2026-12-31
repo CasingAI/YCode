@@ -891,8 +891,6 @@ export const TID_PHONE_STREAM_DEBUG_TOGGLE = "phone-stream-debug-toggle";
 export const TID_PHONE_STREAM_DEBUG_APPLY = "phone-stream-debug-apply";
 export const TID_PHONE_STREAM_DEBUG_RESET = "phone-stream-debug-reset";
 export const TID_PHONE_STREAM_DEBUG_ERROR = "phone-stream-debug-error";
-export const TID_PHONE_STREAM_DEBUG_CONFIRM = "phone-stream-debug-confirm";
-export const TID_PHONE_STREAM_DEBUG_CANCEL = "phone-stream-debug-cancel";
 
 /** 浏览器预览画面参数调试区（与手机画面调试区同构） */
 export const TID_BROWSER_PREVIEW_STREAM_DEBUG = "browser-preview-stream-debug";

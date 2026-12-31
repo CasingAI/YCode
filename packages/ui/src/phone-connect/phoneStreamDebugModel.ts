@@ -9,10 +9,10 @@ export interface PhoneStreamDebugDraft {
   fps: string;
 }
 
-/** 默认画面参数（与手机服务保持一致）。 */
+/** 默认画面参数（与手机服务一致）：宽高为 0 表示跟随系统投屏。 */
 export const DEFAULT_STREAM_TARGET: PhoneConnectStreamTargetConfig = {
-  width: 360,
-  height: 800,
+  width: 0,
+  height: 0,
   bitrateKbps: 0,
   codec: "auto",
   fps: 60,
@@ -24,8 +24,9 @@ export interface StreamResolutionPreset {
   height: number;
 }
 
-/** 常用分辨率档位；不在档位里的值映射到「自定义」。 */
+/** 分辨率档位；首个档位为跟随系统投屏（宽高 0），不在档位里的值映射到「自定义」。 */
 export const STREAM_RESOLUTION_PRESETS: readonly StreamResolutionPreset[] = [
+  { id: "follow", width: 0, height: 0 },
   { id: "1080x2400", width: 1080, height: 2400 },
   { id: "720x1600", width: 720, height: 1600 },
   { id: "540x1200", width: 540, height: 1200 },
@@ -80,11 +81,6 @@ export function draftResolutionPresetId(
   return presetIdForResolution(width, height);
 }
 
-/** AI 会话持有控制权时，应用参数前要先提示可能短暂中断正在进行的动作。 */
-export function isAiControlOwner(owner: string | null | undefined): boolean {
-  return typeof owner === "string" && owner.startsWith("sandbox-");
-}
-
 export interface ParsedStreamDraft {
   config: PhoneConnectStreamTargetConfig | null;
   errorId: string | null;
@@ -99,17 +95,24 @@ export function parseStreamDraft(draft: PhoneStreamDebugDraft): ParsedStreamDraf
   if (width === null || height === null || fps === null || bitrate === null) {
     return { config: null, errorId: "phoneStreamDebug.error.integer" };
   }
-  if (width < 240 || width > 2400) {
-    return { config: null, errorId: "phoneStreamDebug.error.widthRange" };
-  }
-  if (height < 240 || height > 3200) {
-    return { config: null, errorId: "phoneStreamDebug.error.heightRange" };
-  }
-  if (width % 2 !== 0 || height % 2 !== 0) {
-    return { config: null, errorId: "phoneStreamDebug.error.even" };
-  }
-  if (width * height > 4_000_000) {
-    return { config: null, errorId: "phoneStreamDebug.error.pixels" };
+  // 分辨率宽高要么同时为 0（跟随系统投屏），要么同时自定义。
+  if (width === 0 || height === 0) {
+    if (width !== 0 || height !== 0) {
+      return { config: null, errorId: "phoneStreamDebug.error.sizePair" };
+    }
+  } else {
+    if (width < 240 || width > 2400) {
+      return { config: null, errorId: "phoneStreamDebug.error.widthRange" };
+    }
+    if (height < 240 || height > 3200) {
+      return { config: null, errorId: "phoneStreamDebug.error.heightRange" };
+    }
+    if (width % 2 !== 0 || height % 2 !== 0) {
+      return { config: null, errorId: "phoneStreamDebug.error.even" };
+    }
+    if (width * height > 4_000_000) {
+      return { config: null, errorId: "phoneStreamDebug.error.pixels" };
+    }
   }
   if (bitrate !== 0 && (bitrate < 200 || bitrate > 20_000)) {
     return { config: null, errorId: "phoneStreamDebug.error.bitrateRange" };

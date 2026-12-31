@@ -25,14 +25,12 @@ import {
 import { cn } from "@/components/lib/utils.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { PhoneStreamDebugConfirmPrompt } from "@/phone-connect/PhoneStreamDebugConfirmPrompt.js";
 import { PhoneStreamDebugStatusCard } from "@/phone-connect/PhoneStreamDebugStatusCard.js";
 import {
   CUSTOM_RESOLUTION_PRESET_ID,
   DEFAULT_STREAM_TARGET,
   STREAM_RESOLUTION_PRESETS,
   draftFromTarget,
-  isAiControlOwner,
   parseStreamDraft,
   presetIdForResolution,
   type PhoneStreamDebugDraft,
@@ -70,7 +68,6 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
   const [busy, setBusy] = useState<"apply" | "reset" | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [pendingConfirm, setPendingConfirm] = useState<PendingConfigAction | null>(null);
 
   // 服务端目标值变化（另一窗口修改/服务重启/恢复默认）时同步未编辑的表单。
   useEffect(() => {
@@ -114,7 +111,6 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
   };
 
   const runAction = async (action: PendingConfigAction) => {
-    setPendingConfirm(null);
     setLocalError(null);
     setActionError(null);
     setBusy(action.kind);
@@ -155,10 +151,6 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
       return;
     }
     setLocalError(null);
-    if (isAiControlOwner(view.status.controlOwner)) {
-      setPendingConfirm({ kind: "apply", config: parsed.config });
-      return;
-    }
     void runAction({ kind: "apply", config: parsed.config });
   };
 
@@ -166,10 +158,6 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
     if (applying) return;
     setLocalError(null);
     setActionError(null);
-    if (isAiControlOwner(view.status.controlOwner)) {
-      setPendingConfirm({ kind: "reset" });
-      return;
-    }
     void runAction({ kind: "reset" });
   };
 
@@ -216,10 +204,7 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
                   <SelectItem key={preset.id} value={preset.id}>
                     {preset.width === DEFAULT_STREAM_TARGET.width &&
                     preset.height === DEFAULT_STREAM_TARGET.height
-                      ? intl.formatMessage(
-                          { id: "phoneStreamDebug.resolutionDefault" },
-                          { preset: `${preset.width}×${preset.height}` },
-                        )
+                      ? intl.formatMessage({ id: "phoneStreamDebug.resolutionFollow" })
                       : `${preset.width}×${preset.height}`}
                   </SelectItem>
                 ))}
@@ -332,13 +317,6 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
             >
               {errorText}
             </div>
-          ) : null}
-
-          {pendingConfirm ? (
-            <PhoneStreamDebugConfirmPrompt
-              onCancel={() => setPendingConfirm(null)}
-              onConfirm={() => void runAction(pendingConfirm)}
-            />
           ) : null}
 
           {applying ? (

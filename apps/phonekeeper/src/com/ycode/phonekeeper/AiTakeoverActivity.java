@@ -41,7 +41,7 @@ public class AiTakeoverActivity extends Activity {
     LinearLayout card = Ui.card(this);
     card.addView(Ui.cardTitle(this, "AI 接管时"));
     card.addView(Ui.body(this,
-        "AI 会话控制手机期间自动调整以下项目，接管结束、超时或服务停止后恢复原样；不影响画面采集和声音采集。", 8));
+        "AI 会话控制手机期间自动调整以下项目，接管结束、超时或服务停止后恢复原样；不影响投屏画面和声音。", 8));
 
     dimSwitch = Ui.styledSwitch(this, "降低屏幕亮度");
     card.addView(dimSwitch);
@@ -60,7 +60,7 @@ public class AiTakeoverActivity extends Activity {
     soundBar = Ui.seekBar(this);
     card.addView(soundBar);
     card.addView(Ui.body(this,
-        "0% 为静音，包含闹钟；覆盖媒体、铃声、通知、系统与闹钟等所有可控声音通道。静音只改输出音量，不影响画面和声音采集。", 2));
+        "0% 为静音，包含闹钟；覆盖媒体、铃声、通知、系统与闹钟等所有可控声音通道。静音只改输出音量，不影响投屏画面和声音。", 2));
 
     Button reset = Ui.actionButton(this, "恢复默认值", android.graphics.Color.rgb(43, 58, 84));
     reset.setOnClickListener(new View.OnClickListener() {

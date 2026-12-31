@@ -96,14 +96,14 @@ sequenceDiagram
 
 ### 配套软件通知服务（TCP 45882）
 
-- 握手与 45879/45881 相同：客户端发 `YCODE1 <clientNonce 32hex>\n`，服务端回 `CHALLENGE <serverNonce 32hex>\n`；客户端发 `NOTIF <hmac64hex>\n`，签名载荷为 `"YCODE1\n{clientNonce}\n{serverNonce}\nnotif"`，密钥为配对密钥；成功回 `OK\n`，失败回 `ERR invalid` / `ERR unpaired` / `ERR denied`。
+- 握手与 45879 相同：客户端发 `YCODE1 <clientNonce 32hex>\n`，服务端回 `CHALLENGE <serverNonce 32hex>\n`；客户端发 `NOTIF <hmac64hex>\n`，签名载荷为 `"YCODE1\n{clientNonce}\n{serverNonce}\nnotif"`，密钥为配对密钥；成功回 `OK\n`，失败回 `ERR invalid` / `ERR unpaired` / `ERR denied`。
 - 认证成功后同一连接可连续发送多条行命令，逐条回复：
   - `LIST\n` → `NOTIFS <byte_len>\n` 紧跟 `byte_len` 字节 UTF-8 JSON：`{"notifications":[{package, app_name, key, id, title, text, sub_text, big_text, post_time, when, clearable}]}`；无监听时 `ERR no_listener`。
   - `CLEAR <key_hex>\n`（key 的 UTF-8 字节十六进制编码，非空且不超过 512 字节）→ `CLEARED <byte_len>\n` + `{"cleared":n,"skipped":[{key,package,reason}]}`；通知不在当前快照时 `ERR not_found`。
   - `CLEARAPP <package>\n`（合法包名）→ `CLEARED <byte_len>\n` + 同上结果。
   - `CLEARALL\n` → `CLEARED <byte_len>\n` + 同上结果。
   - 未知命令、参数个数不对、非法包名/非法 key 编码：`ERR invalid`；未授予通知使用权：`ERR no_listener`；处理异常：`ERR error`。
-- 服务随保活服务启动/停止（与 45881 同生命周期），端口被占用等失败只记录日志并重试，不影响其余服务。
+- 服务随保活服务启动/停止（与 45879 同生命周期），端口被占用等失败只记录日志并重试，不影响其余服务。
 
 ### daemon 控制命令
 

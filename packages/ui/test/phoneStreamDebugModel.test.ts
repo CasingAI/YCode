@@ -6,21 +6,21 @@ import {
   draftFromTarget,
   draftResolutionPresetId,
   formatMeasured,
-  isAiControlOwner,
   parseStreamDraft,
   presetIdForResolution,
   sameStreamTarget,
 } from "../src/phone-connect/phoneStreamDebugModel.js";
 
-test("草稿与目标参数互转：自动码率用空串表示，自定义分辨率识别为自定义档", () => {
+test("草稿与目标参数互转：默认跟随系统投屏，自定义分辨率识别为自定义档", () => {
   const draft = draftFromTarget(DEFAULT_STREAM_TARGET);
   assert.deepEqual(draft, {
-    width: "360",
-    height: "800",
+    width: "0",
+    height: "0",
     bitrateKbps: "",
     codec: "auto",
     fps: "60",
   });
+  assert.equal(presetIdForResolution(0, 0), "follow");
   assert.equal(presetIdForResolution(1080, 2400), "1080x2400");
   assert.equal(presetIdForResolution(720, 1600), "720x1600");
   assert.equal(presetIdForResolution(700, 1500), CUSTOM_RESOLUTION_PRESET_ID);
@@ -29,7 +29,7 @@ test("草稿与目标参数互转：自动码率用空串表示，自定义分�
     sameStreamTarget(DEFAULT_STREAM_TARGET, { ...DEFAULT_STREAM_TARGET, fps: 30 }),
     false,
   );
-  assert.equal(draftResolutionPresetId(draft), "360x800");
+  assert.equal(draftResolutionPresetId(draft), "follow");
   assert.equal(
     draftResolutionPresetId({ width: "700", height: "1500" }),
     CUSTOM_RESOLUTION_PRESET_ID,
@@ -38,9 +38,6 @@ test("草稿与目标参数互转：自动码率用空串表示，自定义分�
     draftResolutionPresetId({ width: "abc", height: "1500" }),
     CUSTOM_RESOLUTION_PRESET_ID,
   );
-  assert.equal(isAiControlOwner("sandbox-session-1"), true);
-  assert.equal(isAiControlOwner("desktop-host"), false);
-  assert.equal(isAiControlOwner(null), false);
 
   const parsed = parseStreamDraft({
     width: "720",
@@ -53,10 +50,28 @@ test("草稿与目标参数互转：自动码率用空串表示，自定义分�
     config: { width: 720, height: 1600, bitrateKbps: 2000, codec: "hevc", fps: 30 },
     errorId: null,
   });
+  // 宽高同时为 0 = 跟随系统投屏，仅自定义帧率也合法。
+  const follow = parseStreamDraft({
+    width: "0",
+    height: "0",
+    bitrateKbps: "",
+    codec: "auto",
+    fps: "30",
+  });
+  assert.deepEqual(follow, {
+    config: { width: 0, height: 0, bitrateKbps: 0, codec: "auto", fps: 30 },
+    errorId: null,
+  });
 });
 
 test("校验错误与手机服务规则一致并给出明确错误 key", () => {
-  const base = draftFromTarget(DEFAULT_STREAM_TARGET);
+  const base = draftFromTarget({
+    width: 720,
+    height: 1600,
+    bitrateKbps: 0,
+    codec: "auto",
+    fps: 30,
+  });
   const check = (patch: Partial<typeof base>, errorId: string) => {
     assert.deepEqual(parseStreamDraft({ ...base, ...patch }).errorId, errorId);
   };
@@ -64,6 +79,8 @@ test("校验错误与手机服务规则一致并给出明确错误 key", () => {
   check({ height: "12.5" }, "phoneStreamDebug.error.integer");
   check({ fps: "abc" }, "phoneStreamDebug.error.integer");
   check({ bitrateKbps: "many" }, "phoneStreamDebug.error.integer");
+  check({ width: "0" }, "phoneStreamDebug.error.sizePair");
+  check({ height: "0" }, "phoneStreamDebug.error.sizePair");
   check({ width: "239" }, "phoneStreamDebug.error.widthRange");
   check({ width: "2401" }, "phoneStreamDebug.error.widthRange");
   check({ height: "239" }, "phoneStreamDebug.error.heightRange");
@@ -74,7 +91,7 @@ test("校验错误与手机服务规则一致并给出明确错误 key", () => {
   check({ fps: "0" }, "phoneStreamDebug.error.fpsRange");
   check({ fps: "61" }, "phoneStreamDebug.error.fpsRange");
   assert.equal(parseStreamDraft({ ...base, fps: "1" }).errorId, null);
-  assert.equal(parseStreamDraft({ ...base, fps: "9" }).errorId, null);
+  assert.equal(parseStreamDraft({ ...base, fps: "60" }).errorId, null);
 
   const auto = parseStreamDraft({ ...base, bitrateKbps: "" });
   assert.equal(auto.config?.bitrateKbps, 0);

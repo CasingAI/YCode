@@ -41,9 +41,9 @@ export interface PhoneConnectDisplayInfo {
 
 /** 调试区的目标画面参数；只保存在运行中的手机服务内存里，不写配置文件。 */
 export interface PhoneConnectStreamTargetConfig {
-  /** 目标宽度（像素）。 */
+  /** 目标宽度（像素）；`0` 表示跟随系统投屏（宽高需同时为 0）。 */
   width: number;
-  /** 目标高度（像素）。 */
+  /** 目标高度（像素）；`0` 表示跟随系统投屏（宽高需同时为 0）。 */
   height: number;
   /** 目标码率（kbps），`0` 表示自动。 */
   bitrateKbps: number;
@@ -81,8 +81,8 @@ export interface PhoneConnectStreamConfigStatus {
   applying: boolean;
   /** 最近一次应用/回退的失败原因；无错误为空。 */
   error: string | null;
-  /** 当前画面来源：系统投屏或手机配套软件采集。 */
-  source: "wfd" | "companion";
+  /** 当前画面来源：恒为投屏流（画面只有小米互联投屏一路）。 */
+  source: "wfd";
 }
 
 /**

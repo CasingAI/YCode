@@ -11,7 +11,7 @@
 - 传输纯 TCP：手机配套软件与 daemon 之间走 TCP；桌面本地窗口的画面与控制经本地进程内通道，远端浏览器经既有远控鉴权后从独立视频通道取画面、从控制通道收发控制与状态（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
 - 编码支持 H.264 与 HEVC（手机实际协商哪个都可用；视频编码只服务预览/转发），AV1 后置（无硬编需求）。
 - daemon 转发视频编码流时零解码零重编码：手机编码的 H.264/HEVC Annex-B AU 原样转发，前端 WebCodecs 解码。
-- AI 看到的画面走独立的原始画面通道（手机共享采集核心直接读取原生显示分辨率的 RGBA 帧，传输只做无损压缩，daemon 解压还原原始像素后直接编码 PNG），与视频编码流、串流参数、关键帧/GOP、编码缓冲和预览连接完全独立；修改串流参数、预览隐藏/重连、编码器缓冲变化都不得影响 AI 截图和操作。默认预览画面为较低档 360×800，帧率可调范围 1～60，由手机配套软件采集编码。
+- **画面只有一路**：小米互联投屏会话（WFD，H.264/HEVC）既是预览也是 AI 截图的唯一来源。配套软件「YCode 互联」**不采集屏幕、不持有 MediaProjection、不请求录屏授权**（2026-12-31 用户决策：绝不允许我们自己做录屏，画面必须来自小米妙享的投屏通道，操作问题一律从自身代码修复）。AI 截图从投屏流当前 GOP 解码，「真新帧」屏障基于流 PTS 偏移窗口。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器；PNG 解码目前仅 Windows 提供，其他平台明确报错并支持导出 `.h264/.hevc` 调试。
 - 弱网三层策略：丢 GOP（停转发 + 主动 IDR）→ 降分辨率 → 掐断重连（新连接从最新 IDR + 降级配置起步）。细节后置到流传输调优里程碑。
 - 投屏会话与预览显隐分离：手机投屏/控制会话由 AI 或其他消费者驱动，不随预览显隐启停；预览画面这一路只在用户实际可见时订阅，隐藏即断开并停止向界面推送画面。
 - 并发：单会话独占，其他会话无法接管；已接受的 busy/running 输入沿用 `CommandInbox` 串行 admission。
@@ -21,40 +21,34 @@
 ## 手机端配套软件（`apps/phonekeeper`）
 
 - 允许在小米手机安装配套 APK（包名 `com.ycode.phonekeeper`，名称「YCode 互联」），用于和桌面客户端互联、保持可发现与可唤醒，并提供可由 AI 通过沙盒读写、用户在手机图形界面调整的设置与 AI 接管时的自动降亮度/静音（见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)）。首次安装不再依赖 ADB：电脑沙盒宿主按需启动局域网安装服务（路由统一挂在 `/phonekeeper/` 前缀下），AI 在已建立投屏与输入注入的前提下用手机浏览器打开安装页，下载并安装 APK，再点页面上的配对深链（`ycode-phonekeeper://pair?key=<64位hex>`）完成配对；配对密钥只出现在页面链接中，不进入 AI 上下文（接口契约见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)）。
-- 无配套软件时的能力边界：手机仍可经 mDNS 发现、建立系统投屏并注入触控/文本/按键；`status.display`、坐标校验与 `capture`/`screenshot` 在原始画面通道不可用时回退到当前投屏流协商出的手机显示尺寸与最近 GOP 解码（Windows 走系统解码，非 Windows 保持导出 `.h264` 的明确报错）。配对并运行配套软件后才解锁原始画面通道（原生分辨率无损截图、精确新帧屏障）、设置读写、通知读取与清除、受控启动应用与显式唤醒；配对后自动优先使用原始画面通道，无需切换逻辑。
+- 画面能力与配套软件无关：手机经 mDNS 发现、建立系统投屏并注入触控/文本/按键后，`status.display`、坐标校验与 `capture`/`screenshot` 全部以投屏协商尺寸与投屏流 GOP 解码为基准（PNG 解码目前仅 Windows 提供；非 Windows 保持导出 `.h264` 的明确报错）。配套软件只解锁互联增强能力：设置读写、通知读取与清除、受控启动应用与显式唤醒；配对与否不改变画面链路。
 - 只针对小米 HyperOS 系统；其他 Android 系统不承诺。
 - 受控启动应用：保活服务在局域网监听 TCP 45879，只接受经 HMAC-SHA256 挑战应答认证的 `LAUNCH <package>` 请求；密钥由桌面端账号身份证书包文件内容派生，首次安装后用一次 ADB 把密钥写入配套 APK，之后无需 ADB。服务调用系统启动入口在主画面打开指定应用，并等待界面切换完成后回复；未配对、包名非法、未安装或无启动入口时拒绝并返回明确错误码，不提供 shell 或任意命令执行。
-- 显式唤醒：同一 TCP 45879 与配对密钥同时接受签名 `WAKE <mac>` 请求（签名域 `YCODE1\n{clientNonce}\n{serverNonce}\nwake`）。服务只退出屏保、刷新用户活动计时，仅在屏幕熄灭时获取一次短暂亮屏锁并通知采集引擎自检，不启动或切换任何应用界面；成功回复 `OK`，未配对/签名不符/系统拒绝分别回复 `ERR unpaired`/`ERR denied`/`ERR wake_failed`，旧版配套软件不认识该命令时回复 `ERR invalid`。唤醒只由用户或 AI 明确发起投屏连接时触发；查询设备列表、后台可达性探测、预览轮询都不得触发唤醒。
+- 显式唤醒：同一 TCP 45879 与配对密钥同时接受签名 `WAKE <mac>` 请求（签名域 `YCODE1\n{clientNonce}\n{serverNonce}\nwake`）。服务只退出屏保、刷新用户活动计时，仅在屏幕熄灭时获取一次短暂亮屏锁，不启动或切换任何应用界面；成功回复 `OK`，未配对/签名不符/系统拒绝分别回复 `ERR unpaired`/`ERR denied`/`ERR wake_failed`，旧版配套软件不认识该命令时回复 `ERR invalid`。唤醒只由用户或 AI 明确发起投屏连接时触发；查询设备列表、后台可达性探测、预览轮询都不得触发唤醒。
 - 界面为主页加子页：主页显示运行状态与四个入口（权限、AI 接管、屏保、配对）；权限子页自动检测权限（通知、悬浮窗/后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置），每个未开启项显示状态与「去开启」按钮并跳转到对应系统/MIUI 页面，返回后每 1.5 秒自动刷新，全部开启显示「权限已齐全，电源键正常息屏，插电闲置超时显示屏保」。未开启「修改系统设置」时 AI 接管只跳过亮度调整，静音仍生效。
 - 保活行为：前台服务常驻（持 PARTIAL_WAKE_LOCK 与高性能 WIFI 锁）、`BOOT_COMPLETED` 后自启服务、任务移除后重启服务；不解除锁屏、不申请设备管理员、不启动解锁页面。屏幕亮灭遵循系统规则：按电源键息屏后保持熄灭，不自动点亮，不伪造唤醒锁；未插电息屏也不自动点亮。
-- 充电屏保：HyperOS 关闭了系统屏保的自动触发（2026-12-31 真机复核：系统屏保设置页可打开、屏保可手动预览，但闲置超时后系统只进入息屏显示，不自动触发系统屏保），因此由配套软件自己提供屏保。屏保行为由屏保设置控制（设置键见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)，手机是唯一所有者）：`screensaver.enabled` 关闭时闲置不再进入屏保、按系统默认规则息屏。总开关开启（默认）时，仅在插着电源、达到系统屏幕超时设置且确认无操作（通过全局触控观察，且设备未处于锁屏状态）时，保活服务拉起全屏「YCode 屏保」并保持屏幕常亮（保持设备可被互联服务发现，不进入锁屏）；屏保以纯黑为底，亮度取 `screensaver.brightnessPercent`（默认 6%，可调 0～100%）；`screensaver.showHint` 开启（默认）时，屏保在纯黑底上以浅灰显示一句「现在处在屏保模式」，文字位置每 5 秒随机换一次（便于远程截图识别屏保状态，也避免小区域长期静止）；关闭提示文字时完全纯黑（OLED 黑色像素不发光，耗电最低）；轻触任意位置退出屏保，回到进入屏保前的界面，不弹出锁屏或解锁页。手动按电源键息屏时闲置时间未到系统超时，不拉起屏保，屏幕保持熄灭；屏幕点亮期间无操作达到系统超时（包括 HyperOS 协同/挂起状态阻止系统自动息屏的情况）也会拉起屏保，避免 OLED 长期停留在静态画面。屏保期间按电源键立即息屏并关闭屏保，之后保持熄灭；屏保期间拔电自动退出；设备已锁屏时不拉起屏保。投屏/协同会话不再改变上述规则，不在息屏后自动点亮或常亮当前应用；远程打开投屏或受控启动应用时显式唤醒，远程取原始画面/建立预览前先退出屏保再操作。未授予悬浮窗（全局触控观察）权限时屏保不自动触发，优先保证电源键息屏不被干扰。屏保设置页提供「立即预览」直接打开屏保界面。
-- 共享采集核心：配套软件只持有一个 `MediaProjection` 和一个按手机原生显示分辨率创建的 `VirtualDisplay`/`SurfaceTexture`/EGL 上下文，常驻渲染线程持续更新最新画面纹理。视频编码器只是可随时创建/替换/拆除的消费者；拆除编码连接不清空采集核心、不释放虚拟显示，所以没有预览流、调参重连或编码器清缓冲时原始画面仍可用。
-- 原始画面服务：保活服务另监听局域网 TCP 45881，使用与 45879/45880 相同的配对密钥 HMAC-SHA256 挑战应答（签名域 `raw`）；认证后在同一持久连接上处理 `SIZE`（返回手机原生显示宽高，不需要先启动屏幕录制）、`TIME`（返回手机单调时钟微秒）与 `CAPTURE <barrier_us> <timeout_ms>`（在渲染线程用 FBO 读取原生分辨率 RGBA 并上下翻转，对 RGBA 做 zlib 无损压缩后返回 `FRAME <width> <height> <ts_us> <fresh 0|1> <encoding> <bytes>` 与压缩后的字节，`encoding` 为 `zlib`，`bytes` 为压缩字节数；无屏障立即取最新帧，有屏障则等待帧时间戳达到屏障，超时返回最新帧且 `fresh=0`；尚未取得任何画面时报错）。原始通道与 45880 推流互不阻塞，失败只影响该次原始请求。
-- 默认预览参数：360×800、自动码率、自动编码、60 帧，由配套软件采集编码；只有采集失败时才回退系统投屏并在状态中标明未生效与原因。帧率校验范围 1～60。
+- 充电屏保：HyperOS 关闭了系统屏保的自动触发（2026-12-31 真机复核：系统屏保设置页可打开、屏保可手动预览，但闲置超时后系统只进入息屏显示，不自动触发系统屏保），因此由配套软件自己提供屏保。屏保行为由屏保设置控制（设置键见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)，手机是唯一所有者）：`screensaver.enabled` 关闭时闲置不再进入屏保、按系统默认规则息屏。总开关开启（默认）时，仅在插着电源、达到系统屏幕超时设置且确认无操作（通过全局触控观察，且设备未处于锁屏状态）时，保活服务拉起全屏「YCode 屏保」并保持屏幕常亮（保持设备可被互联服务发现，不进入锁屏）；屏保以纯黑为底，亮度取 `screensaver.brightnessPercent`（默认 6%，可调 0～100%）；`screensaver.showHint` 开启（默认）时，屏保在纯黑底上以浅灰显示一句「现在处在屏保模式」，文字位置每 5 秒随机换一次（便于远程截图识别屏保状态，也避免小区域长期静止）；关闭提示文字时完全纯黑（OLED 黑色像素不发光，耗电最低）；轻触任意位置退出屏保，回到进入屏保前的界面，不弹出锁屏或解锁页。手动按电源键息屏时闲置时间未到系统超时，不拉起屏保，屏幕保持熄灭；屏幕点亮期间无操作达到系统超时（包括 HyperOS 协同/挂起状态阻止系统自动息屏的情况）也会拉起屏保，避免 OLED 长期停留在静态画面。屏保期间按电源键立即息屏并关闭屏保，之后保持熄灭；屏保期间拔电自动退出；设备已锁屏时不拉起屏保。投屏/协同会话不再改变上述规则，不在息屏后自动点亮或常亮当前应用；远程打开投屏或受控启动应用时显式唤醒；截图与预览直接呈现当前画面，不单独退出屏保，屏保状态靠提示文字识别、轻触即退。未授予悬浮窗（全局触控观察）权限时屏保不自动触发，优先保证电源键息屏不被干扰。屏保设置页提供「立即预览」直接打开屏保界面。
+- 串流参数：预览与 AI 截图共用投屏流，参数由投屏会话协商确定（会话启动时按目标参数下发尺寸提示，默认 1080×2400）。运行中修改目标参数不改变当前画面，状态立即回报 `effective:false` 与原因「投屏画面参数由会话协商确定，下次连接时生效」；自定义目标跨会话保留，`reset-stream-config` 恢复默认（跟随系统投屏）。帧率校验范围 1～60。分辨率宽高需同时自定义或同时留空（留空即跟随系统投屏，可仅自定义码率/编码/帧率）；`effective` 只按分辨率与编码对照投屏协商结果评估，码率与帧率不受投屏协商控制、不参与匹配。
 - 源码与构建：`apps/phonekeeper/`（AndroidManifest、Java 源文件、`build.sh`），产物由 `bash apps/phonekeeper/build.sh` 生成。验收：真机安装后七项权限全部可检测/开启；按电源键息屏后保持熄灭且不会被自动点亮或拉起界面（锁屏关闭时保持黑屏休眠）；屏保设置页的总开关、亮度、提示文字可修改持久化，「立即预览」直接打开屏保；插电且无触控达到系统屏幕超时后进入「YCode 屏保」（纯黑底、提示文字每 5 秒随机换位），轻触退出到原界面且不显示锁屏；关闭屏保总开关后闲置按系统规则息屏；屏保期间按电源键立即息屏并保持熄灭，拔电后退出屏保并正常休眠；未插电息屏不自动点亮；投屏/协同期间不常亮当前应用，远程打开投屏或受控启动应用能显式唤醒，mcl `devices` 能发现手机并建立投屏流；重启后服务自动恢复。设置文件、AI 接管效果、配对命令与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 
 ## 状态所有者与事件顺序
 
 ```
 手机(HyperOS)
-  ├─ WFD RTSP/RTP + 输入注入 ─▶ MirrorController（会话唯一所有者）
-  └─ 配套软件共享采集核心（原生分辨率 VirtualDisplay）
-       ├─ 编码消费者 ─▶ TCP 45880 ─▶ 串流参数/预览唯一通道
-       └─ 原始纹理读取 ─▶ TCP 45881 ─▶ RawCapture（独立原始画面所有者）
-            └─ SIZE / TIME / CAPTURE（原始 RGBA 无损压缩传输）→ daemon 解压并编码 PNG
+  └─ WFD RTSP/RTP + 输入注入 ─▶ MirrorController（会话唯一所有者）
 
 mcl mirror-serve（crates/ daemon）
   ├─ MirrorController：会话生命周期、注入、open_window、query_recent、request_keyframe
   ├─ AuRingBuffer：仅保留当前 GOP（IDR 清空前序、超限逐出最老）
+  ├─ StreamShared：PTS 偏移窗口（最近 10 秒/240 帧）→「真新帧」屏障
   ├─ StreamServer：loopback TCP 出口，[kind u8][flags u8][seq u64 LE][len u32 BE][payload]
   │     kind 1=AU（flags bit0=keyframe）、2=meta JSON（codec/width/height）
   │     慢消费者只在自身 TCP backpressure 阻塞，落后即 resync 到最新 IDR
-  ├─ 串流参数：由配套软件编码连接实现，默认 360×800@60，可调 1～60；切换只重建编码连接
-  ├─ RawCapture：独立连接/缓存/时钟屏障/状态；原始显示分辨率是 AI 坐标唯一基准
+  ├─ 串流参数：会话启动时按目标下发尺寸提示；运行中修改只记录目标并回报未生效
   ├─ control 端点：Windows loopback TCP + token（端点文件
   │     %APPDATA%\mcl\mirror-serve\control.json / stream.json）；一行 JSON 命令一行 JSON 回复
-  └─ screenshot / capture：原始通道取 RGBA 直接编码 PNG（叠指针可选）
-       ｜ 视频编码 GOP 解码仅在显式 dump/旧回归路径保留
+  └─ screenshot / capture：投屏流当前 GOP 解码为 PNG（叠指针可选）；
+       display = 投屏协商尺寸，是 AI 坐标唯一基准
 
 YCode Host（desktop main / host）
   └─ PhoneConnectService：daemon 生命周期（spawn/健康检查/重启）、
@@ -79,19 +73,19 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 | command        | 参数                                                                                                                          | 说明                                                                                                                                                                                                                                                                                                   |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、独立 `display:{width,height}` 原始显示分辨率、state 事件、`state_seq` 会话事件序号——每次状态事件递增）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧；`display` 仍可经 45881 探测。`mirror-start` 建新会话前清空旧 state 槽（上一会话遗留的 Stopped 不能算作本次结果） |
+| `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、独立 `display:{width,height}` 投屏协商尺寸、state 事件、`state_seq` 会话事件序号——每次状态事件递增）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧。`mirror-start` 建新会话前清空旧 state 槽（上一会话遗留的 Stopped 不能算作本次结果） |
 | `devices`      | —                                                                                                                             | 局域网设备列表：实时 mDNS 发现与 daemon 记住的历史设备按 did 去重合并。每项 `{did, hash, name, ip, port, account_hash, online, discovered, last_connected_ms}`；`discovered=true` 表示当前 mDNS 可见；`online=false` 仅在确认连不上配套端口或显式连接失败后出现；`last_connected_ms` 为最近一次显式连接成功的时间（epoch 毫秒，从未连接成功过为 `null`）；后台只做 TCP 可达性探测，绝不发送唤醒 |
-| `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名 | 打开投屏会话。查询目标先匹配实时 mDNS；未广播但记住的设备用上次地址经配套软件显式唤醒（只有此显式连接动作会唤醒手机）；两者都没有时最多等 4s 发现，仍无则报 `device not found: <target>`；记住的设备配套端口连不上报 `device offline: <target>`，唤醒被拒报 `wake failed: <reason>`。同一设备且会话仍存活时幂等复用：不停止控制器、不清空编码流/原始通道、不重置串流参数；仅在换设备/显式停止/会话已断开时重建并恢复默认参数 |
+| `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名 | 打开投屏会话。查询目标先匹配实时 mDNS；未广播但记住的设备用上次地址经配套软件显式唤醒（只有此显式连接动作会唤醒手机）；两者都没有时最多等 4s 发现，仍无则报 `device not found: <target>`；记住的设备配套端口连不上报 `device offline: <target>`，唤醒被拒报 `wake failed: <reason>`。同一设备且会话仍存活时幂等复用：不停止控制器、不清空编码流，不重置串流目标；仅在换设备/显式停止/会话已断开时重建会话，自定义目标按当前设置作为尺寸提示下发 |
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                                                                                                                                                                                                                                               |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                                                                                                                                                                                                                                               |
-| `screenshot`   | `out`                                                                                                                         | `.h264/.hevc/.264` 仍可 dump GOP 调试；其余扩展名从原始画面通道取当前原生分辨率 RGBA 直接编码 PNG（不依赖视频编码流/关键帧）                                                                                                                                                           |
+| `screenshot`   | `out`                                                                                                                         | `.h264/.hevc/.264` dump GOP 调试；其余扩展名从投屏流当前 GOP 解码为 PNG（等待可解码 GOP，不依赖预览订阅）                                                                                                                                                           |
 | `start-app`    | `package`                                                                                                                     | 经已配对配套 APK 在主画面启动应用；失败返回错误，成功后续截图/输入直接作用于该应用                                                                                                                                                                                                                     |
 | `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）；只返回 `[{name, package}]`（不下发 icon 字节）                                                                                                                                                                                                                               |
 | `list-notifications` | `package?` / `app_name?` / `content?`                                                                                   | 拉取手机当前通知并按包名（精确）、应用显示名（忽略大小写精确）、内容（忽略大小写匹配标题或正文）组合筛选。回复 `{ok:true, notifications, total}`，`total` 为筛选前条数。不要求投屏会话或租约，不唤醒手机；详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md) |
 | `clear-notifications` | `scope`: `"key"` / `"app"` / `"all"` + `key` / `package`                                                             | 清除单条（key 不在当前快照回复 `not_found`）、某应用全部可清除通知、全部可清除通知。回复 `{ok:true, cleared, skipped:[{key,package,reason}]}`；不可清除的只列入 `skipped`。不唤醒手机；存在投屏会话时必须由未过期租约 owner 发起，无会话时不校验租约 |
 | `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                                                                                                                                                                                                                                                         |
-| `apply-stream-config` | `width` / `height` / `bitrate_kbps` / `codec`（`auto\|h264\|hevc`）/ `fps`（1～60）                                                                                              | 应用画面目标参数：默认与自定义参数都由配套软件采集编码，默认 360×800；失败先恢复原目标，仍失败才回退系统投屏并明确标记 `effective:false` 与原因；目标只存在运行中的 daemon 内存，不写配置文件。回复 `{ok, stream_config}`（失败也带恢复后的 `stream_config` 与 `error`）                                                                                 |
-| `reset-stream-config` | —                                                                                                                         | 恢复默认画面参数（360×800，由配套软件采集编码），回复 `{ok, stream_config}` 或 `{ok:false,error,stream_config}`；不改控制权租约、原始画面通道或 AI 坐标基准与指针（只有原始显示分辨率变化才使旧指针失效）                                                                                                                                                                                                         |
+| `apply-stream-config` | `width` / `height` / `bitrate_kbps` / `codec`（`auto\|h264\|hevc`）/ `fps`（1～60）                                                                                              | 记录画面目标参数并按当前投屏流实际值评估：运行中修改不改当前画面，立即回报 `effective:false` 与原因（目标参数在下次连接会话时作为尺寸提示下发）；与当前画面一致则回报 `effective:true`。目标跨会话保留；目标只存在运行中的 daemon 内存，不写配置文件。回复 `{ok, stream_config}`（失败也带恢复后的 `stream_config` 与 `error`）                                                                                 |
+| `reset-stream-config` | —                                                                                                                         | 恢复默认目标（跟随系统投屏，下次连接不再下发自定义尺寸提示），回复 `{ok, stream_config}` 或 `{ok:false,error,stream_config}`；不改控制权租约（只有投屏协商尺寸变化才使旧指针失效）                                                                                                                                                                                                         |
 | `shutdown`     | —                                                                                                                             | 停止 daemon                                                                                                                                                                                                                                                                                            |
 
 ## AI 控制协议（M2，crates/ 已实现）
@@ -104,31 +98,33 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 - 租约 TTL 30 秒；owner 的任意命令（带同一 `client`）刷新 `last_seen`。
 - `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
 - `apply-stream-config` / `reset-stream-config` 不做 owner 校验：桌面调试面板可在 AI 持有控制权时调整画面参数；切换期间保留现有租约，分辨率变化时只使旧指针坐标失效，不把控制权交给别人。
-- `status` 回复新增 `stream_config`：`{target:{width,height,bitrate_kbps,codec,fps}, actual:{width,height,codec,fps,bitrate_kbps}|null, measured:{fps,bitrate_kbps}|null, effective, applying, error, source:"wfd"|"companion"}`；`actual` 是手机协商/采集确认的实际值，`measured` 是最近 3 秒实测帧率与码率，目标与实际不一致时 `effective=false`。
+- `status` 回复新增 `stream_config`：`{target:{width,height,bitrate_kbps,codec,fps}, actual:{width,height,codec,fps,bitrate_kbps}|null, measured:{fps,bitrate_kbps}|null, effective, applying, error, source:"wfd"}`；`actual` 是投屏协商的实际值，`measured` 是最近 3 秒实测帧率与码率，`source` 恒为 `"wfd"`。目标为默认值时表示跟随系统投屏（`effective=true`）；自定义目标与投屏协商结果不一致时 `effective=false` 并附原因，下次连接会话按下发尺寸提示生效。
 - `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
 - 会话结束（`Stopped` 回调）、`mirror-stop`、`mirror-start` 均无条件清除租约、指针、流 meta 与 GOP ring（含偏移窗口）：上一会话的帧不会泄漏到新会话或新 watcher。
 - `status` 回复新增 `control`（`null` 或 `{client,last_seen_ms}`）与 `locked`（最近一次 `TrustStatus` 投影的锁屏布尔值，会在会话重启时重置为 false）。Host 投影 `controlOwner` 区分三种状态：缺省 = 旧版 daemon 未返回字段（UI 兼容不做 owner 限制）；`null` = 新版 daemon 当前无活跃租约（本窗口没有控制权）；字符串 = 当前 owner。
 - 流 watcher（`stream.json` 端口）不受租约影响；租约只约束控制面命令。
-- 控制面并发：control 连接并行处理；`status` 与 `devices` 由连接线程直接读取共享状态，不排队等待 `capture` / `input` / 调参 / 启动应用等耗时命令，因此长截屏或手势不会让心跳/状态探测超时。耗时命令仍在主循环串行裁定，保持会话与租约变更顺序；`capture` 在等待原始画面期间不持有会话锁。
+- 控制面并发：control 连接并行处理；`status` 与 `devices` 由连接线程直接读取共享状态，不排队等待 `capture` / `input` / 调参 / 启动应用等耗时命令，因此长截屏或手势不会让心跳/状态探测超时。耗时命令仍在主循环串行裁定，保持会话与租约变更顺序；`capture` 在等待投屏流屏障/解码期间不持有会话锁。
 - `list-notifications` 不校验租约（有会话或他人持租约时都可读取）；`clear-notifications` 仅在存在投屏会话时要求未过期租约 owner（否则回复 `busy`），没有投屏会话时不经租约直接清除。两者都按「会话手机地址 → 实时发现快照 → 记住设备可达性探测（不发唤醒）」定位手机。
 
-### 原始画面语义与状态所有者
+### 投屏流画面语义与状态所有者
 
-- 唯一所有者：手机配套软件共享采集核心持有原生分辨率虚拟显示与最新纹理；配套编码器只是可替换消费者；daemon 的 `RawCapture` 独立持有原始服务连接、显示尺寸与请求状态。视频编码流的 `AirRingBuffer`/GOP/关键帧请求/串流参数/预览订阅都不参与原始截图。无配套软件时（原始通道不可用、显示尺寸未知）回退到系统投屏流：`display` 优先取 WFD 协商尺寸，`input` 屏障由投屏流帧时间生成，`capture`/`screenshot` 取最近可解码 GOP 解码为 PNG；原始通道可用时始终优先，不改变上述原始画面语义。
-- 事件顺序：`mirror-start`（新会话/同设备复用）→ 原始服务探测 `SIZE` 得 `display:{width,height}` → `input` 注入完成后向原始服务取 `TIME` 作为手机时钟，回复 `fresh_barrier_90k = (phone_time_us + 250000) * 9 / 100`（原始服务不可达时可省略屏障）→ `capture {barrier_90k}` 发送 `CAPTURE barrier_us timeout_ms` → 手机等待纹理帧时间戳达到屏障或超时，返回当前 RGBA 原始帧（zlib 无损压缩）与 `fresh` 标志 → daemon 解压还原原始像素并直接编码 PNG（按需叠指针）并回复。
-- 原始通道不依赖 `stream_config` 的 source/applying/error，也不等待关键帧/GOP；默认参数切换、调参失败回滚、预览连接断开/重连、Web 隐藏都不会清空或等待编码缓冲。原始服务失败只让该次截图/操作报明确原因（例如手机配套软件未运行、未授权、原始画面尚未产生），不伪装成“视频未缓冲”。
+- 唯一所有者：daemon 的投屏流（`AuRingBuffer` GOP + 流 meta）是预览与 AI 截图的共同事实源；`display`（投屏协商尺寸）是 AI 坐标唯一基准。配套软件不参与画面链路。
+- 事件顺序：`mirror-start` → WFD 协商完成 `Streaming{width,height,codec}` → `status.display`/流 meta 就绪 → `input` 注入完成后按流 PTS 偏移窗口生成屏障 → `capture {barrier_90k}` 从当前 GOP 解码到屏障帧。流失败只让该次截图/操作报明确原因（如”无可解码 GOP，等待下一个 IDR”），不伪装成其他错误。
 
 ### `input` 与「真新帧」屏障
 
-- `input` 成功回复在原始服务可取得手机时钟时附带 `fresh_barrier_90k`，表示手机单调时钟上的等待屏障（已含 250ms 画面稳定余量）；屏障在 daemon 同步执行完手势/输入注入（含长按与滑动耗时）之后取得，确保等待的是手势结束后的画面。
-- `input` 的 `ms` 必须落在 `0..=2000`（0 或省略用默认 300/600）；越界在解码层拒绝，避免同步 sleep 阻塞 control 主循环。tap/swipe/long-press 坐标必须落在**原始显示分辨率**内（分辨率未知时不校验）。
-- `capture {barrier_90k?, timeout_ms?=2000, pointer?}`：向原始通道请求当前原始画面；带屏障时等待手机画面帧时间戳达到屏障，超时返回最新帧并标 `fresh:false`；未带屏障立即返回当前帧并标 `fresh:true`；手机尚未产生任何原始画面或原始服务不可达时返回 `ok:false` 与明确原因。daemon 等待帧头最多 `timeout_ms + 5 秒`，读取压缩数据使用 10 秒空闲超时；读取或解压失败时丢弃该连接并返回明确原因，下次请求自动重连。`capture` 回复内联 base64 PNG：`{ok, png_b64, width, height, pts_90k, fresh}`；`width`/`height` 为原始显示分辨率，`pts_90k` 为手机帧时间戳换算（无则 `null`）。
-- 坐标与分辨率：`status` 的 `display`、输入校验、指针、触控换算与 `MirrorController` 发往手机前的缩放基准统一使用原始显示分辨率；串流编码分辨率变化不再改变坐标映射，也不使旧指针失效；只有原始显示分辨率变化、`lease-release`、`mirror-stop`、新设备 `mirror-start` 时清除指针。同一设备存活会话再次 `mirror-start` 复用会话，不清指针、不清串流参数。
+- `AuFrame` 透传 `VideoAccessUnit.pts_90khz` 和接收时刻 `recv_mono_ms`；daemon 会话维护最近 10 秒或 240 帧的偏移窗口 `offset_ms = recv_mono_ms - pts_90khz / 90`（`pts_90khz` 缺失的帧不进窗口），暴露 `min_offset_ms()`（最小值 = 最少排队样本；拥塞时随窗口滚动淘汰）。
+- `input` 成功回复在存在 PTS 样本时附带 `fresh_barrier_90k = (输入完成时刻 mono_ms + settle_margin_ms - min_offset_ms) * 90`；屏障在 daemon 同步执行完手势/输入注入（含长按与滑动耗时）之后计算，确保等待的是手势结束后的画面。`settle_margin_ms` 默认 250ms，常量可配，待真机标定。
+- `input` 的 `ms` 必须落在 `0..=2000`（0 或省略用默认 300/600）；越界在解码层拒绝，避免同步 sleep 阻塞 control 主循环。tap/swipe/long-press 坐标必须落在当前投屏协商尺寸内（分辨率未就绪时不校验）。
+- `capture {barrier_90k?, timeout_ms?=2000, pointer?}`：等待（条件变量）ring 出现 `pts_90khz >= barrier_90k` 的帧；取 ring 中最新的达标帧，从当前 GOP 的 IDR 起解码到该帧为止，`pts < barrier` 的积压帧不作为返回画面。若 ring 头部因超限逐出已不是关键帧（无可解码 GOP），继续等下一个 IDR 重建 GOP，不返回无法解码的 delta 头。超时则返回当前最新可解码帧并标 `fresh:false`；无任何缓冲帧或仅剩无关键帧的 GOP 时报错。
+- 未传 `barrier_90k` 时立即返回当前最新可解码帧并标 `fresh:true`。
+- `capture` 回复内联 base64 PNG：`{ok, png_b64, width, height, pts_90k, fresh}`；`width`/`height` 为解码图像尺寸，`pts_90k` 为返回帧 PTS（无则 `null`）。
+- 坐标与分辨率：`status` 的 `display`、输入校验、指针与触控换算统一使用投屏协商尺寸；投屏协商尺寸变化使旧指针失效；`lease-release`、`mirror-stop`、新设备 `mirror-start` 时清除指针。同一设备存活会话再次 `mirror-start` 复用会话，不清指针。
 
 ### 指针与叠层
 
-- `pointer-move {x, y}`（owner 限定）：校验坐标落在原始显示分辨率 `[0,width) × [0,height)` 内，存入租约的 `pointer`；回复 `{ok:true, pointer:{x,y}}`。
-- `capture {pointer:true}` 在 PNG 编码前把指针画到 RGBA 画面上（按原始显示尺寸定位）：macOS 风格箭头（黑色填充 + 白色描边，大小约屏高 1/12，纯 Rust 多边形扫描线填充，不引入新依赖）。
+- `pointer-move {x, y}`（owner 限定）：校验坐标落在投屏协商尺寸 `[0,width) × [0,height)` 内，存入租约的 `pointer`；回复 `{ok:true, pointer:{x,y}}`。
+- `capture {pointer:true}` 在 PNG 编码前把指针画到解码画面上（按投屏协商尺寸定位）：macOS 风格箭头（黑色填充 + 白色描边，大小约屏高 1/12，纯 Rust 多边形扫描线填充，不引入新依赖）。
 - `screenshot` 的 PNG 路径保持不叠指针；`capture` 缺省 `pointer=false`。
 
 ### 设备哈希与最近应用
@@ -149,9 +145,8 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ### 截图与捕获解码
 
-- AI 的 `screenshot`（PNG 扩展名）与 `capture` 主路径直接使用原始画面通道返回的原生分辨率 RGBA（zlib 无损解压还原，逐字节保持原始像素），不再解码视频编码 GOP，不需要等待关键帧；PNG 编码与指针叠层为通用纯 Rust 路径（跨平台一致），并把原始上下方向翻正为标准 PNG 顶行。
-- 系统投屏/编码连接只保留 `.h264/.hevc/.264` dump 与既有 GOP 解码回归/调试能力（Windows H.264 Media Foundation、内置纯 Rust HEVC 解码器；不依赖 Windows「HEVC 视频扩展」）。HEVC/H.264 解码输出统一 BGRA / BT.709 limited-range，失败返回明确原因；这些能力不参与默认预览和 AI 主截图链路。
-- 验收：修改串流分辨率/编码/码率/帧率、清空编码缓冲或隐藏预览期间，真机 AI `capture`/`screenshot` 仍立即拿到正确原始尺寸 PNG 且坐标正确；默认预览实际为 360×800；帧率可设 1 且预览/状态正常；`capture {pointer:true}` 叠层正常；`cargo test -p mc-daemon` 覆盖原始 zlib 解压还原、PNG 翻转/叠指针、屏障与失败分支。
+- AI 的 `screenshot`（PNG 扩展名）与 `capture` 主路径从投屏流当前 GOP 解码：按屏障（或立即）取最新达标帧，从当前 GOP 的 IDR 起解码为 RGBA 后编码 PNG，指针叠层在同一解码输出上完成。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器（不依赖 Windows「HEVC 视频扩展」），统一输出 BGRA / BT.709 limited-range，失败返回明确原因；PNG 编码目前仅 Windows 提供，其他平台明确报错并保留 `.h264/.hevc/.264` dump 调试路径。
+- 验收：预览隐藏/重连、watcher 断开期间，真机 AI `capture`/`screenshot` 仍从投屏流拿到当前画面 PNG 且坐标正确（daemon 侧 AU ring 独立于 watcher 订阅）；`capture {pointer:true}` 叠层正常；投屏会话不存在或无可解码 GOP 时返回明确原因，不伪装成其他错误；`cargo test -p mc-daemon` 覆盖 PTS 偏移窗口、屏障等待与失败分支。
 
 ### 桌面 Host 适配（`phoneConnectService.ts`）
 
@@ -164,12 +159,12 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 ### 验收场景（M2）
 
 1. 租约：不同 `client` 的 `mirror-start` 回复 `busy` 并带 `owner`；受限命令在无租约/过期/他人租约下回复 `busy`；`lease-release`/`mirror-stop` 释放；超 30s 未活动视为过期；owner 任意命令刷新活动时间。
-2. 原始通道与屏障：`input` 取得手机时间生成 `fresh_barrier_90k`；`capture` 经独立原始连接请求，有屏障时等待手机帧时间戳达标，超时返回最新帧并 `fresh:false`，无屏障立即返回当前帧；视频编码流不存在/被清空/切换参数时 `capture` 仍成功；原始服务未运行/无画面时返回明确原始通道错误，不出现视频缓冲错误。
-3. 指针与坐标：`pointer-move` 按原始显示分辨率校验、越界被拒；`capture {pointer:true}` 输出像素含黑填充与白描边、画面其余区域不变；原始显示分辨率变化/释放/换设备时指针清除，仅修改串流编码分辨率不清除、不影响坐标。
+2. 屏障与截图：`input` 成功回复附带基于流 PTS 偏移窗口的 `fresh_barrier_90k`；`capture` 有屏障时等待投屏流出现达标帧并从 GOP IDR 起解码，超时返回最新可解码帧并 `fresh:false`，无屏障立即返回当前帧；无可解码 GOP 时继续等下一个 IDR，超时报明确错误；预览订阅断开/重连不影响 `capture` 与 `screenshot`。
+3. 指针与坐标：`pointer-move` 按投屏协商尺寸校验、越界被拒；`capture {pointer:true}` 输出像素含黑填充与白描边、画面其余区域不变；投屏协商尺寸变化/释放/换设备时指针清除，同一设备存活会话再次 `mirror-start` 不清指针。
 4. 设备哈希：`devices` 每项含 16 位 hex `hash` 且等于 SHA-256(did) 前缀；`recent-apps` 不含 `icon` 字段。
-5. 串流默认与范围：默认目标 360×800、自动码率、自动编码、60fps；帧率 1 与 60 合法，0/61 拒绝；默认目标走配套软件采集；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流或原始通道、不重置串流参数；调串流与恢复默认不影响原始截图与 AI 指针。
+5. 串流默认与范围：默认目标为跟随系统投屏（不下发自定义尺寸提示，`effective` 恒 true）；帧率 1 与 60 合法，0/61 拒绝；运行中 `apply-stream-config` 不改当前画面、立即回报 `effective:false` 与原因，自定义目标跨会话保留，`reset-stream-config` 恢复默认；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流、不重置串流目标。
 6. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
-7. 真机验证（原始截图在调参/隐藏预览时可用、屏障等待、默认 360×800 与 1fps、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
+7. 真机验证（投屏流截图在预览隐藏/重连时可用、PTS 屏障等待、默认跟随系统投屏与调参下次生效、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
 8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
 10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status`、唤醒行为与 `lastConnectedMs`；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
@@ -279,7 +274,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 
 - 面板是 Dialog（与远控弹窗同模式）；关闭面板只释放本次预览订阅，**不** `stopMirror()`——手机连接与会话不受预览显隐影响。主动停止投屏（「停止投屏」按钮 / 断开动作）后留在**设备列表**（换设备/重连都在这里；会话中重开面板时 phase 初始化回引导页，直接停屏落引导页不符合刚用完投屏的上下文）。
 - 面板只在同时满足“面板打开 + 正在显示投屏画面 + 页面/窗口可见”时持有预览订阅；引导页、设备列表页、投屏错误页和隐藏窗口不建立流连接。重新可见时先显示等待画面并等待新关键帧，不复用旧画布。
-- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`）；触控按 `canvas 显示尺寸 → status.display 原始显示分辨率` 线性映射并 clamp 到原始显示坐标，串流编码分辨率仅用于解码/绘制，不参与触控坐标换算；pointer 序列判 tap / swipe（按 canvas 显示像素位移超 10px）/ long-press（按压超 500ms）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。解码器创建 effect 在 meta effect 之前，并在创建时应用当前 stream meta，重开面板不会漏配。解码器 WebCodecs codec string 取覆盖 1440×3200 的高 level（H.264 `avc1.640034`，HEVC `hev1.1.6.L150.B0`）；异步解码错误回调重置解码器状态、等下一个 IDR，并调用 `requestIdr()` 触发新关键帧。首帧渲染前显示「等待画面…」占位；`status.locked` 为 true 时显示「手机已锁屏」覆盖提示。
+- 画面 canvas 以流分辨率渲染（`drawImage(VideoFrame)`）；触控按 `canvas 显示尺寸 → status.display`（投屏协商尺寸，即流分辨率）线性映射并 clamp 到手机像素坐标；pointer 序列判 tap / swipe（按 canvas 显示像素位移超 10px）/ long-press（按压超 500ms）。meta 变化后的解码器 reconfigure 与 canvas 尺寸对齐按 `codec/width/height` 原语值驱动——status 经 RPC 每次都是新对象（引用比较不可靠），且 `canvas.width = x` 即便值相同也会清空画布位图（表现为状态刷新时闪黑），只在值变化时改尺寸。解码器创建 effect 在 meta effect 之前，并在创建时应用当前 stream meta，重开面板不会漏配。解码器 WebCodecs codec string 取覆盖 1440×3200 的高 level（H.264 `avc1.640034`，HEVC `hev1.1.6.L150.B0`）；异步解码错误回调重置解码器状态、等下一个 IDR，并调用 `requestIdr()` 触发新关键帧。首帧渲染前显示「等待画面…」占位；`status.locked` 为 true 时显示「手机已锁屏」覆盖提示。
 - 导航键（Home/Back/Recents）走 `input(kind:"nav")`；投屏工具条增加「释放控制权」按钮（`TID_PHONE_CONNECT_RELEASE`）。`controlOwner` 既不是 `desktop-host` 也不是缺省（他人持有或 `null` 无租约）时输入与释放按钮禁用并显示原因：他人持有显示「控制权属于 {owner}」，无租约显示「当前窗口没有控制权，请重新连接以获取」；输入失败在投屏区顶部显示临时错误横幅。
 
 ### AI 操作手机侧边 Tab（phone-use）
@@ -339,8 +334,8 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
    - 已登录账号的设备列表中，同账号设备带「同一账号」标记排前，其他账号设备标「其他账号」排后，设备行不展示 ip:port；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
    - 「正在操作手机」侧边 Tab（与 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 验收 10–13 联动）：AI 会话经 JSVM 拿到控制权后 ≤1 个心跳周期，桌面侧边 Tab 条出现「正在操作手机」Tab 且**面板不自动展开**；点开且可见时显示只读实时画面；关 Tab → 控制权回到无主，AI 下一步操作失败并按「先报告再问」规则提示，投屏流与面板不受影响；AI 主动释放/会话结束 → Tab 自动消失；同一归属持续期间手动关掉的 Tab 不重建；侧栏收起、切换标签/对话、窗口最小化或页面进后台时预览连接必须断开且清空旧画面，重新可见先等待再从新关键帧恢复，期间 AI 与手机连接保持、AI 操作继续；多个可见预览共用一个接收通道，关闭一个不影响另一个；最后一个预览关闭或 Web 连接异常断开后不再接收/推送画面流量；桌面与手机 Web 远控两侧行为一致。
-   - 预览调试参数：侧边预览与手动面板的折叠调试区可设置分辨率（档位/自定义，默认 360×800）、码率、编码（自动/H.264/HEVC）、帧率（1～60）；非法输入给出明确原因；应用后保留当前控制权（AI 操作中提示可能短暂影响并允许失败恢复原参数），状态同时显示目标值与实际分辨率/编码/实测码率/实测帧率，手机不接受目标时明确显示未生效；参数只存于运行中的服务，恢复默认或服务重启后回到默认值（默认由配套软件采集编码）；调串流分辨率只重连编码画面，不改变原始坐标/旧 AI 指针；原始显示分辨率变化才使旧 AI 指针句柄失效。
-   - 原始画面解耦：默认/修改串流参数、清空编码缓冲或预览隐藏/重连期间，真机 AI 截图和操作仍正常且画面正确；同设备重新接管/打开手机不重置串流参数；帧率 1fps 实际生效且状态/预览可用。
+   - 预览调试参数：侧边预览与手动面板的折叠调试区可设置分辨率（档位/自定义，默认跟随系统投屏）、码率、编码（自动/H.264/HEVC）、帧率（1～60；分辨率宽高需同时自定义或同时留空，留空即跟随系统投屏）；非法输入给出明确原因；应用后保留当前控制权与现有画面，状态立即显示 `effective:false` 与原因「投屏画面参数由会话协商确定，下次连接时生效」，并显示目标值与当前投屏实际分辨率/编码/实测码率/实测帧率；目标只存于运行中的 daemon 内存，恢复默认（跟随系统投屏）或 daemon 重启后回到默认值；投屏协商尺寸变化时旧 AI 指针句柄失效。
+   - 投屏流截图解耦：预览隐藏/重连、watcher 断开、调串流目标期间，真机 AI 截图和操作仍正常且画面正确（全部来自投屏流 GOP 解码）；同设备重新接管/打开手机不重置自定义串流目标；新会话建立后自定义目标作为尺寸提示生效，协商结果与目标一致时 `effective` 回到 true。
 
 ## 边界
 
