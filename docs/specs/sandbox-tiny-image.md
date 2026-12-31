@@ -2,7 +2,7 @@
 
 ## 目标
 
-`JSVM` 活实例内提供 `TinyImage` 对象，把“图片字节”收成一个带尺寸、格式与常用处理能力的值对象，供手机截图、`emitImage` 和离线文字识别（OCR）共用。guest 不接触像素数组、不解码成 canvas，也不做逐像素处理；解码、裁剪、缩放、编码与文字识别都在主线程的独立图片工作线程中完成，guest 只持有压缩后的字节与元数据。
+`JSVM` 活实例内提供 `TinyImage` 对象，把“图片字节”收成一个带尺寸、格式与常用处理能力的值对象，供手机截图、`emitImage`、离线文字识别（OCR）与离线图形识别（X/关闭叉形图标）共用。guest 不接触像素数组、不解码成 canvas，也不做逐像素处理；解码、裁剪、缩放、编码与文字识别都在主线程的独立图片工作线程中完成，guest 只持有压缩后的字节与元数据。
 
 `TinyImage` 不是浏览器 `Image`，不从 URL、文件路径或网络加载图片，因此没有加载中或加载失败状态：所有实例都由已有字节构造，字节不合法或超限在构造时直接拒绝。
 
@@ -43,6 +43,15 @@
     - `text` 为所有行按顺序用 `\n` 连接（无识别结果时为空字符串，`lines` 为空数组）。
   - 识别在本机离线完成，不调用云服务、模型接口或系统识别组件；中英文混排。
   - 结果上限：最多 2000 行，`text` 最长 200_000 个 UTF-16 码元；超出报 `TINY_IMAGE_TOO_LARGE`，不截断。
+- `image.icons()` → `Promise<{ icons, width, height }>`：
+  - 在本机离线识别画面中的 X/✕/× 形图标：由两条近似等长对角线交叉构成的图案；不限前景深浅（深色图案配浅底、浅色图案配深底均可），不限尺寸与线宽（按图像宽度比例判定）；不识别 +、✓、方框、单斜线、箭头、圆点等其他图形，也不识别被圆框/方框包围的复合图标。
+  - 返回 `width`/`height` 始终是**原图**尺寸；`icons` 中每项 `{ label, box: { x, y, width, height } }`：
+    - `label` 为图形标签，当前固定为 `"✕"`；
+    - `box` 是相对**原图**的轴对齐包围盒，整数像素，已裁剪到原图范围；
+    - `icons` 按从上到下、同高从左到右排序；同一图形只返回一次（无识别结果时 `icons` 为空数组）。
+  - 结果上限：最多 200 个；超出报 `TINY_IMAGE_TOO_LARGE`，不截断。
+  - 与 `image.ocr()` 完全独立：`ocr()` 的结果、参数与排序规则不变，不包含图形识别结果；需要同时取得文字与图形时由调用方分别调用并合并（如 `phone.snapshot()`）。
+  - 识别在本机离线完成，不调用云服务、模型接口或系统识别组件。
 - 没有逐像素读写、绘图、滤镜、旋转、取色、URL/文件加载等能力。
 
 ### 错误码
@@ -52,15 +61,15 @@
 | `TINY_IMAGE_INVALID_ARGUMENT`   | 参数形态、类型、范围或区域越界；同步或异步入口抛出 `TypeError`/`RangeError`（带 code） |
 | `TINY_IMAGE_INVALID_DATA`       | 字节为空、截断、损坏或无法解码                                                         |
 | `TINY_IMAGE_UNSUPPORTED_FORMAT` | 不是 PNG、JPEG、WebP                                                                   |
-| `TINY_IMAGE_TOO_LARGE`          | 输入/输出字节、尺寸、像素、识别行数或文本超过上限                                      |
-| `TINY_IMAGE_PROCESSING_FAILED`  | 解码、裁剪、缩放或编码失败                                                             |
+| `TINY_IMAGE_TOO_LARGE`          | 输入/输出字节、尺寸、像素、识别行数、文本、图标数超过上限                              |
+| `TINY_IMAGE_PROCESSING_FAILED`  | 解码、裁剪、缩放、编码或图形识别失败                                                   |
 | `TINY_IMAGE_OCR_FAILED`         | 文字识别运行失败（模型加载或推理异常）                                                 |
 | `TINY_IMAGE_NO_HOST`            | 当前环境没有配置图片处理宿主（装配错误，运行时显式失败）                               |
 
 ### 与手机、emitImage 的衔接
 
 - 手机动作返回的 `image` 直接是 `TinyImage`（投屏流 GOP 解码的 PNG），构造失败时该动作失败并带明确错误，不返回半成品。
-- `TinyImage` 构造、`crop`/`resize`/`ocr` 以及手机动作的 `image` 都只停留在 guest 内，**不会自动交付给模型**；只有脚本显式调用 `emitImage` 才进入本次 eval 的图片交付。OCR 批量翻页/长列表搜索应只累积识别文字与坐标，不保存图片、不在循环里调用 `emitImage`，最后只返回文字或命中结果；需要视觉确认时最多发一张最终图片。
+- `TinyImage` 构造、`crop`/`resize`/`ocr`/`icons` 以及手机动作的 `image` 都只停留在 guest 内，**不会自动交付给模型**；只有脚本显式调用 `emitImage` 才进入本次 eval 的图片交付。OCR 批量翻页/长列表搜索应只累积识别文字与坐标，不保存图片、不在循环里调用 `emitImage`，最后只返回文字或命中结果；需要视觉确认时最多发一张最终图片。
 - `emitImage(image)` 额外接受 `TinyImage` 实例；原有 `Uint8Array`、`{ bytes }`、`{ base64 }`、data URL 入参保持兼容。`emitImage` 仍按原规则做 mime、8 MiB、单次 eval 前 4 张交付限制（超出的图片丢弃计数、不中断脚本）和主线程规范化。
 - 对 `TinyImage` 调 `emitImage` 不重新编码，直接使用其当前字节与格式。
 
@@ -70,14 +79,16 @@
   - `inspect({ data, signal? }) → { mimeType, width, height, byteLength }`：校验容器与尺寸；
   - `crop({ data, mimeType, x, y, width, height, signal? }) → { data, mimeType, width, height }`；
   - `resize({ data, mimeType, width? , height?, scale?, signal? }) → { data, mimeType, width, height }`；
-  - `ocr({ data, mimeType, region?, scale?, signal? }) → OcrResult`（box 映射已还原到传入原图坐标）。
+  - `ocr({ data, mimeType, region?, scale?, signal? }) → OcrResult`（box 映射已还原到传入原图坐标）；
+  - `icons({ data, mimeType, signal? }) → { icons, width, height }`（box 为传入原图坐标，按原图尺寸还原并裁剪）。
 - 端口错误带 `.code`（上表对应的 `TINY_IMAGE_*` 或 `ImageProcessorPortError` 映射），主线程 dispatcher 保留 code/name。
 - 默认适配器在主线程只做轻量参数与文件头检查，重活交给**每进程懒启动、单实例**的独立 Node 工作线程（不占用 QuickJS Worker，也不阻塞主线程）：
   - 工作线程内加载本地 WASM 识别与图片编解码资产（模型、字典、运行时与 Jimp 所需编解码均随 CLI 分发，不读用户目录、不联网）；
   - 任务串行队列，一次只跑一个重任务；排队任务可通过 `AbortSignal` 取消并立即从队列移除；
   - 已开始的本地识别/解码不强行中断，但其结果不再交付已取消的调用；空闲时工作线程 `unref` 不阻止进程退出；
   - 首次识别才加载模型，模型与运行时在同一工作线程内复用；工作线程异常退出后下一次调用可重新创建一次，连续失败报 `TINY_IMAGE_OCR_FAILED`/`TINY_IMAGE_PROCESSING_FAILED`。
-- 协议新增 `tinyImage.inspect`、`tinyImage.crop`、`tinyImage.resize`、`tinyImage.ocr` 四个宿主操作；guest 参数在 guest 与宿主两侧校验。
+- 协议新增 `tinyImage.inspect`、`tinyImage.crop`、`tinyImage.resize`、`tinyImage.ocr`、`tinyImage.icons` 五个宿主操作；guest 参数在 guest 与宿主两侧校验。
+- 图形识别复用图片工作线程内已随包分发的 OpenCV（本地 OpenCV.js）：先按局部背景差异提取前景并按连通域取候选，再按几何比例筛出两条对角线交叉的 X 形（四象限、四角均有前景，对角线覆盖高、边中点覆盖低），深浅两种极性各检一次并按重叠去重；不新增模型资产、不联网。
 - 发行资产：新增 `tiny-image-worker.cjs`（单文件 CJS，内嵌 OCR 模型、OpenCV、ONNX Runtime 胶水与 WASM、WebP 编解码 WASM），必须与 `zcode.cjs` / `sandbox-worker.cjs` 同目录分发；SEA 首次使用时从本进程内嵌资产物化到每进程独享临时目录。桌面 dev / 安装包、旧远端预构建资源、server CLI 发行包、远端生产 / 开发部署、独立 CLI 包都必须携带；缺资产时显式报错，不静默降级。
 
 ## 状态所有者与事件顺序
@@ -121,9 +132,10 @@ sequenceDiagram
 3. **裁剪**：`crop` 输出尺寸正确、格式不变、原实例不变；负坐标、零/负宽高、越界区域均报 `TINY_IMAGE_INVALID_ARGUMENT` 且不调用底层处理。
 4. **缩放**：按宽度、按高度、按比例三种调用均保持宽高比并按四舍五入取整（最小 1）；同时传多项或非正数被拒；结果超上限报 `TINY_IMAGE_TOO_LARGE`；格式不变。
 5. **离线识别**：真实手机截图 `ocr()` 返回非空中英文 `text` 与带坐标/置信度的 `lines`；`lines` 顺序稳定、box 在原图范围内；`text` 等于各行以 `\n` 连接；无文字纯色图返回 `text: ""`、`lines: []`。
+   5a. **图形识别**：含深色 X 的浅底图与含浅色 X 的深底卡片，`icons()` 均返回 `label: "✕"` 且 box 覆盖 X 位置；同一图里的 +、✓、方框、单斜线、箭头、圆点不被识别为 ✕；细线 X 与粗线 X 都能识别；`ocr()` 结果不受影响；无 X 纯色图返回 `icons: []`；同一实例重复调用结果一致且不改变图片。
 6. **区域与放大**：只识别 `region` 时 box 仍在原图坐标系（含区域偏移）；`scale` 在 `(0,4]` 内生效、越界被拒；同一实例重复调用结果一致且不改变图片。
-7. **错误与上限**：损坏图片的 `crop`/`resize`/`ocr` 分别给出明确错误码；结果超出 2000 行或文本 200_000 码元报 `TINY_IMAGE_TOO_LARGE`；未配置端口时所有宿主操作报 `TINY_IMAGE_NO_HOST`。
-8. **队列与取消**：并发多个 `ocr`/`crop` 请求不交错执行，按入队顺序完成；已排队请求被取消后立即拒绝且不执行；工作线程空闲 `unref` 不阻止进程退出。
+7. **错误与上限**：损坏图片的 `crop`/`resize`/`ocr`/`icons` 分别给出明确错误码；结果超出 2000 行、文本 200_000 码元或 200 个图标报 `TINY_IMAGE_TOO_LARGE`；未配置端口时所有宿主操作报 `TINY_IMAGE_NO_HOST`。
+8. **队列与取消**：并发多个 `ocr`/`icons`/`crop` 请求不交错执行，按入队顺序完成；已排队请求被取消后立即拒绝且不执行；工作线程空闲 `unref` 不阻止进程退出。
 9. **手机与 emitImage**：`phone.screenshot()` / `clickPointer()` 的 `image` 是 `TinyImage`，尺寸为手机原生像素；`emitImage(image)` 与 `image.ocr()` 可直接使用；旧 `emitImage` 入参形态回归通过。
 10. **发行与静态检查**：`tiny-image-worker.cjs` 出现在应分发资产列表并通过缺资产/打包测试；`pnpm typecheck`、`pnpm lint`、`pnpm fmt:check`、`pnpm architecture:check --changed`、相关单测与真实 worker 构建产物验证通过。
 11. **不显式发图不交付**：eval 构造/裁剪/缩放/识别 `TinyImage`，或连续执行多次手机动作并逐次 `ocr()`，只要未调用 `emitImage`，结果就不含 `images`、主线程不收到图片规范化请求；OCR 循环只返回文字/命中结果，不会因图片对象存在或操作次数增加而向模型附带任何图片。

@@ -96,6 +96,97 @@ export async function createBlankPngFixture(width = 200, height = 100): Promise<
   return toBytes(await image.getBuffer(JimpMime.png));
 }
 
+export interface IconFixture {
+  bytes: Uint8Array;
+  width: number;
+  height: number;
+  /** 四个真实 X 形图标的预期包围盒（允许几个像素的检测误差）。 */
+  expected: Array<{ x: number; y: number; width: number; height: number }>;
+}
+
+/** 白底图：深色 X、深底卡片上的浅色 X、细线 X、粗线 X 各一，以及 +、方框、单斜线、箭头、对勾干扰项。 */
+export async function createIconsPngFixture(): Promise<IconFixture> {
+  const width = 800;
+  const height = 300;
+  const rgba = new Uint8Array(width * height * 4).fill(255);
+  const paint = (x: number, y: number, value: number): void => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    const offset = (y * width + x) * 4;
+    rgba[offset] = value;
+    rgba[offset + 1] = value;
+    rgba[offset + 2] = value;
+    rgba[offset + 3] = 255;
+  };
+  const rect = (x: number, y: number, w: number, h: number, value: number): void => {
+    for (let yy = y; yy < y + h; yy += 1) {
+      for (let xx = x; xx < x + w; xx += 1) paint(xx, yy, value);
+    }
+  };
+  const line = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    value: number,
+    thickness = 3,
+  ): void => {
+    const steps = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)) * 2;
+    for (let i = 0; i <= steps; i += 1) {
+      const t = i / steps;
+      const x = Math.round(x1 + (x2 - x1) * t);
+      const y = Math.round(y1 + (y2 - y1) * t);
+      rect(
+        x - Math.floor(thickness / 2),
+        y - Math.floor(thickness / 2),
+        thickness,
+        thickness,
+        value,
+      );
+    }
+  };
+  // 深色 X
+  line(50, 50, 80, 80, 40, 3);
+  line(80, 50, 50, 80, 40, 3);
+  // 深底卡片上的浅色 X
+  rect(130, 30, 70, 70, 40);
+  line(150, 50, 180, 80, 230, 3);
+  line(180, 50, 150, 80, 230, 3);
+  // 干扰项：+、方框、单斜线、箭头、对勾
+  line(265, 50, 265, 80, 40, 3);
+  line(250, 65, 280, 65, 40, 3);
+  line(350, 50, 380, 50, 40, 3);
+  line(380, 50, 380, 80, 40, 3);
+  line(380, 80, 350, 80, 40, 3);
+  line(350, 80, 350, 50, 40, 3);
+  line(450, 50, 480, 80, 40, 3);
+  line(580, 50, 550, 65, 40, 3);
+  line(550, 65, 580, 80, 40, 3);
+  line(650, 70, 665, 85, 40, 3);
+  line(665, 85, 700, 45, 40, 3);
+  // 细线 X 与粗线 X
+  line(60, 150, 80, 170, 40, 2);
+  line(80, 150, 60, 170, 40, 2);
+  line(120, 150, 150, 180, 40, 5);
+  line(150, 150, 120, 180, 40, 5);
+  const image = new Jimp({
+    data: Buffer.from(rgba),
+    width,
+    height,
+  }) as unknown as Jimp;
+  return {
+    bytes: toBytes(await image.getBuffer(JimpMime.png)),
+    width,
+    height,
+    expected: [
+      { x: 50, y: 50, width: 31, height: 31 },
+      { x: 150, y: 50, width: 31, height: 31 },
+      // 粗线 X 的模糊外扩使检测框顶边高 1 像素，按“先上后下、同高先左后右”排在细线 X 之前。
+      { x: 120, y: 150, width: 31, height: 31 },
+      { x: 60, y: 150, width: 21, height: 21 },
+    ],
+  };
+}
+
 export async function decodeWithJimp(bytes: Uint8Array): Promise<{
   width: number;
   height: number;

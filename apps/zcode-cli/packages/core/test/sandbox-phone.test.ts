@@ -89,6 +89,7 @@ function fakeTinyImagePort(width = 360, height = 640): SandboxTinyImagePort {
       };
     },
     ocr: async () => ({ text: "", lines: [], width, height }),
+    icons: async () => ({ icons: [], width, height }),
   };
 }
 
@@ -1126,7 +1127,9 @@ test("JSVM guest：phone.snapshot 返回中心点元素且不交付图片", asyn
   const processor = fakeImageProcessor();
   const basePort = fakeTinyImagePort(360, 640);
   const ocrRequests: unknown[] = [];
+  const iconRequests: unknown[] = [];
   let ocrCalls = 0;
+  let iconCalls = 0;
   const tinyImagePort: SandboxTinyImagePort = {
     ...basePort,
     ocr: async (request) => {
@@ -1153,6 +1156,23 @@ test("JSVM guest：phone.snapshot 返回中心点元素且不交付图片", asyn
       }
       return { text: "", lines: [], width: 360, height: 640 };
     },
+    icons: async (request) => {
+      iconRequests.push(request);
+      iconCalls += 1;
+      if (iconCalls === 1) {
+        return {
+          icons: [
+            // 与「登录」文字框几乎完全重叠，应被文字元素吸收。
+            { label: "✕", box: { x: 55, y: 305, width: 20, height: 20 } },
+            // 右上角关闭按钮，独立保留并参与排序。
+            { label: "✕", box: { x: 310, y: 100, width: 22, height: 22 } },
+          ],
+          width: 360,
+          height: 640,
+        };
+      }
+      return { icons: [], width: 360, height: 640 };
+    },
   };
   const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
     sessionId,
@@ -1176,6 +1196,7 @@ test("JSVM guest：phone.snapshot 返回中心点元素且不交付图片", asyn
       screen: { width: 360, height: 640 },
       elements: [
         { text: "网易云音乐", center: { x: 61, y: 41 } },
+        { text: "✕", center: { x: 321, y: 111 } },
         { text: "登录", center: { x: 81, y: 321 } },
       ],
     });
@@ -1187,21 +1208,15 @@ test("JSVM guest：phone.snapshot 返回中心点元素且不交付图片", asyn
     assert.equal(outcome.result.imagesDropped, undefined);
     assert.equal(processor.requests.length, 0);
     assert.equal(daemon.owner, undefined);
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "capture").length,
-      2,
-    );
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "pointer-move").length,
-      0,
-    );
-    assert.equal(
-      daemon.commands.filter((command) => command.command === "input").length,
-      0,
-    );
+    assert.equal(daemon.commands.filter((command) => command.command === "capture").length, 2);
+    assert.equal(daemon.commands.filter((command) => command.command === "pointer-move").length, 0);
+    assert.equal(daemon.commands.filter((command) => command.command === "input").length, 0);
     assert.equal(ocrRequests.length, 2);
+    assert.equal(iconRequests.length, 2);
     const firstOcr = ocrRequests[0] as { data?: Uint8Array };
+    const firstIcons = iconRequests[0] as { data?: Uint8Array };
     assert.deepEqual(Array.from(firstOcr.data ?? []), [1, 2, 3]);
+    assert.deepEqual(Array.from(firstIcons.data ?? []), [1, 2, 3]);
   } finally {
     instance.dispose();
     host.dispose();
@@ -1507,9 +1522,8 @@ test("SandboxPhoneHost：投屏会话断开清租约后按 PHONE_MIRROR_DROPPED 
   try {
     const { token } = await host.open("0123456789abcdef");
     const statusCount = () =>
-      daemon.commands.filter(
-        (command) => command.command === "status" && command.client === client,
-      ).length;
+      daemon.commands.filter((command) => command.command === "status" && command.client === client)
+        .length;
     const before = statusCount();
     daemon.stopSession("sequence 22 was retransmitted too many times");
     // 心跳读到 status 里的 released 记录：按投屏断开分类清租约并停止心跳。
@@ -2755,10 +2769,13 @@ test("SandboxPhoneHost：流码率读取与更新经租约校验、不缓存，�
       { bitrate: 4_000_000 },
       { maxBitrateBps: 4_000_000, extra: 1 },
     ]) {
-      await assert.rejects(host.action(token, "updateStreamConfig", [badPatch]), (error: unknown) => {
-        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
-        return true;
-      });
+      await assert.rejects(
+        host.action(token, "updateStreamConfig", [badPatch]),
+        (error: unknown) => {
+          assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+          return true;
+        },
+      );
     }
     assert.equal(
       daemon.commands.length,
@@ -3087,7 +3104,6 @@ test("JSVM guest：Phone.getStreamConfig/updateStreamConfig/requestKeyframe 校�
   }
 });
 
-
 test("SandboxPhoneHost：通知列表与清除不依赖租约，映射参数、后续调用与销毁语义", async () => {
   const daemon = createFakePhoneDaemon();
   const sessionId = freshSession("sess_phone_notif");
@@ -3262,13 +3278,21 @@ test("SandboxPhoneHost：通知错误码映射与回复形状校验", async () =
 
     await expectNotificationError(
       "list-notifications",
-      { ok: false, error: "notif_no_listener", message: "手机未开启通知使用权：请在「YCode 互联」中开启通知使用权。" },
+      {
+        ok: false,
+        error: "notif_no_listener",
+        message: "手机未开启通知使用权：请在「YCode 互联」中开启通知使用权。",
+      },
       "PHONE_NOTIF_NO_LISTENER",
       /通知使用权/,
     );
     await expectNotificationError(
       "list-notifications",
-      { ok: false, error: "notif_unsupported", message: "手机上的 YCode 互联版本过旧，请更新配套软件。" },
+      {
+        ok: false,
+        error: "notif_unsupported",
+        message: "手机上的 YCode 互联版本过旧，请更新配套软件。",
+      },
       "PHONE_NOTIF_UNSUPPORTED",
       /版本过旧/,
     );
@@ -3512,7 +3536,13 @@ test("JSVM guest：Phone.listNotifications/clearNotifications 静态方法、参
     assert.deepEqual(listCommands, [
       { command: "list-notifications", client },
       { command: "list-notifications", client },
-      { command: "list-notifications", client, package: "com.tencent.mm", app_name: "微信", content: "在" },
+      {
+        command: "list-notifications",
+        client,
+        package: "com.tencent.mm",
+        app_name: "微信",
+        content: "在",
+      },
       { command: "list-notifications", client, content: "x" },
     ]);
     const clearCommands = daemon.commands.filter(

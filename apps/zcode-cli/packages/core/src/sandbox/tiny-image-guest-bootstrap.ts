@@ -3,6 +3,7 @@
 import {
   SANDBOX_TINY_IMAGE_MAX_BYTES,
   SANDBOX_TINY_IMAGE_MAX_DIMENSION,
+  SANDBOX_TINY_IMAGE_MAX_ICONS,
   SANDBOX_TINY_IMAGE_MAX_OCR_LINES,
   SANDBOX_TINY_IMAGE_MAX_OCR_SCALE,
   SANDBOX_TINY_IMAGE_MAX_OCR_TEXT_LENGTH,
@@ -17,6 +18,7 @@ export const TINY_IMAGE_GUEST_BOOTSTRAP = `
   var MAX_SCALE = ${SANDBOX_TINY_IMAGE_MAX_OCR_SCALE};
   var MAX_OCR_LINES = ${SANDBOX_TINY_IMAGE_MAX_OCR_LINES};
   var MAX_OCR_TEXT = ${SANDBOX_TINY_IMAGE_MAX_OCR_TEXT_LENGTH};
+  var MAX_ICONS = ${SANDBOX_TINY_IMAGE_MAX_ICONS};
   var ALLOWED = { "image/png": 1, "image/jpeg": 1, "image/webp": 1 };
   var STATE = new WeakMap();
 
@@ -115,6 +117,9 @@ export const TINY_IMAGE_GUEST_BOOTSTRAP = `
       throw rangeError(label + " must be a non-negative integer");
     }
     return value;
+  }
+  function isNonNegativeInt(value) {
+    return typeof value === "number" && isFinite(value) && Math.floor(value) === value && value >= 0;
   }
   function requirePositiveInt(value, label) {
     if (typeof value !== "number") throw typeError(label + " must be a number");
@@ -347,6 +352,49 @@ export const TINY_IMAGE_GUEST_BOOTSTRAP = `
         throw codeError("TINY_IMAGE_OCR_FAILED", "OCR result text does not match its lines");
       }
       return { text: result.text, lines: lines, width: state.width, height: state.height };
+    })();
+  };
+  TinyImage.prototype.icons = function () {
+    var self = this;
+    return (async function () {
+      var state = stateOf(self);
+      var raw = await __sandboxTinyImageIcons(state.bytes, state.mimeType);
+      var result;
+      try {
+        result = JSON.parse(raw);
+      } catch (_) {
+        throw codeError("TINY_IMAGE_PROCESSING_FAILED", "Icon result is invalid");
+      }
+      if (!result || typeof result !== "object" || !Array.isArray(result.icons)) {
+        throw codeError("TINY_IMAGE_PROCESSING_FAILED", "Icon result is incomplete");
+      }
+      if (result.width !== state.width || result.height !== state.height) {
+        throw codeError("TINY_IMAGE_PROCESSING_FAILED", "Icon result dimensions do not match the image");
+      }
+      if (result.icons.length > MAX_ICONS) {
+        throw codeError("TINY_IMAGE_TOO_LARGE", "Icon result exceeds the supported limit");
+      }
+      var icons = [];
+      for (var i = 0; i < result.icons.length; i++) {
+        var rawIcon = result.icons[i];
+        if (!rawIcon || typeof rawIcon.label !== "string" || rawIcon.label.length === 0) {
+          throw codeError("TINY_IMAGE_PROCESSING_FAILED", "Icon result contains an invalid icon");
+        }
+        var rawBox = rawIcon.box;
+        if (
+          !rawBox ||
+          !isNonNegativeInt(rawBox.x) ||
+          !isNonNegativeInt(rawBox.y) ||
+          !isNonNegativeInt(rawBox.width) ||
+          !isNonNegativeInt(rawBox.height) ||
+          rawBox.x + rawBox.width > state.width ||
+          rawBox.y + rawBox.height > state.height
+        ) {
+          throw codeError("TINY_IMAGE_PROCESSING_FAILED", "Icon result contains an invalid box");
+        }
+        icons.push({ label: rawIcon.label, box: { x: rawBox.x, y: rawBox.y, width: rawBox.width, height: rawBox.height } });
+      }
+      return { icons: icons, width: state.width, height: state.height };
     })();
   };
   globalThis.TinyImage = TinyImage;

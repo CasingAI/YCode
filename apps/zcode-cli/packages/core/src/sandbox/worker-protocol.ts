@@ -86,6 +86,7 @@ export type SandboxHostOperation =
   | "tinyImage.crop"
   | "tinyImage.resize"
   | "tinyImage.ocr"
+  | "tinyImage.icons"
   | "phone.devices"
   | "phone.open"
   | "phone.action"

@@ -1,6 +1,9 @@
 import {
   SandboxTinyImagePortError,
   type SandboxTinyImageCropRequest,
+  type SandboxTinyImageIcon,
+  type SandboxTinyImageIconsRequest,
+  type SandboxTinyImageIconsResult,
   type SandboxTinyImageInspectResult,
   type SandboxTinyImageOcrLine,
   type SandboxTinyImageOcrRequest,
@@ -13,6 +16,7 @@ import {
 import { sharedTinyImageWorkerClient } from "./tiny-image-worker-client.js";
 import {
   TINY_IMAGE_MAX_DIMENSION,
+  TINY_IMAGE_MAX_ICONS,
   TINY_IMAGE_MAX_OCR_LINES,
   TINY_IMAGE_MAX_OCR_TEXT_LENGTH,
   TINY_IMAGE_MAX_PIXELS,
@@ -197,6 +201,54 @@ class TinyImageProcessorAdapter implements SandboxTinyImagePort {
     return { text, lines, width, height };
   }
 
+  async icons(
+    request: SandboxTinyImageIconsRequest,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<SandboxTinyImageIconsResult> {
+    throwIfAborted(options.signal);
+    const header = this.validateImage(request.data, request.mimeType);
+    let value: { icons: SandboxTinyImageIcon[]; width: number; height: number };
+    try {
+      const result = await sharedTinyImageWorkerClient().request(
+        {
+          op: "icons",
+          data: request.data,
+          mimeType: request.mimeType,
+        },
+        { signal: options.signal },
+      );
+      value = parseWorkerIconsResult(result);
+    } catch (error) {
+      throw normalizePortError(error, "TINY_IMAGE_PROCESSING_FAILED");
+    }
+    const width = value.width;
+    const height = value.height;
+    if (width !== header.width || height !== header.height) {
+      throw tinyImageError(
+        "TINY_IMAGE_PROCESSING_FAILED",
+        "Icon detection result dimensions do not match the source image",
+      );
+    }
+    if (value.icons.length > TINY_IMAGE_MAX_ICONS) {
+      throw tinyImageError(
+        "TINY_IMAGE_TOO_LARGE",
+        `Icon detection returned more than ${TINY_IMAGE_MAX_ICONS} icons`,
+      );
+    }
+    const icons = value.icons.map((icon) => {
+      const x = clampInt(icon.box.x, 0, width);
+      const y = clampInt(icon.box.y, 0, height);
+      const right = clampInt(icon.box.x + icon.box.width, 0, width);
+      const bottom = clampInt(icon.box.y + icon.box.height, 0, height);
+      return {
+        label: icon.label,
+        box: { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) },
+      };
+    });
+    icons.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x);
+    return { icons, width, height };
+  }
+
   private validateImage(
     data: Uint8Array,
     mimeType: string,
@@ -337,6 +389,73 @@ function parseWorkerOcrResult(value: unknown): {
   }
   return {
     lines,
+    width: record.width as number,
+    height: record.height as number,
+  };
+}
+
+function parseWorkerIconsResult(value: unknown): {
+  icons: SandboxTinyImageIcon[];
+  width: number;
+  height: number;
+} {
+  if (!value || typeof value !== "object") {
+    throw tinyImageError("TINY_IMAGE_PROCESSING_FAILED", "Unexpected worker response for icons");
+  }
+  const record = value as { kind?: unknown; icons?: unknown; width?: unknown; height?: unknown };
+  if (
+    record.kind !== "icons" ||
+    !Array.isArray(record.icons) ||
+    !Number.isInteger(record.width) ||
+    !Number.isInteger(record.height) ||
+    (record.width as number) < 1 ||
+    (record.height as number) < 1
+  ) {
+    throw tinyImageError(
+      "TINY_IMAGE_PROCESSING_FAILED",
+      "Icon detection worker response is malformed",
+    );
+  }
+  const icons: SandboxTinyImageIcon[] = [];
+  for (const item of record.icons) {
+    if (!item || typeof item !== "object") {
+      throw tinyImageError(
+        "TINY_IMAGE_PROCESSING_FAILED",
+        "Icon detection returned an invalid icon",
+      );
+    }
+    const icon = item as { label?: unknown; box?: unknown };
+    const box = icon.box as { x?: unknown; y?: unknown; width?: unknown; height?: unknown } | null;
+    if (
+      typeof icon.label !== "string" ||
+      !box ||
+      typeof box !== "object" ||
+      !Number.isInteger(box.x) ||
+      !Number.isInteger(box.y) ||
+      !Number.isInteger(box.width) ||
+      !Number.isInteger(box.height) ||
+      (box.x as number) < 0 ||
+      (box.y as number) < 0 ||
+      (box.width as number) < 0 ||
+      (box.height as number) < 0
+    ) {
+      throw tinyImageError(
+        "TINY_IMAGE_PROCESSING_FAILED",
+        "Icon detection returned an invalid icon",
+      );
+    }
+    icons.push({
+      label: icon.label,
+      box: {
+        x: box.x as number,
+        y: box.y as number,
+        width: box.width as number,
+        height: box.height as number,
+      },
+    });
+  }
+  return {
+    icons,
     width: record.width as number,
     height: record.height as number,
   };

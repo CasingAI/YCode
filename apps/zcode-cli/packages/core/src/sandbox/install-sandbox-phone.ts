@@ -590,20 +590,61 @@ const PHONE_GUEST_BOOTSTRAP = `
   };
   Phone.prototype.snapshot = function () {
     return this.screenshot().then(function (shot) {
-      return shot.image.ocr().then(function (result) {
+      return Promise.all([shot.image.ocr(), shot.image.icons()]).then(function (results) {
+        var ocr = results[0];
+        var detected = results[1];
+        var entries = [];
+        for (var i = 0; i < ocr.lines.length; i++) {
+          var line = ocr.lines[i];
+          entries.push({
+            box: line.box,
+            y: line.box.y,
+            x: line.box.x,
+            text: line.text
+          });
+        }
+        for (var j = 0; j < detected.icons.length; j++) {
+          var icon = detected.icons[j];
+          var iconBox = icon.box;
+          var iconArea = iconBox.width * iconBox.height;
+          var overlapped = false;
+          for (var k = 0; k < ocr.lines.length; k++) {
+            var lineBox = ocr.lines[k].box;
+            var overlapWidth =
+              Math.min(iconBox.x + iconBox.width, lineBox.x + lineBox.width) -
+              Math.max(iconBox.x, lineBox.x);
+            var overlapHeight =
+              Math.min(iconBox.y + iconBox.height, lineBox.y + lineBox.height) -
+              Math.max(iconBox.y, lineBox.y);
+            if (overlapWidth > 0 && overlapHeight > 0 && overlapWidth * overlapHeight * 2 > iconArea) {
+              overlapped = true;
+              break;
+            }
+          }
+          if (overlapped) continue;
+          entries.push({
+            box: iconBox,
+            y: iconBox.y,
+            x: iconBox.x,
+            text: icon.label
+          });
+        }
+        entries.sort(function (a, b) {
+          return a.y - b.y || a.x - b.x;
+        });
         var elements = [];
-        for (var i = 0; i < result.lines.length; i++) {
-          var line = result.lines[i];
+        for (var m = 0; m < entries.length; m++) {
+          var item = entries[m];
           elements.push({
-            text: line.text,
+            text: item.text,
             center: {
-              x: Math.round(line.box.x + line.box.width / 2),
-              y: Math.round(line.box.y + line.box.height / 2)
+              x: Math.round(item.box.x + item.box.width / 2),
+              y: Math.round(item.box.y + item.box.height / 2)
             }
           });
         }
         return {
-          screen: { width: result.width, height: result.height },
+          screen: { width: ocr.width, height: ocr.height },
           elements: elements
         };
       });

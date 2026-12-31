@@ -6,7 +6,7 @@
 
 - 手机侧控制权（owner 租约、真新帧屏障、`capture` PNG、指针叠层）由 daemon 唯一裁定。
 - 每个 `JSVM` 会话对应一个固定 `client`（`sandbox-<sessionId>`）；主线程宿主维护租约心跳与不透明指针句柄。
-- guest 只拿到设备哈希、不透明指针句柄与 `TinyImage` 图片对象；图片对象可直接交给 `emitImage(image)` 或 `image.ocr()`。
+- guest 只拿到设备哈希、不透明指针句柄与 `TinyImage` 图片对象；图片对象可直接交给 `emitImage(image)` 或 `image.ocr()` / `image.icons()`。
 
 ## 产品规则
 
@@ -93,7 +93,7 @@
   - `startApp(pkg)` → `{ image, fresh }`；包名必须是非空字符串。
   - `recentApps()` → `Array<{ name: string; package: string }>`。
   - `screenshot()` → `{ image, fresh }`；无屏障直接从投屏流当前 GOP 解码取当前帧。
-  - `snapshot()` → `{ screen: { width, height }, elements: Array<{ text, center: { x, y } }> }`：语义等价于先 `screenshot()` 取当前帧、再对同一图片执行 `image.ocr()` 的语法糖；复用同一次截图和 OCR 能力，不交付图片、不修改指针句柄或控制租约。`center` 是 OCR 行框的几何中心四舍五入后的整数像素坐标（可直接传给 `movePointer`）；`elements` 保持 OCR 行序（从上到下、从左到右）。不返回整段拼接文本、逐元素宽高、置信度或原始左上角 `box`，避免与 `image.ocr()` 的 `lines[].box` 结构混淆；`screen` 是当前帧的原始显示像素宽高，供滑动与屏幕范围计算。无识别文字时返回 `{ screen, elements: [] }`；截图或 OCR 失败沿用原错误码拒绝，不自动改发图片。
+  - `snapshot()` → `{ screen: { width, height }, elements: Array<{ text, center: { x, y } }> }`：语义等价于先 `screenshot()` 取当前帧、再对同一图片执行 `image.ocr()` 与 `image.icons()` 的语法糖；复用同一次截图与离线识别能力，不交付图片、不修改指针句柄或控制租约。`elements` 同时包含文字元素与图形图标元素：OCR 行映射为 `{ text: line.text, center }`，识别到的 X 形图标映射为 `{ text: "✕", center }`（`center` 均为对应识别框几何中心四舍五入后的整数像素坐标，可直接传给 `movePointer`）；图形与某条 OCR 行框重叠超过自身面积一半时视为同一元素，只保留文字元素；合并后按元素识别框从上到下、同高从左到右排序。不返回整段拼接文本、逐元素宽高、置信度或原始左上角 `box`，避免与 `image.ocr()` 的 `lines[].box` 结构混淆；`screen` 是当前帧的原始显示像素宽高，供滑动与屏幕范围计算。无识别结果时返回 `{ screen, elements: [] }`；截图或识别失败沿用原错误码拒绝，不自动改发图片。
   - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number, "screensaver.enabled": boolean, "screensaver.brightnessPercent": number, "screensaver.showHint": boolean }`；读取手机配套软件设置文件的完整配置，不缓存。
   - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键与三个 `screensaver.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音、屏保行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
   - `getStreamConfig()` → `{ maxBitrateBps: number }`：读取当前 WFD 流码率上限（daemon 回复透传，不缓存）。
@@ -101,8 +101,8 @@
   - `requestKeyframe()` → `Promise<void>`：主动请求手机立即输出一个关键帧（daemon 侧 500ms 节流）；拿新帧仍由截图/动作的既有屏障机制完成。
   - 流参数与关键帧的错误映射：非法 `patch`（非对象/数组、未知键、越界或非整数 `maxBitrateBps`）在 guest 与宿主两侧以 `PHONE_INVALID_ARGUMENT` 拒绝且不发 daemon 请求；无租约/被夺权 `PHONE_NO_LEASE`（租约因投屏会话断开失效时为 `PHONE_MIRROR_DROPPED`）；daemon `busy` → `PHONE_BUSY`；其他失败 `PHONE_COMMAND_FAILED`。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
-- `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为 WFD 原始显示分辨率（daemon `status.display`），即投屏流原始解码分辨率，不受 Web 压缩参数影响。
-- `image.ocr()` 保持原始识别结构：`{ text, lines: [{ text, box: { x, y, width, height }, confidence }], width, height }`，其中 `box.x/y` 是文本框左上角；`snapshot()` 的 `elements[].center` 才是中心点，两者结构不同，不要混用。需要 `region` / `scale`、原始 `box` 或置信度时使用图片 OCR。
+- `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `icons()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为 WFD 原始显示分辨率（daemon `status.display`），即投屏流原始解码分辨率，不受 Web 压缩参数影响。
+- `image.ocr()` 保持原始识别结构：`{ text, lines: [{ text, box: { x, y, width, height }, confidence }], width, height }`，其中 `box.x/y` 是文本框左上角；`image.icons()` 返回 `{ icons: [{ label: "✕", box: { x, y, width, height } }], width, height }`（图形识别规则见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)），`ocr()` 不包含图形结果；`snapshot()` 的 `elements[].center` 才是中心点，结构不同，不要混用。需要 `region` / `scale`、原始 `box` 或置信度时使用图片 OCR；只要图形坐标时使用 `image.icons()`。
 - `fresh` 语义：`true` 表示该帧确实达到请求屏障（无屏障请求立即取当前最新可解码帧，恒为 `true`）；`false` 表示带屏障等待投屏流新帧超时，返回的是未达到屏障的最新可解码帧。投屏流无可解码 GOP（等下一个 IDR 超时）时报明确错误，不得返回 `fresh: true` 的旧帧，由模型/宿主重试或向用户报告。不存在 `"degraded"` 降级路径。
 - 不允许直接以坐标点击：只有先 `movePointer` 得到句柄后，才能以句柄触发点击/长按/滑动。
 
@@ -203,46 +203,46 @@ sequenceDiagram
   G->>W: emitImage(image)
 ```
 
-| 状态 | 所有者 |
-| --- | --- |
-| 当前控制权租约、指针位置、原始显示分辨率/PTS 真新帧屏障、GOP 解码与 PNG 生成 | daemon（唯一裁定者） |
-| Web 端压缩目标参数与编码协调状态 | 桌面 Host 的 `PhoneConnectService`（只影响远端 Web 视频通道，不影响 AI 与桌面预览） |
-| `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份） |
-| daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
-| VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
-| 手机设置 JSON（七键配置）、AI 接管原始亮度/音量快照与恢复状态 | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存） |
-| WFD 流码率上限（默认值、AI 覆盖值与租约离开后的恢复） | daemon（会话唯一所有者；沙盒与宿主不缓存） |
-| 上次因投屏会话停止被清的租约记录（client、reason、detail） | daemon（内存；重新 `mirror-start` 即清空） |
-| 当前通知快照与清除结果 | 手机配套软件通知监听（持有；每次请求实时读取系统通知，daemon 与沙盒不缓存） |
-| 图片交付到模型 | 现有 `emitImage` 通道（按 eval 归属收集） |
+| 状态                                                                            | 所有者                                                                              |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 当前控制权租约、指针位置、原始显示分辨率/PTS 真新帧屏障、GOP 解码与 PNG 生成    | daemon（唯一裁定者）                                                                |
+| Web 端压缩目标参数与编码协调状态                                                | 桌面 Host 的 `PhoneConnectService`（只影响远端 Web 视频通道，不影响 AI 与桌面预览） |
+| `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份）                                             |
+| daemon 拉起的串行锁、失败冷却时间戳                                             | `phone-daemon-client` 模块级（每 CLI 进程一份）                                     |
+| VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验              | 常驻 Worker 的 guest 运行时                                                         |
+| 手机设置 JSON（七键配置）、AI 接管原始亮度/音量快照与恢复状态                   | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存）                       |
+| WFD 流码率上限（默认值、AI 覆盖值与租约离开后的恢复）                           | daemon（会话唯一所有者；沙盒与宿主不缓存）                                          |
+| 上次因投屏会话停止被清的租约记录（client、reason、detail）                      | daemon（内存；重新 `mirror-start` 即清空）                                          |
+| 当前通知快照与清除结果                                                          | 手机配套软件通知监听（持有；每次请求实时读取系统通知，daemon 与沙盒不缓存）         |
+| 图片交付到模型                                                                  | 现有 `emitImage` 通道（按 eval 归属收集）                                           |
 
 ## 验收场景
 
 1. **设备列表**：`devices()` 返回 `[{hash, name, status}]`，不含 `did`；daemon 重启且手机熄屏不广播 mDNS 时仍返回记住的手机，`status` 为 `standby` 而不是消失；确认连不上时返回 `offline`；查询不触发唤醒；daemon 未运行且无法自动拉起时抛错并提示先在桌面端启动手机互联。daemon 记忆里连接成功过的设备条目带 `lastConnectedMs`（daemon `last_connected_ms` 的透传，重启后保留）；只被发现、从未连接成功过的设备与旧版 daemon 的条目不带该键。
 2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；`offline` 设备拒绝并提示手机已离线（`PHONE_DEVICE_OFFLINE`）；`standby` 设备经 daemon 显式唤醒成功后获取控制权，唤醒被拒报 `PHONE_WAKE_FAILED`；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；占用方为其他 AI 会话时提示含该会话的 ycode 会话引用链接（可在正文中点开跳转），占用方为 `desktop-host` 等客户端时保留原标识文本；成功后停止。
 3. **指针两步**：`const { image, position } = await phone.movePointer(x, y)` 得到的 `position` 是 32 位 hex；`await phone.clickPointer(position)` 的 daemon 命令顺序为 `status → input(tap) → capture(barrier_90k, pointer:true)`，`capture` 带 `input` 回复的屏障。
-3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
-3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。
-3c. **会话结束收口**：daemon 因手机断开/锁屏/传输重传超限发 `Stopped` 后租约被清除，并记录 `{client, reason: "mirror_stopped", detail}`；宿主心跳收到 `status.control` 不再属于本 client 时清空本地租约与句柄；清除因投屏停止且属于本 client 时后续动作报 `PHONE_MIRROR_DROPPED`，否则报「控制权已释放」。
-3d. **投屏流截图/捕获**：真机 `screenshot`/`capture` 从投屏流 GOP 按原始显示分辨率解码返回 PNG，颜色/方向正确，`emitImage` 后模型可看到画面；隐藏预览/重连 watcher、修改 Web 串流参数期间仍成功且保持原始分辨率，不报视频缓冲/关键帧错误；修改 Web 压缩参数不改变 AI 坐标与旧句柄，只有原始显示分辨率变化才报 `PHONE_RESOLUTION_CHANGED`。
+   3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
+   3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。
+   3c. **会话结束收口**：daemon 因手机断开/锁屏/传输重传超限发 `Stopped` 后租约被清除，并记录 `{client, reason: "mirror_stopped", detail}`；宿主心跳收到 `status.control` 不再属于本 client 时清空本地租约与句柄；清除因投屏停止且属于本 client 时后续动作报 `PHONE_MIRROR_DROPPED`，否则报「控制权已释放」。
+   3d. **投屏流截图/捕获**：真机 `screenshot`/`capture` 从投屏流 GOP 按原始显示分辨率解码返回 PNG，颜色/方向正确，`emitImage` 后模型可看到画面；隐藏预览/重连 watcher、修改 Web 串流参数期间仍成功且保持原始分辨率，不报视频缓冲/关键帧错误；修改 Web 压缩参数不改变 AI 坐标与旧句柄，只有原始显示分辨率变化才报 `PHONE_RESOLUTION_CHANGED`。
 4. **句柄校验**：未知/伪造句柄、过期（超过 60s）、其他手机的句柄、分辨率变化后的旧句柄均被拒绝且不发出 `input`；分辨率变化时清空全部句柄。
 5. **滑动**：`swipe(from, to)` 校验两个句柄同设备同分辨率，发送 `input(swipe)`、`pointer-move(to)` 后以屏障采集。
 6. **其余动作**：`typeText`/`pressKey`/`nav` 走 `input` + 屏障 `capture`；`pressKey` 越界键名被拒；`startApp` 先 `start-app` 再无屏障 `capture`；`recentApps` 返回 `[{name, package}]`；`screenshot` 直接 `capture`。
 7. **租约与心跳**：`open` 使用 `client = sandbox-<sessionId>`；持有期间每 10 秒发 `status`（带 client）；`recent-apps`/`request-idr` 与其余受限命令一样由 daemon 校验 owner；`stop()` 与实例销毁发送 `lease-release` 并清空句柄/心跳，之后旧 token 的动作被拒。
-8. **图片交付**：动作返回的 `image` 是 `TinyImage`（属性只读且冻结，`bytes` 为副本），只有显式传给 `emitImage(image)` 时才交付，且按当前 PNG 字节不重编码；不主动发图时动作图片与 OCR 循环结果都不进入模型图片交付；可再对其 `ocr()` / `crop()` / `resize()`，原实例不变。
+8. **图片交付**：动作返回的 `image` 是 `TinyImage`（属性只读且冻结，`bytes` 为副本），只有显式传给 `emitImage(image)` 时才交付，且按当前 PNG 字节不重编码；不主动发图时动作图片与 OCR 循环结果都不进入模型图片交付；可再对其 `ocr()` / `icons()` / `crop()` / `resize()`，原实例不变。
 9. **装配**：未注入 phone host 时调用抛明确错误；实例销毁/reset/会话关闭自动释放租约。
 10. **自动拉起**：命令遇到 `PHONE_DAEMON_UNAVAILABLE` 且环境变量存在时，宿主先拉起再重试原命令一次，`devices()` 最终返回设备列表；并发命令共用同一次拉起（串行锁），锁内探测可达时不重复 spawn。`PHONE_DAEMON_PROTOCOL` 不触发拉起；默认拉起命令为 `mcl mirror-serve`（不传宽高，投屏尺寸随会话协商）。
 11. **无二进制回退**：`ZCODE_PHONE_CONNECT_BINARY` 缺失时不尝试 spawn，错误与旧版一致（提示在桌面端打开手机互联面板）。
 12. **拉起失败冷却**：spawn 失败或端点等待超时时抛出带原因的错误并进入 30 秒冷却；冷却期内的后续命令直接报错且不再 spawn（测试注入 `now` 验证时间推进后恢复尝试）。端点能连上但首次状态超时/异常时再探测一次：第二次可达则复用；连续两次未响应才进入卡死强重启；缺二进制、缺 PID 或校验失败时只报明确错误，不杀进程、不 spawn、不预删端点、不清本地租约。
-12a. **控制面不阻塞**：`capture` 等待投屏流屏障/解码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
-12b. **截图时延**：静屏/唤醒后单张截图（含动作附带截图）从发起到返回 ≤3.5 秒硬上限，正常路径 ≤2.5 秒；带屏障请求到屏障前到期时返回旧帧并标 `fresh: false`，不会挂到数倍于时限才返回；投屏流无新帧的重复截图命中画面缓存即时返回，不再逐张整段重解码；`capture` 回复带 `duration_ms`，超过 1.5 秒的截图在 daemon 侧 `mirror-capture.log` 留有最小日志。
+    12a. **控制面不阻塞**：`capture` 等待投屏流屏障/解码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
+    12b. **截图时延**：静屏/唤醒后单张截图（含动作附带截图）从发起到返回 ≤3.5 秒硬上限，正常路径 ≤2.5 秒；带屏障请求到屏障前到期时返回旧帧并标 `fresh: false`，不会挂到数倍于时限才返回；投屏流无新帧的重复截图命中画面缓存即时返回，不再逐张整段重解码；`capture` 回复带 `duration_ms`，超过 1.5 秒的截图在 daemon 侧 `mirror-capture.log` 留有最小日志。
 13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
-13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
-13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
-13c. **局域网安装服务**：`Phone.installServer()` 返回 `{ url }` 且形如 `http://<IP>:<端口>/phonekeeper/`；`GET /phonekeeper/` 返回含下载按钮与配对深链的 HTML，深链 key 等于身份文件 SHA-256 且 64 位小写 hex；`GET /phonekeeper/download/phonekeeper.apk` 返回安装包字节；其余路径（含 `/`、`/phonekeeper`、`/phonekeeper/download/../x`）均 404；并发调用复用同一服务与地址；安装包缺失时返回明确错误。
-13d. **流码率与关键帧**：`phone.getStreamConfig()` 返回当前 `{ maxBitrateBps }`；`phone.updateStreamConfig({ maxBitrateBps: 2_000_000 })` 后 daemon 以新码率重连视频流（真机上断流 1～2 秒内恢复，截图分辨率仍为原始分辨率）；非对象/数组 `patch`、未知键、越界或非整数 `maxBitrateBps` 在 guest 与宿主两侧被拒（`PHONE_INVALID_ARGUMENT`）且不发 daemon 请求；`stop()`、实例销毁、被夺权后调用失败且不发请求；`requestKeyframe()` 走 `request-idr`（500ms 节流）；租约离开沙盒 client 后 daemon 恢复默认 4_000_000（宿主不发恢复请求，恢复由 daemon 侧自动完成）。
-13e. **投屏会话断开区分报错**：手机侧投屏停止（断开/锁屏/传输重传超限）清租约后，daemon 的 `status`（无活跃租约时）与租约类错误回复带 `released: {client, reason: "mirror_stopped", detail}`；宿主心跳据此清本地租约，下一个动作报 `PHONE_MIRROR_DROPPED`（文案说明与用户操作无关、重新获取控制权即可继续），重新 `new Phone(hash)` 成功后记录被清、操作恢复正常；对照组：用户夺权（`lease-release`）后同样的心跳路径报 `PHONE_NO_LEASE` 且不自动重取。用户在手机上的触摸/手势不上报、不清租约、不断投屏。
-13f. **screen snapshot**：`phone.snapshot()` 等价于对当前帧调用 `screenshot()` 再执行 `image.ocr()`，返回 `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }`；`center.x/y` 为对应 OCR 行框中心四舍五入后的整数像素坐标，元素顺序与 OCR 行序一致；不返回整段拼接 `text`、`width`/`height`、`confidence` 或原始 `box`，结构上与 `image.ocr()` 的 `lines[].box` 明确区分；无文字时 `elements` 为空；`screen` 使用当前帧原始显示宽高；调用过程只发一次 `capture` 和一次图片 OCR，不交付图片、不修改句柄/租约；截图或 OCR 错误原样拒绝。
+    13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
+    13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
+    13c. **局域网安装服务**：`Phone.installServer()` 返回 `{ url }` 且形如 `http://<IP>:<端口>/phonekeeper/`；`GET /phonekeeper/` 返回含下载按钮与配对深链的 HTML，深链 key 等于身份文件 SHA-256 且 64 位小写 hex；`GET /phonekeeper/download/phonekeeper.apk` 返回安装包字节；其余路径（含 `/`、`/phonekeeper`、`/phonekeeper/download/../x`）均 404；并发调用复用同一服务与地址；安装包缺失时返回明确错误。
+    13d. **流码率与关键帧**：`phone.getStreamConfig()` 返回当前 `{ maxBitrateBps }`；`phone.updateStreamConfig({ maxBitrateBps: 2_000_000 })` 后 daemon 以新码率重连视频流（真机上断流 1～2 秒内恢复，截图分辨率仍为原始分辨率）；非对象/数组 `patch`、未知键、越界或非整数 `maxBitrateBps` 在 guest 与宿主两侧被拒（`PHONE_INVALID_ARGUMENT`）且不发 daemon 请求；`stop()`、实例销毁、被夺权后调用失败且不发请求；`requestKeyframe()` 走 `request-idr`（500ms 节流）；租约离开沙盒 client 后 daemon 恢复默认 4_000_000（宿主不发恢复请求，恢复由 daemon 侧自动完成）。
+    13e. **投屏会话断开区分报错**：手机侧投屏停止（断开/锁屏/传输重传超限）清租约后，daemon 的 `status`（无活跃租约时）与租约类错误回复带 `released: {client, reason: "mirror_stopped", detail}`；宿主心跳据此清本地租约，下一个动作报 `PHONE_MIRROR_DROPPED`（文案说明与用户操作无关、重新获取控制权即可继续），重新 `new Phone(hash)` 成功后记录被清、操作恢复正常；对照组：用户夺权（`lease-release`）后同样的心跳路径报 `PHONE_NO_LEASE` 且不自动重取。用户在手机上的触摸/手势不上报、不清租约、不断投屏。
+    13f. **screen snapshot**：`phone.snapshot()` 等价于对当前帧调用 `screenshot()` 后对同一图片分别执行 `image.ocr()` 与 `image.icons()`，返回 `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }`；OCR 行生成文字元素，X 形图标生成 `{ text: "✕", center }` 元素；`center.x/y` 为对应识别框中心四舍五入后的整数像素坐标；图标与 OCR 行框重叠超过图标面积一半时只保留文字元素；合并后按识别框从上到下、同高从左到右排序；不返回整段拼接 `text`、`width`/`height`、`confidence`、`label` 或原始 `box`，结构上与 `image.ocr()` 的 `lines[].box` 明确区分；无文字且无图标时 `elements` 为空；`screen` 使用当前帧原始显示宽高；调用过程只发一次 `capture`，对同一图片各调用一次文字识别和图形识别，不交付图片、不修改句柄/租约；截图或识别错误原样拒绝。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 15. **卡死强重启与整套恢复**：daemon 控制面卡死（如 `lease-release` 后不再响应）导致 `status` 连续两次短超时后，自动拉起校验 `mirror-serve.pid` 的进程名为 `mcl`，终止旧进程并 spawn 新 daemon，返回 `"restarted"`；原持有租约的会话自动清旧句柄/分辨率，重新 `devices` → `mirror-start` 拿回同一手机控制权，保持原 guest token 并重试原命令成功；旧指针句柄失效。重启后的全流程无需用户确认；`PHONE_DAEMON_PROTOCOL`、短暂单次慢响应、无 PID/进程名不符/终止失败均不触发强杀；强重启后新进程启动失败进入冷却且原租约按 `PHONE_MIRROR_DROPPED` 收口；用户主动关闭侧边栏夺权（`lease-release`）仍按 `PHONE_NO_LEASE` 不自动重抢。
 16. **控制面不卡死**：`lease-release` 在有无活跃租约、是否匹配当前 client 时都在瞬间回复，不再自死锁；释放后默认码率恢复仍执行，后续 `status`/`devices` 与其他命令持续正常响应，连接不堆积。相关回归测试带超时验证，挂死则测试失败。
@@ -257,6 +257,6 @@ sequenceDiagram
 4. **租约与重开保留参数**：桌面面板与 JSVM 同时操作同一台手机，后到方收到 `busy`；AI 重新接管同一设备保留当前 Web 串流参数；停止/实例销毁后另一方立即可获取；超过 30 秒无活动按 TTL 过期。
 5. **指针与分辨率切换**：真机横竖屏或原始显示分辨率切换后旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；修改 Web 串流目标不清空句柄；确认 `image` 是 `TinyImage`，直接传入 `emitImage` 后模型能看到带指针叠层的画面，且 `await image.ocr()` 返回原图坐标的识别结果。
 6. **预览 AI 指针**：AI 执行 `movePointer`/`clickPointer`/`swipe` 期间，「正在操作手机」侧边 Tab 预览上能看到箭头指针平滑移动、点击处涟漪反馈、滑动沿起终点动画；Web 远控页打开预览同样可见；AI 停止操作或控制权被夺回后覆盖层消失；桌面用户在手机互联面板自己操作时预览不出现该指针。
-8. **screen snapshot**：真机在设置页等含中文文字的界面调用 `phone.snapshot()`，返回的 `screen` 与截图一致，`elements[].center` 可直接 `movePointer` 后点按目标任务；`snapshot()` 不产生图片交付；同一界面用 `image.ocr()` 仍返回带原始 `box` 的结构。
+7. **screen snapshot**：真机在设置页等含中文文字且有 X 关闭按钮的界面（如带右上角叉号的弹窗）调用 `phone.snapshot()`，返回的 `screen` 与截图一致，`elements` 同时含界面文字与 `text: "✕"` 的关闭按钮元素，两者 `center` 可直接 `movePointer` 后点按目标任务；`snapshot()` 不产生图片交付；同一界面用 `image.ocr()` 仍返回带原始 `box` 且不含图形元素的结构，用 `image.icons()` 可单独取得 `label: "✕"` 与原始 `box`。
 
-7. **流码率与传输**：默认码率上限 4 Mbps 实测流码率不超过且动态画面清晰度可接受；AI 调 1/8 Mbps 后实测码率随之变化，改码率重连在 1～2 秒内恢复出帧，期间截图与输入不报错、分辨率始终为原始分辨率；AI `stop()` 或侧边 Tab 夺权后 daemon 恢复默认 4 Mbps；UDP 优先在 Wi-Fi 下画面连续，461/5 秒静默回退 TCP 生效；`requestKeyframe()` 即时出新帧（500ms 节流）。
+8. **流码率与传输**：默认码率上限 4 Mbps 实测流码率不超过且动态画面清晰度可接受；AI 调 1/8 Mbps 后实测码率随之变化，改码率重连在 1～2 秒内恢复出帧，期间截图与输入不报错、分辨率始终为原始分辨率；AI `stop()` 或侧边 Tab 夺权后 daemon 恢复默认 4 Mbps；UDP 优先在 Wi-Fi 下画面连续，461/5 秒静默回退 TCP 生效；`requestKeyframe()` 即时出新帧（500ms 节流）。

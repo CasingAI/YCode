@@ -86,6 +86,22 @@ export interface SandboxTinyImageOcrResult {
   height: number;
 }
 
+export interface SandboxTinyImageIcon {
+  label: string;
+  box: SandboxTinyImageRegion;
+}
+
+export interface SandboxTinyImageIconsRequest {
+  data: Uint8Array;
+  mimeType: TinyImageMimeType;
+}
+
+export interface SandboxTinyImageIconsResult {
+  icons: SandboxTinyImageIcon[];
+  width: number;
+  height: number;
+}
+
 export interface SandboxTinyImagePort {
   inspect(
     request: { data: Uint8Array },
@@ -103,4 +119,8 @@ export interface SandboxTinyImagePort {
     request: SandboxTinyImageOcrRequest,
     options?: { signal?: AbortSignal },
   ): Promise<SandboxTinyImageOcrResult>;
+  icons(
+    request: SandboxTinyImageIconsRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<SandboxTinyImageIconsResult>;
 }

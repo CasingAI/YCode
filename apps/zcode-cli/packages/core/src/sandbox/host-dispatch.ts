@@ -132,6 +132,7 @@ export class SandboxHostDispatcher {
       case "tinyImage.crop":
       case "tinyImage.resize":
       case "tinyImage.ocr":
+      case "tinyImage.icons":
         return runTinyImageOperation(this.lookups.tinyImage?.(), op, args, signal);
       case "phone.devices":
         return runPhoneDevices(this.lookups.phone);
@@ -162,7 +163,9 @@ function normalizeHostError(op: SandboxHostOperation, error: unknown): SandboxHo
   return sandboxHostErrorInfo(fromPortOrUnknown(error));
 }
 
-function requirePhoneHost(lookup: (() => SandboxPhoneHost | undefined) | undefined): SandboxPhoneHost {
+function requirePhoneHost(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+): SandboxPhoneHost {
   const host = lookup?.();
   if (!host) {
     throw new SandboxHostError("SANDBOX_PHONE_NO_HOST", "Sandbox phone host is not configured");
@@ -251,10 +254,7 @@ async function runImageEmit(
 ): Promise<SandboxImage> {
   const ctx = lookup?.();
   if (!ctx) {
-    throw new SandboxHostError(
-      "SANDBOX_IMAGE_NO_HOST",
-      "Sandbox image host is not configured",
-    );
+    throw new SandboxHostError("SANDBOX_IMAGE_NO_HOST", "Sandbox image host is not configured");
   }
   const [bytesArg, base64Arg, mimeArg] = args;
   const allowed = new Set<string>(SANDBOX_IMAGE_ALLOWED_MIME_TYPES);

@@ -1,5 +1,6 @@
 import type {
   SandboxTinyImageErrorCode,
+  SandboxTinyImageIcon,
   SandboxTinyImageOcrLine,
   TinyImageMimeType,
 } from "@zcode/contracts";
@@ -37,6 +38,12 @@ export type TinyImageWorkerRequest =
       mimeType: TinyImageMimeType;
       region?: TinyImageWorkerRegion;
       scale: number;
+    }
+  | {
+      id: number;
+      op: "icons";
+      data: Uint8Array;
+      mimeType: TinyImageMimeType;
     };
 
 export type TinyImageWorkerResponse =
@@ -54,6 +61,12 @@ export type TinyImageWorkerResponse =
         | {
             kind: "ocr";
             lines: SandboxTinyImageOcrLine[];
+            width: number;
+            height: number;
+          }
+        | {
+            kind: "icons";
+            icons: SandboxTinyImageIcon[];
             width: number;
             height: number;
           };

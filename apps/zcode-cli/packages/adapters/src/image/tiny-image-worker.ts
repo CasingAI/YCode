@@ -13,7 +13,11 @@ import * as ort from "onnxruntime-web/wasm";
 import { Jimp, JimpMime, ResizeStrategy } from "jimp";
 import { SandboxTinyImagePortError, type SandboxTinyImageOcrLine } from "@zcode/contracts";
 import { loadTinyImageWorkerAssets, type TinyImageWorkerAssets } from "./tiny-image-assets.js";
-import { TINY_IMAGE_MAX_OCR_LINES, tinyImageError } from "./tiny-image-metadata.js";
+import {
+  TINY_IMAGE_MAX_ICONS,
+  TINY_IMAGE_MAX_OCR_LINES,
+  tinyImageError,
+} from "./tiny-image-metadata.js";
 import {
   isTinyImageWorkerResponse,
   type TinyImageWorkerRequest,
@@ -377,6 +381,185 @@ async function processOcr(request: Extract<TinyImageWorkerRequest, { op: "ocr" }
   return { lines, width: originalWidth, height: originalHeight };
 }
 
+interface OpenCvMat {
+  data32S: Int32Array;
+  delete(): void;
+}
+
+interface OpenCvLike {
+  CV_8UC1: number;
+  CV_32S: number;
+  THRESH_BINARY: number;
+  MORPH_RECT: number;
+  MORPH_CLOSE: number;
+  Size: new (width: number, height: number) => unknown;
+  Mat: new () => OpenCvMat;
+  matFromArray(rows: number, cols: number, type: number, data: number[]): OpenCvMat;
+  GaussianBlur(src: OpenCvMat, dst: OpenCvMat, size: unknown, sigma: number): void;
+  getStructuringElement(shape: number, size: unknown): OpenCvMat;
+  subtract(src1: OpenCvMat, src2: OpenCvMat, dst: OpenCvMat): void;
+  threshold(src: OpenCvMat, dst: OpenCvMat, thresh: number, maxval: number, type: number): void;
+  morphologyEx(src: OpenCvMat, dst: OpenCvMat, op: number, kernel: OpenCvMat): void;
+  connectedComponentsWithStats(
+    image: OpenCvMat,
+    labels: OpenCvMat,
+    stats: OpenCvMat,
+    centroids: OpenCvMat,
+    connectivity: number,
+    ltype: number,
+  ): number;
+}
+
+interface DetectedIcon {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+// 图形识别：按局部背景差异提取前景连通域，再按几何比例筛出两条对角线交叉的 X 形。
+// 深浅两种极性各检一次（深色图标配浅底、浅色图标配深底），避免嵌套卡片漏检；
+// 用连通域而不是轮廓外接框，能同时覆盖内外两层的独立图案。
+function detectXicons(openCv: OpenCvLike, width: number, height: number, gray: Uint8Array) {
+  const src = openCv.matFromArray(height, width, openCv.CV_8UC1, Array.from(gray));
+  const blur = new openCv.Mat();
+  const kernel = openCv.getStructuringElement(openCv.MORPH_RECT, new openCv.Size(3, 3));
+  const found: DetectedIcon[] = [];
+  try {
+    openCv.GaussianBlur(src, blur, new openCv.Size(0, 0), Math.max(2, width * 0.012));
+    const minSize = Math.max(8, Math.round(width * 0.015));
+    const maxSize = Math.round(width * 0.14);
+    for (const polarity of ["dark", "light"] as const) {
+      const mask = new openCv.Mat();
+      const diff = new openCv.Mat();
+      const labels = new openCv.Mat();
+      const stats = new openCv.Mat();
+      const centroids = new openCv.Mat();
+      try {
+        if (polarity === "dark") openCv.subtract(blur, src, diff);
+        else openCv.subtract(src, blur, diff);
+        openCv.threshold(diff, mask, 10, 255, openCv.THRESH_BINARY);
+        openCv.morphologyEx(mask, mask, openCv.MORPH_CLOSE, kernel);
+        const count = openCv.connectedComponentsWithStats(
+          mask,
+          labels,
+          stats,
+          centroids,
+          8,
+          openCv.CV_32S,
+        );
+        const statData = stats.data32S;
+        const labelData = labels.data32S;
+        for (let label = 1; label < count; label += 1) {
+          const x = statData[label * 5] ?? 0;
+          const y = statData[label * 5 + 1] ?? 0;
+          const w = statData[label * 5 + 2] ?? 0;
+          const h = statData[label * 5 + 3] ?? 0;
+          const area = statData[label * 5 + 4] ?? 0;
+          if (w < minSize || h < minSize || w > maxSize || h > maxSize) continue;
+          const aspect = w / h;
+          if (aspect < 0.6 || aspect > 1.7) continue;
+          const fill = area / (w * h);
+          if (fill < 0.08 || fill > 0.65 || area < 20) continue;
+          const cx = x + (w - 1) / 2;
+          const cy = y + (h - 1) / 2;
+          const half = Math.max(w, h) / 2;
+          let onDiagonal = 0;
+          let quadMask = 0;
+          let center = 0;
+          let edgeMid = 0;
+          const cornerQuadrants = [0, 0, 0, 0];
+          for (let yy = y; yy < y + h; yy += 1) {
+            for (let xx = x; xx < x + w; xx += 1) {
+              if (labelData[yy * width + xx] !== label) continue;
+              const nx = (xx - cx) / half;
+              const ny = (yy - cy) / half;
+              const ax = Math.abs(nx);
+              const ay = Math.abs(ny);
+              if (Math.abs(ax - ay) <= 0.3) onDiagonal += 1;
+              if (nx > 0.1 && ny > 0.1) quadMask |= 1;
+              if (nx < -0.1 && ny > 0.1) quadMask |= 2;
+              if (nx > 0.1 && ny < -0.1) quadMask |= 4;
+              if (nx < -0.1 && ny < -0.1) quadMask |= 8;
+              if (ax <= 0.25 && ay <= 0.25) center += 1;
+              if ((ax > 0.8 && ay < 0.3) || (ay > 0.8 && ax < 0.3)) edgeMid += 1;
+              if (ax > 0.6 && ay > 0.6) {
+                const index = (nx < 0 ? 0 : 1) + (ny < 0 ? 0 : 2);
+                cornerQuadrants[index] = (cornerQuadrants[index] ?? 0) + 1;
+              }
+            }
+          }
+          const diagRatio = onDiagonal / area;
+          const centerRatio = center / area;
+          const edgeRatio = edgeMid / area;
+          if (quadMask !== 15 || diagRatio < 0.85 || edgeRatio > 0.04 || centerRatio < 0.02) {
+            continue;
+          }
+          if (cornerQuadrants.some((value) => value / area < 0.03)) continue;
+          found.push({ x, y, width: w, height: h });
+        }
+      } finally {
+        labels.delete();
+        stats.delete();
+        centroids.delete();
+        mask.delete();
+        diff.delete();
+      }
+    }
+  } finally {
+    kernel.delete();
+    src.delete();
+    blur.delete();
+  }
+  const icons: DetectedIcon[] = [];
+  for (const candidate of found) {
+    const duplicate = icons.some(
+      (icon) =>
+        Math.abs(icon.x - candidate.x) < Math.max(icon.width, candidate.width) * 0.5 &&
+        Math.abs(icon.y - candidate.y) < Math.max(icon.height, candidate.height) * 0.5,
+    );
+    if (!duplicate) icons.push(candidate);
+  }
+  icons.sort((a, b) => a.y - b.y || a.x - b.x);
+  return icons;
+}
+
+async function processIcons(request: Extract<TinyImageWorkerRequest, { op: "icons" }>) {
+  const image = await decodeToJimp(request.data, request.mimeType);
+  const width = image.bitmap.width;
+  const height = image.bitmap.height;
+  await ensureOpenCv();
+  const gray = new Uint8Array(width * height);
+  const rgba = image.bitmap.data;
+  for (let i = 0; i < gray.length; i += 1) {
+    gray[i] = Math.round(
+      0.299 * (rgba[i * 4] ?? 0) + 0.587 * (rgba[i * 4 + 1] ?? 0) + 0.114 * (rgba[i * 4 + 2] ?? 0),
+    );
+  }
+  let detected: DetectedIcon[];
+  try {
+    detected = detectXicons(cv as unknown as OpenCvLike, width, height, gray);
+  } catch (cause) {
+    throw tinyImageError("TINY_IMAGE_PROCESSING_FAILED", "Icon detection failed", cause);
+  }
+  if (detected.length > TINY_IMAGE_MAX_ICONS) {
+    throw tinyImageError(
+      "TINY_IMAGE_TOO_LARGE",
+      `Icon detection returned more than ${TINY_IMAGE_MAX_ICONS} icons`,
+    );
+  }
+  const icons = detected.map((icon) => ({
+    label: "✕",
+    box: {
+      x: clamp(icon.x, 0, width),
+      y: clamp(icon.y, 0, height),
+      width: Math.max(0, Math.min(icon.width, width - icon.x)),
+      height: Math.max(0, Math.min(icon.height, height - icon.y)),
+    },
+  }));
+  return { icons, width, height };
+}
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -390,6 +573,10 @@ async function handleRequest(request: TinyImageWorkerRequest): Promise<TinyImage
     if (request.op === "resize") {
       const value = await processResize(request);
       return { id: request.id, ok: true, value: { kind: "image", ...value } };
+    }
+    if (request.op === "icons") {
+      const value = await processIcons(request);
+      return { id: request.id, ok: true, value: { kind: "icons", ...value } };
     }
     const value = await processOcr(request);
     return { id: request.id, ok: true, value: { kind: "ocr", ...value } };

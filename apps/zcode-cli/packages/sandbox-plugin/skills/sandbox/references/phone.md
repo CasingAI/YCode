@@ -35,7 +35,7 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | `startApp(pkg)` | `{ image, fresh }` | Launch a non-empty package name |
 | `recentApps()` | `Array<{ name, package }>` | List recent apps |
 | `screenshot()` | `{ image, fresh }` | Capture the current frame without waiting for an input barrier; use only when visual inspection or raw OCR is needed |
-| `snapshot()` | `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }` | Default way to read the screen: capture once and run offline OCR, returning text elements with center coordinates and no image |
+| `snapshot()` | `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }` | Default way to read the screen: capture once, run offline OCR and X-icon detection, returning text elements (`text`) and close icons (`text: "✕"`) with center coordinates and no image |
 | `getSettings()` | settings object | Read the companion's seven JSON settings from the phone |
 | `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged seven-key settings |
 | `getStreamConfig()` | `{ maxBitrateBps }` | Read the WFD video bitrate ceiling in bits/s |
@@ -112,7 +112,7 @@ Unknown keys, wrong types, non-integer or out-of-range percentages are rejected 
 
 ### Screen snapshot, images, and OCR
 
-`await phone.snapshot()` is the default way to read the screen. It captures the current frame and runs offline OCR on that same frame, returning `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }` with no image. Each element `center` is the rounded geometric center of that OCR line box in phone display pixels, ready to pass to `movePointer(center.x, center.y)`. `elements` keeps OCR line order (top-to-bottom, then left-to-right). There is no joined `text`, element width/height, `confidence`, or raw `box`; `screen` gives the display size for swipes and bounds; no recognized text returns `elements: []`. Calling `snapshot()` performs one capture and one OCR, does not deliver an image, and does not change pointer handles or the control lease; screenshot or OCR errors reject unchanged.
+`await phone.snapshot()` is the default way to read the screen. It captures the current frame, runs offline OCR and X/close-icon detection on that same frame, and returns `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }` with no image. OCR lines become `{ text: line.text, center }`; detected X-shaped close icons become `{ text: "✕", center }`. Each element `center` is the rounded geometric center of its recognized box in phone display pixels, ready to pass to `movePointer(center.x, center.y)`. An icon overlapping an OCR line box by more than half its own area is merged into that text line (only the text element is kept). `elements` is sorted top-to-bottom, then left-to-right. There is no joined `text`, element width/height, `confidence`, `label`, or raw `box`; `screen` gives the display size for swipes and bounds; no text or icons returns `elements: []`. Calling `snapshot()` performs one capture, one OCR, and one icon detection on the same frame, does not deliver an image, and does not change pointer handles or the control lease; capture or recognition errors reject unchanged.
 
 ```js
 const { elements, screen } = await phone.snapshot();
@@ -125,9 +125,9 @@ const after = await phone.snapshot();
 return { before: elements, after: after.elements, screen };
 ```
 
-Use `phone.screenshot()` only when you need to see icons, pictures, layout, or visuals that text cannot describe; deliver that image explicitly with `emitImage(image)` (at most 4 images per eval). Use raw `await image.ocr()` only when you need `lines[].box` (top-left corner), `confidence`, `region`/`scale`, or crop/resize. `image.ocr()` keeps the raw shape `{ text, lines: [{ text, box: { x, y, width, height }, confidence }], width, height }`; `box.x` / `box.y` is the top-left corner, not a center — do not mix it with `snapshot()`'s `center`.
+Use `phone.screenshot()` only when you need to see pictures, layout, or visuals that snapshot's text and `✕` icons cannot describe; deliver that image explicitly with `emitImage(image)` (at most 4 images per eval). Use raw `await image.ocr()` only when you need `lines[].box` (top-left corner), `confidence`, `region`/`scale`, or crop/resize; use `await image.icons()` when you need raw icon boxes (`{ icons: [{ label: "✕", box }], width, height }`). `image.ocr()` keeps the raw shape `{ text, lines: [{ text, box: { x, y, width, height }, confidence }], width, height }`; `box.x` / `box.y` is the top-left corner, not a center — do not mix it with `snapshot()`'s `center`. `ocr()` results never include geometric icons.
 
-`image` is a `TinyImage` instance built from the decoded mirror-stream PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's negotiated mirror resolution; run `await image.ocr()` (including `region` / `scale` options) / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)`:
+`image` is a `TinyImage` instance built from the decoded mirror-stream PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's negotiated mirror resolution; run `await image.ocr()` (including `region` / `scale` options) / `icons()` / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)`:
 
 ```js
 const { image } = await phone.screenshot();
@@ -152,7 +152,7 @@ for (let i = 0; i < 40; i++) {
 return hits;
 ```
 
-Snapshot centers, OCR line boxes, and `screen` dimensions are in mirror-stream pixels relative to the returned capture. Capture again after actions; OCR and snapshot do not change the control lease or pointer handles.
+Snapshot centers, OCR line boxes, icon boxes, and `screen` dimensions are in mirror-stream pixels relative to the returned capture. Capture again after actions; OCR and snapshot do not change the control lease or pointer handles.
 
 ### Freshness
 
@@ -207,6 +207,6 @@ Errors carry a `.code` property. Common codes:
 
 ## Operating rules
 
-- Inspect the screen before acting: default to `await phone.snapshot()` for screen text elements with `center` coordinates; tap with `movePointer(center.x, center.y)`. Use `screenshot()` + `emitImage(image)` only when icons, pictures, layout, or other visuals are needed, and never once per step or inside an OCR loop. Use raw `image.ocr()` only when you need `box`, `confidence`, `region`/`scale`, or crop/resize. Action results already carry a `TinyImage` locally. Re-capture with `snapshot()` after actions instead of assuming they worked.
+- Inspect the screen before acting: default to `await phone.snapshot()` for screen text elements (`text`) and X-shaped close buttons (`text: "✕"`) with `center` coordinates; tap with `movePointer(center.x, center.y)`. Use `screenshot()` + `emitImage(image)` only when pictures, layout, or other visuals are needed, and never once per step or inside an OCR loop. Use raw `image.ocr()` only when you need `box`, `confidence`, `region`/`scale`, or crop/resize; use `image.icons()` only when you need raw icon boxes. Action results already carry a `TinyImage` locally. Re-capture with `snapshot()` after actions instead of assuming they worked.
 - Coordinates are phone pixels; use `element.center` from `snapshot()` (not raw OCR `box.x`/`box.y`, which are top-left corners), and use `screen.width` / `screen.height` from `snapshot()` or the image dimensions for swipes and normalized positions.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone traffic goes only through this API.

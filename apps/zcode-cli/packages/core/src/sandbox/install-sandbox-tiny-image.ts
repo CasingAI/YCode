@@ -4,6 +4,7 @@
 
 import type { JSValueHandle, QuickJS } from "quickjs-wasi";
 import type {
+  SandboxTinyImageIconsResult,
   SandboxTinyImageInspectResult,
   SandboxTinyImageOcrResult,
   SandboxTinyImageProcessResult,
@@ -59,6 +60,15 @@ export function installSandboxTinyImage(vm: QuickJS, host: SandboxHostCaller): v
     return vm.newString(JSON.stringify(result));
   });
   vm.setProp(vm.global, "__sandboxTinyImageOcr", ocrFn);
+
+  using iconsFn = hostAsyncFunction(vm, "__sandboxTinyImageIcons", async (args) => {
+    const result = (await host.call("tinyImage.icons", [
+      args[0] ?? UNDEFINED_ARG,
+      args[1] ?? UNDEFINED_ARG,
+    ])) as SandboxTinyImageIconsResult;
+    return vm.newString(JSON.stringify(result));
+  });
+  vm.setProp(vm.global, "__sandboxTinyImageIcons", iconsFn);
 
   vm.evalCode(TINY_IMAGE_GUEST_BOOTSTRAP).dispose();
 }

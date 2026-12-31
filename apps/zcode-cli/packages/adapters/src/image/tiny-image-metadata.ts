@@ -5,6 +5,7 @@ export const TINY_IMAGE_MAX_DIMENSION = 8192;
 export const TINY_IMAGE_MAX_PIXELS = 16_000_000;
 export const TINY_IMAGE_MAX_OCR_LINES = 2000;
 export const TINY_IMAGE_MAX_OCR_TEXT_LENGTH = 200_000;
+export const TINY_IMAGE_MAX_ICONS = 200;
 
 export interface TinyImageHeader {
   mimeType: TinyImageMimeType;

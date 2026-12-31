@@ -6,6 +6,7 @@ import { resetTinyImageWorkerClientForTests } from "../src/image/tiny-image-work
 import { parseTinyImageHeader } from "../src/image/tiny-image-metadata.js";
 import {
   createBlankPngFixture,
+  createIconsPngFixture,
   createJpegFixture,
   createPngFixture,
   createTextPngFixture,
@@ -190,6 +191,67 @@ test("端口入参校验：inspect / crop / resize / ocr 在触达工作线程�
     port.ocr({ data: png, mimeType: "image/png" }, { signal: preAbortedSignal() }),
     "TINY_IMAGE_PROCESSING_FAILED",
     "AbortError",
+  );
+  await expectPortError(
+    port.icons({ data: png, mimeType: "image/gif" as never }),
+    "TINY_IMAGE_INVALID_ARGUMENT",
+  );
+  await expectPortError(
+    port.icons({ data: png, mimeType: "image/jpeg" }),
+    "TINY_IMAGE_INVALID_ARGUMENT",
+  );
+  await expectPortError(
+    port.icons({ data: "x" as unknown as Uint8Array, mimeType: "image/png" }),
+    "TINY_IMAGE_INVALID_ARGUMENT",
+  );
+  await expectPortError(
+    port.icons({ data: png, mimeType: "image/png" }, { signal: preAbortedSignal() }),
+    "TINY_IMAGE_PROCESSING_FAILED",
+    "AbortError",
+  );
+});
+
+test("真实工作线程：图形识别只返回 X 形图标，带标签与原图坐标", async () => {
+  const port = createTinyImageProcessorAdapter();
+  const fixture = await createIconsPngFixture();
+  const original = new Uint8Array(fixture.bytes);
+  const result = await port.icons({ data: fixture.bytes, mimeType: "image/png" });
+  assert.equal(result.width, fixture.width);
+  assert.equal(result.height, fixture.height);
+  assert.equal(result.icons.length, fixture.expected.length);
+  result.icons.forEach((icon, index) => {
+    const expected = fixture.expected[index]!;
+    assert.equal(icon.label, "✕");
+    assert.equal(
+      Math.abs(icon.box.x - expected.x) <= 3,
+      true,
+      `x mismatch: ${JSON.stringify(icon)}`,
+    );
+    assert.equal(
+      Math.abs(icon.box.y - expected.y) <= 3,
+      true,
+      `y mismatch: ${JSON.stringify(icon)}`,
+    );
+    assert.equal(
+      Math.abs(icon.box.width - expected.width) <= 4,
+      true,
+      `width mismatch: ${JSON.stringify(icon)}`,
+    );
+    assert.equal(
+      Math.abs(icon.box.height - expected.height) <= 4,
+      true,
+      `height mismatch: ${JSON.stringify(icon)}`,
+    );
+  });
+  assert.deepEqual(Array.from(fixture.bytes), Array.from(original));
+  const blank = await port.icons({
+    data: await createBlankPngFixture(200, 100),
+    mimeType: "image/png",
+  });
+  assert.deepEqual(blank, { icons: [], width: 200, height: 100 });
+  await expectPortError(
+    port.icons({ data: syntheticPng(10, 6), mimeType: "image/png" }),
+    "TINY_IMAGE_INVALID_DATA",
   );
 });
 

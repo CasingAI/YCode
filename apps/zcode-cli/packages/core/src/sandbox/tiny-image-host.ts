@@ -7,6 +7,7 @@
 
 import {
   SandboxTinyImagePortError,
+  type SandboxTinyImageIconsResult,
   type SandboxTinyImageInspectResult,
   type SandboxTinyImageOcrResult,
   type SandboxTinyImagePort,
@@ -24,7 +25,8 @@ export type SandboxTinyImageHostOperation =
   | "tinyImage.inspect"
   | "tinyImage.crop"
   | "tinyImage.resize"
-  | "tinyImage.ocr";
+  | "tinyImage.ocr"
+  | "tinyImage.icons";
 
 export function isTinyImageHostOperation(
   op: SandboxHostOperation,
@@ -49,8 +51,10 @@ export async function runTinyImageOperation(
         return await runCrop(port, args, signal);
       case "tinyImage.resize":
         return await runResize(port, args, signal);
-      default:
+      case "tinyImage.ocr":
         return await runOcr(port, args, signal);
+      default:
+        return await runIcons(port, args, signal);
     }
   } catch (error) {
     if (error instanceof SandboxHostError) throw error;
@@ -129,6 +133,16 @@ async function runOcr(
     },
     { signal },
   );
+}
+
+async function runIcons(
+  port: SandboxTinyImagePort,
+  args: HostArg[],
+  signal: AbortSignal,
+): Promise<SandboxTinyImageIconsResult> {
+  const data = requireBytes(args[0], "data");
+  const mimeType = requireMimeType(args[1]);
+  return await port.icons({ data, mimeType }, { signal });
 }
 
 function requireBytes(arg: HostArg | undefined, label: string): Uint8Array {

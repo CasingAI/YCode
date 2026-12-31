@@ -34,6 +34,8 @@ export const SANDBOX_TINY_IMAGE_MAX_OCR_SCALE = 4;
 export const SANDBOX_TINY_IMAGE_MAX_OCR_LINES = 2000;
 /** OCR 结果文本长度上限（UTF-16 码元）。 */
 export const SANDBOX_TINY_IMAGE_MAX_OCR_TEXT_LENGTH = 200_000;
+/** 图形识别返回图标数上限。 */
+export const SANDBOX_TINY_IMAGE_MAX_ICONS = 200;
 
 /** LocalStorage 落盘文件名（每会话目录下一文件）。 */
 export const SANDBOX_LOCAL_STORAGE_FILE_NAME = "local-storage.json";

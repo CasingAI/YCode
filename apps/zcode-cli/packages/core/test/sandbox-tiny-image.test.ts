@@ -11,6 +11,8 @@ import {
   type ImagePrepareForModelRequest,
   type ImageProcessorPort,
   type SandboxTinyImageCropRequest,
+  type SandboxTinyImageIconsRequest,
+  type SandboxTinyImageIconsResult,
   type SandboxTinyImageInspectResult,
   type SandboxTinyImageOcrRequest,
   type SandboxTinyImageOcrResult,
@@ -34,6 +36,7 @@ interface RecordedTinyImageCalls {
   crop: SandboxTinyImageCropRequest[];
   resize: SandboxTinyImageResizeRequest[];
   ocr: SandboxTinyImageOcrRequest[];
+  icons: SandboxTinyImageIconsRequest[];
 }
 
 interface FakeTinyImagePortOptions {
@@ -44,6 +47,7 @@ interface FakeTinyImagePortOptions {
   cropImpl?: (request: SandboxTinyImageCropRequest) => Promise<SandboxTinyImageProcessResult>;
   resizeImpl?: (request: SandboxTinyImageResizeRequest) => Promise<SandboxTinyImageProcessResult>;
   ocrImpl?: (request: SandboxTinyImageOcrRequest) => Promise<SandboxTinyImageOcrResult>;
+  iconsImpl?: (request: SandboxTinyImageIconsRequest) => Promise<SandboxTinyImageIconsResult>;
 }
 
 function fakeTinyImagePort(options: FakeTinyImagePortOptions = {}): {
@@ -52,7 +56,7 @@ function fakeTinyImagePort(options: FakeTinyImagePortOptions = {}): {
 } {
   const width = options.width ?? 100;
   const height = options.height ?? 50;
-  const calls: RecordedTinyImageCalls = { inspect: [], crop: [], resize: [], ocr: [] };
+  const calls: RecordedTinyImageCalls = { inspect: [], crop: [], resize: [], ocr: [], icons: [] };
   const port: SandboxTinyImagePort = {
     inspect: async ({ data }) => {
       calls.inspect.push(new Uint8Array(data));
@@ -106,6 +110,15 @@ function fakeTinyImagePort(options: FakeTinyImagePortOptions = {}): {
           { text: "first", box: { x: 5, y: 10, width: 80, height: 20 }, confidence: 0.9 },
           { text: "second", box: { x: 10, y: 40, width: 50, height: 8 }, confidence: 0.5 },
         ],
+        width,
+        height,
+      };
+    },
+    icons: async (request) => {
+      calls.icons.push({ ...request, data: new Uint8Array(request.data) });
+      if (options.iconsImpl) return await options.iconsImpl(request);
+      return {
+        icons: [{ label: "✕", box: { x: 70, y: 5, width: 20, height: 20 } }],
         width,
         height,
       };
@@ -654,6 +667,110 @@ test("TinyImage.ocr：区域/缩放入参、结果规范化与错误/异常结�
     await checkMode("tooManyLines", "Error|TINY_IMAGE_TOO_LARGE|");
     await checkMode("tooMuchText", "Error|TINY_IMAGE_TOO_LARGE|");
     await checkMode("portError", "OcrEngineError|TINY_IMAGE_OCR_FAILED|");
+  } finally {
+    instance.dispose();
+  }
+});
+
+test("TinyImage.icons：图形结果规范化与异常结果校验，OCR 不受影响", async () => {
+  const sessionId = freshSession("sess_tiny_icons");
+  let mode = "valid";
+  const { port, calls } = fakeTinyImagePort({
+    iconsImpl: async () => {
+      if (mode === "portError") {
+        throw new SandboxTinyImagePortError({
+          code: "TINY_IMAGE_PROCESSING_FAILED",
+          message: "detector crashed",
+          name: "IconError",
+        });
+      }
+      if (mode === "wrongDims") {
+        return { icons: [], width: 99, height: 50 };
+      }
+      if (mode === "badLabel") {
+        return {
+          icons: [{ label: "", box: { x: 0, y: 0, width: 2, height: 2 } }],
+          width: 100,
+          height: 50,
+        };
+      }
+      if (mode === "badBox") {
+        return {
+          icons: [{ label: "✕", box: { x: 99, y: 0, width: 2, height: 2 } }],
+          width: 100,
+          height: 50,
+        };
+      }
+      if (mode === "tooManyIcons") {
+        return {
+          icons: Array.from({ length: 201 }, () => ({
+            label: "✕",
+            box: { x: 0, y: 0, width: 2, height: 2 },
+          })),
+          width: 100,
+          height: 50,
+        };
+      }
+      return {
+        icons: [
+          { label: "✕", box: { x: 70, y: 5, width: 20, height: 20 } },
+          { label: "✕", box: { x: 4, y: 30, width: 12, height: 12 } },
+        ],
+        width: 100,
+        height: 50,
+      };
+    },
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    tinyImagePort: port,
+  });
+  try {
+    const valid = await instance.eval(`
+      const image = await TinyImage.fromBytes(new Uint8Array([1, 2]));
+      const result = await image.icons();
+      const ocr = await image.ocr();
+      return JSON.stringify({ result, ocrKeys: Object.keys(ocr) });
+    `);
+    assert.equal(valid.result.kind, "completed");
+    if (valid.result.kind !== "completed") return;
+    const payload = JSON.parse(valid.result.returnText ?? "{}") as {
+      result: SandboxTinyImageIconsResult;
+      ocrKeys: string[];
+    };
+    assert.deepEqual(payload.result, {
+      icons: [
+        { label: "✕", box: { x: 70, y: 5, width: 20, height: 20 } },
+        { label: "✕", box: { x: 4, y: 30, width: 12, height: 12 } },
+      ],
+      width: 100,
+      height: 50,
+    });
+    assert.deepEqual(payload.ocrKeys, ["text", "lines", "width", "height"]);
+    assert.equal(calls.icons.length, 1);
+    assert.deepEqual(Array.from(calls.icons[0]!.data), [1, 2]);
+    assert.equal(calls.icons[0]!.mimeType, "image/png");
+
+    async function checkMode(nextMode: string, expectedPrefix: string): Promise<void> {
+      mode = nextMode;
+      const outcome = await instance.eval(`
+        const image = await TinyImage.fromBytes(new Uint8Array([1, 2]));
+        try {
+          await image.icons();
+          return "resolved";
+        } catch (error) {
+          return error.name + "|" + error.code + "|" + error.message;
+        }
+      `);
+      assert.equal(outcome.result.kind, "completed");
+      if (outcome.result.kind !== "completed") return;
+      assert.equal((outcome.result.returnText ?? "").startsWith(expectedPrefix), true);
+    }
+    await checkMode("wrongDims", "Error|TINY_IMAGE_PROCESSING_FAILED|");
+    await checkMode("badLabel", "Error|TINY_IMAGE_PROCESSING_FAILED|");
+    await checkMode("badBox", "Error|TINY_IMAGE_PROCESSING_FAILED|");
+    await checkMode("tooManyIcons", "Error|TINY_IMAGE_TOO_LARGE|");
+    await checkMode("portError", "IconError|TINY_IMAGE_PROCESSING_FAILED|");
   } finally {
     instance.dispose();
   }
