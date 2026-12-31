@@ -18,6 +18,15 @@
 3. **桌面 PC 端预览**：直接显示 WFD 原始分辨率画面，不压缩、不缩小。
 4. **Web 端**：唯一允许压缩的地方。分辨率、码率、帧率、编码等串流参数只作用于 Web 端视频通道（默认低分辨率 360×800、码率自动、编码自动、帧率 60；帧率范围 1～60，最低可调到 1 帧）；只有在 Web 端观看画面时才压缩，绝不影响 AI 与桌面 PC 预览。
 
+## 用户已确认的流码率与传输决策（2026-12-31）
+
+> 以下为用户在「AI 沙盒调流参数」会话中明确确认的决策；上方四条分辨率/压缩决策**保持不变**（分辨率档位经确认不引入，AI 画面仍始终是手机当前原始显示分辨率，WFD 会话依旧不下发任何尺寸提示）。
+
+1. **WFD 码率上限**：默认 4 Mbps（参考抖音等网络流媒体量级，自 8 Mbps 下调）；AI 可在 1～8 Mbps 内调整（整数，越界拒绝）。码率是手机编码器的预算上限（VBR 语义），只影响动态画面清晰度与带宽，不改变分辨率、AI 截图分辨率与坐标语义。
+2. **生效与恢复**：码率上限在 WFD 握手（M3 `wfd_video_bitrate`）时协商，修改需重连视频流生效（互联会话不掉，断流 1～2 秒后出新关键帧；GOP 环清空、截图解码器按流变化重建属既有路径）。码率覆盖挂在控制权租约上：租约离开 `sandbox-*` client（`lease-release`、实例销毁、被夺权、TTL 过期、`mirror-stop`、会话 `Stopped`）时 daemon 恢复默认 4 Mbps 并重连。
+3. **传输方式**：WFD 默认 UDP 单播优先，SETUP 461 或 UDP 静默（PLAY 后 5 秒无任何视频字节）自动回退 TCP interleaved；传输方式是 daemon 内部决策，不开放给 AI 选择。
+4. **关键帧请求**：AI 可主动请求 IDR（经沙盒 `Phone.requestKeyframe()` 与 `request-idr` 命令），与内部恢复路径共用 500ms 节流，防 IDR 请求风暴。
+
 ## 已决事项（与 PRD 一致）
 
 - 传输：手机与 daemon 之间的 WFD 投屏/控制直接走小米互联协议（RTSP/RTP + 输入注入）；手机配套软件只在独立 TCP 端口提供保活、设置/通知、拉起应用与唤醒，不参与画面链路。桌面本地窗口的画面与控制经本地进程内通道，远端浏览器经既有远控鉴权后从独立视频通道取 Web 压缩画面、从控制通道收发控制与状态（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
@@ -49,7 +58,7 @@
   └─ WFD RTSP/RTP + 输入注入 ─▶ MirrorController（会话唯一所有者）
 
 mcl mirror-serve（crates/ daemon）
-  ├─ MirrorController：会话生命周期、注入、open_window、query_recent、request_keyframe
+  ├─ MirrorController：会话生命周期、注入、open_window、query_recent、request_keyframe、WFD 码率上限设置
   ├─ AuRingBuffer：仅保留当前 GOP（IDR 清空前序、超限逐出最老）
   ├─ StreamShared：PTS 偏移窗口（最近 10 秒/240 帧）→「真新帧」屏障
   ├─ StreamServer：loopback TCP 出口，[kind u8][flags u8][seq u64 LE][len u32 BE][payload]
@@ -127,7 +136,9 @@ sequenceDiagram
 | `recent-apps`  | —                                                                                                                             | 最近应用（需账号证书包）；只返回 `[{name, package}]`（不下发 icon 字节）                                                                                                                                                                                                                               |
 | `list-notifications` | `package?` / `app_name?` / `content?`                                                                                   | 拉取手机当前通知并按包名（精确）、应用显示名（忽略大小写精确）、内容（忽略大小写匹配标题或正文）组合筛选。回复 `{ok:true, notifications, total}`，`total` 为筛选前条数。不要求投屏会话或租约，不唤醒手机；详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md) |
 | `clear-notifications` | `scope`: `"key"` / `"app"` / `"all"` + `key` / `package`                                                             | 清除单条（key 不在当前快照回复 `not_found`）、某应用全部可清除通知、全部可清除通知。回复 `{ok:true, cleared, skipped:[{key,package,reason}]}`；不可清除的只列入 `skipped`。不唤醒手机；存在投屏会话时必须由未过期租约 owner 发起，无会话时不校验租约 |
-| `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                                                                                                                                                                                                                                                         |
+| `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）；500ms 节流（AI 调用与内部恢复共用）                                                                                                                                                                     |
+| `get-stream-config` | —                                                                                                                        | 读取当前 WFD 流码率上限，回复 `{ok:true, config:{max_bitrate_bps}}`；需未过期租约 owner                                                                                                                                                                |
+| `update-stream-config` | `max_bitrate_bps`: 1_000_000～8_000_000 整数                                                                       | 更新 WFD 流码率上限（默认 4_000_000）：存新值并重启 RTSP 流重握手生效，回复 `{ok:true, config:{max_bitrate_bps}}`；需未过期租约 owner；码率覆盖挂在租约上，租约离开该 client 自动恢复默认（见「用户已确认的流码率与传输决策」） |
 | `shutdown`     | —                                                                                                                             | 停止 daemon                                                                                                                                                                                                                                                                                            |
 
 > daemon 不再提供 `apply-stream-config` / `reset-stream-config`，`status` 也不再返回 `stream_config`：串流目标参数只作用于 Web 端压缩流，由桌面 Host 持有并协调（见「服务契约」与 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
@@ -140,7 +151,7 @@ sequenceDiagram
 
 - 租约由 `mirror-start` 隐式获取（含 `auto_start`，client 为 `"default"`）；`mirror-start` 遇到**未过期的他人租约**时不再静默抢占，回复 `{ok:false, error:"busy", owner:{client, last_seen_ms}}`。
 - 租约 TTL 30 秒；owner 的任意命令（带同一 `client`）刷新 `last_seen`。
-- `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
+- `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` / `get-stream-config` / `update-stream-config` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
 - `status` 回复不包含 `stream_config`（daemon 没有串流参数状态）；桌面服务层对外 `PhoneConnectStatus.streamConfig` 由 Host 合成，`source` 恒为 `"web"`（见「服务契约」）。
 - 修改 Web 压缩目标（`applyStreamConfig` / `resetStreamConfig`）是桌面 Host 的服务方法，不是 daemon 命令、不做 owner 校验：桌面调试面板可在 AI 持有控制权时调整 Web 端压缩参数；只重配 Web 编码器，不重连手机 WFD 会话、不改变租约、不改变 AI 坐标或原始画面。
 - `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
@@ -223,6 +234,7 @@ sequenceDiagram
 4. 设备哈希：`devices` 每项含 16 位 hex `hash` 且等于 SHA-256(did) 前缀；`recent-apps` 不含 `icon` 字段。
 5. 串流默认与范围（Web 压缩参数）：默认目标 360×800、码率自动、编码自动、帧率 60；帧率 1 与 60 合法，0/61 拒绝；分辨率宽高需同时自定义或同时留空（留空语义为保持原始分辨率）；宽高/码率/编码/像素上限校验与 UI `parseStreamDraft` 一致；修改目标只重配 Web 编码器，不改变 WFD 原始分辨率、AI 截图/坐标与桌面预览；`resetStreamConfig()` 恢复默认；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流、不重置 Web 目标。
 6. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
+6a. 流码率命令：`get-stream-config` / `update-stream-config` 编解码往返；非法码率（非整数、越界）拒绝；非 owner 回复 `busy`；`update-stream-config` 成功后 WFD 流以新码率上限重握手（RTSP worker 重建），`status` 与截图在重连后恢复正常；租约离开 `sandbox-*` client（释放、被夺权、TTL 过期、`mirror-stop`、会话 `Stopped`）后码率恢复默认 4_000_000；`request-idr` 500ms 节流（风暴被抑制）。
 7. 真机验证（投屏流截图在预览隐藏/重连时可用、PTS 屏障等待、默认 Web 压缩目标 360×800 与改目标只重配 Web 编码器、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
 8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
@@ -303,11 +315,12 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - 丢包立即丢弃在途 PES 缓冲与正在聚合的 AU，置 `video_gap`（触发 `wfd_rtsp` 既有的 500ms 节流 `request-idr`），并进入等待关键帧状态：在收到完整关键帧 AU 之前丢弃所有 delta AU，避免残缺 GOP 进入 `AuRingBuffer` / watcher。第一条恢复的关键帧完整输出后回到正常转发。
 - 验收场景：多 PES 拼接的大 HEVC IDR 在下一个 AU 边界前不输出，恢复后完整输出且使用首 PES 的 PTS；RTP 序号跳变（含 16 个 TS 包丢失）时不输出截断 IDR、delta 被丢弃、下一完整关键帧恢复；RTP 序号回绕连续接受；带前缀 SEI 的有界 PES 仍在收齐时立即输出；现有有界 PES 即时输出、音频与 PAT/PMT 用例保持通过。
 
-### WFD 传输选择（TCP interleaved 优先）
+### WFD 传输选择（UDP 优先，失败回退 TCP，2026-12-31 用户决策）
 
-- `mcl` 的主屏投屏 WFD 会话默认在 M3 声明 `wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play`，并以 SETUP `Transport: RTP/AVP/TCP;interleaved=0-1` 建流。手机与 PC 经 Wi-Fi 的 UDP unicast 会零散丢包，即使 `TsDemuxer` 能检测 RTP 序号缺口和 TS continuity 不连续，每轮丢包都会清空在途 PES/AU、进入等待关键帧并触发节流 IDR 请求；真机表现为长时间只输出数帧甚至无画面。TCP interleaved 与 RTSP 复用连接，由 TCP 重传保证码流完整性。
-- 手机对 TCP interleaved 的 SETUP 返回 `461 Unsupported Transport` 时，客户端自动回退到 `RTP/AVP/UDP;unicast` 并重发 SETUP；UDP 路径继续执行上述 RTP/TS 丢包检测、等待关键帧与 500ms 节流 IDR 请求，不因回退而关闭完整性保护。
-- 验收场景：手机接受 TCP interleaved 时 M3 回复声明 TCP、SETUP 成功并持续输出帧，真机 Wi-Fi 投屏无 RTP/TS 丢包缺口与 IDR 请求风暴；手机首次 SETUP 返回 461 时客户端自动改用 UDP unicast 完成 SETUP/PLAY 并正常接收媒体。
+- `mcl` 的主屏投屏 WFD 会话默认在 M3 声明 `wfd_client_rtp_ports: RTP/AVP/UDP;unicast <port> 0 mode=play` 并以 UDP unicast 建流（用户明确决策：默认走 UDP，换取更低延迟；传输不开放给 AI 选择）。UDP 路径继续执行 `TsDemuxer` 的 RTP 序号/TS continuity 丢包检测、等待关键帧与 500ms 节流 IDR 请求。
+- 历史背景：曾因 Wi-Fi UDP 零散丢包触发 IDR 请求风暴（长时间只出数帧）而默认 TCP interleaved 优先；`TsDemuxer` 丢包恢复补齐后按用户决策改回 UDP 优先，TCP 保留为回退路径。真机验收时重点复核 Wi-Fi 丢包场景的画面连续性。
+- 回退（双向，按首选传输取反）：手机对当前传输的 SETUP 返回 `461 Unsupported Transport` 时，客户端自动改用另一传输重发 SETUP；UDP 优先时另加静默看门狗——PLAY 成功后 5 秒无任何视频字节视为 UDP 被网络环境拦截，按 TCP 优先重连一次（防防火墙拦 UDP 造成静默黑屏）。回退不关闭任何完整性保护。
+- 验收场景：UDP 优先时 M3 回复声明 UDP、SETUP 成功并持续输出帧；手机拒绝 UDP（461）时自动改用 TCP interleaved 完成 SETUP/PLAY；UDP 建流后 5 秒无视频字节时自动按 TCP 重连并恢复出帧；副屏（应用窗口流）同样 UDP 优先。
 
 ### 消费链路接入点
 

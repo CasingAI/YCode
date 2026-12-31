@@ -1007,6 +1007,7 @@ fn query_notification_apps(
         inbox_dir: None,
         on_file_received: None,
         sync_clipboard: false,
+        max_video_bitrate_bps: crate::native_mirror::DEFAULT_STREAM_MAX_BITRATE_BPS,
     };
     std::thread::spawn(move || {
         let recent = crate::native_mirror::query_recent(&opts).unwrap_or_else(|err| {

@@ -172,6 +172,8 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     "screensaver.brightnessPercent": 6,
     "screensaver.showHint": true,
   };
+  // WFD 流码率上限：与真实 daemon 同默认 4 Mbps。
+  let maxBitrateBps = 4_000_000;
 
   const busyReply = (client: string | undefined): PhoneControlReply | undefined => {
     if (!owner && options.busyOwner) {
@@ -293,6 +295,30 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         settings = { ...settings, ...(command.patch as Record<string, unknown>) };
         return { ok: true, settings: { ...settings } };
       }
+      case "get-stream-config":
+      case "update-stream-config":
+      case "request-idr": {
+        const controlBusy = !owner
+          ? released
+            ? { ok: false, error: "busy", owner: null, released: { ...released } }
+            : { ok: false, error: "busy", owner: null }
+          : owner !== client
+            ? {
+                ok: false,
+                error: "busy",
+                owner: { client: owner, last_seen_ms: 1 },
+              }
+            : undefined;
+        if (controlBusy) return controlBusy;
+        if (command.command === "get-stream-config") {
+          return { ok: true, config: { max_bitrate_bps: maxBitrateBps } };
+        }
+        if (command.command === "update-stream-config") {
+          maxBitrateBps = command.max_bitrate_bps as number;
+          return { ok: true, config: { max_bitrate_bps: maxBitrateBps } };
+        }
+        return { ok: true };
+      }
       case "list-notifications":
         return {
           ok: true,
@@ -344,6 +370,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     },
     get settings() {
       return { ...settings };
+    },
+    get maxBitrateBps() {
+      return maxBitrateBps;
     },
   };
 }
@@ -2019,6 +2048,174 @@ test("SandboxPhoneHost：设置错误按约定映射参数错误或命令失败�
   }
 });
 
+test("SandboxPhoneHost：流码率读取与更新经租约校验、不缓存，非法 patch 不发请求", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_stream_config");
+  const client = `sandbox-${sessionId}`;
+  const host = createSandboxPhoneHost({ sessionId, sendCommand: daemon.sendCommand });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const initial = await host.action(token, "getStreamConfig", []);
+    assert.deepEqual(initial, { maxBitrateBps: 4_000_000 });
+
+    const updated = await host.action(token, "updateStreamConfig", [{ maxBitrateBps: 2_000_000 }]);
+    assert.deepEqual(updated, { maxBitrateBps: 2_000_000 });
+    assert.equal(daemon.maxBitrateBps, 2_000_000);
+    const updateCommand = daemon.commands.find(
+      (command) => command.command === "update-stream-config",
+    );
+    assert.equal(updateCommand?.max_bitrate_bps, 2_000_000);
+    assert.equal(updateCommand?.client, client);
+
+    // 连续读取必须再次请求 daemon，不能复用上一次结果。
+    const reread = await host.action(token, "getStreamConfig", []);
+    assert.deepEqual(reread, { maxBitrateBps: 2_000_000 });
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "get-stream-config" && command.client === client,
+      ).length,
+      2,
+    );
+
+    // 关键帧请求透传为 request-idr。
+    assert.deepEqual(await host.action(token, "requestKeyframe", []), {});
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "request-idr" && command.client === client,
+      ).length,
+      1,
+    );
+
+    const commandsBeforeInvalid = daemon.commands.length;
+    for (const badPatch of [
+      null,
+      [],
+      "text",
+      7,
+      new Date(),
+      {},
+      { maxBitrateBps: 1.5 },
+      { maxBitrateBps: 999_999 },
+      { maxBitrateBps: 8_000_001 },
+      { maxBitrateBps: true },
+      { bitrate: 4_000_000 },
+      { maxBitrateBps: 4_000_000, extra: 1 },
+    ]) {
+      await assert.rejects(host.action(token, "updateStreamConfig", [badPatch]), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        return true;
+      });
+    }
+    assert.equal(
+      daemon.commands.length,
+      commandsBeforeInvalid,
+      "非法 patch 必须在宿主侧拒绝，不得发出 daemon 请求",
+    );
+
+    // 停止控制后三个动作都不得再发 daemon 请求。
+    await host.stop(token);
+    const commandsAfterStop = daemon.commands.length;
+    await assert.rejects(host.action(token, "getStreamConfig", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    await assert.rejects(
+      host.action(token, "updateStreamConfig", [{ maxBitrateBps: 1_000_000 }]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+        return true;
+      },
+    );
+    await assert.rejects(host.action(token, "requestKeyframe", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    assert.equal(daemon.commands.length, commandsAfterStop);
+
+    host.dispose();
+    const commandsAfterDispose = daemon.commands.length;
+    await assert.rejects(host.action(token, "getStreamConfig", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      return true;
+    });
+    assert.equal(daemon.commands.length, commandsAfterDispose);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：流参数与关键帧错误按约定映射并校验回复形状", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_stream_errors");
+  let override: PhoneControlReply | undefined;
+  let overrideCommand: string | undefined;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: async (command) => {
+      if (override && command.command === overrideCommand) return override;
+      return daemon.sendCommand(command);
+    },
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+
+    overrideCommand = "update-stream-config";
+    override = { ok: false, error: "busy", owner: { client: "desktop-host", last_seen_ms: 1 } };
+    await assert.rejects(
+      host.action(token, "updateStreamConfig", [{ maxBitrateBps: 1_000_000 }]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_BUSY");
+        return true;
+      },
+    );
+
+    overrideCommand = "get-stream-config";
+    override = { ok: false, error: "busy", owner: null };
+    await assert.rejects(host.action(token, "getStreamConfig", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+
+    overrideCommand = "request-idr";
+    override = { ok: false, error: "mirror session is not running" };
+    await assert.rejects(host.action(token, "requestKeyframe", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+      assert.match((error as Error).message, /mirror session is not running/);
+      return true;
+    });
+
+    // ok 回复但 config 形状不对：一律按命令失败报回复格式不正确。
+    overrideCommand = "get-stream-config";
+    for (const malformed of [
+      { ok: true },
+      { ok: true, config: {} },
+      { ok: true, config: { max_bitrate_bps: 0 } },
+      { ok: true, config: { max_bitrate_bps: "4000000" } },
+      { ok: true, config: { max_bitrate_bps: 1.5 } },
+    ]) {
+      override = malformed;
+      await assert.rejects(host.action(token, "getStreamConfig", []), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+        assert.match((error as Error).message, /流参数格式不正确/);
+        return true;
+      });
+    }
+
+    overrideCommand = "update-stream-config";
+    override = { ok: true, config: { max_bitrate_bps: "4000000" } };
+    await assert.rejects(
+      host.action(token, "updateStreamConfig", [{ maxBitrateBps: 4_000_000 }]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+        assert.match((error as Error).message, /流参数格式不正确/);
+        return true;
+      },
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
 test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状，停止后不再请求", async () => {
   const daemon = createFakePhoneDaemon();
   const sessionId = freshSession("sess_phone_settings_guest");
@@ -2126,6 +2323,110 @@ test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状�
       "screensaver.showHint": true,
     });
     assert.equal(daemon.owner, undefined);
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});
+
+test("JSVM guest：Phone.getStreamConfig/updateStreamConfig/requestKeyframe 校验参数与返回形状", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_stream_guest");
+  const host = createSandboxPhoneHost({ sessionId, sendCommand: daemon.sendCommand });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const phone = await new Phone("0123456789abcdef");
+      const initial = await phone.getStreamConfig();
+      const updated = await phone.updateStreamConfig({ maxBitrateBps: 2000000 });
+      const reread = await phone.getStreamConfig();
+      const keyframe = String(await phone.requestKeyframe());
+      const errors = [];
+      for (const bad of [null, [], "text", 7, new Date(), {}, { maxBitrateBps: 1.5 }, { maxBitrateBps: 999999 }, { maxBitrateBps: 8000001 }, { bitrate: 4000000 }, { maxBitrateBps: 4000000, extra: 1 }]) {
+        try {
+          await phone.updateStreamConfig(bad);
+          errors.push("resolved");
+        } catch (error) {
+          errors.push(error.name + ":" + error.code);
+        }
+      }
+      await phone.stop();
+      try {
+        await phone.getStreamConfig();
+        errors.push("stopped-get-resolved");
+      } catch (error) {
+        errors.push("stopped-get:" + error.code);
+      }
+      try {
+        await phone.updateStreamConfig({ maxBitrateBps: 1000000 });
+        errors.push("stopped-update-resolved");
+      } catch (error) {
+        errors.push("stopped-update:" + error.code);
+      }
+      try {
+        await phone.requestKeyframe();
+        errors.push("stopped-keyframe-resolved");
+      } catch (error) {
+        errors.push("stopped-keyframe:" + error.code);
+      }
+      return JSON.stringify({ initial, updated, reread, keyframe, errors });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind === "completed") {
+      const payload = JSON.parse(outcome.result.returnText ?? "{}") as {
+        initial?: unknown;
+        updated?: unknown;
+        reread?: unknown;
+        keyframe?: string;
+        errors?: string[];
+      };
+      assert.deepEqual(payload.initial, { maxBitrateBps: 4_000_000 });
+      assert.deepEqual(payload.updated, { maxBitrateBps: 2_000_000 });
+      assert.deepEqual(payload.reread, { maxBitrateBps: 2_000_000 });
+      assert.equal(payload.keyframe, "undefined", "requestKeyframe 应无返回值");
+      assert.deepEqual(payload.errors, [
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "TypeError:PHONE_INVALID_ARGUMENT",
+        "stopped-get:PHONE_NO_LEASE",
+        "stopped-update:PHONE_NO_LEASE",
+        "stopped-keyframe:PHONE_NO_LEASE",
+      ]);
+    }
+    const client = `sandbox-${sessionId}`;
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "get-stream-config" && command.client === client,
+      ).length,
+      2,
+      "每次 getStreamConfig 与更新后的读取都应重新请求 daemon",
+    );
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "update-stream-config" && command.client === client,
+      ).length,
+      1,
+      "非法 patch 与停止后的调用不得发 update-stream-config 请求",
+    );
+    assert.equal(
+      daemon.commands.filter(
+        (command) => command.command === "request-idr" && command.client === client,
+      ).length,
+      1,
+      "非法 patch 与停止后的调用不得发 request-idr 请求",
+    );
+    assert.equal(daemon.maxBitrateBps, 2_000_000);
   } finally {
     instance.dispose();
     host.dispose();

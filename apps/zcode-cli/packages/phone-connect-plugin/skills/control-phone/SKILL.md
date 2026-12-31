@@ -78,6 +78,9 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
 | `await phone.getSettings()` | Read the seven companion settings from the phone as a JSON object |
 | `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
+| `await phone.getStreamConfig()` | Read the WFD video bitrate ceiling in bits/s as `{ maxBitrateBps }` |
+| `await phone.updateStreamConfig({ maxBitrateBps })` | Set the bitrate ceiling (integer 1–8 Mbps, default 4 Mbps); reconnects the video stream (about 1–2 s of blank frames) |
+| `await phone.requestKeyframe()` | Ask the phone for an immediate keyframe (IDR); shares a 500 ms throttle with internal recovery requests |
 | `await Phone.listNotifications(filters?)` | Static: list current phone notifications with optional `package` / `appName` / `content` filters |
 | `await Phone.clearNotifications(options)` | Static: clear a notification (`scope: "key"`), one app's notifications (`scope: "app"`), or all clearable ones (`scope: "all"`) |
 | `await Phone.installServer()` | Static: start or reuse the LAN install server and return `{ url }` (the install page address for the phone browser) |
@@ -102,6 +105,12 @@ The phone companion app「YCode 互联」stores one JSON settings object in its 
 - While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect the mirrored picture or screenshots.
 - The user can change these settings with graphical controls in the phone app (the screensaver page also has an immediate preview button); the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
 - Read or update settings only when it serves the user's request (for example changing how AI takeover behaves); do not change them silently as a side effect of unrelated phone work.
+
+### Stream bitrate and keyframes
+
+- `getStreamConfig()` / `updateStreamConfig(patch)` read and set the WFD video bitrate ceiling (`maxBitrateBps`, integer `1000000`–`8000000`, default `4000000`). The patch must be a plain JSON object containing only `maxBitrateBps`; anything else fails with `PHONE_INVALID_ARGUMENT` and changes nothing.
+- The ceiling caps the phone encoder's bitrate, trading bandwidth against motion detail; the stream and screenshots always stay at the phone's native resolution. It is negotiated at WFD handshake, so an update reconnects the video stream: the control session stays alive and the picture resumes after about 1–2 seconds. The daemon restores the default 4 Mbps when your control lease ends (stop, takeover, expiry, or mirror session end).
+- `requestKeyframe()` asks the phone for an immediate keyframe without changing state and resolves to `undefined`; it shares a 500 ms throttle with internal recovery requests. Transport (UDP first, automatic TCP fallback) is internal and not configurable. Adjust the bitrate only when it serves the user's request.
 
 ### Notifications
 

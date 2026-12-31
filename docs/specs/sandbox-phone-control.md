@@ -19,6 +19,7 @@
 - **用户明确要求（2026-12-31）：预览要能实时看见 AI 的指针**。「正在操作手机」侧边 Tab 与手机互联面板在 AI 持控制权期间，于预览画面上叠加实时指针：daemon 把 `pointer-move` 与每条 `input` 动作（注入开始前）经 stream watcher 的 `kind=4` 事件帧广播，Host 经 `onPointerEvent` 透传，UI 画 macOS 风格箭头（与截图叠层一致）并播放点击/滑动反馈；事件不携带文本内容与键值。机制、事件格式与验收见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「指针与注入动作的实时广播」。截图里画进 PNG 的静态指针不受影响。
 - 配套 APK 另提供独立认证的通知服务（TCP 45882，同一配对密钥，签名域 `notif`，持久多命令连接）：读取手机当前通知（包名、应用显示名、标题/正文/副标题/大文本、到达与展示时间、是否可清除）与清除通知，依赖系统「通知使用权」（权限清单第 8 项）；与小米互联锁屏通知同步无关，详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md)。
 - 投屏流没有新帧（手机熄屏/锁屏/断开、会话结束）时，带屏障的 `capture` 按超时返回最新可解码帧并标 `fresh: false`，完全无可解码 GOP 时返回明确错误；不得把旧帧当作当前画面标 `fresh: true` 继续返回。
+- WFD 流码率上限默认 4 Mbps（2026-12-31 用户决策，见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「用户已确认的流码率与传输决策」）；AI 可经 `Phone.updateStreamConfig(patch)` 在 1～8 Mbps 内调整、`Phone.getStreamConfig()` 读取，改码率重连视频流生效（断流 1～2 秒），分辨率不受影响、始终原始分辨率。码率覆盖挂在控制权租约上：租约离开本会话 client（`stop()`、实例销毁、被夺权、TTL 过期、`mirror-stop`、会话 `Stopped`）时 daemon 自动恢复默认。`Phone.requestKeyframe()` 主动请求新关键帧（500ms 节流）。传输方式（UDP 优先、失败回退 TCP）是 daemon 内部决策，不开放给 AI。
 - 配套 APK 只负责保活、显式唤醒与插电闲置屏保，不解除锁屏；锁屏解锁不考虑。
 - `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 互联」确认所有权限已开启；首次安装优先走局域网安装服务（AI 自安装），也仍允许使用一次 ADB。
 
@@ -82,6 +83,10 @@
   - `screenshot()` → `{ image, fresh }`；无屏障直接从投屏流当前 GOP 解码取当前帧。
   - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number, "screensaver.enabled": boolean, "screensaver.brightnessPercent": number, "screensaver.showHint": boolean }`；读取手机配套软件设置文件的完整配置，不缓存。
   - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键与三个 `screensaver.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音、屏保行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
+  - `getStreamConfig()` → `{ maxBitrateBps: number }`：读取当前 WFD 流码率上限（daemon 回复透传，不缓存）。
+  - `updateStreamConfig(patch)` → `{ maxBitrateBps: number }`：`patch` 必须是非 null、非数组的普通对象，且只接受 `maxBitrateBps` 键（1～8_000_000 的整数）；更新后 daemon 重连视频流使新码率生效（断流 1～2 秒）；租约离开本会话 client 时 daemon 自动恢复默认 4_000_000。
+  - `requestKeyframe()` → `Promise<void>`：主动请求手机立即输出一个关键帧（daemon 侧 500ms 节流）；拿新帧仍由截图/动作的既有屏障机制完成。
+  - 流参数与关键帧的错误映射：非法 `patch`（非对象/数组、未知键、越界或非整数 `maxBitrateBps`）在 guest 与宿主两侧以 `PHONE_INVALID_ARGUMENT` 拒绝且不发 daemon 请求；无租约/被夺权 `PHONE_NO_LEASE`；daemon `busy` → `PHONE_BUSY`；其他失败 `PHONE_COMMAND_FAILED`。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
 - `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为 WFD 原始显示分辨率（daemon `status.display`），即投屏流原始解码分辨率，不受 Web 压缩参数影响。
 - `fresh` 语义：`true` 表示该帧确实达到请求屏障（无屏障请求立即取当前最新可解码帧，恒为 `true`）；`false` 表示带屏障等待投屏流新帧超时，返回的是未达到屏障的最新可解码帧。投屏流无可解码 GOP（等下一个 IDR 超时）时报明确错误，不得返回 `fresh: true` 的旧帧，由模型/宿主重试或向用户报告。不存在 `"degraded"` 降级路径。
@@ -139,7 +144,7 @@
 
 - 主线程新文件 `sandbox/phone-daemon-client.ts`：独立发现 daemon control 端点并发送一行 JSON 命令（与桌面服务同一端点规则：Windows `%APPDATA%\mcl\mirror-serve\control.json` 的 loopback TCP + token；Unix `~/.config/mcl/mirror-serve/control.sock`）。端点缺失、连接失败或回复不可解析时给出明确错误并提示先在桌面端启动手机互联。同一文件提供 `ensurePhoneDaemonRunning`（「daemon 自动拉起」的默认实现：探测存活/确认无监听 → detached spawn（不预删端点）→ 轮询等待，模块级串行锁与 30 秒失败冷却）。
 - 主线程新文件 `sandbox/phone-host-context.ts`：`SandboxPhoneHost` 接口与默认实现（租约、心跳、句柄、动作编排、daemon 自动拉起与单次重试、`dispose`）；`resolvePhoneHost` 可由装配注入。`CreateSandboxPhoneHostOptions.ensureDaemon` 允许测试注入拉起替身。
-- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`、`phone.listNotifications`、`phone.clearNotifications`、`phone.installServer`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。`phone.action` 方法包含 `getSettings` 与 `updateSettings`：宿主校验租约令牌与 `patch` 形状后向 daemon 发 `get-settings` / `update-settings`，不缓存设置；`settings_invalid` 映射为 `PHONE_INVALID_ARGUMENT`，旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`。`SandboxPhoneHost` 另有 `listNotifications(options)` 与 `clearNotifications(options)`，不要求租约令牌，`stop()` 后仍可调用，`dispose()` 后报 `PHONE_HOST_DISPOSED`；向 daemon 发 `list-notifications` / `clear-notifications`（带固定 `client`）。
+- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`、`phone.listNotifications`、`phone.clearNotifications`、`phone.installServer`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。`phone.action` 方法包含 `getSettings` 与 `updateSettings`：宿主校验租约令牌与 `patch` 形状后向 daemon 发 `get-settings` / `update-settings`，不缓存设置；`settings_invalid` 映射为 `PHONE_INVALID_ARGUMENT`，旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`。`phone.action` 另包含 `getStreamConfig` / `updateStreamConfig` / `requestKeyframe`：分别向 daemon 发 `get-stream-config` / `update-stream-config` / `request-idr`（均需租约令牌）；宿主校验 `patch` 形状（对象、仅 `maxBitrateBps`、1～8_000_000 整数），非法以 `PHONE_INVALID_ARGUMENT` 拒绝且不发请求。`SandboxPhoneHost` 另有 `listNotifications(options)` 与 `clearNotifications(options)`，不要求租约令牌，`stop()` 后仍可调用，`dispose()` 后报 `PHONE_HOST_DISPOSED`；向 daemon 发 `list-notifications` / `clear-notifications`（带固定 `client`）。
 - guest 安装器 `sandbox/install-sandbox-phone.ts` 安装 `devices` 与 `Phone`；参数形态与键名白名单在 guest 与宿主双侧校验。
 - 实例装配：`SandboxInstanceWorkerOptions.phoneHost` 注入；实例 `dispose()` 调用 `phoneHost.dispose()`。实例表按会话创建默认 `SandboxPhoneHost`（或由 `resolvePhoneHost` 注入），创建失败时释放已建宿主。
 - 桌面端的手机互联面板与 `PhoneConnectService` 不受本能力影响（Host 持有的 Web 压缩目标参数只作用于 Web 端视频通道，与沙盒/AI 截图和桌面 PC 预览无关）；JSVM 不调用桌面 `PhoneConnectService` 的 `ensureDaemon`（自行拉起见「daemon 自动拉起」），也不向 UI 发布状态。
@@ -192,6 +197,7 @@ sequenceDiagram
 | daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
 | VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
 | 手机设置 JSON（七键配置）、AI 接管原始亮度/音量快照与恢复状态 | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存） |
+| WFD 流码率上限（默认值、AI 覆盖值与租约离开后的恢复） | daemon（会话唯一所有者；沙盒与宿主不缓存） |
 | 当前通知快照与清除结果 | 手机配套软件通知监听（持有；每次请求实时读取系统通知，daemon 与沙盒不缓存） |
 | 图片交付到模型 | 现有 `emitImage` 通道（按 eval 归属收集） |
 
@@ -219,6 +225,7 @@ sequenceDiagram
 13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
 13c. **局域网安装服务**：`Phone.installServer()` 返回 `{ url }` 且形如 `http://<IP>:<端口>/phonekeeper/`；`GET /phonekeeper/` 返回含下载按钮与配对深链的 HTML，深链 key 等于身份文件 SHA-256 且 64 位小写 hex；`GET /phonekeeper/download/phonekeeper.apk` 返回安装包字节；其余路径（含 `/`、`/phonekeeper`、`/phonekeeper/download/../x`）均 404；并发调用复用同一服务与地址；安装包缺失时返回明确错误。
+13d. **流码率与关键帧**：`phone.getStreamConfig()` 返回当前 `{ maxBitrateBps }`；`phone.updateStreamConfig({ maxBitrateBps: 2_000_000 })` 后 daemon 以新码率重连视频流（真机上断流 1～2 秒内恢复，截图分辨率仍为原始分辨率）；非对象/数组 `patch`、未知键、越界或非整数 `maxBitrateBps` 在 guest 与宿主两侧被拒（`PHONE_INVALID_ARGUMENT`）且不发 daemon 请求；`stop()`、实例销毁、被夺权后调用失败且不发请求；`requestKeyframe()` 走 `request-idr`（500ms 节流）；租约离开沙盒 client 后 daemon 恢复默认 4_000_000（宿主不发恢复请求，恢复由 daemon 侧自动完成）。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 
 ## 真机验收清单（待真机安排）
@@ -231,3 +238,4 @@ sequenceDiagram
 4. **租约与重开保留参数**：桌面面板与 JSVM 同时操作同一台手机，后到方收到 `busy`；AI 重新接管同一设备保留当前 Web 串流参数；停止/实例销毁后另一方立即可获取；超过 30 秒无活动按 TTL 过期。
 5. **指针与分辨率切换**：真机横竖屏或原始显示分辨率切换后旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；修改 Web 串流目标不清空句柄；确认 `image` 是 `TinyImage`，直接传入 `emitImage` 后模型能看到带指针叠层的画面，且 `await image.ocr()` 返回原图坐标的识别结果。
 6. **预览 AI 指针**：AI 执行 `movePointer`/`clickPointer`/`swipe` 期间，「正在操作手机」侧边 Tab 预览上能看到箭头指针平滑移动、点击处涟漪反馈、滑动沿起终点动画；Web 远控页打开预览同样可见；AI 停止操作或控制权被夺回后覆盖层消失；桌面用户在手机互联面板自己操作时预览不出现该指针。
+7. **流码率与传输**：默认码率上限 4 Mbps 实测流码率不超过且动态画面清晰度可接受；AI 调 1/8 Mbps 后实测码率随之变化，改码率重连在 1～2 秒内恢复出帧，期间截图与输入不报错、分辨率始终为原始分辨率；AI `stop()` 或侧边 Tab 夺权后 daemon 恢复默认 4 Mbps；UDP 优先在 Wi-Fi 下画面连续，461/5 秒静默回退 TCP 生效；`requestKeyframe()` 即时出新帧（500ms 节流）。

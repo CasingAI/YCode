@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +23,7 @@ use mc_clipboard::sync::ClipboardBridge;
 use mc_identity::cloud_cert::IdentityCertBundle;
 use mc_mirror::audio::AudioAccessUnit;
 use mc_mirror::ts_demux::VideoAccessUnit;
-use mc_mirror::wfd_rtsp::{WfdConfig, WfdEvent, run_wfd_client_with_refresh};
+use mc_mirror::wfd_rtsp::{RtpTransport, WfdConfig, WfdEvent, run_wfd_client_with_refresh};
 use mc_mirror::wire::{
     self, ClipDataFormat, CommandType, DragAction, DuoScreenTrust, MSG_CLIPBOARD, MSG_COMMAND,
     MSG_DRAG, MSG_FINGER, MSG_INPUT_STATE, MSG_KEYBOARD, MSG_MOUSE, MSG_SCREEN_ACTION,
@@ -43,6 +43,14 @@ use crate::receive_probe::{MirrorPrimaryBridge, SynergyEvent};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const WFD_RECONNECT_ATTEMPTS: usize = 3;
+
+/// WFD 流码率上限默认值（bits/s）：参考流媒体常规档位，AI 可在 1～8 Mbps 调整。
+pub const DEFAULT_STREAM_MAX_BITRATE_BPS: u32 = 4_000_000;
+/// AI 沙盒允许设置的码率上限范围（bits/s）。
+pub const STREAM_MAX_BITRATE_BPS_RANGE: (u32, u32) = (1_000_000, 8_000_000);
+/// UDP 首选连接后等待首个视频字节的时长：超时按 TCP 首选重连一次，
+/// 防止防火墙拦 UDP 造成静默黑屏。
+const WFD_UDP_SILENCE_WATCHDOG: Duration = Duration::from_secs(5);
 
 /// Callback delivering a completed ordinary phone share from the mirror
 /// primary to the UI's normal receiver event queue.
@@ -77,6 +85,8 @@ pub struct MirrorOptions {
     /// Whether this mirror session should exchange clipboard text with the
     /// phone over the cast channel's `ProtoClipboard` messages.
     pub sync_clipboard: bool,
+    /// WFD 流码率上限（bits/s），握手 M3 应答给手机作为编码目标；重连生效。
+    pub max_video_bitrate_bps: u32,
 }
 
 /// File descriptor carried by a cross-device drag-and-drop operation.
@@ -302,6 +312,10 @@ pub struct MirrorController {
     refresh: Arc<AtomicBool>,
     /// 当前对外发布的画面流分辨率（高 32 位宽、低 32 位高）；输入坐标从流像素换算到手机显示像素。
     stream_size: Arc<AtomicU64>,
+    /// WFD 流码率上限（bits/s）；与 RTSP worker 共享，改动经 `rtsp_restart` 触发重连。
+    stream_bitrate: Arc<AtomicU32>,
+    /// 置位后 RTSP worker 退出当前连接并按最新码率重建（码率在握手时协商）。
+    rtsp_restart: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -348,6 +362,10 @@ impl MirrorController {
         let refresh = Arc::new(AtomicBool::new(false));
         let refresh_bg = Arc::clone(&refresh);
         let stream_size_bg = Arc::clone(&stream_size);
+        let stream_bitrate = Arc::new(AtomicU32::new(options.max_video_bitrate_bps));
+        let stream_bitrate_bg = Arc::clone(&stream_bitrate);
+        let rtsp_restart = Arc::new(AtomicBool::new(false));
+        let rtsp_restart_bg = Arc::clone(&rtsp_restart);
         let on_video = Arc::new(on_video);
         let on_state = Arc::new(on_state);
         let join = std::thread::Builder::new()
@@ -362,6 +380,8 @@ impl MirrorController {
                     &requests,
                     &refresh_bg,
                     &stream_size_bg,
+                    &stream_bitrate_bg,
+                    &rtsp_restart_bg,
                     move |au| video_cb(au),
                     on_audio,
                     move |st| state_cb(st),
@@ -383,6 +403,8 @@ impl MirrorController {
             input_tx,
             refresh,
             stream_size,
+            stream_bitrate,
+            rtsp_restart,
             join,
         }
     }
@@ -412,6 +434,19 @@ impl MirrorController {
     /// phone's own refresh cadence.
     pub fn request_keyframe(&self) {
         self.refresh.store(true, Ordering::Relaxed);
+    }
+
+    /// 当前 WFD 流码率上限（bits/s）。
+    #[must_use]
+    pub fn max_video_bitrate_bps(&self) -> u32 {
+        self.stream_bitrate.load(Ordering::Relaxed)
+    }
+
+    /// 更新 WFD 流码率上限并请求 RTSP worker 重连：码率在握手时协商，
+    /// 重连后新握手应答生效，互联会话本身不掉线（画面断约 1～2 秒）。
+    pub fn set_max_video_bitrate_bps(&self, bps: u32) {
+        self.stream_bitrate.store(bps, Ordering::Relaxed);
+        self.rtsp_restart.store(true, Ordering::Relaxed);
     }
 
     /// Signals the mirror session to tear down and joins its worker thread.
@@ -444,6 +479,8 @@ pub fn run_mirror_blocking(
         &mpsc::channel().1,
         &Arc::new(AtomicBool::new(false)),
         &Arc::new(AtomicU64::new(0)),
+        &Arc::new(AtomicU32::new(options.max_video_bitrate_bps)),
+        &Arc::new(AtomicBool::new(false)),
         on_video,
         |_| {},
         on_state,
@@ -475,6 +512,8 @@ fn run_mirror_with_audio(
     requests: &mpsc::Receiver<Subscreen>,
     request_keyframe: &Arc<AtomicBool>,
     stream_size: &Arc<AtomicU64>,
+    stream_bitrate: &Arc<AtomicU32>,
+    rtsp_restart: &Arc<AtomicBool>,
     on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
     on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
     mut on_state: impl FnMut(MirrorStateEvent),
@@ -806,19 +845,67 @@ fn run_mirror_with_audio(
                             let vcb = Arc::clone(&video_cb);
                             let acb = Arc::clone(&audio_cb);
                             let refresh = Arc::clone(request_keyframe);
+                            let bitrate_bg = Arc::clone(stream_bitrate);
+                            let restart_bg = Arc::clone(rtsp_restart);
                             let ev_tx = rtsp_ev_tx.clone();
                             let handle = std::thread::Builder::new()
                                 .name("mcl-wfd-rtsp".to_owned())
                                 .spawn(move || {
-                                    let cfg = WfdConfig {
-                                        server,
-                                        connect_timeout: Duration::from_secs(5),
-                                        // 真机 Wi-Fi 下 UDP unicast 零散丢包会触发 RTP 序号缺口与 IDR 请求风暴，
-                                        // 长时间只输出数帧；手机支持 TCP interleaved，SETUP 461 时 wfd_rtsp 自动回退 UDP。
-                                        prefer_tcp_interleaved: true,
-                                        auth_key: None,
-                                        preferred_video_size: None,
-                                        emit_raw_ts: false,
+                                    // 传输默认 UDP 优先（2026-12-31 用户决策）：SETUP 461 由 wfd_rtsp
+                                    // 双向回退；防火墙拦 UDP 的静默黑屏由看门狗升级 TCP 首选。
+                                    // 一旦升级 TCP，本次 worker 生命周期内保持，避免 UDP/TCP 反复摆动。
+                                    let mut prefer_tcp = false;
+                                    // 看门狗状态：PLAY 后 5 秒无任何视频字节且走 UDP → 升级 TCP 重连一次。
+                                    let playing_udp = Arc::new(AtomicBool::new(false));
+                                    let playing_since_ms = Arc::new(AtomicU64::new(0));
+                                    let last_video_ms = Arc::new(AtomicU64::new(0));
+                                    let escalate_tcp = Arc::new(AtomicBool::new(false));
+                                    let worker_done = Arc::new(AtomicBool::new(false));
+                                    let watchdog = {
+                                        let child_stop_wdg = Arc::clone(&child_stop_bg);
+                                        let playing_udp = Arc::clone(&playing_udp);
+                                        let playing_since_ms = Arc::clone(&playing_since_ms);
+                                        let last_video_ms = Arc::clone(&last_video_ms);
+                                        let escalate_tcp = Arc::clone(&escalate_tcp);
+                                        let restart_wdg = Arc::clone(&restart_bg);
+                                        let done = Arc::clone(&worker_done);
+                                        std::thread::Builder::new()
+                                            .name("mcl-wfd-watchdog".to_owned())
+                                            .spawn(move || {
+                                                let watchdog_ms = u64::try_from(
+                                                    WFD_UDP_SILENCE_WATCHDOG.as_millis(),
+                                                )
+                                                .unwrap_or(5_000);
+                                                let mut fired = false;
+                                                while !child_stop_wdg.load(Ordering::Relaxed)
+                                                    && !done.load(Ordering::Relaxed)
+                                                {
+                                                    std::thread::sleep(Duration::from_millis(250));
+                                                    if fired {
+                                                        continue;
+                                                    }
+                                                    let now = wallclock_ms();
+                                                    let since =
+                                                        playing_since_ms.load(Ordering::Relaxed);
+                                                    if !playing_udp.load(Ordering::Relaxed)
+                                                        || since == 0
+                                                        || now.saturating_sub(since) < watchdog_ms
+                                                    {
+                                                        continue;
+                                                    }
+                                                    // PLAY 已超时且期间从未收到视频字节：UDP 静默，升级 TCP。
+                                                    let last_video =
+                                                        last_video_ms.load(Ordering::Relaxed);
+                                                    if last_video < since {
+                                                        fired = true;
+                                                        eprintln!(
+                                                            "<- WFD UDP silent after PLAY for {watchdog_ms}ms, retrying with TCP preferred"
+                                                        );
+                                                        escalate_tcp.store(true, Ordering::Relaxed);
+                                                        restart_wdg.store(true, Ordering::Relaxed);
+                                                    }
+                                                }
+                                            })
                                     };
                                     let mut last_codec = None;
                                     let mut measured_since = Instant::now();
@@ -826,10 +913,23 @@ fn run_mirror_with_audio(
                                     let mut video_frames = 0_u64;
                                     let mut reconnect_attempt = 0_usize;
                                     loop {
+                                        // 码率在握手时协商：每次（重）连接都读取当前值，码率调整经
+                                        // restart 退出当前连接后这里即以新值重建。
+                                        let cfg = WfdConfig {
+                                            server,
+                                            connect_timeout: Duration::from_secs(5),
+                                            prefer_tcp_interleaved: prefer_tcp,
+                                            auth_key: None,
+                                            preferred_video_size: None,
+                                            max_video_bitrate_bps: bitrate_bg
+                                                .load(Ordering::Relaxed),
+                                            emit_raw_ts: false,
+                                        };
                                         let res = run_wfd_client_with_refresh(
                                             &cfg,
                                             &child_stop_bg,
                                             &refresh,
+                                            &restart_bg,
                                             |ev| match ev {
                                                 WfdEvent::Video(au) => {
                                                     let codec_name = match au.codec {
@@ -849,6 +949,10 @@ fn run_mirror_with_audio(
                                                     }
                                                     video_bytes += au.annex_b.len() as u64;
                                                     video_frames += 1;
+                                                    last_video_ms.store(
+                                                        wallclock_ms(),
+                                                        Ordering::Relaxed,
+                                                    );
                                                     vcb(au);
                                                     let elapsed_ms =
                                                         measured_since.elapsed().as_millis();
@@ -858,7 +962,7 @@ fn run_mirror_with_audio(
                                                             / elapsed_ms;
                                                         let fps_tenths =
                                                             u128::from(video_frames) * 10_000
-                                                                / elapsed_ms;
+                                                            / elapsed_ms;
                                                         eprintln!(
                                                             "<- WFD video rx {codec_name}: {kbit_per_sec} kbit/s, {}.{} fps",
                                                             fps_tenths / 10,
@@ -875,6 +979,17 @@ fn run_mirror_with_audio(
                                                     presentation_url,
                                                 } => {
                                                     reconnect_attempt = 0;
+                                                    playing_udp.store(
+                                                        matches!(
+                                                            transport,
+                                                            RtpTransport::UdpUnicast { .. }
+                                                        ),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    playing_since_ms.store(
+                                                        wallclock_ms(),
+                                                        Ordering::Relaxed,
+                                                    );
                                                     eprintln!(
                                                         "<- WFD RTSP Playing via {transport:?} ({presentation_url})"
                                                     );
@@ -889,6 +1004,18 @@ fn run_mirror_with_audio(
                                         );
                                         match res {
                                             Ok(()) => {
+                                                if child_stop_bg.load(Ordering::Relaxed) {
+                                                    eprintln!("<- mirror WFD RTSP stopped");
+                                                    break;
+                                                }
+                                                if restart_bg.swap(false, Ordering::Relaxed) {
+                                                    // 码率调整或 UDP 静默升级：立即按新配置重连。
+                                                    if escalate_tcp.swap(false, Ordering::Relaxed)
+                                                    {
+                                                        prefer_tcp = true;
+                                                    }
+                                                    continue;
+                                                }
                                                 eprintln!("<- mirror WFD RTSP exited cleanly");
                                                 break;
                                             }
@@ -897,6 +1024,10 @@ fn run_mirror_with_audio(
                                                     && reconnect_attempt
                                                         < WFD_RECONNECT_ATTEMPTS =>
                                             {
+                                                // 看门狗升级可能在错误重连间隙置位：同样采纳 TCP 首选。
+                                                if escalate_tcp.swap(false, Ordering::Relaxed) {
+                                                    prefer_tcp = true;
+                                                }
                                                 let delay =
                                                     wfd_reconnect_delay(reconnect_attempt);
                                                 reconnect_attempt += 1;
@@ -912,6 +1043,10 @@ fn run_mirror_with_audio(
                                                 break;
                                             }
                                         }
+                                    }
+                                    worker_done.store(true, Ordering::Relaxed);
+                                    if let Ok(watchdog) = watchdog {
+                                        let _ = watchdog.join();
                                     }
                                 })
                                 ?;
@@ -1206,6 +1341,13 @@ fn fresh_session_id() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1))
         .max(1)
+}
+
+/// 看门狗与码率调整都用墙上时钟毫秒做时间戳；只比较时间差，时钟跳变影响可忽略。
+fn wallclock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
 }
 
 fn send_control(

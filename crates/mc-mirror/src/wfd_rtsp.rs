@@ -48,6 +48,9 @@ pub struct WfdConfig {
     /// Optional `(width, height)` cap advertised in `wfd_video_formats` so
     /// source-side hardware encoders match a pre-configured surface size.
     pub preferred_video_size: Option<(u32, u32)>,
+    /// Maximum video bitrate budget in bits per second answered in
+    /// `wfd_video_bitrate` so the source-side hardware encoder caps its rate.
+    pub max_video_bitrate_bps: u32,
     /// When `true`, emits raw `MP2T` payload bytes via [`WfdEvent::TransportStream`]
     /// for zero-transcode local loopback forwarding (for example, OBS Media Source).
     pub emit_raw_ts: bool,
@@ -262,15 +265,25 @@ pub fn run_wfd_client(
     stop: &AtomicBool,
     on_event: impl FnMut(WfdEvent),
 ) -> Result<(), WfdError> {
-    run_wfd_client_with_refresh(config, stop, &AtomicBool::new(false), on_event)
+    run_wfd_client_with_refresh(
+        config,
+        stop,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        on_event,
+    )
 }
 
 /// Runs the receiver and consumes a keyframe request when `refresh` is set.
+///
+/// `restart` 是调用方的重连请求：置位后当前连接尽快干净退出（`Ok(())`），
+/// 便于调用方按新配置（如新的码率上限）重新握手，不必等流自然结束。
 #[allow(clippy::too_many_lines)]
 pub fn run_wfd_client_with_refresh(
     config: &WfdConfig,
     stop: &AtomicBool,
     refresh: &AtomicBool,
+    restart: &AtomicBool,
     mut on_event: impl FnMut(WfdEvent),
 ) -> Result<(), WfdError> {
     let mut tcp = TcpStream::connect_timeout(&config.server, config.connect_timeout)?;
@@ -304,6 +317,7 @@ pub fn run_wfd_client_with_refresh(
     let mut presentation_url = format!("rtsp://{}/wfd1.0/streamid=0", config.server.ip());
     let mut m2_sent = false;
     let mut setup_sent = false;
+    let mut setup_fallback_tried = false;
     let mut play_sent = false;
     let mut playing = false;
     let mut pending_method: Option<String> = None;
@@ -321,6 +335,10 @@ pub fn run_wfd_client_with_refresh(
     let m2_fallback_at = started + Duration::from_millis(300);
 
     while !stop.load(Ordering::Relaxed) {
+        if restart.load(Ordering::Relaxed) {
+            // 调用方请求按新配置重连：立即干净退出，由调用方重建连接。
+            return Ok(());
+        }
         if !playing && started.elapsed() > config.connect_timeout + Duration::from_secs(15) {
             return Err(WfdError::Timeout);
         }
@@ -426,6 +444,7 @@ pub fn run_wfd_client_with_refresh(
                         active_transport,
                         udp_port,
                         config.preferred_video_size,
+                        config.max_video_bitrate_bps,
                         &mut presentation_url,
                         &mut on_event,
                     );
@@ -479,13 +498,15 @@ pub fn run_wfd_client_with_refresh(
                     let Some(method) = pending_method.take() else {
                         continue;
                     };
-                    if status == 461
-                        && method == "SETUP"
-                        && matches!(active_transport, RtpTransport::TcpInterleaved)
-                    {
-                        // Server rejected TCP interleaved; retry SETUP with UDP unicast.
-                        active_transport = RtpTransport::UdpUnicast {
-                            local_port: udp_port,
+                    // SETUP 461 双向回退：按当前尝试的传输切换到另一种，仅回退一次，
+                    // 避免两种传输都被拒后在两个分支间无限乒乓。
+                    if status == 461 && method == "SETUP" && !setup_fallback_tried {
+                        setup_fallback_tried = true;
+                        active_transport = match active_transport {
+                            RtpTransport::TcpInterleaved => RtpTransport::UdpUnicast {
+                                local_port: udp_port,
+                            },
+                            RtpTransport::UdpUnicast { .. } => RtpTransport::TcpInterleaved,
                         };
                         send_setup(
                             &mut tcp,
@@ -713,6 +734,7 @@ fn handle_server_request(
     transport: RtpTransport,
     udp_port: u16,
     preferred_video_size: Option<(u32, u32)>,
+    max_video_bitrate_bps: u32,
     presentation_url: &mut String,
     on_event: &mut impl FnMut(WfdEvent),
 ) -> ServerReply {
@@ -728,7 +750,13 @@ fn handle_server_request(
                     body: String::new(),
                 };
             }
-            let reply = format_get_parameter_reply(body, transport, udp_port, preferred_video_size);
+            let reply = format_get_parameter_reply(
+                body,
+                transport,
+                udp_port,
+                preferred_video_size,
+                max_video_bitrate_bps,
+            );
             ServerReply {
                 extra_headers: vec![("Content-Type", "text/parameters")],
                 body: reply,
@@ -780,6 +808,7 @@ fn format_get_parameter_reply(
     transport: RtpTransport,
     udp_port: u16,
     preferred_video_size: Option<(u32, u32)>,
+    max_video_bitrate_bps: u32,
 ) -> String {
     let rtp_line = match transport {
         RtpTransport::TcpInterleaved => {
@@ -797,7 +826,9 @@ fn format_get_parameter_reply(
             "wfd_video_gamuttype" => reply.push_str("wfd_video_gamuttype: 0 0\r\n"),
             "wfd_slice_codec" => reply.push_str("wfd_slice_codec: none\r\n"),
             "wfd_micc_options_v2" => reply.push_str("wfd_micc_options_v2: none\r\n"),
-            "wfd_video_bitrate" => reply.push_str("wfd_video_bitrate: 8000000\r\n"),
+            "wfd_video_bitrate" => {
+                reply.push_str(&format!("wfd_video_bitrate: {max_video_bitrate_bps}\r\n"));
+            }
             "wfd_current_video_info" => {
                 reply.push_str("wfd_current_video_info: -1 -1 -1 -1\r\n");
             }
@@ -1143,10 +1174,12 @@ mod tests {
                 prefer_tcp_interleaved: true,
                 auth_key: None,
                 preferred_video_size: None,
+                max_video_bitrate_bps: 4_000_000,
                 emit_raw_ts: false,
             },
             &stop,
             &AtomicBool::new(true),
+            &AtomicBool::new(false),
             |ev| match ev {
                 WfdEvent::Playing { .. } => got_play = true,
                 WfdEvent::Audio(au) => {
@@ -1179,11 +1212,12 @@ mod tests {
             RtpTransport::TcpInterleaved,
             51000,
             None,
+            4_000_000,
             &mut presentation_url,
             &mut |_| {},
         );
         assert!(reply.body.contains("wfd_video_enctype: 1 1\r\n"));
-        assert!(reply.body.contains("wfd_video_bitrate: 8000000\r\n"));
+        assert!(reply.body.contains("wfd_video_bitrate: 4000000\r\n"));
         assert!(
             reply
                 .body
@@ -1204,6 +1238,7 @@ mod tests {
             RtpTransport::TcpInterleaved,
             51000,
             None,
+            4_000_000,
         );
         assert!(reply.contains("wfd_audio_codecs: AAC 00000001 00, LPCM 00000002 00\r\n"));
         assert!(reply.contains("wfd_audio_codecs_v2: 0 2 0 0 0\r\n"));
@@ -1216,6 +1251,7 @@ mod tests {
             RtpTransport::TcpInterleaved,
             51000,
             Some((1280, 720)),
+            4_000_000,
         );
         assert!(hd.contains("00000060 00000000 0000"));
         let fhd = format_get_parameter_reply(
@@ -1223,8 +1259,21 @@ mod tests {
             RtpTransport::TcpInterleaved,
             51000,
             Some((1920, 1080)),
+            4_000_000,
         );
         assert!(fhd.contains("00000180 00000000 0000"));
+    }
+
+    #[test]
+    fn m3_answers_wfd_video_bitrate_with_configured_budget() {
+        let reply = format_get_parameter_reply(
+            "wfd_video_bitrate\r\n",
+            RtpTransport::TcpInterleaved,
+            51000,
+            None,
+            1_500_000,
+        );
+        assert!(reply.contains("wfd_video_bitrate: 1500000\r\n"));
     }
 
     #[test]
@@ -1386,6 +1435,7 @@ mod tests {
                 prefer_tcp_interleaved: true,
                 auth_key: None,
                 preferred_video_size: None,
+                max_video_bitrate_bps: 4_000_000,
                 emit_raw_ts: false,
             },
             &stop,
@@ -1622,6 +1672,7 @@ mod tests {
                 prefer_tcp_interleaved: true,
                 auth_key: None,
                 preferred_video_size: None,
+                max_video_bitrate_bps: 4_000_000,
                 emit_raw_ts: false,
             },
             &stop,
@@ -1640,6 +1691,230 @@ mod tests {
         assert!(
             matches!(playing_transport, Some(RtpTransport::UdpUnicast { .. })),
             "expected UDP fallback, got {playing_transport:?}"
+        );
+        assert!(got_keyframe);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wfd_setup_461_falls_back_from_udp_unicast_to_tcp_interleaved() {
+        use std::net::UdpSocket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("timeout");
+            let mut reader = RtspReader::new();
+            let mut buf = [0_u8; 4096];
+            // 保持 UDP 绑定仅为镜像既有测试结构；回退到 TCP 后不使用它。
+            let _media = UdpSocket::bind("127.0.0.1:0").expect("bind media");
+
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                .unwrap();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_m2 = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "OPTIONS"
+                    {
+                        let cseq = headers.get("cseq").unwrap();
+                        send_ok_response(&mut sock, cseq, &[], "").unwrap();
+                        got_m2 = true;
+                    }
+                }
+                if got_m2 {
+                    break;
+                }
+            }
+
+            sock.write_all(
+                b"GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: 39\r\n\r\nwfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+            )
+            .unwrap();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_m3 = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Response {
+                        status: 200, body, ..
+                    }) = item
+                        && body.contains("wfd_client_rtp_ports")
+                    {
+                        // UDP 优先：M3 应答声明单播 UDP 端口而非 TCP interleaved。
+                        assert!(body.contains("RTP/AVP/UDP;unicast"));
+                        got_m3 = true;
+                    }
+                }
+                if got_m3 {
+                    break;
+                }
+            }
+
+            let m5 = format!(
+                "wfd_presentation_URL: rtsp://127.0.0.1:{}/wfd1.0/streamid=0 none\r\nwfd_trigger_method: SETUP\r\n",
+                addr.port()
+            );
+            let m5_msg = format!(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{m5}",
+                m5.len()
+            );
+            sock.write_all(m5_msg.as_bytes()).unwrap();
+
+            let mut setup_attempts = 0_u8;
+            let mut play_cseq = None;
+            while play_cseq.is_none() {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                while let Some(item) = reader.next_item().unwrap() {
+                    let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                    else {
+                        continue;
+                    };
+                    let cseq = headers.get("cseq").unwrap().clone();
+                    match method.as_str() {
+                        "SETUP" => {
+                            setup_attempts += 1;
+                            let transport = headers.get("transport").cloned().unwrap_or_default();
+                            if setup_attempts == 1 {
+                                assert!(transport.contains("RTP/AVP/UDP;unicast"));
+                                sock.write_all(
+                                    format!(
+                                        "RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\n\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .unwrap();
+                            } else {
+                                assert!(transport.contains("RTP/AVP/TCP;interleaved"));
+                                send_ok_response(
+                                    &mut sock,
+                                    &cseq,
+                                    &[
+                                        ("Session", "998877;timeout=30"),
+                                        ("Transport", "RTP/AVP/TCP;interleaved=0-1"),
+                                    ],
+                                    "",
+                                )
+                                .unwrap();
+                            }
+                        }
+                        "PLAY" => {
+                            send_ok_response(
+                                &mut sock,
+                                &cseq,
+                                &[("Session", "998877;timeout=30")],
+                                "",
+                            )
+                            .unwrap();
+                            play_cseq = Some(cseq);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(setup_attempts, 2);
+
+            // 通过 TCP interleaved（RFC 2326 `$` 帧）发送同一段 TS 流。
+            let mut ts = Vec::new();
+            let mut pat = [0xff_u8; 188];
+            pat[..17].copy_from_slice(&[
+                0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xb0, 0x0d, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0x00,
+            ]);
+            let mut pmt = [0xff_u8; 188];
+            pmt[..27].copy_from_slice(&[
+                0x47, 0x50, 0x00, 0x10, 0x00, 0x02, 0xb0, 0x17, 0, 1, 0xc1, 0, 0, 0xe0, 0x10, 0xf0,
+                0x00, 0x1B, 0xe1, 0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x10, 0xf0, 0x00,
+            ]);
+            let mut audio = [0xff_u8; 188];
+            audio[..22].copy_from_slice(&[
+                0x47, 0x41, 0x10, 0x10, 0, 0, 1, 0xc0, 0, 12, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x80,
+                0x01, 0x3f, 0xfc, 0x12, 0x34,
+            ]);
+            let mut v1 = [0xff_u8; 188];
+            let pes1 =
+                b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x67\x42\x00\x1e\x00\x00\x00\x01\x65\x88";
+            v1[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x10]);
+            v1[4..4 + pes1.len()].copy_from_slice(pes1);
+            let mut v2 = [0xff_u8; 188];
+            let pes2 = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00\x00\x00\x00\x01\x41\x9a";
+            v2[..4].copy_from_slice(&[0x47, 0x41, 0x01, 0x11]);
+            v2[4..4 + pes2.len()].copy_from_slice(pes2);
+            ts.extend_from_slice(&pat);
+            ts.extend_from_slice(&pmt);
+            ts.extend_from_slice(&v1);
+            ts.extend_from_slice(&audio);
+            ts.extend_from_slice(&v2);
+            let mut rtp = vec![0x80, 33, 0, 1, 0, 0, 0, 90, 0, 0, 0, 1];
+            rtp.extend_from_slice(&ts);
+            let mut interleaved = vec![b'$', 0_u8];
+            interleaved.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
+            interleaved.extend_from_slice(&rtp);
+            sock.write_all(&interleaved).unwrap();
+
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&buf[..n]);
+                let mut got_teardown = false;
+                while let Some(item) = reader.next_item().unwrap() {
+                    if let IncomingItem::Rtsp(RtspMessage::Request {
+                        method, headers, ..
+                    }) = item
+                        && method == "TEARDOWN"
+                    {
+                        let cseq = headers.get("cseq").unwrap();
+                        send_ok_response(&mut sock, cseq, &[], "").unwrap();
+                        got_teardown = true;
+                    }
+                }
+                if got_teardown {
+                    break;
+                }
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let mut playing_transport = None;
+        let mut got_keyframe = false;
+        run_wfd_client(
+            &WfdConfig {
+                server: addr,
+                connect_timeout: Duration::from_secs(3),
+                prefer_tcp_interleaved: false,
+                auth_key: None,
+                preferred_video_size: None,
+                max_video_bitrate_bps: 4_000_000,
+                emit_raw_ts: false,
+            },
+            &stop,
+            |ev| match ev {
+                WfdEvent::Playing { transport, .. } => playing_transport = Some(transport),
+                WfdEvent::Video(au) if au.is_keyframe => {
+                    got_keyframe = true;
+                    stop_clone.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            },
+        )
+        .expect("wfd client");
+
+        server_thread.join().expect("server thread");
+        assert!(
+            matches!(playing_transport, Some(RtpTransport::TcpInterleaved)),
+            "expected TCP fallback, got {playing_transport:?}"
         );
         assert!(got_keyframe);
     }

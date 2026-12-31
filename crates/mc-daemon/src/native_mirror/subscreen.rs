@@ -1,11 +1,11 @@
 //! One application display shares the main control channel, but owns its WFD worker.
 use super::{
-    Arc, AtomicBool, AtomicU64, AudioAccessUnit, ChannelClient, DragBridgeOp, Duration, HANDSHAKE_TIMEOUT,
-    Instant, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MirrorController, MirrorInputCommand,
-    MirrorOptions, MirrorStateEvent, Ordering, ProtoScreenAction, ProtoScreenConfigurationChanged,
-    ScreenActionKind, ScreenConfiguration, SocketAddr, VideoAccessUnit, WfdConfig, WfdEvent,
-    dispatch_input, drag_bridge_op_for, fresh_session_id, mpsc, run_wfd_client_with_refresh,
-    send_control,
+    Arc, AtomicBool, AtomicU32, AtomicU64, AudioAccessUnit, ChannelClient, DragBridgeOp, Duration,
+    HANDSHAKE_TIMEOUT, Instant, MSG_SCREEN_ACTION, MSG_SCREEN_CONFIG_CHANGED, MirrorController,
+    MirrorInputCommand, MirrorOptions, MirrorStateEvent, Ordering, ProtoScreenAction,
+    ProtoScreenConfigurationChanged, ScreenActionKind, ScreenConfiguration, SocketAddr,
+    VideoAccessUnit, WfdConfig, WfdEvent, dispatch_input, drag_bridge_op_for, fresh_session_id,
+    mpsc, run_wfd_client_with_refresh, send_control,
 };
 use mc_core::mirror::{AppDisplayScale, AppViewport, initial_app_viewport, normalize_app_viewport};
 use mc_mirror::wire::{MSG_REQUEST_APP_SCREEN, RequestAppScreen};
@@ -323,6 +323,11 @@ impl MirrorController {
             // yet; the flag stays inert until one is wired in.
             refresh: Arc::new(AtomicBool::new(false)),
             stream_size: Arc::new(AtomicU64::new(0)),
+            // 应用窗口流不在码率调整范围内：句柄保持惰性默认值。
+            stream_bitrate: Arc::new(AtomicU32::new(
+                crate::native_mirror::DEFAULT_STREAM_MAX_BITRATE_BPS,
+            )),
+            rtsp_restart: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -361,43 +366,50 @@ fn stream(
     let wfd = WfdConfig {
         server: peer,
         connect_timeout: Duration::from_secs(5),
-        // 与主屏投屏一致优先 TCP interleaved，避免 Wi-Fi UDP 丢包导致只输出数帧；不支持时自动回退 UDP。
-        prefer_tcp_interleaved: true,
+        // 与主屏投屏一致默认 UDP 优先，SETUP 461 时 wfd_rtsp 双向回退 TCP。
+        prefer_tcp_interleaved: false,
         auth_key: None,
         preferred_video_size: None,
+        max_video_bitrate_bps: crate::native_mirror::DEFAULT_STREAM_MAX_BITRATE_BPS,
         emit_raw_ts: false,
     };
     let mut last = None;
-    run_wfd_client_with_refresh(&wfd, stop, &AtomicBool::new(false), |event| match event {
-        WfdEvent::Video(au) => {
-            for change in rx.try_iter() {
-                if change.width > 0 && change.height > 0 {
-                    cfg.width = change.width;
-                    cfg.height = change.height;
+    run_wfd_client_with_refresh(
+        &wfd,
+        stop,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        |event| match event {
+            WfdEvent::Video(au) => {
+                for change in rx.try_iter() {
+                    if change.width > 0 && change.height > 0 {
+                        cfg.width = change.width;
+                        cfg.height = change.height;
+                    }
                 }
+                let current = (cfg.width, cfg.height, au.codec);
+                if last != Some(current) {
+                    last = Some(current);
+                    eprintln!(
+                        "<- mirror application video {}x{} {:?}",
+                        cfg.width, cfg.height, au.codec
+                    );
+                    let codec = match au.codec {
+                        mc_mirror::ts_demux::VideoCodec::H264 => "h264",
+                        mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
+                    };
+                    state(MirrorStateEvent::Streaming {
+                        width: cfg.width,
+                        height: cfg.height,
+                        codec: codec.into(),
+                    });
+                }
+                video(au);
             }
-            let current = (cfg.width, cfg.height, au.codec);
-            if last != Some(current) {
-                last = Some(current);
-                eprintln!(
-                    "<- mirror application video {}x{} {:?}",
-                    cfg.width, cfg.height, au.codec
-                );
-                let codec = match au.codec {
-                    mc_mirror::ts_demux::VideoCodec::H264 => "h264",
-                    mc_mirror::ts_demux::VideoCodec::Hevc => "hevc",
-                };
-                state(MirrorStateEvent::Streaming {
-                    width: cfg.width,
-                    height: cfg.height,
-                    codec: codec.into(),
-                });
-            }
-            video(au);
-        }
-        WfdEvent::Audio(au) => audio(au),
-        _ => {}
-    })
+            WfdEvent::Audio(au) => audio(au),
+            _ => {}
+        },
+    )
     .map_err(|e| e.to_string())
 }
 

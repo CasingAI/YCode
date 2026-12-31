@@ -412,6 +412,42 @@ const PHONE_GUEST_BOOTSTRAP = `
     }
     return { cleared: raw.cleared, skipped: skipped };
   }
+  var STREAM_MAX_BITRATE_MIN_BPS = 1000000;
+  var STREAM_MAX_BITRATE_MAX_BPS = 8000000;
+  function invalidStreamArgument(message) {
+    var error = new TypeError(message);
+    error.code = "PHONE_INVALID_ARGUMENT";
+    return error;
+  }
+  function requireStreamConfigPatch(value) {
+    if (!isPlainJsonObject(value)) {
+      throw invalidStreamArgument("stream config patch must be a non-null, non-array JSON object");
+    }
+    var keys = Object.keys(value);
+    if (keys.length !== 1 || keys[0] !== "maxBitrateBps") {
+      throw invalidStreamArgument("stream config only supports the maxBitrateBps field");
+    }
+    var bps = value.maxBitrateBps;
+    if (!isJsonInteger(bps)) {
+      throw invalidStreamArgument("maxBitrateBps must be an integer");
+    }
+    if (bps < STREAM_MAX_BITRATE_MIN_BPS || bps > STREAM_MAX_BITRATE_MAX_BPS) {
+      throw invalidStreamArgument(
+        "maxBitrateBps must be between " + STREAM_MAX_BITRATE_MIN_BPS + " and " + STREAM_MAX_BITRATE_MAX_BPS
+      );
+    }
+    return value;
+  }
+  function malformedStreamReply() {
+    var error = new Error("phone host returned malformed stream config");
+    error.code = "PHONE_COMMAND_FAILED";
+    return error;
+  }
+  function readStreamConfigReply(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw malformedStreamReply();
+    if (!isJsonInteger(raw.maxBitrateBps) || raw.maxBitrateBps <= 0) throw malformedStreamReply();
+    return { maxBitrateBps: raw.maxBitrateBps };
+  }
   var KEY_CODES = {
     "enter": 66,
     "backspace": 67,
@@ -535,6 +571,19 @@ const PHONE_GUEST_BOOTSTRAP = `
     return this._call("updateSettings", function () {
       return [requireSettingsPatch(patch)];
     }).then(readSettingsReply);
+  };
+  Phone.prototype.getStreamConfig = function () {
+    return this._call("getStreamConfig", []).then(readStreamConfigReply);
+  };
+  Phone.prototype.updateStreamConfig = function (patch) {
+    return this._call("updateStreamConfig", function () {
+      return [requireStreamConfigPatch(patch)];
+    }).then(readStreamConfigReply);
+  };
+  Phone.prototype.requestKeyframe = function () {
+    return this._call("requestKeyframe", []).then(function () {
+      return undefined;
+    });
   };
   Phone.prototype.screenshot = function () {
     return this._call("screenshot", []).then(makeImageResult);

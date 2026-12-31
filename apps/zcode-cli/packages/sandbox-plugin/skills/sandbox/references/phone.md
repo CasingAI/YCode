@@ -34,6 +34,9 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | `screenshot()` | `{ image, fresh }` | Capture the current frame without waiting for an input barrier |
 | `getSettings()` | settings object | Read the companion's seven JSON settings from the phone |
 | `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged seven-key settings |
+| `getStreamConfig()` | `{ maxBitrateBps }` | Read the WFD video bitrate ceiling in bits/s |
+| `updateStreamConfig(patch)` | `{ maxBitrateBps }` | Set the WFD bitrate ceiling (`patch` = `{ maxBitrateBps }`, integer 1–8 Mbps); reconnects the video stream |
+| `requestKeyframe()` | `Promise<void>` | Ask the phone for an immediate keyframe (IDR); 500 ms shared throttle |
 | `stop()` | `Promise<void>` | Release control; idempotent, and does not stop the mirror stream |
 
 ## Static notification methods
@@ -93,6 +96,15 @@ The companion app「YCode 互联」owns a JSON settings file on the phone. `awai
 | `screensaver.showHint` | boolean | `true` | Show a faint grey "现在处在屏保模式" hint that moves to a random position every 5 seconds (`false` = pure black) |
 
 Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. The mirrored picture and screenshots are unaffected. The screensaver only appears when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it, and during the screensaver a screenshot shows a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`. The user can edit the same settings with graphical controls in the phone app (the screensaver page includes an immediate preview button); neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
+
+### Stream parameters and keyframes
+
+- `await phone.getStreamConfig()` returns `{ maxBitrateBps }`, the current WFD encoder bitrate ceiling in bits/s. `await phone.updateStreamConfig(patch)` accepts a plain JSON object with the single key `maxBitrateBps` (integer `1000000`–`8000000`) and returns the new `{ maxBitrateBps }`. Invalid keys, non-integers, or out-of-range values fail with `PHONE_INVALID_ARGUMENT` and change nothing.
+- The default is `4000000` (4 Mbps). The ceiling caps the phone encoder's video bitrate: lowering it reduces bandwidth use and motion detail, raising it improves motion sharpness. It never changes the stream resolution or screenshot resolution — frames always stay at the phone's native display resolution.
+- The bitrate is negotiated during WFD handshake, so an update reconnects the video stream: the control session stays alive, the picture pauses for about 1–2 seconds, then resumes with a fresh keyframe.
+- The override is tied to your control lease: when control ends (stop, takeover, expiry) or the mirror session stops, the daemon restores the default 4 Mbps.
+- `await phone.requestKeyframe()` asks the phone for an immediate IDR keyframe and resolves to `undefined`. It shares a 500 ms throttle with the daemon's internal recovery requests, so rapid calls coalesce; call it once when motion detail is needed instead of looping.
+- The transport (UDP unicast first, automatic TCP fallback) is chosen internally and is not configurable. Change the bitrate only when it serves the task; do not lower it as a side effect of unrelated phone work.
 
 ### Images
 
@@ -158,7 +170,7 @@ Errors carry a `.code` property. Common codes:
 - `PHONE_BUSY`: another client owns the control lease.
 - `PHONE_STREAM_NOT_READY`: resolution was not ready within 5 seconds.
 - `PHONE_INVALID_HANDLE`, `PHONE_RESOLUTION_CHANGED`: re-run `movePointer`.
-- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, notification filters/options, or a malformed/rejected settings patch (the message carries the phone's reason for settings).
+- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, notification filters/options, or a malformed/rejected settings patch or stream-config patch (the message carries the phone's reason for settings).
 - `PHONE_NO_LEASE`: the Phone instance's control was released, or clearing notifications without a lease while a mirror session is active.
 - `PHONE_NOTIF_NO_LISTENER`, `PHONE_NOTIF_UNSUPPORTED`, `PHONE_NOTIF_NOT_FOUND`: notification permission off on the phone, outdated companion app, or key no longer present; `PHONE_DEVICE_OFFLINE` when the phone cannot be located/reached.
 

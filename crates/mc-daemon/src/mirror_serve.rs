@@ -35,7 +35,8 @@ use mc_mirror::ts_demux::VideoAccessUnit;
 use crate::companion::{self, WakeScreenError};
 use crate::known_devices::{KnownDevice, KnownDevices};
 use crate::native_mirror::{
-    MirrorController, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp, query_recent,
+    DEFAULT_STREAM_MAX_BITRATE_BPS, MirrorController, MirrorInputCommand, MirrorOptions,
+    MirrorStateEvent, PhoneApp, STREAM_MAX_BITRATE_BPS_RANGE, query_recent,
 };
 use crate::notif_client;
 
@@ -56,6 +57,8 @@ const SWIPE_MAX_STEPS: usize = 64;
 
 /// 控制权租约 TTL：超过 30 秒无 owner 命令视为过期（其他客户端可接管）。
 const LEASE_TTL_MS: u64 = 30_000;
+/// AI `request-idr` 与 watcher 内部恢复共用的关键帧请求时间窗（毫秒）。
+const KEYFRAME_REQUEST_THROTTLE_MS: u64 = 500;
 /// 「真新帧」屏障的安全余量（毫秒）：输入发送时刻之后再多等一拍，覆盖手机
 /// 输入注入到画面更新的固有延迟；待真机标定。
 const SETTLE_MARGIN_MS: i64 = 250;
@@ -339,6 +342,9 @@ pub struct StreamShared {
     telemetry: Mutex<StreamTelemetry>,
     /// Watcher 在缺少关键帧时请求控制循环向手机要一个 IDR。
     keyframe_requested: AtomicBool,
+    /// 最近一次向手机发 IDR 请求的单调毫秒：AI `request-idr` 与 watcher 内部
+    /// 恢复共用 500ms 时间窗，防 IDR 风暴。
+    last_keyframe_request_ms: AtomicU64,
     /// 会话级截图解码流水线（常驻解码器 + 画面缓存）；解码在此串行，
     /// 不与帧环锁叠加，等待/解码期间新帧照常入环。
     capture_pipeline: Mutex<crate::mirror_screenshot::platform::CapturePipeline>,
@@ -371,6 +377,7 @@ impl StreamShared {
             offsets: Mutex::new(VecDeque::new()),
             telemetry: Mutex::new(StreamTelemetry::default()),
             keyframe_requested: AtomicBool::new(false),
+            last_keyframe_request_ms: AtomicU64::new(0),
             capture_pipeline: Mutex::new(crate::mirror_screenshot::platform::CapturePipeline::new()),
             events: Mutex::new(EventQueue::default()),
             settle_margin_ms: SETTLE_MARGIN_MS,
@@ -533,6 +540,18 @@ impl StreamShared {
         self.keyframe_requested.swap(false, Ordering::SeqCst)
     }
 
+    /// 500ms 共享节流：通过则记录请求时刻并返回 `true`。
+    /// AI `request-idr` 命令与 watcher 内部恢复（经 `service_keyframe_request`）
+    /// 共用同一个时间窗，任一路径请求后 500ms 内其他路径不再重复发。
+    fn try_begin_keyframe_request(&self, now: u64) -> bool {
+        let last = self.last_keyframe_request_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < KEYFRAME_REQUEST_THROTTLE_MS {
+            return false;
+        }
+        self.last_keyframe_request_ms.store(now, Ordering::Relaxed);
+        true
+    }
+
     /// Clears the advertised header plus all per-session video state when the
     /// mirror session ends on the phone side or is replaced by a new session.
     /// Watchers immediately receive the empty meta frame, which tells the host
@@ -545,6 +564,7 @@ impl StreamShared {
             .expect("telemetry mutex")
             .reset();
         self.keyframe_requested.store(false, Ordering::SeqCst);
+        self.last_keyframe_request_ms.store(0, Ordering::SeqCst);
         {
             let mut ring = self.ring.lock().expect("ring mutex");
             ring.entries.clear();
@@ -1047,6 +1067,8 @@ struct Lease {
 #[derive(Debug, Default)]
 struct ControlState {
     lease: Option<Lease>,
+    /// 当前 WFD 码率覆盖的设置者：挂在租约上，租约离开该 client 即恢复默认。
+    stream_config_owner: Option<String>,
 }
 
 /// Normalizes an optional wire client id to the lease key.
@@ -1227,9 +1249,26 @@ impl ControlState {
         }
     }
 
+    /// 码率覆盖者是否已不再持有租约（释放、被夺权、TTL 过期）。
+    /// 命中时清空记录并返回 `true`，由调用方把码率恢复默认并重连视频流。
+    fn stream_config_lease_left_owner(&mut self, now: u64) -> bool {
+        let Some(owner) = self.stream_config_owner.as_ref().cloned() else {
+            return false;
+        };
+        let left = self
+            .active_lease(now)
+            .is_none_or(|lease| lease.client != owner);
+        if left {
+            self.stream_config_owner = None;
+        }
+        left
+    }
+
     /// Unconditionally clears the lease (session stop / session end).
+    /// 码率覆盖随租约一并作废：新会话以默认码率开始。
     fn clear(&mut self) {
         self.lease = None;
+        self.stream_config_owner = None;
     }
 }
 
@@ -1241,9 +1280,33 @@ fn service_keyframe_request(
     if !shared.take_keyframe_request() {
         return;
     }
+    if !shared.try_begin_keyframe_request(monotonic_ms()) {
+        return;
+    }
     if let Some(controller) = session.lock().expect("session mutex").as_ref() {
         controller.request_keyframe();
     }
+}
+
+/// 租约离开码率覆盖者时把 WFD 码率恢复默认并重连视频流。
+/// 会话停止/更换会话由 `clear()` 直接作废覆盖记录；这里处理仍在运行的
+/// 会话上发生释放、被夺权、TTL 过期的情况。返回是否发生了恢复。
+fn restore_stream_config_if_needed(
+    control: &Arc<Mutex<ControlState>>,
+    session: &Arc<Mutex<Option<MirrorController>>>,
+) -> bool {
+    let left = control
+        .lock()
+        .expect("control mutex")
+        .stream_config_lease_left_owner(monotonic_ms());
+    if !left {
+        return false;
+    }
+    if let Some(controller) = session.lock().expect("session mutex").as_ref() {
+        controller.set_max_video_bitrate_bps(DEFAULT_STREAM_MAX_BITRATE_BPS);
+    }
+    eprintln!("<- mirror stream bitrate restored to default after lease left owner");
+    true
 }
 
 /// One control-plane request from a local client (the `YCode` host).
@@ -1290,6 +1353,13 @@ pub enum MirrorCommand {
     GetSettings,
     /// Submit a partial settings patch to the paired phone companion.
     UpdateSettings(Value),
+    /// Read the current WFD stream parameters (bitrate budget).
+    GetStreamConfig,
+    /// Adjust the WFD stream bitrate budget (owner only; a reconnect applies it).
+    UpdateStreamConfig {
+        /// Maximum video bitrate budget in bits per second.
+        max_bitrate_bps: u32,
+    },
     /// Pull the phone's current notifications with optional AND filters.
     ListNotifications {
         /// Exact package name filter.
@@ -2115,6 +2185,21 @@ impl MirrorCommand {
                 }
                 Ok(Self::UpdateSettings(patch.clone()))
             }
+            "get-stream-config" => Ok(Self::GetStreamConfig),
+            "update-stream-config" => {
+                let bps = value
+                    .get("max_bitrate_bps")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing or invalid max_bitrate_bps".to_owned())?;
+                let bps = u32::try_from(bps).map_err(|_| "invalid max_bitrate_bps".to_owned())?;
+                let (min, max) = STREAM_MAX_BITRATE_BPS_RANGE;
+                if !(min..=max).contains(&bps) {
+                    return Err(format!("max_bitrate_bps must be between {min} and {max}"));
+                }
+                Ok(Self::UpdateStreamConfig {
+                    max_bitrate_bps: bps,
+                })
+            }
             "list-notifications" => {
                 let optional_filter = |key: &str| -> Result<Option<String>, String> {
                     match value.get(key) {
@@ -2269,6 +2354,12 @@ impl MirrorCommand {
             Self::UpdateSettings(patch) => {
                 json!({"command": "update-settings", "patch": patch}).to_string()
             }
+            Self::GetStreamConfig => json!({"command": "get-stream-config"}).to_string(),
+            Self::UpdateStreamConfig { max_bitrate_bps } => json!({
+                "command": "update-stream-config",
+                "max_bitrate_bps": max_bitrate_bps,
+            })
+            .to_string(),
             Self::ListNotifications {
                 package,
                 app_name,
@@ -2493,6 +2584,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         inbox_dir: None,
         on_file_received: None,
         sync_clipboard: false,
+        max_video_bitrate_bps: DEFAULT_STREAM_MAX_BITRATE_BPS,
     };
     let stream_shared = stream.shared();
     let control_shared = Arc::clone(&stream_shared);
@@ -2720,7 +2812,11 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     while !stop.load(Ordering::SeqCst) {
         let (request, answer) = match command_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // 空闲周期同样检查码率覆盖归属：租约 TTL 过期后不必等下一条命令。
+                restore_stream_config_if_needed(&control, &session);
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let reply = match request {
@@ -2783,6 +2879,8 @@ fn handle_command(
         .lock()
         .expect("control mutex")
         .touch_owner(client, now);
+    // TTL 过期或上次命令后归属变化：码率覆盖随租约离开而失效。
+    restore_stream_config_if_needed(control, session);
     match request.command {
         MirrorCommand::Status => fast.status_reply(client, now),
         MirrorCommand::Devices => fast.devices_reply(client, now),
@@ -2927,7 +3025,11 @@ fn handle_command(
         }
         MirrorCommand::LeaseRelease => {
             match control.lock().expect("control mutex").release(client, now) {
-                Ok(()) => json!({"ok": true}),
+                Ok(()) => {
+                    // 释放即离开租约：码率覆盖随控制权一并失效。
+                    restore_stream_config_if_needed(control, session);
+                    json!({"ok": true})
+                }
                 Err(busy) => busy,
             }
         }
@@ -2973,6 +3075,36 @@ fn handle_command(
                 Err(error) => Err(companion::SettingsError::Failed(error)),
             };
             settings_reply(result)
+        }
+        MirrorCommand::GetStreamConfig => {
+            let guard = session.lock().expect("session mutex");
+            let Some(controller) = guard.as_ref() else {
+                return json!({"ok": false, "error": "mirror session is not running"});
+            };
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
+            json!({
+                "ok": true,
+                "config": {"max_bitrate_bps": controller.max_video_bitrate_bps()},
+            })
+        }
+        MirrorCommand::UpdateStreamConfig { max_bitrate_bps } => {
+            let guard = session.lock().expect("session mutex");
+            let Some(controller) = guard.as_ref() else {
+                return json!({"ok": false, "error": "mirror session is not running"});
+            };
+            if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
+                return busy;
+            }
+            controller.set_max_video_bitrate_bps(max_bitrate_bps);
+            // 码率覆盖挂在租约上：租约离开该 client 时由 restore 路径恢复默认。
+            control.lock().expect("control mutex").stream_config_owner =
+                Some(normalize_client(client));
+            json!({
+                "ok": true,
+                "config": {"max_bitrate_bps": max_bitrate_bps},
+            })
         }
         MirrorCommand::ListNotifications {
             package,
@@ -3067,6 +3199,7 @@ fn handle_command(
                 inbox_dir: None,
                 on_file_received: None,
                 sync_clipboard: false,
+                max_video_bitrate_bps: DEFAULT_STREAM_MAX_BITRATE_BPS,
             };
             match query_recent(&options) {
                 Ok(apps) => {
@@ -3089,7 +3222,11 @@ fn handle_command(
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
-            controller.request_keyframe();
+            // 与 watcher 内部恢复共用 500ms 时间窗：窗口内的重复请求被抑制，
+            // 仍按成功回复（关键帧请求是尽力而为语义）。
+            if shared.try_begin_keyframe_request(now) {
+                controller.request_keyframe();
+            }
             json!({"ok": true})
         }
         MirrorCommand::Shutdown => {
@@ -4071,6 +4208,10 @@ mod tests {
             MirrorCommand::RequestIdr,
             MirrorCommand::GetSettings,
             MirrorCommand::UpdateSettings(json!({"aiTakeover.dimScreen": false})),
+            MirrorCommand::GetStreamConfig,
+            MirrorCommand::UpdateStreamConfig {
+                max_bitrate_bps: 4_000_000,
+            },
             MirrorCommand::ListNotifications {
                 package: None,
                 app_name: None,
@@ -4557,6 +4698,39 @@ mod tests {
             MirrorCommand::decode(r#"{"command":"get-settings"}"#).unwrap(),
             MirrorCommand::GetSettings
         );
+        assert_eq!(
+            MirrorCommand::decode(r#"{"command":"get-stream-config"}"#).unwrap(),
+            MirrorCommand::GetStreamConfig
+        );
+        assert_eq!(
+            MirrorCommand::decode(
+                r#"{"command":"update-stream-config","max_bitrate_bps":1500000}"#
+            )
+            .unwrap(),
+            MirrorCommand::UpdateStreamConfig {
+                max_bitrate_bps: 1_500_000
+            }
+        );
+        // 越界与非整数码率在解码层被拒。
+        assert!(
+            MirrorCommand::decode(r#"{"command":"update-stream-config","max_bitrate_bps":999999}"#)
+                .is_err()
+        );
+        assert!(
+            MirrorCommand::decode(
+                r#"{"command":"update-stream-config","max_bitrate_bps":8000001}"#
+            )
+            .is_err()
+        );
+        assert!(
+            MirrorCommand::decode(r#"{"command":"update-stream-config","max_bitrate_bps":1.5}"#)
+                .is_err()
+        );
+        assert!(
+            MirrorCommand::decode(r#"{"command":"update-stream-config"}"#)
+                .unwrap_err()
+                .contains("max_bitrate_bps")
+        );
     }
 
     #[test]
@@ -4982,6 +5156,49 @@ mod tests {
     }
 
     #[test]
+    fn stream_config_override_follows_the_lease_owner() {
+        let mut control = ControlState::default();
+        control.acquire(Some("sandbox-1"), 100).unwrap();
+        control.stream_config_owner = Some("sandbox-1".to_owned());
+        // 覆盖者仍持有租约：不恢复。
+        assert!(!control.stream_config_lease_left_owner(1000));
+        assert_eq!(control.stream_config_owner.as_deref(), Some("sandbox-1"));
+
+        // 租约 TTL 过期：覆盖失效，需要恢复默认。
+        let expired = 100 + LEASE_TTL_MS + 1;
+        assert!(control.stream_config_lease_left_owner(expired));
+        assert!(control.stream_config_owner.is_none());
+
+        // 记录清空后不重复触发。
+        assert!(!control.stream_config_lease_left_owner(expired));
+
+        // 覆盖者被其他 client 夺权：同样失效。
+        control.acquire(Some("sandbox-1"), expired).unwrap();
+        control.stream_config_owner = Some("sandbox-1".to_owned());
+        let takeover = expired + 100;
+        control.acquire(Some("host"), takeover).unwrap_err();
+        // 夺权被 busy 拒绝时租约未变，覆盖保持。
+        assert!(!control.stream_config_lease_left_owner(takeover));
+        let takeover_after_ttl = takeover + LEASE_TTL_MS + 1;
+        assert!(control.stream_config_lease_left_owner(takeover_after_ttl));
+    }
+
+    #[test]
+    fn keyframe_requests_share_one_500ms_throttle_window() {
+        let shared = StreamShared::new();
+        assert!(shared.try_begin_keyframe_request(1_000));
+        // 窗口内的重复请求（AI 或 watcher）被抑制。
+        assert!(!shared.try_begin_keyframe_request(1_300));
+        assert!(!shared.try_begin_keyframe_request(1_499));
+        // 窗口过后放行。
+        assert!(shared.try_begin_keyframe_request(1_500 + KEYFRAME_REQUEST_THROTTLE_MS));
+
+        // 会话结束重置节流窗口，新会话立即放行。
+        shared.clear_streaming();
+        assert!(shared.try_begin_keyframe_request(2_000));
+    }
+
+    #[test]
     fn watcher_receives_meta_before_au_and_resyncs_at_a_keyframe() {
         use std::io::Read;
 
@@ -5048,7 +5265,7 @@ mod tests {
 
     #[test]
     fn invalidate_pointer_keeps_control_lease() {
-        let mut control = ControlState { lease: None };
+        let mut control = ControlState::default();
         control.acquire(Some("sandbox"), 1_000).unwrap();
         control.set_pointer(Some("sandbox"), 1_000, 10, 20, (1080, 2400)).unwrap();
         assert_eq!(control.capture_pointer(1_000, (1080, 2400)), Some((10, 20)));

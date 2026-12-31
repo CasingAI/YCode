@@ -19,6 +19,9 @@ const DEFAULT_RESOLUTION_TIMEOUT_MS = 5_000;
 const DEFAULT_RESOLUTION_POLL_MS = 100;
 const POINTER_TOKEN_HEX_BYTES = 16;
 const PHONE_INPUT_MAX_DURATION_MS = 2_000;
+// WFD 流码率上限可调范围（与 daemon 侧 STREAM_MAX_BITRATE_BPS_RANGE 同口径）。
+const STREAM_MAX_BITRATE_MIN_BPS = 1_000_000;
+const STREAM_MAX_BITRATE_MAX_BPS = 8_000_000;
 
 const KEY_CODES: Record<string, number> = {
   enter: 66,
@@ -886,6 +889,68 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     return { settings: readSettingsReply(reply) };
   }
 
+  // 流参数（WFD 码率上限）：分辨率不在可调范围，daemon 始终以手机原生分辨率出流。
+  function validateStreamConfigPatch(value: unknown): number {
+    if (!isPlainObject(value)) {
+      throw invalidArgumentError("流参数 patch 必须是非 null、非数组的 JSON 对象。");
+    }
+    const keys = Object.keys(value);
+    if (keys.length !== 1 || keys[0] !== "maxBitrateBps") {
+      throw invalidArgumentError("流参数只支持 maxBitrateBps 字段。");
+    }
+    const bps = value.maxBitrateBps;
+    if (typeof bps !== "number" || !Number.isInteger(bps)) {
+      throw invalidArgumentError("maxBitrateBps 必须是整数。");
+    }
+    if (bps < STREAM_MAX_BITRATE_MIN_BPS || bps > STREAM_MAX_BITRATE_MAX_BPS) {
+      throw invalidArgumentError(
+        `maxBitrateBps 必须在 ${STREAM_MAX_BITRATE_MIN_BPS} 到 ${STREAM_MAX_BITRATE_MAX_BPS} 之间（当前 ${bps}）。`,
+      );
+    }
+    return bps;
+  }
+
+  function readStreamConfigReply(reply: PhoneControlReply): number {
+    const config = asRecord(reply.config);
+    const bps = config === undefined ? undefined : positiveInteger(config.max_bitrate_bps);
+    if (bps === undefined) {
+      throw hostError("PHONE_COMMAND_FAILED", "手机互联返回的流参数格式不正确。");
+    }
+    return bps;
+  }
+
+  async function getStreamConfig(token: unknown): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const reply = await send({ command: "get-stream-config" });
+    if (!reply.ok) throw replyError(reply, "get-stream-config");
+    return { maxBitrateBps: readStreamConfigReply(reply) };
+  }
+
+  async function updateStreamConfig(
+    token: unknown,
+    args: unknown[],
+  ): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    // patch 先在宿主侧校验，非法参数直接拒绝且不发 daemon 请求（规格验收 13d）。
+    const maxBitrateBps = validateStreamConfigPatch(args[0]);
+    const reply = await send({
+      command: "update-stream-config",
+      max_bitrate_bps: maxBitrateBps,
+    });
+    if (!reply.ok) throw replyError(reply, "update-stream-config");
+    return { maxBitrateBps: readStreamConfigReply(reply) };
+  }
+
+  async function requestKeyframe(token: unknown): Promise<Record<string, unknown>> {
+    ensureUsable();
+    requireLease(token);
+    const reply = await send({ command: "request-idr" });
+    if (!reply.ok) throw replyError(reply, "request-idr");
+    return {};
+  }
+
   // 通知读写：不依赖租约与投屏会话，不唤醒手机；参数与回复形状都在宿主侧复验。
   function notificationReplyError(reply: PhoneControlReply, command: string): SandboxHostError {
     if (reply.error === "busy") return replyError(reply, command);
@@ -1152,6 +1217,12 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
         return getSettings(token);
       case "updateSettings":
         return updateSettings(token, safeArgs);
+      case "getStreamConfig":
+        return getStreamConfig(token);
+      case "updateStreamConfig":
+        return updateStreamConfig(token, safeArgs);
+      case "requestKeyframe":
+        return requestKeyframe(token);
       case "screenshot":
         return screenshot(token);
       default:

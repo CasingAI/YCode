@@ -2429,6 +2429,7 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             inbox_dir: None,
             on_file_received: None,
             sync_clipboard: false,
+            max_video_bitrate_bps: native_mirror::DEFAULT_STREAM_MAX_BITRATE_BPS,
         },
         &stop,
         None,

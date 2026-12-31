@@ -808,6 +808,8 @@ impl ActiveWfd {
                     prefer_tcp_interleaved: true,
                     auth_key: None,
                     preferred_video_size: Some((endpoint.width, endpoint.height)),
+                    // 相机取流域不在本次码率调整范围，保持既有 8 Mbps 预算与 TCP 首选。
+                    max_video_bitrate_bps: 8_000_000,
                     emit_raw_ts,
                 };
                 if let Err(err) = run_wfd_client(&cfg, &stop_bg, |ev| match ev {
