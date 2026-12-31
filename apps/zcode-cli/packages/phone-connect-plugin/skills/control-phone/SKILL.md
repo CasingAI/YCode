@@ -1,12 +1,12 @@
 ---
 name: control-phone
 title: Phone control
-description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, or driving a mobile app through its real UI. This skill drives the phone from JSVM through the `devices()` and `Phone` APIs backed by the desktop phone-connect daemon."
+description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: reading the screen and UI text with offline OCR, taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, reading or clearing notifications, or driving a mobile app through its real UI. This skill drives the phone from JSVM through the `devices()` and `Phone` APIs backed by the desktop phone-connect daemon."
 ---
 
 # Phone control (phone-connect)
 
-Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, listing recent apps, and reading or updating the phone companion's settings. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
+Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, reading the screen text and coordinates with the built-in offline OCR, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, listing recent apps, and reading or updating the phone companion's settings. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
 
 ## Before you start
 
@@ -50,13 +50,20 @@ Common blockers: the browser may start with a welcome/consent page (dismiss it);
 const list = await devices();
 const phone = await new Phone(list[0].hash);
 
-const { image, position } = await phone.movePointer(x, y);
-emitImage(image);
+const { image } = await phone.screenshot();
+const { text, lines } = await image.ocr();
+const match = lines.find((line) => line.text.includes("目标文字"));
+if (!match) throw new Error("目标文字未出现在当前屏幕");
 
+const x = Math.round(match.box.x + match.box.width / 2);
+const y = Math.round(match.box.y + match.box.height / 2);
+const { position } = await phone.movePointer(x, y);
 const result = await phone.clickPointer(position);
-emitImage(result.image);
-return result.fresh;
+const after = await result.image.ocr();
+return { before: text, after: after.text, fresh: result.fresh };
 ```
+
+Each action result already contains a local `TinyImage` in `image`; read it with `await image.ocr()` instead of sending the picture. `emitImage(image)` is the only way to deliver a picture to the model, at most 4 images per eval; call it only when the next step needs to see non-text visuals (icons, images, layout, or OCR failed). For scanning multiple screens or long lists, keep the loop inside the script, accumulate only OCR text/lines, and do not call `emitImage` in the loop.
 
 Call `await phone.stop()` when finished. Without it, control is released when the `JSVM` instance is destroyed, reset, or the session closes. To continue over several `JSVM` calls, keep the `Phone` instance on a global; after `stop()` create a new `Phone` instead of reusing the closed one.
 
@@ -68,14 +75,14 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
 | `await phone.movePointer(x, y)` | Validate phone display (mirror-stream) pixel coordinates, move the pointer, return `{ image, position }` |
 | `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |
-| `await phone.longPressPointer(position, ms?)` | Long-press at the handle; optional duration in milliseconds |
-| `await phone.swipe(fromPosition, toPosition, ms?)` | Swipe between two handles on the same device and resolution |
+| `await phone.longPressPointer(position, ms?)` | Long-press at the handle; optional `ms` integer 0–2000 (0 or omitted uses the daemon default) |
+| `await phone.swipe(fromPosition, toPosition, ms?)` | Swipe between two handles on the same device and resolution; optional `ms` integer 0–2000 |
 | `await phone.typeText("文本")` | Inject non-empty text; returns `{ image, fresh }` |
 | `await phone.pressKey(key)` | Inject a supported key; returns `{ image, fresh }` |
 | `await phone.nav("home"\|"back"\|"recents")` | Navigate; returns `{ image, fresh }` |
-| `await phone.startApp("com.example.app")` | Launch an app on the phone display; returns `{ image, fresh }` |
+| `await phone.startApp("com.example.app")` | Launch an app by non-empty package name on the phone display; returns `{ image, fresh }` |
 | `await phone.recentApps()` | List recent apps as `{ name, package }` |
-| `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
+| `await phone.screenshot()` | Capture the current frame without waiting for an input barrier; returns `{ image, fresh }` |
 | `await phone.getSettings()` | Read the seven companion settings from the phone as a JSON object |
 | `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await phone.getStreamConfig()` | Read the WFD video bitrate ceiling in bits/s as `{ maxBitrateBps }` |
@@ -85,6 +92,20 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await Phone.clearNotifications(options)` | Static: clear a notification (`scope: "key"`), one app's notifications (`scope: "app"`), or all clearable ones (`scope: "all"`) |
 | `await Phone.installServer()` | Static: start or reuse the LAN install server and return `{ url }` (the install page address for the phone browser) |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
+
+### Images, OCR, and coordinates
+
+Every phone action returns `image` as a `TinyImage` (immutable, not a plain object); read-only `width`, `height`, `mimeType`, `byteLength`, and `bytes` (a fresh copy on each read). The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)`; at most 4 images are delivered per eval. `emitImage` belongs to the current eval and returns `undefined`.
+
+- `await image.ocr(options?)` runs offline Chinese/English OCR on the host and returns `{ text, lines, width, height }`.
+  - `options.region?: { x, y, width, height }` limits OCR to a rectangle in the current image's pixels; `options.scale?: number` scales the selected region before recognition (`0 < scale <= 4`, default `1`), useful for small text.
+  - `width` / `height` are the current image's dimensions, not the region or scaled dimensions.
+  - `lines` is sorted top-to-bottom, then left-to-right; each line is `{ text, box: { x, y, width, height }, confidence }` with integer pixel boxes in the current image and `confidence` between 0 and 1. `text` joins the line texts with `\n`; it is `""` and `lines` is `[]` when nothing is recognized.
+  - Limits: 2000 lines and 200,000 UTF-16 code units of text; exceeding a limit throws instead of truncating. OCR runs locally with bundled models and never calls a cloud service or OS text recognizer.
+- `await image.crop({ x, y, width, height })` and `await image.resize({ width } | { height } | { scale })` return new `TinyImage` values and leave the original unchanged. Crop or restrict `region` to read only the area you need, or scale up small text before OCR. OCR/crop/resize are independent of pointer handles and control leases, but the image is a snapshot: capture again after actions.
+- To tap an OCR line, compute the center of its `box`, call `movePointer(x, y)` to obtain a pointer handle, then `clickPointer(position)`; raw coordinates cannot be tapped directly.
+- Return only the text, matched lines, or boxes the model needs. Do not send a screenshot every step or call `emitImage` inside an OCR loop. Use `emitImage` (optionally on a crop) only when icons, images, layout, or visual confirmation matter, or when OCR returns nothing useful.
+- The first OCR call loads the local models and can take noticeably longer than crop/resize; allow for it in eval timeouts and run long OCR loops in the background when needed. `crop` / `resize` / `ocr` failures carry `TINY_IMAGE_*` error codes (for example `TINY_IMAGE_OCR_FAILED`, `TINY_IMAGE_INVALID_ARGUMENT`, `TINY_IMAGE_TOO_LARGE`); catch them in the script and fall back to `emitImage` when visual inspection can still complete the task.
 
 ### Companion settings and AI takeover
 
@@ -137,14 +158,14 @@ const { cleared, skipped } = await Phone.clearNotifications({
 - Clearing with no mirror session needs no lease. While a mirror session exists, clearing must come from the current lease owner, otherwise it fails with `PHONE_BUSY` / `PHONE_NO_LEASE`; listing always works regardless of the lease.
 - Errors: `PHONE_NOTIF_NO_LISTENER` means 「通知使用权」(permission row 8) is not enabled in「YCode 互联」; `PHONE_NOTIF_UNSUPPORTED` means the companion app is outdated and must be updated; `PHONE_DEVICE_OFFLINE` means the phone could not be located/reached (never woken); `PHONE_NOTIF_NOT_FOUND` means the key is no longer active; `PHONE_INVALID_ARGUMENT` means invalid filters/options and no request was sent. For notifications this is a one-shot read on demand, not a subscription.
 
-### Images and freshness
+### Freshness
 
-- `image` is `{ bytes: Uint8Array, mimeType: "image/png", width, height }`. Pass it straight to `emitImage(image)`.
 - `fresh` is `true` when no input barrier was given or the returned frame is at/after the input barrier, and `false` when the barrier wait timed out and the newest buffered frame was returned. Captures come from decoding the mirror stream's current GOP; the picture is negotiated by the mirroring session, so there is no separate raw capture channel.
 - If `fresh` is `false` for a just-performed action, capture again or repeat the action rather than assuming the old frame shows the result.
 
 ### Pointer handles
 
+- Creating a new `Phone` in the same session releases the previous lease and invalidates its pointer handles.
 - Coordinates cannot be tapped directly. Call `movePointer(x, y)` first to get `position` (an opaque 32-hex string), then pass it to `clickPointer`, `longPressPointer`, or `swipe`.
 - A handle expires after 60 seconds and is bound to the session, device, and resolution.
 - Mirror display resolution changes clear all handles (`PHONE_RESOLUTION_CHANGED`). Unknown, expired, or cross-device handles fail with `PHONE_INVALID_HANDLE`. Call `movePointer` again to recover.
@@ -153,11 +174,14 @@ const { cleared, skipped } = await Phone.clearNotifications({
 
 ## Operating rules
 
-- Inspect the screen before acting: call `screenshot()` or `movePointer()` first, pass the image to `emitImage`, and re-capture after each action to verify the result instead of assuming it worked.
-- Coordinates are mirror-stream pixels (the phone's negotiated display resolution). Use the returned image's `width` and `height` to scale from a normalized position.
-- The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop.
+- Inspect the screen before acting: call `screenshot()` or `movePointer()` first and read the returned image with `await image.ocr()`; locate targets from the OCR line boxes, and re-capture and OCR after each action to verify the result instead of assuming it worked.
+- Default to OCR text, not pictures: action results already carry a local `TinyImage`, so only call `emitImage(image)` when the next step truly needs to see a picture (icons, images, layout, visual confirmation, or OCR found nothing). Never call `emitImage` once per step or inside an OCR loop; at most 4 images are delivered per eval.
+- Coordinates are mirror-stream pixels (the phone's negotiated display resolution). Use the returned image's `width` and `height` and OCR `box` values to scale from a normalized position.
+- The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop. If the busy error names another AI session as a Markdown link like `[sess_…](ycode://session/open?sessionId=…)`, copy that link unchanged into your reply (not inside backticks or a code block) so the user can click it to open that session.
 - If `new Phone(hash)` fails with `PHONE_DEVICE_OFFLINE`, the remembered phone is unreachable; surface the error and ask the user to check that the phone is powered on and on the same Wi-Fi. Do not automatically retry waking it.
+- If `new Phone(hash)` fails with `PHONE_DEVICE_NOT_FOUND`, the hash is not in the current device list; call `devices()` again and use a listed hash rather than retrying the same one.
 - If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 互联」and confirm it is enabled. Do not automatically retry in a loop.
+- Other errors: `PHONE_INVALID_ARGUMENT` means bad coordinates, empty text, an unsupported key/nav target, or an invalid settings/stream-config/notification argument (fix the input; nothing was sent). `PHONE_COMMAND_FAILED` means the phone or daemon rejected the command (for example an uninstalled package or missing launch entry for `startApp`, or an outdated companion app); surface its message instead of retrying blindly. `PHONE_HOST_DISPOSED` means the sandbox instance was reset or replaced by a newer `Phone` instance; re-run the script with a fresh `new Phone(hash)`. `PHONE_DAEMON_PROTOCOL` means the daemon returned a malformed reply; report it instead of looping.
 - If control is lost mid-task, the error code tells you what happened:
   - `PHONE_MIRROR_DROPPED`: the mirroring session itself dropped (network, phone side, or the phone screen locked). This is not something the user did — re-acquire control with `new Phone(hash)` and continue the task without asking; only explain to the user if it keeps dropping or re-acquiring fails (for example the screen stays locked).
   - `PHONE_NO_LEASE`: control was released, expired, or taken over (for example the user closed the phone tab in the side pane). Do not re-acquire automatically: explain what happened and ask before continuing phone operations.
@@ -165,5 +189,6 @@ const { cleared, skipped } = await Phone.clearNotifications({
 - If `getSettings()` / `updateSettings()` fails with `PHONE_COMMAND_FAILED` saying the companion app is outdated, tell the user to update「YCode 互联」on the phone. If it fails with `PHONE_INVALID_ARGUMENT`, quote the returned reason and fix the patch keys/types/ranges before retrying.
 - If notification calls fail with `PHONE_NOTIF_NO_LISTENER`, ask the user to open「YCode 互联」and enable permission item 8「通知使用权」; with `PHONE_NOTIF_UNSUPPORTED`, tell the user to update the companion app. Never retry a clear in a loop; when a key is missing, re-list first.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
-- This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.
+- If an action fails with `PHONE_STREAM_NOT_READY`, the phone display resolution was not reported within 5 seconds; wait briefly and retry once, and surface the error if it persists. If `Phone.installServer()` fails with `PHONE_INSTALL_SERVER_FAILED`, the bundled companion APK or local install server failed to start; report the error instead of guessing a URL.
+- This plugin injects inputs and reads the screen. It has no accessibility tree or structured element hierarchy: `image.ocr()` returns plain text lines with boxes (Chinese and English), not buttons, roles, or an XML view. Use OCR first to locate text and coordinates; use `emitImage` for icons, images, layout, or visual confirmation when OCR is insufficient.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

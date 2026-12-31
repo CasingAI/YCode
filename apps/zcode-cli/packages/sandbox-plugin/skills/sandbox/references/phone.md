@@ -27,8 +27,8 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | --- | --- | --- |
 | `movePointer(x, y)` | `{ image, position }` | Move the pointer to phone pixel coordinates; returns an opaque 32-hex pointer handle |
 | `clickPointer(position)` | `{ image, fresh }` | Tap at the handle's coordinates |
-| `longPressPointer(position, ms?)` | `{ image, fresh }` | Long-press; `ms` is an optional non-negative integer |
-| `swipe(fromPosition, toPosition, ms?)` | `{ image, fresh }` | Swipe between two handles on the same device and resolution |
+| `longPressPointer(position, ms?)` | `{ image, fresh }` | Long-press; `ms` is optional integer 0–2000 (0 or omitted uses the daemon default) |
+| `swipe(fromPosition, toPosition, ms?)` | `{ image, fresh }` | Swipe between two handles on the same device and resolution; `ms` is optional integer 0–2000 |
 | `typeText(text)` | `{ image, fresh }` | Inject non-empty text |
 | `pressKey(key)` | `{ image, fresh }` | Inject a supported key |
 | `nav(which)` | `{ image, fresh }` | Navigate with `home`, `back`, or `recents` |
@@ -111,7 +111,7 @@ Unknown keys, wrong types, non-integer or out-of-range percentages are rejected 
 
 ### Images
 
-`image` is a `TinyImage` instance built from the decoded mirror-stream PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's negotiated mirror resolution; run `await image.ocr()` / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)` (at most 4 images per eval):
+`image` is a `TinyImage` instance built from the decoded mirror-stream PNG frame (see `references/tiny-image.md`). Its read-only `width` / `height` / `mimeType` / `byteLength` / `bytes` describe the phone's negotiated mirror resolution; run offline `await image.ocr()` (including `region` / `scale` options) / `crop()` / `resize()` and the original stays unchanged. The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)` (at most 4 images per eval):
 
 ```js
 const { image, position } = await phone.movePointer(540, 1200);
@@ -169,14 +169,20 @@ You cannot tap by raw coordinates. First obtain a handle with `movePointer(x, y)
 Errors carry a `.code` property. Common codes:
 
 - `PHONE_DAEMON_UNAVAILABLE`: the local daemon is not running or its endpoint is missing.
+- `PHONE_DAEMON_PROTOCOL`: the daemon replied with malformed data; report it instead of retrying.
 - `PHONE_DEVICE_NOT_FOUND`: the hash is not in the current device list.
+- `PHONE_DEVICE_OFFLINE`: the remembered phone is unreachable; do not retry waking it automatically.
+- `PHONE_WAKE_FAILED`: the companion app rejected the wake request; ask the user to open「YCode 互联」and confirm it is enabled.
+- `PHONE_INSTALL_SERVER_FAILED`: `Phone.installServer()` could not start (missing APK or local server failure).
 - `PHONE_BUSY`: another client owns the control lease.
 - `PHONE_STREAM_NOT_READY`: resolution was not ready within 5 seconds.
 - `PHONE_INVALID_HANDLE`, `PHONE_RESOLUTION_CHANGED`: re-run `movePointer`.
 - `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, notification filters/options, or a malformed/rejected settings patch or stream-config patch (the message carries the phone's reason for settings).
+- `PHONE_COMMAND_FAILED`: the phone or daemon rejected the command (for example uninstalled package or missing launch entry for `startApp`, outdated companion app); surface the message instead of retrying blindly.
+- `PHONE_HOST_DISPOSED`: the sandbox instance was reset or replaced by a newer `Phone` instance; start over with a fresh `new Phone(hash)`.
 - `PHONE_MIRROR_DROPPED`: the mirroring session dropped and the control lease died with it; re-acquire with `new Phone(hash)` and continue without asking.
-- `PHONE_NO_LEASE`: control was released, expired, or taken over (release the lease again before continuing; see the guidance above), or clearing notifications without a lease while a mirror session is active.
-- `PHONE_NOTIF_NO_LISTENER`, `PHONE_NOTIF_UNSUPPORTED`, `PHONE_NOTIF_NOT_FOUND`: notification permission off on the phone, outdated companion app, or key no longer present; `PHONE_DEVICE_OFFLINE` when the phone cannot be located/reached.
+- `PHONE_NO_LEASE`: control was released, expired, or was taken over (release the lease again before continuing; see the guidance above), or clearing notifications without a lease while a mirror session is active.
+- `PHONE_NOTIF_NO_LISTENER`, `PHONE_NOTIF_UNSUPPORTED`, `PHONE_NOTIF_NOT_FOUND`: notification permission off on the phone, outdated companion app, or key no longer present.
 
 ## Operating rules
 
