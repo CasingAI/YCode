@@ -15,10 +15,10 @@ Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discove
 
 ```js
 const list = await devices();
-return list; // [{ hash, name, status }]
+return list; // [{ hash, name, status, lastConnectedMs? }]
 ```
 
-`status` is `online` (currently broadcasting and online), `standby` (remembered but not broadcasting, usually asleep; connecting wakes it explicitly), or `offline` (confirmed unreachable; do not try to connect). If several devices are returned, prefer `online` first and do not pick an `offline` device.
+`status` is `online` (currently broadcasting and online), `standby` (remembered but not broadcasting, usually asleep; connecting wakes it explicitly), or `offline` (confirmed unreachable; do not try to connect). If several devices are returned, prefer `online` first and do not pick an `offline` device. Devices this machine has successfully connected to before also carry `lastConnectedMs` — the epoch-millisecond time of the most recent successful connection (absent for devices only discovered but never connected, and for replies from older daemons). When the user means "the phone from last time" / "之前连的那台", pick the device with the largest `lastConnectedMs`; when two or more devices have been connected and the choice is ambiguous, present the candidates with that time and let the user confirm.
 
 The phone-connect daemon starts automatically: when it is not running, the host launches the bundled `mcl mirror-serve` and retries, so a `devices()` call normally just works without opening the desktop panel first.
 
@@ -48,7 +48,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 
 | Call | Purpose |
 | --- | --- |
-| `await devices()` | List discovered and remembered phones as `{ hash, name, status }` (no `did`; `status`: `online` / `standby` / `offline`) |
+| `await devices()` | List discovered and remembered phones as `{ hash, name, status, lastConnectedMs? }` (no `did`; `status`: `online` / `standby` / `offline`; `lastConnectedMs`: epoch ms of the most recent successful connection, absent when never connected) |
 | `await new Phone(hash)` | Validate the device and acquire the exclusive control lease |
 | `await phone.movePointer(x, y)` | Validate phone native-display pixel coordinates, move the pointer, return `{ image, position }` |
 | `await phone.clickPointer(position)` | Tap at the pointer handle; returns `{ image, fresh }` |

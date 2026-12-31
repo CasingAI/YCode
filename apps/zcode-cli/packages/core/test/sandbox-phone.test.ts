@@ -100,6 +100,8 @@ interface FakePhoneDaemonOptions {
   streamWidth?: number;
   streamHeight?: number;
   deviceStatus?: "online" | "standby" | "offline";
+  /** daemon 记忆中的最近连接时间（epoch ms）；缺省模拟旧版 daemon 不带该字段。 */
+  deviceLastConnectedMs?: number;
   mirrorStartError?: string;
 }
 
@@ -120,6 +122,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
             online: options.deviceStatus !== "offline",
             discovered: options.deviceStatus === "online",
           }),
+      ...(options.deviceLastConnectedMs === undefined
+        ? {}
+        : { last_connected_ms: options.deviceLastConnectedMs }),
     },
   ];
   let owner: string | undefined;
@@ -550,6 +555,39 @@ test("SandboxPhoneHost：devices 透出在线状态，待机设备经 mirror-sta
     await host.stop(opened.token);
   } finally {
     host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：devices 透出最近连接时间，旧版 daemon 缺字段时不带该键", async () => {
+  const connected = createFakePhoneDaemon({ deviceLastConnectedMs: 1_700_000_000_000 });
+  const connectedHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_last_connected"),
+    sendCommand: connected.sendCommand,
+  });
+  const legacy = createFakePhoneDaemon();
+  const legacyHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_last_connected_legacy"),
+    sendCommand: legacy.sendCommand,
+  });
+  try {
+    assert.deepEqual(await connectedHost.devices(), [
+      {
+        hash: "0123456789abcdef",
+        name: "Xiaomi 15",
+        status: "online",
+        lastConnectedMs: 1_700_000_000_000,
+      },
+    ]);
+    // 旧版 daemon 回复没有 last_connected_ms：条目不带 lastConnectedMs 键，
+    // 不自造「从未连接」的假值。
+    const legacyList = await legacyHost.devices();
+    assert.deepEqual(legacyList, [
+      { hash: "0123456789abcdef", name: "Xiaomi 15", status: "online" },
+    ]);
+    assert.ok(!("lastConnectedMs" in legacyList[0]));
+  } finally {
+    connectedHost.dispose();
+    legacyHost.dispose();
   }
 });
 

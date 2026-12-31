@@ -5,11 +5,11 @@ The `JSVM` live instance can list discovered Xiaomi/HyperOS phones and control o
 ## Discover and acquire control
 
 ```js
-const list = await devices(); // [{ hash, name }]
+const list = await devices(); // [{ hash, name, status, lastConnectedMs? }]
 const phone = await new Phone(list[0].hash);
 ```
 
-- `devices()` resolves to `Array<{ hash: string; name: string }>`. `hash` is a 16-character lowercase hex device identifier; there is no `did`.
+- `devices()` resolves to `Array<{ hash: string; name: string; status: "online" | "standby" | "offline"; lastConnectedMs?: number }>`. `hash` is a 16-character lowercase hex device identifier; there is no `did`. `status` is `online` (currently broadcasting), `standby` (remembered but not broadcasting, usually asleep; connecting wakes it), or `offline` (confirmed unreachable; do not try to connect). `lastConnectedMs` is the epoch-millisecond time of the most recent successful connection from this machine; it is absent for devices only discovered but never connected. To find "the phone from last time", pick the device with the largest `lastConnectedMs`.
 - `await new Phone(hash)` validates the hash against the current `devices()` list and acquires control. It rejects when the device is unknown or when another client owns the control lease.
 - The session uses one fixed client identifier (`sandbox-<sessionId>`). A second `new Phone(hash)` in the same session releases the first lease and invalidates its pointer handles.
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after the automatic retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel.

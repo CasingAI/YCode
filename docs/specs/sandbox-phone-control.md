@@ -19,7 +19,19 @@
 - 配套 APK 另提供独立认证的通知服务（TCP 45882，同一配对密钥，签名域 `notif`，持久多命令连接）：读取手机当前通知（包名、应用显示名、标题/正文/副标题/大文本、到达与展示时间、是否可清除）与清除通知，依赖系统「通知使用权」（权限清单第 8 项）；与小米互联锁屏通知同步无关，详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md)。
 - 共享采集核心必须自检画面管线是否仍在更新。小米互联/协同会话结束（`synergy_mode` 由 1 变为 0）、采集显示被系统移除或失效、手机亮屏、启动应用，或带屏障请求在超时前一直收不到新帧时，配套软件要主动重建采集显示（在不结束当前屏幕录制授权的前提下优先复用现有授权），让系统重新建立镜像输出，不要求用户重新确认授权或人工重连。静屏本身没有新帧不属于故障；只有存在应产生新画面的活动却持续收不到新帧、或采集显示已失效时才判定管线失效并重建。系统移除虚拟显示后对象可能仍存在但已无输出，取帧前必须识别并排除其中的陈旧纹理。重建后仍收不到新帧时，后续取帧返回明确错误，不能把旧帧当作当前画面继续返回。
 - 配套 APK 只负责保活、显式唤醒与插电闲置屏保，不解除锁屏；锁屏解锁不考虑。
-- `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 互联」确认所有权限已开启；首次安装仍允许使用一次 ADB。
+- `devices()` 为空时提示用户检查网络/同账号/互联开关，并打开「YCode 互联」确认所有权限已开启；首次安装优先走局域网安装服务（AI 自安装），也仍允许使用一次 ADB。
+
+### 局域网安装服务
+
+- 所有者：沙盒宿主进程内单例（每进程一份，按需启动、复用，进程退出时自动关闭），监听 `0.0.0.0` 自动选空闲端口，不写配置文件、不持久化状态。
+- 所有路由统一挂在 `/phonekeeper/` 前缀下，其余路径一律 404，不占用根目录：
+  - `GET /phonekeeper/`：手机浏览器安装页（静态 HTML：标题、下载 APK 按钮、安装后「完成配对」深链按钮）；
+  - `GET /phonekeeper/download/phonekeeper.apk`：仅返回指定安装包文件（固定路径，不拼接请求路径，禁止目录遍历）；
+  - 其他方法与路径 404。
+- 配对密钥与 daemon `companion::pairing_key()` 同源（电脑身份文件 `%APPDATA%\mcl\identity.json` 原始字节的 SHA-256，64 位小写十六进制），只在服务端生成安装页深链 `ycode-phonekeeper://pair?key=<64位hex>`；沙盒接口只返回访问地址 `{ url }`，不返回密钥，不把密钥写入日志或 AI 上下文。
+- 安装包定位顺序：环境变量 `ZCODE_PHONEKEEPER_APK` → 桌面内置 `bundled-tools/<platform>/phone-connect/phonekeeper.apk`（随包位于 `resources/tools/phone-connect/phonekeeper.apk`）→ 开发态回退 `apps/phonekeeper/dist/phonekeeper.apk`；都找不到时返回明确错误并提示先执行 `bash apps/phonekeeper/build.sh`。
+- 局域网地址探测复用与桌面远控一致的规则（非回环 IPv4、排除 169.254 链路本地地址、优先出口网卡地址）。
+- 沙盒 API：`Phone.installServer()`（静态方法，不需要控制权租约、不唤醒手机、`stop()` 后仍可调用）→ `{ url }`，`url` 形如 `http://<局域网IP>:<端口>/phonekeeper/`；宿主操作 `phone.installServer`，失败映射为明确错误（`PHONE_INSTALL_SERVER_FAILED` 等）。AI 用已有投屏与输入注入在手机浏览器打开该地址，完成下载、安装、配对与权限开启。
 
 ### daemon 自动拉起（ensure）
 
@@ -44,7 +56,7 @@
 
 在 `JSVM` 活实例内提供：
 
-- `devices(): Promise<Array<{ hash: string; name: string; status: "online" | "standby" | "offline" }>>`：查询 daemon 当前设备列表（实时发现与记住设备合并）；`hash` 是 daemon 下发的 16 位小写十六进制设备哈希（用于后续选设备，不暴露 `did`）。`online` 表示当前正常在线；`standby` 表示已记住但当前熄屏未广播，连接时会自动显式唤醒；`offline` 表示确认连不上，不应尝试连接；daemon 重启后仍会返回记住的设备，手机熄屏时不再误报设备消失。查询设备列表本身不会唤醒手机。
+- `devices(): Promise<Array<{ hash: string; name: string; status: "online" | "standby" | "offline"; lastConnectedMs?: number }>>`：查询 daemon 当前设备列表（实时发现与记住设备合并）；`hash` 是 daemon 下发的 16 位小写十六进制设备哈希（用于后续选设备，不暴露 `did`）。`online` 表示当前正常在线；`standby` 表示已记住但当前熄屏未广播，连接时会自动显式唤醒；`offline` 表示确认连不上，不应尝试连接；daemon 重启后仍会返回记住的设备，手机熄屏时不再误报设备消失。`lastConnectedMs` 是 daemon 记忆中该手机最近一次显式连接成功的时间（epoch 毫秒，与通知 `post_time`/`when` 同口径）；只被发现、从未连接成功过的设备与旧版 daemon 的回复缺省该键。模型据此可认出上一次连接过的手机：用户指「上次/之前连的那台」时取该值最大的设备，拿不准时把候选连同该时间报给用户确认。查询设备列表本身不会唤醒手机。
 - `Phone` 构造器：`const phone = await new Phone(hash)`。构造器返回可等待对象（thenable）：
   - 设备哈希不存在（从未发现也未记住）→ 拒绝，错误提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；
   - 记住的设备确认连不上（`status` 为 offline 或 daemon 回复 `device offline`）→ 拒绝，错误提示手机已离线（`PHONE_DEVICE_OFFLINE`），不要自动重试唤醒；
@@ -55,6 +67,7 @@
   - `Phone.listNotifications(filters?)` → `{ notifications: Array<{ package, app_name, key, id, title, text, sub_text, big_text, post_time, when, clearable }>, total: number }`。`filters` 可省略或为对象，键只能是 `package`（包名精确匹配）、`appName`（应用显示名忽略大小写精确匹配）、`content`（忽略大小写匹配标题或正文），给出多键时同时满足；`total` 是筛选前手机通知总数。结果按到达时间从新到旧最多 100 条，每条文本字段截断到 500 字符。
   - `Phone.clearNotifications(options)` → `{ cleared: number, skipped: Array<{ key, package, reason }> }`。`options.scope` 必填：`"key"` 需同时给 `key`（来自列表）且不能给 `package`；`"app"` 需给 `package`（合法包名）且不能给 `key`；`"all"` 两者都不能给。指定 `key` 已不在当前通知中时报 `PHONE_NOTIF_NOT_FOUND`；不可清除的通知（如进行中/前台常驻）只记入 `skipped`（`reason: "ongoing"`），不计入 `cleared`。存在投屏会话时必须由当前控制权持有者发起（否则 `PHONE_BUSY` / `PHONE_NO_LEASE`）；没有投屏会话时不校验租约。
   - 错误映射：`notif_no_listener` → `PHONE_NOTIF_NO_LISTENER`（未开启「通知使用权」）、`notif_unsupported` → `PHONE_NOTIF_UNSUPPORTED`（配套软件版本过旧）、`offline` → `PHONE_DEVICE_OFFLINE`、`not_found` → `PHONE_NOTIF_NOT_FOUND`、`busy` → `PHONE_BUSY` / `PHONE_NO_LEASE`、`notif_denied`/`notif_failed` → `PHONE_COMMAND_FAILED`；非法参数在 guest 与宿主两侧均以 `PHONE_INVALID_ARGUMENT` 拒绝且不发 daemon 请求。
+  - `Phone.installServer()` → `{ url }`：按需启动或复用局域网安装服务，返回手机浏览器可访问的安装页地址；不要求租约、不唤醒手机、`stop()` 后仍可调用；安装包缺失或服务启动失败时拒绝并给出明确原因（`PHONE_INSTALL_SERVER_FAILED`）。
 - 实例方法（全部返回 Promise）：
   - `movePointer(x, y)` → `{ image, position }`。`position` 是不透明字符串句柄（32 位小写 hex），不暴露坐标；`image` 是带指针叠层的当前画面。
   - `clickPointer(position)` → `{ image, fresh }`。
@@ -113,7 +126,7 @@
 
 - 主线程新文件 `sandbox/phone-daemon-client.ts`：独立发现 daemon control 端点并发送一行 JSON 命令（与桌面服务同一端点规则：Windows `%APPDATA%\mcl\mirror-serve\control.json` 的 loopback TCP + token；Unix `~/.config/mcl/mirror-serve/control.sock`）。端点缺失、连接失败或回复不可解析时给出明确错误并提示先在桌面端启动手机互联。同一文件提供 `ensurePhoneDaemonRunning`（「daemon 自动拉起」的默认实现：探测存活/确认无监听 → detached spawn（不预删端点）→ 轮询等待，模块级串行锁与 30 秒失败冷却）。
 - 主线程新文件 `sandbox/phone-host-context.ts`：`SandboxPhoneHost` 接口与默认实现（租约、心跳、句柄、动作编排、daemon 自动拉起与单次重试、`dispose`）；`resolvePhoneHost` 可由装配注入。`CreateSandboxPhoneHostOptions.ensureDaemon` 允许测试注入拉起替身。
-- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`、`phone.listNotifications`、`phone.clearNotifications`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。`phone.action` 方法包含 `getSettings` 与 `updateSettings`：宿主校验租约令牌与 `patch` 形状后向 daemon 发 `get-settings` / `update-settings`，不缓存设置；`settings_invalid` 映射为 `PHONE_INVALID_ARGUMENT`，旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`。`SandboxPhoneHost` 另有 `listNotifications(options)` 与 `clearNotifications(options)`，不要求租约令牌，`stop()` 后仍可调用，`dispose()` 后报 `PHONE_HOST_DISPOSED`；向 daemon 发 `list-notifications` / `clear-notifications`（带固定 `client`）。
+- Worker 协议操作（粗粒度）：`phone.devices`、`phone.open`、`phone.action`、`phone.stop`、`phone.listNotifications`、`phone.clearNotifications`、`phone.installServer`。主线程 dispatcher 按 `phone.*` 路由到 phone lookup，错误归一保留 `code`（`PHONE_*`）。`phone.action` 方法包含 `getSettings` 与 `updateSettings`：宿主校验租约令牌与 `patch` 形状后向 daemon 发 `get-settings` / `update-settings`，不缓存设置；`settings_invalid` 映射为 `PHONE_INVALID_ARGUMENT`，旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`。`SandboxPhoneHost` 另有 `listNotifications(options)` 与 `clearNotifications(options)`，不要求租约令牌，`stop()` 后仍可调用，`dispose()` 后报 `PHONE_HOST_DISPOSED`；向 daemon 发 `list-notifications` / `clear-notifications`（带固定 `client`）。
 - guest 安装器 `sandbox/install-sandbox-phone.ts` 安装 `devices` 与 `Phone`；参数形态与键名白名单在 guest 与宿主双侧校验。
 - 实例装配：`SandboxInstanceWorkerOptions.phoneHost` 注入；实例 `dispose()` 调用 `phoneHost.dispose()`。实例表按会话创建默认 `SandboxPhoneHost`（或由 `resolvePhoneHost` 注入），创建失败时释放已建宿主。
 - 桌面端的手机互联面板与 `PhoneConnectService` 不受本能力影响；JSVM 不调用桌面 `PhoneConnectService` 的 `ensureDaemon`（自行拉起见「daemon 自动拉起」），也不向 UI 发布状态。
@@ -170,7 +183,7 @@ sequenceDiagram
 
 ## 验收场景
 
-1. **设备列表**：`devices()` 返回 `[{hash, name, status}]`，不含 `did`；daemon 重启且手机熄屏不广播 mDNS 时仍返回记住的手机，`status` 为 `standby` 而不是消失；确认连不上时返回 `offline`；查询不触发唤醒；daemon 未运行且无法自动拉起时抛错并提示先在桌面端启动手机互联。
+1. **设备列表**：`devices()` 返回 `[{hash, name, status}]`，不含 `did`；daemon 重启且手机熄屏不广播 mDNS 时仍返回记住的手机，`status` 为 `standby` 而不是消失；确认连不上时返回 `offline`；查询不触发唤醒；daemon 未运行且无法自动拉起时抛错并提示先在桌面端启动手机互联。daemon 记忆里连接成功过的设备条目带 `lastConnectedMs`（daemon `last_connected_ms` 的透传，重启后保留）；只被发现、从未连接成功过的设备与旧版 daemon 的条目不带该键。
 2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；`offline` 设备拒绝并提示手机已离线（`PHONE_DEVICE_OFFLINE`）；`standby` 设备经 daemon 显式唤醒成功后获取控制权，唤醒被拒报 `PHONE_WAKE_FAILED`；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；占用方为其他 AI 会话时提示含该会话的 ycode 会话引用链接（可在正文中点开跳转），占用方为 `desktop-host` 等客户端时保留原标识文本；成功后停止。
 3. **指针两步**：`const { image, position } = await phone.movePointer(x, y)` 得到的 `position` 是 32 位 hex；`await phone.clickPointer(position)` 的 daemon 命令顺序为 `status → input(tap) → capture(barrier_90k, pointer:true)`，`capture` 带 `input` 回复的屏障。
 3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
@@ -190,6 +203,7 @@ sequenceDiagram
 13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
 13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
+13c. **局域网安装服务**：`Phone.installServer()` 返回 `{ url }` 且形如 `http://<IP>:<端口>/phonekeeper/`；`GET /phonekeeper/` 返回含下载按钮与配对深链的 HTML，深链 key 等于身份文件 SHA-256 且 64 位小写 hex；`GET /phonekeeper/download/phonekeeper.apk` 返回安装包字节；其余路径（含 `/`、`/phonekeeper`、`/phonekeeper/download/../x`）均 404；并发调用复用同一服务与地址；安装包缺失时返回明确错误。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 
 ## 真机验收清单（待真机安排）

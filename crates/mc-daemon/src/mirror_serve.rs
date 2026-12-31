@@ -1971,13 +1971,21 @@ fn device_hash(did: &str) -> String {
 /// JSON shape of one `devices` reply entry (kept testable in isolation).
 #[cfg(test)]
 fn device_json(device: &DiscoveredDevice) -> Value {
-    device_json_with_status(device, true, true)
+    device_json_with_status(device, true, true, None)
 }
 
 /// JSON shape with reachability flags: `online=false` only after a confirmed
 /// failed probe or explicit connect; `discovered=false` for remembered-only
 /// devices that stopped advertising over mDNS (e.g. screen off).
-fn device_json_with_status(device: &DiscoveredDevice, online: bool, discovered: bool) -> Value {
+/// `last_connected_ms` is the remembered last-successful-connection time; it
+/// is `null` for phones this desktop never explicitly connected to, so
+/// clients can tell "never connected" apart from a stale timestamp.
+fn device_json_with_status(
+    device: &DiscoveredDevice,
+    online: bool,
+    discovered: bool,
+    last_connected_ms: Option<u64>,
+) -> Value {
     json!({
         "did": device.did,
         "hash": device_hash(&device.did),
@@ -1987,6 +1995,7 @@ fn device_json_with_status(device: &DiscoveredDevice, online: bool, discovered: 
         "account_hash": device.account_hash,
         "online": online,
         "discovered": discovered,
+        "last_connected_ms": last_connected_ms,
     })
 }
 
@@ -2009,6 +2018,8 @@ struct MergedDevice {
     device: DiscoveredDevice,
     online: bool,
     discovered: bool,
+    /// 最近一次显式连接成功的时间（来自记忆）；从未连接过为 `None`。
+    last_connected_ms: Option<u64>,
 }
 
 /// Single owner of live discovery plus remembered devices and their probe
@@ -2044,10 +2055,12 @@ impl DeviceRegistry {
     }
 
     /// Records a device after an explicit connect succeeded, moving it to the
-    /// front of the remembered list and persisting the timestamp.
+    /// front of the remembered list, stamping the last-successful-connection
+    /// time, and persisting the timestamp.
     fn remember(&self, device: &DiscoveredDevice, now_ms: u64) {
-        self.known
-            .upsert(known_from_discovered(device, now_ms), true);
+        let mut known = known_from_discovered(device, now_ms);
+        known.last_connected_ms = Some(now_ms);
+        self.known.upsert(known, true);
     }
 
     fn live_snapshot(&self) -> Vec<DiscoveredDevice> {
@@ -2100,20 +2113,28 @@ impl DeviceRegistry {
 
     /// Live devices (latest mDNS address/name) first, then remembered devices
     /// not currently advertised. Until the first probe result arrives a
-    /// remembered device stays optimistically online.
+    /// remembered device stays optimistically online. Every entry carries the
+    /// remembered last-successful-connection time (`None` when this desktop
+    /// has never explicitly connected to the phone).
     fn merged(&self) -> Vec<MergedDevice> {
         let live = self.live_snapshot();
         let mut seen: HashSet<String> = live.iter().map(|device| device.did.clone()).collect();
         let probes = self.probes.lock().expect("probe mutex").clone();
+        let known_snapshot = self.known.snapshot();
+        let connections: HashMap<&str, u64> = known_snapshot
+            .iter()
+            .filter_map(|device| device.last_connected_ms.map(|ms| (device.did.as_str(), ms)))
+            .collect();
         let mut out: Vec<MergedDevice> = live
             .into_iter()
             .map(|device| MergedDevice {
+                last_connected_ms: connections.get(device.did.as_str()).copied(),
                 device,
                 online: true,
                 discovered: true,
             })
             .collect();
-        for remembered in self.known.snapshot() {
+        for remembered in known_snapshot {
             if !seen.insert(remembered.did.clone()) {
                 continue;
             }
@@ -2125,6 +2146,7 @@ impl DeviceRegistry {
                 device: discovered_from_known(&remembered),
                 online,
                 discovered: false,
+                last_connected_ms: remembered.last_connected_ms,
             });
         }
         out
@@ -2139,6 +2161,7 @@ fn known_from_discovered(device: &DiscoveredDevice, now_ms: u64) -> KnownDevice 
         port: device.port,
         account_hash: device.account_hash.clone(),
         last_seen_ms: now_ms,
+        last_connected_ms: None,
     }
 }
 
@@ -2274,7 +2297,14 @@ impl FastControl {
             .devices
             .merged()
             .into_iter()
-            .map(|entry| device_json_with_status(&entry.device, entry.online, entry.discovered))
+            .map(|entry| {
+                device_json_with_status(
+                    &entry.device,
+                    entry.online,
+                    entry.discovered,
+                    entry.last_connected_ms,
+                )
+            })
             .collect();
         json!({"ok": true, "devices": devices})
     }
@@ -4682,15 +4712,53 @@ mod tests {
             port: 7788,
             account_hash: None,
         };
-        let standby = device_json_with_status(&device, true, false);
+        let standby = device_json_with_status(&device, true, false, None);
         assert_eq!(standby["online"], json!(true));
         assert_eq!(standby["discovered"], json!(false));
-        let offline = device_json_with_status(&device, false, false);
+        // 从未连接成功过的手机：字段在但为 null，客户端能区分「从未连接」
+        // 与某个具体时间戳。
+        assert_eq!(standby["last_connected_ms"], Value::Null);
+        let offline = device_json_with_status(&device, false, false, None);
         assert_eq!(offline["online"], json!(false));
         assert_eq!(offline["discovered"], json!(false));
         let online = device_json(&device);
         assert_eq!(online["online"], json!(true));
         assert_eq!(online["discovered"], json!(true));
+        let connected = device_json_with_status(&device, true, true, Some(1_700_000_000_000));
+        assert_eq!(connected["last_connected_ms"], json!(1_700_000_000_000_u64));
+    }
+
+    #[test]
+    fn device_registry_tracks_last_connected_ms_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("known-devices.json");
+        let live = DiscoveredDevice {
+            did: "ab12cd34".to_owned(),
+            name: "Xiaomi 15 Pro".to_owned(),
+            ip: "192.168.1.8".to_owned(),
+            port: 7788,
+            account_hash: Some("A1B2".to_owned()),
+        };
+        let registry = DeviceRegistry::new(path.clone());
+
+        // 只发现、从未显式连接：没有最近连接时间。
+        registry.update_live(vec![live.clone()], 100);
+        let merged = registry.merged();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].last_connected_ms, None);
+
+        // 显式连接成功后记忆带时间，实时发现的合并条目同样带出。
+        registry.remember(&live, 500);
+        let merged = registry.merged();
+        assert_eq!(merged[0].last_connected_ms, Some(500));
+
+        // 重启后从文件恢复：实时发现与仅记忆两种条目都保留该时间。
+        let restarted = DeviceRegistry::new(path);
+        restarted.update_live(vec![live], 600);
+        let merged = restarted.merged();
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].discovered);
+        assert_eq!(merged[0].last_connected_ms, Some(500));
     }
 
     #[test]

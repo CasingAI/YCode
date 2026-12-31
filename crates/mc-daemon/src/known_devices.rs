@@ -1,10 +1,10 @@
 //! Persistent memory of phones this desktop has seen or connected to.
 //!
 //! The daemon is the single owner of this state. It stores only non-sensitive
-//! metadata (did, name, IP, port, account hash, last seen time) so a phone that
-//! stopped advertising over mDNS while its screen is off can still be listed
-//! and explicitly connected later. Keys, tokens and pairing material never
-//! appear here.
+//! metadata (did, name, IP, port, account hash, last seen time, last connected
+//! time) so a phone that stopped advertising over mDNS while its screen is off
+//! can still be listed and explicitly connected later. Keys, tokens and
+//! pairing material never appear here.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,11 @@ pub struct KnownDevice {
     pub account_hash: Option<String>,
     /// Wall-clock milliseconds of the last discovery or explicit connection.
     pub last_seen_ms: u64,
+    /// Wall-clock milliseconds of the last successful explicit connection;
+    /// `None` for phones only discovered but never connected. Absent in
+    /// files written before this field existed, hence the serde default.
+    #[serde(default)]
+    pub last_connected_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,10 +90,17 @@ impl KnownDevices {
                 || existing.port != device.port
                 || existing.account_hash != device.account_hash;
             if metadata_changed {
+                // 元数据整体替换时保留旧记录的最近连接时间：mDNS 地址/名称
+                // 变化不能把「上次连接过」抹掉；显式连接记录自带新时间则用新值。
+                let last_connected_ms = device.last_connected_ms.or(existing.last_connected_ms);
                 *existing = device;
+                existing.last_connected_ms = last_connected_ms;
                 persist = true;
             } else if touch {
                 existing.last_seen_ms = device.last_seen_ms;
+                if device.last_connected_ms.is_some() {
+                    existing.last_connected_ms = device.last_connected_ms;
+                }
                 persist = true;
             }
         } else {
@@ -114,7 +126,11 @@ fn parse_known_file(text: &str) -> Option<Vec<KnownDevice>> {
     for device in file.devices.into_iter().filter_map(sanitize) {
         if let Some(existing) = devices.iter_mut().find(|entry| entry.did == device.did) {
             if device.last_seen_ms > existing.last_seen_ms {
+                let last_connected_ms = device.last_connected_ms.or(existing.last_connected_ms);
                 *existing = device;
+                existing.last_connected_ms = last_connected_ms;
+            } else if existing.last_connected_ms.is_none() {
+                existing.last_connected_ms = device.last_connected_ms;
             }
         } else {
             devices.push(device);
@@ -192,6 +208,7 @@ mod tests {
             port,
             account_hash: Some("a1b2".to_owned()),
             last_seen_ms: seen,
+            last_connected_ms: None,
         }
     }
 
@@ -256,6 +273,8 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].did, "good");
         assert_eq!(snapshot[0].account_hash, None);
+        // 旧版文件没有 last_connected_ms 字段：按从未连接兼容。
+        assert_eq!(snapshot[0].last_connected_ms, None);
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -269,6 +288,32 @@ mod tests {
         assert_eq!(fs::read(&path).expect("file"), first);
         assert!(store.upsert(device("did-a", "Phone", "192.168.1.2", 7788, 12), true));
         assert_eq!(store.snapshot()[0].last_seen_ms, 12);
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn explicit_connects_stamp_last_connected_and_survive_rewrites() {
+        let path = temp_path("last-connected");
+        let store = KnownDevices::load(path.clone());
+        assert!(store.upsert(device("did-a", "Phone", "192.168.1.2", 7788, 10), false));
+        // 只发现、从未显式连接：没有最近连接时间。
+        assert_eq!(store.snapshot()[0].last_connected_ms, None);
+
+        // 显式连接成功：记录最近连接时间并落盘。
+        let mut connected = device("did-a", "Phone", "192.168.1.2", 7788, 30);
+        connected.last_connected_ms = Some(30);
+        assert!(store.upsert(connected, true));
+        assert_eq!(store.snapshot()[0].last_connected_ms, Some(30));
+
+        // 之后 mDNS 发现换 IP（元数据变化）不抹掉最近连接时间。
+        assert!(store.upsert(device("did-a", "Phone", "192.168.1.9", 7788, 40), false));
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot[0].ip, "192.168.1.9");
+        assert_eq!(snapshot[0].last_connected_ms, Some(30));
+
+        // 重启后从文件恢复。
+        let reloaded = KnownDevices::load(path.clone());
+        assert_eq!(reloaded.snapshot()[0].last_connected_ms, Some(30));
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

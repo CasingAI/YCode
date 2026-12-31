@@ -84,8 +84,16 @@ export interface SandboxPhoneClearNotificationsResult {
   skipped: SandboxPhoneNotificationSkipped[];
 }
 
+export interface SandboxPhoneDevice {
+  hash: string;
+  name: string;
+  status: SandboxPhoneDeviceStatus;
+  /** daemon 记忆中最近一次显式连接成功的时间（epoch ms）；从未连接过时缺省。 */
+  lastConnectedMs?: number;
+}
+
 export interface SandboxPhoneHost {
-  devices(): Promise<Array<{ hash: string; name: string; status: SandboxPhoneDeviceStatus }>>;
+  devices(): Promise<SandboxPhoneDevice[]>;
   open(hash: string): Promise<{ token: string; hash: string; name: string }>;
   action(token: string, method: string, args: unknown[]): Promise<Record<string, unknown>>;
   stop(token?: string): Promise<void>;
@@ -118,6 +126,7 @@ interface DeviceInfo {
   did: string;
   name: string;
   status: SandboxPhoneDeviceStatus;
+  lastConnectedMs?: number;
 }
 
 interface Resolution {
@@ -412,11 +421,17 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
         : discovered
           ? "online"
           : "standby";
+      // daemon 记忆里的最近连接时间原样透传给 AI；旧版 daemon 缺字段时缺省，
+      // 不自造「从未连接」的假值。
+      const lastConnectedMs = record.last_connected_ms;
       devices.push({
         hash,
         did,
         name: typeof name === "string" ? name : "",
         status,
+        ...(typeof lastConnectedMs === "number" && Number.isFinite(lastConnectedMs)
+          ? { lastConnectedMs }
+          : {}),
       });
     }
     return devices;
@@ -1148,6 +1163,10 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
         hash: device.hash,
         name: device.name,
         status: device.status,
+        // 只在确实有最近连接时间时挂键，避免 undefined 自有属性污染 deepEqual。
+        ...(device.lastConnectedMs === undefined
+          ? {}
+          : { lastConnectedMs: device.lastConnectedMs }),
       }));
     },
     open: async (hash: string) => open(hash),

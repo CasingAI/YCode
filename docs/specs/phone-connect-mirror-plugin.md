@@ -20,7 +20,8 @@
 
 ## 手机端配套软件（`apps/phonekeeper`）
 
-- 允许在小米手机安装配套 APK（包名 `com.ycode.phonekeeper`，名称「YCode 互联」），用于和桌面客户端互联、保持可发现与可唤醒，并提供可由 AI 通过沙盒读写、用户在手机图形界面调整的设置与 AI 接管时的自动降亮度/静音（见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)）；首次安装 APK 仍需一次 ADB 或系统安装器，安装后不再需要电脑用 ADB 唤醒手机。
+- 允许在小米手机安装配套 APK（包名 `com.ycode.phonekeeper`，名称「YCode 互联」），用于和桌面客户端互联、保持可发现与可唤醒，并提供可由 AI 通过沙盒读写、用户在手机图形界面调整的设置与 AI 接管时的自动降亮度/静音（见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)）。首次安装不再依赖 ADB：电脑沙盒宿主按需启动局域网安装服务（路由统一挂在 `/phonekeeper/` 前缀下），AI 在已建立投屏与输入注入的前提下用手机浏览器打开安装页，下载并安装 APK，再点页面上的配对深链（`ycode-phonekeeper://pair?key=<64位hex>`）完成配对；配对密钥只出现在页面链接中，不进入 AI 上下文（接口契约见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)）。
+- 无配套软件时的能力边界：手机仍可经 mDNS 发现、建立系统投屏并注入触控/文本/按键；`status.display`、坐标校验与 `capture`/`screenshot` 在原始画面通道不可用时回退到当前投屏流协商出的手机显示尺寸与最近 GOP 解码（Windows 走系统解码，非 Windows 保持导出 `.h264` 的明确报错）。配对并运行配套软件后才解锁原始画面通道（原生分辨率无损截图、精确新帧屏障）、设置读写、通知读取与清除、受控启动应用与显式唤醒；配对后自动优先使用原始画面通道，无需切换逻辑。
 - 只针对小米 HyperOS 系统；其他 Android 系统不承诺。
 - 受控启动应用：保活服务在局域网监听 TCP 45879，只接受经 HMAC-SHA256 挑战应答认证的 `LAUNCH <package>` 请求；密钥由桌面端账号身份证书包文件内容派生，首次安装后用一次 ADB 把密钥写入配套 APK，之后无需 ADB。服务调用系统启动入口在主画面打开指定应用，并等待界面切换完成后回复；未配对、包名非法、未安装或无启动入口时拒绝并返回明确错误码，不提供 shell 或任意命令执行。
 - 显式唤醒：同一 TCP 45879 与配对密钥同时接受签名 `WAKE <mac>` 请求（签名域 `YCODE1\n{clientNonce}\n{serverNonce}\nwake`）。服务只退出屏保、刷新用户活动计时，仅在屏幕熄灭时获取一次短暂亮屏锁并通知采集引擎自检，不启动或切换任何应用界面；成功回复 `OK`，未配对/签名不符/系统拒绝分别回复 `ERR unpaired`/`ERR denied`/`ERR wake_failed`，旧版配套软件不认识该命令时回复 `ERR invalid`。唤醒只由用户或 AI 明确发起投屏连接时触发；查询设备列表、后台可达性探测、预览轮询都不得触发唤醒。
@@ -79,7 +80,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | command        | 参数                                                                                                                          | 说明                                                                                                                                                                                                                                                                                                   |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、独立 `display:{width,height}` 原始显示分辨率、state 事件、`state_seq` 会话事件序号——每次状态事件递增）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧；`display` 仍可经 45881 探测。`mirror-start` 建新会话前清空旧 state 槽（上一会话遗留的 Stopped 不能算作本次结果） |
-| `devices`      | —                                                                                                                             | 局域网设备列表：实时 mDNS 发现与 daemon 记住的历史设备按 did 去重合并。每项 `{did, hash, name, ip, port, account_hash, online, discovered}`；`discovered=true` 表示当前 mDNS 可见；`online=false` 仅在确认连不上配套端口或显式连接失败后出现；后台只做 TCP 可达性探测，绝不发送唤醒 |
+| `devices`      | —                                                                                                                             | 局域网设备列表：实时 mDNS 发现与 daemon 记住的历史设备按 did 去重合并。每项 `{did, hash, name, ip, port, account_hash, online, discovered, last_connected_ms}`；`discovered=true` 表示当前 mDNS 可见；`online=false` 仅在确认连不上配套端口或显式连接失败后出现；`last_connected_ms` 为最近一次显式连接成功的时间（epoch 毫秒，从未连接成功过为 `null`）；后台只做 TCP 可达性探测，绝不发送唤醒 |
 | `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名 | 打开投屏会话。查询目标先匹配实时 mDNS；未广播但记住的设备用上次地址经配套软件显式唤醒（只有此显式连接动作会唤醒手机）；两者都没有时最多等 4s 发现，仍无则报 `device not found: <target>`；记住的设备配套端口连不上报 `device offline: <target>`，唤醒被拒报 `wake failed: <reason>`。同一设备且会话仍存活时幂等复用：不停止控制器、不清空编码流/原始通道、不重置串流参数；仅在换设备/显式停止/会话已断开时重建并恢复默认参数 |
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                                                                                                                                                                                                                                               |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                                                                                                                                                                                                                                               |
@@ -113,7 +114,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ### 原始画面语义与状态所有者
 
-- 唯一所有者：手机配套软件共享采集核心持有原生分辨率虚拟显示与最新纹理；配套编码器只是可替换消费者；daemon 的 `RawCapture` 独立持有原始服务连接、显示尺寸与请求状态。视频编码流的 `AirRingBuffer`/GOP/关键帧请求/串流参数/预览订阅都不参与原始截图。
+- 唯一所有者：手机配套软件共享采集核心持有原生分辨率虚拟显示与最新纹理；配套编码器只是可替换消费者；daemon 的 `RawCapture` 独立持有原始服务连接、显示尺寸与请求状态。视频编码流的 `AirRingBuffer`/GOP/关键帧请求/串流参数/预览订阅都不参与原始截图。无配套软件时（原始通道不可用、显示尺寸未知）回退到系统投屏流：`display` 优先取 WFD 协商尺寸，`input` 屏障由投屏流帧时间生成，`capture`/`screenshot` 取最近可解码 GOP 解码为 PNG；原始通道可用时始终优先，不改变上述原始画面语义。
 - 事件顺序：`mirror-start`（新会话/同设备复用）→ 原始服务探测 `SIZE` 得 `display:{width,height}` → `input` 注入完成后向原始服务取 `TIME` 作为手机时钟，回复 `fresh_barrier_90k = (phone_time_us + 250000) * 9 / 100`（原始服务不可达时可省略屏障）→ `capture {barrier_90k}` 发送 `CAPTURE barrier_us timeout_ms` → 手机等待纹理帧时间戳达到屏障或超时，返回当前 RGBA 原始帧（zlib 无损压缩）与 `fresh` 标志 → daemon 解压还原原始像素并直接编码 PNG（按需叠指针）并回复。
 - 原始通道不依赖 `stream_config` 的 source/applying/error，也不等待关键帧/GOP；默认参数切换、调参失败回滚、预览连接断开/重连、Web 隐藏都不会清空或等待编码缓冲。原始服务失败只让该次截图/操作报明确原因（例如手机配套软件未运行、未授权、原始画面尚未产生），不伪装成“视频未缓冲”。
 
@@ -134,16 +135,17 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 - `devices` 回复每台设备新增 `hash`：`SHA-256(did 的 UTF-8 字节)` 前 8 字节的小写十六进制（16 个 hex 字符）；`did` 仍保留，客户端可用 `hash` 做稳定匿名标识。
 - `devices` 回复每项还带 `online: bool` 与 `discovered: bool`：`discovered=true, online=true` 为当前 mDNS 可见（正常在线）；`discovered=false, online=true` 为记住但当前未广播、后台确认仍可连接（熄屏待机，可显式唤醒）；`online=false` 为记住且探测/连接确认连不上（离线）。发现快照与记忆都为空时 `devices=[]`。
+- `devices` 回复每项还带 `last_connected_ms`：daemon 记忆中该手机最近一次显式连接成功的时间（epoch 毫秒）；只被发现、从未连接成功过的手机为 `null`。合并实时发现与记忆时以记忆中的值为准，重启 daemon 后仍保留。
 - `recent-apps` 回复去掉 icon 字节，只返回 `[{name, package}]`。
 
 ### 记住设备、在线判定与显式唤醒
 
-- 唯一所有者：daemon 保存已连接/发现过的手机记忆，写在与 control 端点同目录的 `known-devices.json`；内容仅为非敏感元数据（did/name/ip/port/account_hash/last_seen 时间戳），不保存配对密钥、token 或账号凭据。最多保留 32 台，按 did 去重，按最近使用排序；文件损坏或条目字段非法时忽略坏条目并正常启动；写入采用先写临时文件再替换的原子方式，失败不中断服务。只在首次发现、元数据变化或显式连接成功后落盘，mDNS 每轮刷新和后台探测结果不反复写盘。
-- 记住时机：mDNS 发现到设备时合并进记忆；用户或 AI 发起 `mirror-start` 成功后更新该设备的名称/地址/最近使用时间。重启 daemon 后先加载记忆，不等 mDNS 广播就能列出上次的手机。
+- 唯一所有者：daemon 保存已连接/发现过的手机记忆，写在与 control 端点同目录的 `known-devices.json`；内容仅为非敏感元数据（did/name/ip/port/account_hash/last_seen/last_connected 时间戳），不保存配对密钥、token 或账号凭据。最多保留 32 台，按 did 去重，按最近使用排序；文件损坏或条目字段非法时忽略坏条目并正常启动；写入采用先写临时文件再替换的原子方式，失败不中断服务。只在首次发现、元数据变化或显式连接成功后落盘，mDNS 每轮刷新和后台探测结果不反复写盘。
+- 记住时机：mDNS 发现到设备时合并进记忆；用户或 AI 发起 `mirror-start` 成功后更新该设备的名称/地址/最近使用时间，并记录最近一次连接成功时间（`last_connected_ms`）。重启 daemon 后先加载记忆，不等 mDNS 广播就能列出上次的手机。
 - 合并与探测：`devices` 将实时 mDNS 设备与记忆按 did 合并，mDNS 数据优先并刷新地址与名称。对「记住但当前未广播」的设备，后台线程周期性（每 2 秒一轮，短超时约 500ms）只建立到配套端口 45879 的 TCP 连接后立刻关闭，用能否连上判定 `online`；不发任何字节、不进入认证协议、不点亮屏幕，也不阻塞 `status`/`devices` 快路径。每个地址/端口首次探测结果出来前保持 `online=true`，只有探测或显式连接确认连不上才变为 `online=false`；探测成功或手机重新出现在 mDNS 中立即恢复 `online=true`。
 - 显式连接与唤醒：`mirror-start` 的查询目标先查实时 mDNS，命中则直接启动投屏（不唤醒）；未命中再查记忆，若目标是记忆设备则先做租约校验（他人持有未过期租约直接返回 `busy`，不唤醒手机），再调用配套软件签名 `WAKE`（只唤醒熄屏/屏保，不切换应用），成功后等待约 400ms 让屏幕稳定再启动投屏。配套端口连接失败/超时返回 `device offline`；配套软件明确拒绝返回 `wake failed`；旧版配套软件回复 `ERR invalid` 时兼容为按记忆地址直接尝试投屏。既未发现也无记忆时保留原有最长 4s 的发现等待，超时返回 `device not found`。查询设备列表、后台探测、预览轮询、`status` 心跳永远不触发唤醒。
 - 错误分类：`mirror-start` 对记忆设备连接不上时返回 `device offline: <target>`；对已发现或记住的设备唤醒被拒时返回 `wake failed: <原因>`；完全找不到目标仍是 `device not found: <target>`。只有确认连不上（探测失败或显式连接失败）才允许 `online=false`，不能用列表为空推断手机离线。
-- 客户端映射：桌面 Host 将 `online/discovered` 投影为设备状态 `status: "online" | "standby" | "offline"`（`online && discovered` → online；`online && !discovered` → standby；`!online` → offline），并按同账号优先、组内 online → standby → offline 稳定排序；旧版 daemon 缺这两个字段时按 `online=true, discovered=true` 兼容。JSVM `devices()` 同样返回 `status`。
+- 客户端映射：桌面 Host 将 `online/discovered` 投影为设备状态 `status: "online" | "standby" | "offline"`（`online && discovered` → online；`online && !discovered` → standby；`!online` → offline），并按同账号优先、组内 online → standby → offline 稳定排序；旧版 daemon 缺这两个字段时按 `online=true, discovered=true` 兼容。JSVM `devices()` 同样返回 `status`，并把 `last_connected_ms` 投影为 `lastConnectedMs`（`null` 或旧版 daemon 缺字段时不带该键）。
 
 ### 截图与捕获解码
 
@@ -168,9 +170,9 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 5. 串流默认与范围：默认目标 360×800、自动码率、自动编码、60fps；帧率 1 与 60 合法，0/61 拒绝；默认目标走配套软件采集；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流或原始通道、不重置串流参数；调串流与恢复默认不影响原始截图与 AI 指针。
 6. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
 7. 真机验证（原始截图在调参/隐藏预览时可用、屏障等待、默认 360×800 与 1fps、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
-8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。
+8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
-10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status` 与唤醒行为；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
+10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status`、唤醒行为与 `lastConnectedMs`；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
 
 ## YCode 集成（M3）
 
