@@ -1356,6 +1356,12 @@ function ConversationTimelineImpl({
     startedAt: number;
   } | null>(null);
   const toggleAnchorTimerRef = useRef<number | null>(null);
+  // 指针悬停让位（docs/specs/conversation-timeline-pointer-hover-follow-hold.md）：
+  // 流式贴底会把指针下的行顶走，悬停类交互（失败详情气泡等）因此打不开。鼠标悬在
+  // 消息层（含其内容的浮层）上时自动贴底让位，离开时一次性补底。让位不碰跟随态：
+  // followingRef 仍是唯一真相源，这里只给自动贴底加一道门。
+  const messagePointerFollowHoldRef = useRef(false);
+  const messagePointerReleaseFrameRef = useRef<number | null>(null);
   const userAdjustedScrollSinceRestoreRef = useRef(false);
   const suppressVirtualizerAdjustmentDuringRestoreRef = useRef(false);
   const latestScrollMemoryStateRef = useRef<{
@@ -2390,6 +2396,9 @@ function ConversationTimelineImpl({
       // 编辑冻结（规则 42）：编辑卡打开期间自动贴底会把编辑行挤出虚拟化渲染窗口，
       // 卸载后行内编辑态随组件销毁。冻结只拦自动源，显式回底不受影响。
       if (!options?.force && followSuspendedRef.current) return;
+      // 指针悬停让位：鼠标悬在消息层上时贴底会把悬停行从指针下滑走，流式期间的
+      // hover 交互（失败详情气泡等）因此失效。只拦自动源，force 显式动作不受拦截。
+      if (!options?.force && messagePointerFollowHoldRef.current) return;
       clearUserScrollAnchor();
       const element = scrollRef.current;
       if (!element) return;
@@ -2444,6 +2453,91 @@ function ConversationTimelineImpl({
     }
     suspendedUserTookOverRef.current = false;
   }, [commitFollowing, followSuspended, scrollToBottom, sessionKey]);
+
+  // ============================================================
+  // 指针悬停让位（docs/specs/conversation-timeline-pointer-hover-follow-hold.md）
+  // ============================================================
+  // 悬停依赖 pointermove 与稳定命中目标，流式贴底把悬停行顶走后交互就失效
+  // （隔离浏览器实测：跟随贴底时状态词约 120ms 内滑出指针、失败详情气泡从未
+  // 挂载；停流后 65ms 即挂载）。悬停期间自动贴底让位，指针离开时一次性补底。
+  const cancelMessagePointerRelease = useCallback(() => {
+    if (messagePointerReleaseFrameRef.current !== null) {
+      window.cancelAnimationFrame(messagePointerReleaseFrameRef.current);
+      messagePointerReleaseFrameRef.current = null;
+    }
+  }, []);
+
+  /** 指针离开后的补底：仍跟随、非编辑冻结且无用户接管证据时一次性执行。 */
+  const scheduleMessagePointerRelease = useCallback(() => {
+    if (messagePointerReleaseFrameRef.current !== null) return;
+    messagePointerReleaseFrameRef.current = window.requestAnimationFrame(() => {
+      messagePointerReleaseFrameRef.current = null;
+      if (messagePointerFollowHoldRef.current) return;
+      if (!followingRef.current || followSuspendedRef.current) return;
+      if (getActiveUserScrollIntent() !== "none") return;
+      // 不带 force：折叠锚点与编辑冻结的门照常生效——它们比让位更优先或同向。
+      scrollToBottom();
+    });
+  }, [getActiveUserScrollIntent, scrollToBottom]);
+
+  // 过渡裁决：进入/离开与浮层进出的每次命中边界变化（含浮层自行关闭后的合成
+  // 边界事件）都落到 pointerover 上统一判定，portal 浮层不影响判定。
+  useEffect(() => {
+    const onPointerOver = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
+      const target = event.target;
+      if (target instanceof Element && messageLayerRef.current?.contains(target)) {
+        messagePointerFollowHoldRef.current = true;
+        cancelMessagePointerRelease();
+        return;
+      }
+      // 浮层托管只能维持既有让位，不能凭空建立：composer 自己的菜单（模型选择
+      // 等）同样挂 popper 门面，悬停它不该冻结流式贴底。
+      if (
+        messagePointerFollowHoldRef.current &&
+        target instanceof Element &&
+        target.closest("[data-radix-popper-content-wrapper]") !== null
+      ) {
+        cancelMessagePointerRelease();
+        return;
+      }
+      if (!messagePointerFollowHoldRef.current) return;
+      messagePointerFollowHoldRef.current = false;
+      scheduleMessagePointerRelease();
+    };
+    document.addEventListener("pointerover", onPointerOver, true);
+    return () => document.removeEventListener("pointerover", onPointerOver, true);
+  }, [cancelMessagePointerRelease, scheduleMessagePointerRelease]);
+
+  // 卸载兜底：在途补底帧必须取消，不能在组件卸载后继续写视口。
+  useEffect(() => cancelMessagePointerRelease, [cancelMessagePointerRelease]);
+
+  // 快速路径：enter 立即让位；leave 兜底释放（指针离窗时不产生 pointerover）。
+  const handleMessageLayerPointerEnter = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.pointerType !== "mouse") return;
+      messagePointerFollowHoldRef.current = true;
+      cancelMessagePointerRelease();
+    },
+    [cancelMessagePointerRelease],
+  );
+
+  const handleMessageLayerPointerLeave = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.pointerType !== "mouse") return;
+      // 进入层内内容派生的浮层（portal）不算离开：让位继续，pointerover 维持托管。
+      const relatedTarget = event.relatedTarget;
+      if (
+        relatedTarget instanceof Element &&
+        relatedTarget.closest("[data-radix-popper-content-wrapper]") !== null
+      ) {
+        return;
+      }
+      messagePointerFollowHoldRef.current = false;
+      scheduleMessagePointerRelease();
+    },
+    [scheduleMessagePointerRelease],
+  );
 
   /**
    * 锚点窗口续期：内容变化驱动的补偿说明测高还没收敛（巨型历史块展开/收起会超过
@@ -3895,6 +3989,8 @@ function ConversationTimelineImpl({
             <div
               ref={messageLayerRef}
               data-v4-timeline-message-layer="true"
+              onPointerEnter={handleMessageLayerPointerEnter}
+              onPointerLeave={handleMessageLayerPointerLeave}
               className="relative w-full flex-1 [mask-repeat:no-repeat] [-webkit-mask-repeat:no-repeat]"
             >
               {/*

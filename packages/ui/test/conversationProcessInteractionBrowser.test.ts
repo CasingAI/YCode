@@ -268,9 +268,10 @@ test(
           {
             name: "ui-source",
             setup(builder) {
-              // Vite 风格的 `?url` 导入（如 pdf.js worker）在 esbuild 里没有默认导出：
-              // 隔离 fixture 用空串替身，测试不加载这些运行时资源。
-              builder.onResolve({ filter: /\?(?:url|raw)$/ }, () => ({
+              // Vite 风格的资源导入（含 pdf.js worker 的 `?worker&url` 组合后缀）在
+              // esbuild 里没有默认导出：隔离 fixture 用空串替身，测试不加载这些
+              // 运行时资源。过滤器必须匹配整个查询串，只认 `?url`/`?raw` 会漏掉组合后缀。
+              builder.onResolve({ filter: /\?[^?]*$/ }, () => ({
                 path: "asset-url-stub",
                 namespace: "asset-url-stub",
               }));
