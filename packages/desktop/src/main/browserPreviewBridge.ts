@@ -8,10 +8,13 @@
  */
 import type { ElectronUtilityProcess } from "electron";
 import {
-  BROWSER_PREVIEW_CAPTURE_LIMITS,
+  BROWSER_PREVIEW_CAPTURE_DEFAULTS,
   HostMessageTypes,
+  captureIntervalMs,
+  parseBrowserPreviewCaptureConfig,
+  type BrowserPreviewCaptureConfig,
   type BrowserPreviewStatus,
-  type HostBrowserPreviewControlResponse,
+  type HostBrowserPreviewCaptureConfigResultMessage,
   type HostBrowserPreviewFrameMessage,
   type HostBrowserPreviewStatusMessage,
 } from "@zcode/shared";
@@ -23,12 +26,28 @@ import {
 /** 无标签可看时的订阅哨兵：会话存在但不启动采集，标签出现后观看端重新订阅。 */
 const NO_TAB_TARGET = "";
 
+/**
+ * Host 转发来的控制：订阅（subscribe/unsubscribe，可选目标标签）与采集参数
+ * 请求（查询/应用/恢复默认；requestId 用于关联回执）。完整线上消息经
+ * desktopHostProcess 解析后原样传入，这里只声明实际用到的字段。
+ */
+export interface BrowserPreviewControlInput {
+  op:
+    | "subscribe"
+    | "unsubscribe"
+    | "get-capture-config"
+    | "apply-capture-config"
+    | "reset-capture-config";
+  requestId?: string;
+  target?: string;
+  config?: unknown;
+}
+
 export interface BrowserPreviewBridge {
-  /** Host 转发来的订阅控制（subscribe/unsubscribe，可选目标标签）。 */
-  handleControl(
-    child: ElectronUtilityProcess,
-    control: Pick<HostBrowserPreviewControlResponse, "op" | "target">,
-  ): void;
+  /** Host 转发来的订阅控制与采集参数请求。 */
+  handleControl(child: ElectronUtilityProcess, control: BrowserPreviewControlInput): void;
+  /** 当前采集参数（主进程内存中的唯一副本；观看面板经宿主服务读写它）。 */
+  getCaptureConfig(): BrowserPreviewCaptureConfig;
   /** 标签事实变化（关闭/被操作/标题变化）：刷新快照并广播给有订阅的 Host。 */
   notifyStatusDirty(): void;
   /** Host 进程退出：释放它名下的全部观看引用。 */
@@ -64,9 +83,36 @@ export function createBrowserPreviewBridge(input: {
     postToChild(child, message);
   };
 
+  // 采集参数的唯一副本（spec：只存运行中的主进程内存，重启回默认）。帧率经
+  // 节拍对象活更新——采集泵每轮都重读 intervalMs，改帧率不重启泵、不闪断；
+  // 画质由标签管理者在每次采帧时活读（见 acquirePreviewCapture 的 provider）；
+  // 最大尺寸按观看会话快照，对下一次观看会话生效。
+  let captureConfig: BrowserPreviewCaptureConfig = { ...BROWSER_PREVIEW_CAPTURE_DEFAULTS };
+  const pumpLimits = {
+    intervalMs: captureIntervalMs(captureConfig),
+    maxWidth: captureConfig.maxWidth,
+    maxHeight: captureConfig.maxHeight,
+  };
+
+  const replyCaptureConfig = (
+    child: ElectronUtilityProcess,
+    requestId: string | undefined,
+    ok: boolean,
+  ): void => {
+    // 订阅控制不带 requestId；没有请求标识就没有等待中的请求可回。
+    if (!requestId) return;
+    const message: HostBrowserPreviewCaptureConfigResultMessage = {
+      type: HostMessageTypes.BrowserPreviewCaptureConfigResult,
+      requestId,
+      ok,
+      config: captureConfig,
+    };
+    postToChild(child, message);
+  };
+
   const controller = createBrowserPreviewCaptureController({
     source: input.source,
-    limits: BROWSER_PREVIEW_CAPTURE_LIMITS,
+    limits: pumpLimits,
     log: input.log,
     warn: input.warn,
     onFrame: (frame) => {
@@ -107,12 +153,46 @@ export function createBrowserPreviewBridge(input: {
       tabId && latestStatus.tabs.some((tab) => tab.tabId === tabId) ? tabId : null;
     if (target) return live(target);
     return (
-      live(latestStatus.lastOperatedTabId) ?? latestStatus.tabs.find((tab) => tab.active)?.tabId ?? null
+      live(latestStatus.lastOperatedTabId) ??
+      latestStatus.tabs.find((tab) => tab.active)?.tabId ??
+      null
     );
   };
 
   return {
+    getCaptureConfig() {
+      return captureConfig;
+    },
     handleControl(child, control) {
+      // 采集参数请求：主进程再校验一遍（唯一校验口在共享层）；应用/恢复成功后
+      // 活更新泵节拍，失败保持原值；两种结果都回执当前生效值供观看端如实展示。
+      if (
+        control.op === "get-capture-config" ||
+        control.op === "apply-capture-config" ||
+        control.op === "reset-capture-config"
+      ) {
+        if (control.op === "reset-capture-config") {
+          captureConfig = { ...BROWSER_PREVIEW_CAPTURE_DEFAULTS };
+          pumpLimits.intervalMs = captureIntervalMs(captureConfig);
+          pumpLimits.maxWidth = captureConfig.maxWidth;
+          pumpLimits.maxHeight = captureConfig.maxHeight;
+          replyCaptureConfig(child, control.requestId, true);
+          return;
+        }
+        if (control.op === "apply-capture-config") {
+          const parsed = parseBrowserPreviewCaptureConfig(control.config);
+          if (!parsed) {
+            replyCaptureConfig(child, control.requestId, false);
+            return;
+          }
+          captureConfig = parsed;
+          pumpLimits.intervalMs = captureIntervalMs(captureConfig);
+          pumpLimits.maxWidth = captureConfig.maxWidth;
+          pumpLimits.maxHeight = captureConfig.maxHeight;
+        }
+        replyCaptureConfig(child, control.requestId, true);
+        return;
+      }
       if (control.op === "subscribe") {
         latestStatus = input.source.getPreviewStatus();
         const refs = refsByChild.get(child) ?? new Map<string, number>();

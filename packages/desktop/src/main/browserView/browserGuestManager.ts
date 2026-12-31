@@ -22,10 +22,11 @@ import {
   type BrowserViewResidencyReportPayload,
   type BrowserViewResidencyTransitionPayload,
   type BrowserViewRestoredTabShell,
+  type BrowserPreviewCaptureConfig,
   type BrowserPreviewStatus,
   type BrowserPreviewTabInfo,
   type BrowserViewportSize,
-  BROWSER_PREVIEW_CAPTURE_LIMITS,
+  BROWSER_PREVIEW_CAPTURE_DEFAULTS,
 } from "@zcode/shared";
 import {
   installGuestRendererPriority,
@@ -496,13 +497,22 @@ export class BrowserGuestManager {
       });
       if (tabs.length >= 256) break;
     }
-    return { tabs, lastOperatedTabId: this.lastOperatedTabId };
+    // 最近被 AI 操作的标签只指向存活标签（spec）：关闭路径已清理，这里再兜一层，
+    // 不把死指针投影给观看端。
+    const operated = this.lastOperatedTabId;
+    const operatedLive = operated !== null && this.tabs.get(operated)?.lifecycle !== "closed";
+    return { tabs, lastOperatedTabId: operatedLive ? operated : null };
   }
 
   private markTabOperated(tabId: string): void {
     if (this.lastOperatedTabId === tabId) return;
     this.lastOperatedTabId = tabId;
     this.onPreviewStatusDirty?.();
+  }
+
+  /** 注入采集参数读取口（真值在主进程采集桥）；装配时调用一次。 */
+  setPreviewCaptureConfigProvider(provider: () => BrowserPreviewCaptureConfig): void {
+    this.previewCaptureConfigProvider = provider;
   }
 
   /**
@@ -560,12 +570,12 @@ export class BrowserGuestManager {
       const titleListener = (): void => this.onPreviewStatusDirty?.();
       guest.on?.("page-title-updated", titleListener);
       session.titleListener = { guest, listener: titleListener };
-      lease.invalidated?.addEventListener(
-        "abort",
-        () => this.releasePreviewCapture(tabId),
-        { once: true },
-      );
-      const limits = BROWSER_PREVIEW_CAPTURE_LIMITS;
+      lease.invalidated?.addEventListener("abort", () => this.releasePreviewCapture(tabId), {
+        once: true,
+      });
+      // 最大尺寸按会话开始时的快照（spec：对下一次观看会话生效，改参数不闪断
+      // 正在观看的流）；画质每次采帧活读，调试区改画质即时生效。
+      const sessionLimits = this.previewCaptureConfigProvider();
       const captureOnce = async (): Promise<{
         payload: Uint8Array;
         width: number;
@@ -591,8 +601,8 @@ export class BrowserGuestManager {
         const surfaceViewport = lease.viewport;
         const scale = Math.min(
           1,
-          limits.maxWidth / surfaceViewport.width,
-          limits.maxHeight / surfaceViewport.height,
+          sessionLimits.maxWidth / surfaceViewport.width,
+          sessionLimits.maxHeight / surfaceViewport.height,
         );
         // 与命令路径同一恢复式 re-attach：空闲释放后的节拍采集会自动重放会话态。
         if (
@@ -607,7 +617,7 @@ export class BrowserGuestManager {
           "Page.captureScreenshot",
           {
             format: "jpeg",
-            quality: limits.quality,
+            quality: this.previewCaptureConfigProvider().quality,
             clip: {
               x: 0,
               y: 0,
@@ -705,6 +715,13 @@ export class BrowserGuestManager {
   private readonly previewCaptureSessions = new Map<string, ManagedPreviewCaptureSession>();
   /** 最近被 AI 操作的标签（预览状态投影用；跨 scope 取全局最近一次）。 */
   private lastOperatedTabId: string | null = null;
+  /**
+   * 画面采集参数读取口：真值在主进程采集桥（观看面板调试区运行时调整），
+   * 装配时注入；未注入前按默认值采集。
+   */
+  private previewCaptureConfigProvider: () => BrowserPreviewCaptureConfig = () => ({
+    ...BROWSER_PREVIEW_CAPTURE_DEFAULTS,
+  });
 
   constructor(
     private readonly log?: (msg: string) => void,
@@ -748,11 +765,11 @@ export class BrowserGuestManager {
       lower?: GuestRendererPriorityLower;
     } = {},
     // 设置页 embeddedBrowserProxy 读取口（main 注入，返回当前配置的代理地址）。
-  // newTab proxy:true 时用于前置校验：拿不到地址即报 proxy_not_configured，不静默直连。
-  private readonly resolveEmbeddedBrowserProxy?: () => Promise<string | undefined>,
-  // 标签事实（关闭/被操作/观看期间标题变化）驱动 Web 端预览状态广播；不注入时状态保持静态。
-  private readonly onPreviewStatusDirty?: () => void,
-) {
+    // newTab proxy:true 时用于前置校验：拿不到地址即报 proxy_not_configured，不静默直连。
+    private readonly resolveEmbeddedBrowserProxy?: () => Promise<string | undefined>,
+    // 标签事实（关闭/被操作/观看期间标题变化）驱动 Web 端预览状态广播；不注入时状态保持静态。
+    private readonly onPreviewStatusDirty?: () => void,
+  ) {
     this.residencyCoordinator = new BrowserTabResidencyCoordinator({
       tabLimit: residencyOptions.tabLimit,
       now: residencyOptions.now,
@@ -3338,9 +3355,10 @@ export class BrowserGuestManager {
     }
     for (const tab of this.tabs.values()) {
       if (tab.owner.windowId !== windowId) continue;
-      // closeWindow 走快速路径不经过 closeTab；预览占用同样要在这里拆掉，并广播标签消失。
+      // closeWindow 走快速路径不经过 closeTab；预览占用同样要在这里拆掉。
       this.releasePreviewCapture(tab.tabId);
-      this.onPreviewStatusDirty?.();
+      // 最近被 AI 操作的指针不指向死标签：先清理再广播（spec：先落状态再广播）。
+      if (this.lastOperatedTabId === tab.tabId) this.lastOperatedTabId = null;
       this.detachAndCloseGuest(tab);
       this.residencyCoordinator.remove(tab.tabId);
       this.restoredTabClaims.delete(tab.tabId);
@@ -3352,6 +3370,8 @@ export class BrowserGuestManager {
       this.tabs.delete(tab.tabId);
     }
     this.naturalViewportByWindow.delete(windowId);
+    // 先落状态再广播：循环里逐个删，删完统一广播一次，快照不含任何被关标签。
+    this.onPreviewStatusDirty?.();
   }
 
   private async removeTabRecovery(tab: ManagedTab): Promise<void> {
@@ -3369,9 +3389,10 @@ export class BrowserGuestManager {
   private closeTab(tab: ManagedTab, notifyRenderer = true): void {
     if (tab.lifecycle === "closed") return;
     this.abortRecordings((entry) => entry.tabId === tab.tabId, "tab closed");
-    // 标签关闭必须同时拆掉预览采集占用（表面租约/标题监听），并广播状态让观看端改看默认标签。
+    // 标签关闭必须同时拆掉预览采集占用（表面租约/标题监听）。
     this.releasePreviewCapture(tab.tabId);
-    this.onPreviewStatusDirty?.();
+    // 最近被 AI 操作的指针不指向死标签：先清理再广播（spec：先落状态再广播）。
+    if (this.lastOperatedTabId === tab.tabId) this.lastOperatedTabId = null;
     tab.lifecycle = "closed";
     this.closedTabIds.add(tab.tabId);
     // tab 已不可再执行命令；不必为一个可能永久不回包的旧 CDP capture 保留 manager 引用。
@@ -3395,6 +3416,9 @@ export class BrowserGuestManager {
     this.residencyCoordinator.remove(tab.tabId);
     this.restoredTabClaims.delete(tab.tabId);
     this.tabs.delete(tab.tabId);
+    // 广播必须在状态落定（closed + 移出列表）之后：先广播会把仍带着死标签的快照
+    // 推给观看端，且与上次快照一致时被去重成"无变化"，死标签滞留在 Web 端列表。
+    this.onPreviewStatusDirty?.();
   }
 
   /**

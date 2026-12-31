@@ -51,6 +51,8 @@ export interface PhoneConnectVideoClientOptions {
   errorBridgeSymbol?: symbol;
   /** 构造订阅控制帧；缺省 = 跟随模式（无目标标签）。 */
   encodeSubscribe?: (target: string | null) => Uint8Array;
+  /** HTTP 致命错误文案里的流名称；手机实例缺省"手机画面流"，浏览器实例传"浏览器画面流"。 */
+  streamLabel?: string;
   /** 测试或宿主可注入 fetch；默认使用全局 fetch。 */
   fetch?: PhoneConnectVideoFetch;
   /** HTTP 断流重连的有界退避阶梯。 */
@@ -74,9 +76,9 @@ interface VideoTransportState {
   readonly disposables: IDisposable[];
 }
 
-class PhoneConnectVideoManager<TService extends object>
-  implements PhoneConnectVideoClient<TService>
-{
+class PhoneConnectVideoManager<
+  TService extends object,
+> implements PhoneConnectVideoClient<TService> {
   readonly service: TService;
   private readonly videoEmitter = new Emitter<PhoneConnectVideoChunk>();
   private readonly videoEvent: Event<PhoneConnectVideoChunk> = this.videoEmitter.event;
@@ -87,12 +89,16 @@ class PhoneConnectVideoManager<TService extends object>
   private readonly errorBridge: PhoneConnectVideoErrorBridge;
   private readonly errorBridgeSymbol: symbol;
   private readonly encodeSubscribe: (target: string | null) => Uint8Array;
+  private readonly streamLabel: string;
   private readonly provider: PhoneConnectVideoTransportProvider | null;
   private readonly providerSubscription: IDisposable | null;
   private readonly streamUrlOption: string | ((target: string | null) => string);
   private readonly fetchFn: PhoneConnectVideoFetch | null;
   private readonly retryDelaysMs: readonly number[];
-  private readonly schedule: (handler: () => void, timeoutMs: number) => ReturnType<typeof setTimeout>;
+  private readonly schedule: (
+    handler: () => void,
+    timeoutMs: number,
+  ) => ReturnType<typeof setTimeout>;
   private readonly cancel: (handle: ReturnType<typeof setTimeout>) => void;
   private httpSource: PhoneConnectVideoHttpSource | null = null;
   /** 当前 httpSource 建立时的目标；不一致即重建（URL 随目标变化）。 */
@@ -113,6 +119,7 @@ class PhoneConnectVideoManager<TService extends object>
       options.encodeSubscribe ??
       ((target) =>
         encodePhoneConnectVideoControl({ op: "subscribe", ...(target ? { target } : {}) }));
+    this.streamLabel = options.streamLabel ?? "手机画面流";
     this.streamUrlOption = options.streamUrl ?? PHONE_CONNECT_VIDEO_STREAM_PATH;
     this.fetchFn =
       options.fetch ??
@@ -148,6 +155,7 @@ class PhoneConnectVideoManager<TService extends object>
     this.httpSource = new PhoneConnectVideoHttpSource({
       fetchFn: this.fetchFn,
       streamUrl: this.resolveStreamUrl(),
+      streamLabel: this.streamLabel,
       retryDelaysMs: this.retryDelaysMs,
       schedule: this.schedule,
       cancel: this.cancel,
@@ -376,8 +384,11 @@ export function createBrowserPreviewVideoClient<TService extends object>(
 ): PhoneConnectVideoClient<TService> {
   return new PhoneConnectVideoManager(base, {
     streamUrl: (target) =>
-      target ? `${BROWSER_PREVIEW_STREAM_PATH}?tab=${encodeURIComponent(target)}` : BROWSER_PREVIEW_STREAM_PATH,
+      target
+        ? `${BROWSER_PREVIEW_STREAM_PATH}?tab=${encodeURIComponent(target)}`
+        : BROWSER_PREVIEW_STREAM_PATH,
     errorBridgeSymbol: BROWSER_PREVIEW_ERROR_BRIDGE,
+    streamLabel: "浏览器画面流",
     ...options,
   });
 }

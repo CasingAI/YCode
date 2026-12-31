@@ -1995,12 +1995,14 @@ const windowHostControllerRuntime = createWindowHostControllerRuntime({
  */
 const browserPreviewRuntime = createBrowserPreviewRuntime({
   postControl: (control) => {
+    // 订阅与采集参数请求共用一条控制消息；requestId 由运行时生成
+    //（参数请求按它关联回执，订阅控制的主进程侧不使用）。
     parentPort?.postMessage({
       type: HostResponseTypes.BrowserPreviewControl,
-      // 桥不区分请求，仅协议要求消息带 id；每次控制一个独立 id 即可。
-      requestId: randomUUID(),
+      requestId: control.requestId,
       op: control.op,
       ...(control.target ? { target: control.target } : {}),
+      ...(control.config ? { config: control.config } : {}),
     });
   },
   logger,
@@ -2013,7 +2015,10 @@ const mobileRemoteControlRuntime = createMobileRemoteControlRuntime({
   // Host 侧给明确提示而不是崩溃。
   resolveTunnelBinaryPath: () => process.env.ZCODE_CLOUDFLARED_BINARY,
   registerBrowserPreviewRoutes: (app) => {
-    const routes = registerBrowserPreviewVideoRoutes(app, { runtime: browserPreviewRuntime, logger });
+    const routes = registerBrowserPreviewVideoRoutes(app, {
+      runtime: browserPreviewRuntime,
+      logger,
+    });
     return () => routes.closeAll();
   },
   attachBrowserVideoDataChannel: (channel) =>
@@ -2788,6 +2793,11 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
   }
   if (msg.type === HostMessageTypes.BrowserPreviewStatus) {
     browserPreviewRuntime.handleStatus(msg);
+    return;
+  }
+  if (msg.type === HostMessageTypes.BrowserPreviewCaptureConfigResult) {
+    // 画面参数调试：采集参数请求的回执，按 requestId 落到等待中的调用方。
+    browserPreviewRuntime.handleCaptureConfigResult(msg);
     return;
   }
   if (msg.type === HostMessageTypes.StorageResult) {

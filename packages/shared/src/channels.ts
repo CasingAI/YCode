@@ -564,6 +564,8 @@ export const HostMessageTypes = {
   BrowserPreviewFrame: "browser-preview-frame",
   /** main → host：浏览器标签事实快照（标签列表 + 最近被 AI 操作标签） */
   BrowserPreviewStatus: "browser-preview-status",
+  /** main → host：画面采集参数请求的回执（查询/应用/恢复默认，按 requestId 关联） */
+  BrowserPreviewCaptureConfigResult: "browser-preview-capture-config-result",
   /** main → host：本地视频 canonical path 授权结果 */
   LocalMediaPreviewPathAuthorizeResult: "local-media-preview-path-authorize-result",
   /** Main → Host：全局前台 ZCode 窗口派生的 producer focus fact。 */

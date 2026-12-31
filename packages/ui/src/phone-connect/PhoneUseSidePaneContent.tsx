@@ -1,9 +1,9 @@
 import { memo } from "react";
-import { SmartphoneIcon } from "lucide-react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { usePhoneConnect } from "@/hooks/usePhoneConnect.js";
 import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
+import { ReadOnlyScreenOverlay } from "@/phone-connect/ReadOnlyScreenOverlay.js";
 import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
 
 /**
@@ -37,20 +37,6 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
-      <div
-        role="note"
-        className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-ui-sm"
-      >
-        <SmartphoneIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-foreground-subtle" />
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-foreground">
-            {intl.formatMessage({ id: "phoneUse.viewOnlyHint" })}
-          </span>
-          <span className="text-foreground-subtle">
-            {intl.formatMessage({ id: "phoneUse.closeHint" })}
-          </span>
-        </span>
-      </div>
       <div className="relative flex min-h-40 flex-1 items-center justify-center rounded-xl border border-border bg-black/80 p-2">
         <canvas
           ref={canvasRef}
@@ -70,6 +56,7 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
             {intl.formatMessage({ id: "phoneConnect.waitingFrame" })}
           </div>
         ) : null}
+        <ReadOnlyScreenOverlay label={intl.formatMessage({ id: "phoneConnect.readOnlyView" })} />
       </div>
       <PhoneStreamDebugPanel view={view} />
     </div>

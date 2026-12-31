@@ -894,6 +894,13 @@ export const TID_PHONE_STREAM_DEBUG_ERROR = "phone-stream-debug-error";
 export const TID_PHONE_STREAM_DEBUG_CONFIRM = "phone-stream-debug-confirm";
 export const TID_PHONE_STREAM_DEBUG_CANCEL = "phone-stream-debug-cancel";
 
+/** 浏览器预览画面参数调试区（与手机画面调试区同构） */
+export const TID_BROWSER_PREVIEW_STREAM_DEBUG = "browser-preview-stream-debug";
+export const TID_BROWSER_PREVIEW_STREAM_DEBUG_TOGGLE = "browser-preview-stream-debug-toggle";
+export const TID_BROWSER_PREVIEW_STREAM_DEBUG_APPLY = "browser-preview-stream-debug-apply";
+export const TID_BROWSER_PREVIEW_STREAM_DEBUG_RESET = "browser-preview-stream-debug-reset";
+export const TID_BROWSER_PREVIEW_STREAM_DEBUG_ERROR = "browser-preview-stream-debug-error";
+
 /** 网页版顶部标题栏（isDesktop=false 的 shell 顶部 48px 带子） */
 export const TID_WEB_TOP_BAR = "web-top-bar";
 export const TID_WEB_TOP_BAR_TOGGLE_SIDEBAR = "web-top-bar-toggle-sidebar";

@@ -8,6 +8,12 @@ import {
 } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
+import {
+  resolveAlivePinnedTabId,
+  resolveWatchedTab,
+} from "@/browser-preview/browserPreviewView.js";
+import { BrowserPreviewStreamDebugPanel } from "@/browser-preview/BrowserPreviewStreamDebugPanel.js";
+import { ReadOnlyScreenOverlay } from "@/phone-connect/ReadOnlyScreenOverlay.js";
 import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
@@ -92,8 +98,18 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
     service?.setVideoTarget(null);
   }, [service]);
 
+  // 钉住的标签被桌面关闭后自动回跟随（spec）：解除钉住并让观看连接改订默认标签。
+  useEffect(() => {
+    if (pinnedTabId === null) return;
+    if (resolveAlivePinnedTabId(pinnedTabId, tabs) !== null) return;
+    setPinnedTabId(null);
+    service?.setVideoTarget(null);
+  }, [pinnedTabId, tabs, service]);
+
   // 当前观看的标签：固定优先，否则跟随 AI 最近操作的标签。
   const followedTabId = pinnedTabId ?? lastOperatedTabId;
+  // 只读地址栏的显示目标：与观看连接的解析规则一致（钉住→最近操作→激活→第一个）。
+  const watchedTab = resolveWatchedTab(tabs, pinnedTabId, lastOperatedTabId);
 
   const { canvasRef, hasFrame, decodeError } = usePhoneStreamDecoder({
     open: visible,
@@ -108,21 +124,6 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
-      <div
-        role="note"
-        className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-ui-sm"
-      >
-        <GlobeIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-foreground-subtle" />
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-foreground">
-            {intl.formatMessage({ id: "browserPreview.viewOnlyHint" })}
-          </span>
-          <span className="text-foreground-subtle">
-            {intl.formatMessage({ id: "browserPreview.followHint" })}
-          </span>
-        </span>
-      </div>
-
       {tabs.length === 0 ? (
         <div className="rounded-xl border border-border px-3 py-6 text-center text-ui-sm text-foreground-subtle">
           {intl.formatMessage({ id: "browserPreview.noTabs" })}
@@ -170,6 +171,19 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
         </Button>
       ) : null}
 
+      {watchedTab ? (
+        // 只读地址栏：显示当前观看标签的地址与标题（无输入无导航，预览只读）。
+        <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-ui-sm">
+          <GlobeIcon aria-hidden className="size-3.5 shrink-0 text-foreground-subtle" />
+          <span className="flex min-w-0 flex-col">
+            <span className="truncate text-foreground">{watchedTab.url}</span>
+            {watchedTab.title.trim() !== "" ? (
+              <span className="truncate text-foreground-subtle">{watchedTab.title}</span>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+
       <div className="relative flex min-h-40 flex-1 items-center justify-center rounded-xl border border-border bg-black/80 p-2">
         <canvas
           ref={canvasRef}
@@ -189,7 +203,11 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
             {intl.formatMessage({ id: "phoneConnect.waitingFrame" })}
           </div>
         ) : null}
+        <ReadOnlyScreenOverlay label={intl.formatMessage({ id: "phoneConnect.readOnlyView" })} />
       </div>
+
+      {/* 画面参数调试区（与手机画面调试区同构）：参数只存运行中的桌面内存。 */}
+      <BrowserPreviewStreamDebugPanel service={service} />
     </div>
   );
 });

@@ -228,13 +228,10 @@ export function spawnHostProcess(
       sessionContext?: "live" | "cached";
       command: unknown;
     }) => Promise<{ ok: boolean; [k: string]: unknown }>;
-    // 浏览器画面预览订阅控制（host → main）；帧与状态快照由 main 回推该 child。
+    // 浏览器画面预览订阅控制与采集参数请求（host → main）；帧与状态快照由 main 回推该 child。
     handleBrowserPreviewControl?: (
       child: ElectronUtilityProcess,
-      control: Pick<
-        HostBrowserPreviewControlResponse,
-        "op" | "target" | "requestId"
-      >,
+      control: Pick<HostBrowserPreviewControlResponse, "op" | "target" | "requestId" | "config">,
     ) => void;
     /** Host 进程退出后的引用清理（预览观看订阅等 per-child 状态）。 */
     onHostProcessExited?: (child: ElectronUtilityProcess) => void;

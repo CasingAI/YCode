@@ -34,7 +34,9 @@ function createHarness() {
   const controls: Array<{ op: string; target?: string }> = [];
   const runtime = createBrowserPreviewRuntime({
     postControl: (control) => {
-      controls.push({ ...control });
+      // 记录剥离请求标识的形状：订阅断言只关心操作与目标。
+      const { requestId: _requestId, ...rest } = control;
+      controls.push({ ...rest });
     },
     logger: silentLogger,
   });
@@ -51,7 +53,10 @@ function createHarness() {
   return { runtime, controls, routes, routeList };
 }
 
-function statusMessage(tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>, lastOperatedTabId: string | null) {
+function statusMessage(
+  tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>,
+  lastOperatedTabId: string | null,
+) {
   return {
     type: "browser-preview-status" as const,
     tabs,
@@ -170,7 +175,10 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
     const { runtime, controls, routes, routeList } = createHarness();
     try {
       runtime.handleStatus(
-        statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+        statusMessage(
+          [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+          "tab-1",
+        ),
       );
       const controller = new AbortController();
       const response = await routes[0].handler({
@@ -189,11 +197,135 @@ describe("浏览器画面预览 HTTP 拉流路由", () => {
     }
   });
 
+  it("目标不存在返回 404：显式目标不在标签事实，或缺省时无任何可看标签", async () => {
+    const { runtime, controls, routes, routeList } = createHarness();
+    try {
+      runtime.handleStatus(
+        statusMessage(
+          [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+          "tab-1",
+        ),
+      );
+      const base = `http://localhost:9/${BROWSER_PREVIEW_STREAM_PATH.replace(/^\//, "")}`;
+      const request = (url: string): Promise<Response> =>
+        routes[0].handler({
+          req: { url, raw: { signal: new AbortController().signal } },
+        });
+      // 显式目标不在标签事实 → 404。
+      const explicit = await request(`${base}?tab=dead`);
+      assert.equal(explicit.status, 404);
+      // 清空标签事实后，缺省目标（跟随）没有可看标签 → 同样 404。
+      runtime.handleStatus(statusMessage([], null));
+      const follow = await request(base);
+      assert.equal(follow.status, 404);
+      // 两条请求都只留下事实登记订阅，没有任何目标订阅。
+      assert.deepEqual(controls, [{ op: "subscribe" }]);
+    } finally {
+      routeList.closeAll();
+      runtime.dispose();
+    }
+  });
+
+  it("观看中显式目标消失：长连接自然结束并释放订阅", async () => {
+    const { runtime, controls, routes, routeList } = createHarness();
+    try {
+      runtime.handleStatus(
+        statusMessage(
+          [
+            { tabId: "tab-1", title: "文档", url: "https://a.example/", active: true },
+            { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: false },
+          ],
+          "tab-1",
+        ),
+      );
+      const controller = new AbortController();
+      const response = await routes[0].handler({
+        req: {
+          url: `http://localhost:9/${BROWSER_PREVIEW_STREAM_PATH.replace(/^\//, "")}?tab=tab-1`,
+          raw: { signal: controller.signal },
+        },
+      });
+      assert.equal(response.status, 200);
+      runtime.handleFrame(
+        frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
+      );
+      const read = startPump(response.body as ReadableStream<Uint8Array>);
+      await waitUntil(() => read.frames.length >= 1);
+      // 桌面关闭正在观看的 tab-1：状态广播不再包含它 → 响应自然结束（不是挂死）。
+      runtime.handleStatus(
+        statusMessage(
+          [{ tabId: "tab-2", title: "控制台", url: "https://b.example/", active: true }],
+          "tab-2",
+        ),
+      );
+      await waitUntil(() => read.done());
+      // 显式目标消失即整体结束：退订旧目标，不会自动改订别的标签。
+      assert.deepEqual(controls, [
+        { op: "subscribe" },
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+      ]);
+    } finally {
+      routeList.closeAll();
+      runtime.dispose();
+    }
+  });
+
+  it("跟随模式目标换代流继续，可看标签清空才结束", async () => {
+    const { runtime, controls, routes, routeList } = createHarness();
+    try {
+      runtime.handleStatus(
+        statusMessage(
+          [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+          "tab-1",
+        ),
+      );
+      const controller = new AbortController();
+      const response = await routes[0].handler({
+        req: {
+          url: `http://localhost:9/${BROWSER_PREVIEW_STREAM_PATH.replace(/^\//, "")}`,
+          raw: { signal: controller.signal },
+        },
+      });
+      assert.equal(response.status, 200);
+      const read = startPump(response.body as ReadableStream<Uint8Array>);
+      // tab-1 被关但还有 tab-2 可看：跟随目标换代，连接保持打开。
+      runtime.handleStatus(
+        statusMessage(
+          [{ tabId: "tab-2", title: "控制台", url: "https://b.example/", active: true }],
+          "tab-2",
+        ),
+      );
+      await delay(20);
+      assert.equal(read.done(), false, "换代不结束连接");
+      runtime.handleFrame(
+        frameMessage({ tabId: "tab-2", seq: 1, meta: { codec: "mjpeg", width: 800, height: 600 } }),
+      );
+      await waitUntil(() => read.frames.length >= 1);
+      // 全部标签关光：没有任何可看目标 → 连接自然结束。
+      runtime.handleStatus(statusMessage([], null));
+      await waitUntil(() => read.done());
+      assert.deepEqual(controls, [
+        { op: "subscribe" },
+        { op: "subscribe", target: "tab-1" },
+        { op: "unsubscribe", target: "tab-1" },
+        { op: "subscribe", target: "tab-2" },
+        { op: "unsubscribe", target: "tab-2" },
+      ]);
+    } finally {
+      routeList.closeAll();
+      runtime.dispose();
+    }
+  });
+
   it("closeAll 结束全部活动响应并释放订阅", async () => {
     const { runtime, controls, routes, routeList } = createHarness();
     try {
       runtime.handleStatus(
-        statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+        statusMessage(
+          [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+          "tab-1",
+        ),
       );
       const controller = new AbortController();
       const response = await routes[0].handler({

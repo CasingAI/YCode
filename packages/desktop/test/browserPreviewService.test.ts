@@ -22,20 +22,38 @@ function delay(ms: number): Promise<void> {
 }
 
 interface RecordedControl {
-  op: "subscribe" | "unsubscribe";
+  op:
+    | "subscribe"
+    | "unsubscribe"
+    | "get-capture-config"
+    | "apply-capture-config"
+    | "reset-capture-config";
   target?: string;
+  config?: unknown;
+}
+
+/** 发出的完整控制（含请求标识）：参数请求按它关联回执。 */
+interface SentControl extends RecordedControl {
+  requestId: string;
 }
 
 function createHarness() {
   const controls: RecordedControl[] = [];
+  const sent: SentControl[] = [];
   const runtime = createBrowserPreviewRuntime({
     postControl: (control) => {
-      controls.push({ ...control });
+      sent.push({ ...control });
+      // 记录剥离请求标识的形状：订阅断言只关心操作与目标。
+      const { requestId: _requestId, ...rest } = control;
+      controls.push(rest as RecordedControl);
     },
     logger: silentLogger,
   });
   const decoded: AuStreamFrame[][] = [];
-  const statuses: Array<{ streaming: boolean; stream?: { codec: string; width: number; height: number } | null }> = [];
+  const statuses: Array<{
+    streaming: boolean;
+    stream?: { codec: string; width: number; height: number } | null;
+  }> = [];
 
   /** 订阅一条连接的投影事件并按通道装配帧。 */
   const watch = (conn: BrowserPreviewConnection, slot: number): void => {
@@ -53,7 +71,7 @@ function createHarness() {
     });
   };
 
-  return { runtime, controls, decoded, statuses, watch };
+  return { runtime, controls, sent, decoded, statuses, watch };
 }
 
 /** 组一个完整 AU 帧流（信封：kind/flags/seq/len），供装配器解回。 */
@@ -70,7 +88,10 @@ function encodeFrameForAssembly(seq: number, keyframe: boolean, payload: Uint8Ar
   return out;
 }
 
-function statusMessage(tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>, lastOperatedTabId: string | null) {
+function statusMessage(
+  tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>,
+  lastOperatedTabId: string | null,
+) {
   return {
     type: "browser-preview-status" as const,
     tabs,
@@ -116,10 +137,7 @@ describe("浏览器画面预览宿主核心", () => {
     );
     await delay(0);
     // 跟随最近被 AI 操作的标签（而非激活标签）；登记保持，叠加采集订阅。
-    assert.deepEqual(controls, [
-      { op: "subscribe" },
-      { op: "subscribe", target: "tab-2" },
-    ]);
+    assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-2" }]);
     // 流信息未到：投影状态仍是未出流。
     assert.equal(statuses[0].streaming, false);
 
@@ -134,7 +152,12 @@ describe("浏览器画面预览宿主核心", () => {
     await delay(0);
     // 先流信息后画面帧，画面帧按原序号与关键帧标记到达。
     assert.equal(decoded[0].length, 2);
-    assert.deepEqual(decoded[0][0], { kind: AU_KIND_VIDEO, flags: 1, seq: 1, payload: new Uint8Array([1, 2, 3]) });
+    assert.deepEqual(decoded[0][0], {
+      kind: AU_KIND_VIDEO,
+      flags: 1,
+      seq: 1,
+      payload: new Uint8Array([1, 2, 3]),
+    });
     assert.equal(decoded[0][1].seq, 2);
     assert.equal(decoded[0][1].flags, 0);
     assert.deepEqual(statuses[0], {
@@ -236,7 +259,10 @@ describe("浏览器画面预览宿主核心", () => {
     const conn = runtime.createConnection("conn-1", "tab-9");
     watch(conn, 0);
     runtime.handleStatus(
-      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], null),
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        null,
+      ),
     );
     await delay(0);
     // 登记已发；显式目标不在事实里时只登记、不采集。
@@ -261,7 +287,10 @@ describe("浏览器画面预览宿主核心", () => {
     const conn = runtime.createConnection("conn-1", null);
     watch(conn, 0);
     runtime.handleStatus(
-      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        "tab-1",
+      ),
     );
     await delay(0);
     assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-1" }]);
@@ -315,7 +344,10 @@ describe("浏览器画面预览宿主核心", () => {
 
     // 标签出现后两条跟随连接各自发起采集订阅。
     runtime.handleStatus(
-      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        "tab-1",
+      ),
     );
     await delay(0);
     assert.deepEqual(controls, [
@@ -352,7 +384,10 @@ describe("浏览器画面预览宿主核心", () => {
     assert.deepEqual(controls, [{ op: "subscribe" }]);
 
     runtime.handleStatus(
-      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        "tab-1",
+      ),
     );
     assert.deepEqual(await runtime.service.getStatus(), {
       tabs: [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
@@ -373,6 +408,73 @@ describe("浏览器画面预览宿主核心", () => {
     assert.deepEqual(controls, [{ op: "subscribe" }]);
   });
 
+  it("观看中标签被关闭：跟随连接退订旧目标并改订默认标签（死指针也回退）", async () => {
+    const { runtime, controls, statuses, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", null);
+    watch(conn, 0);
+    runtime.handleStatus(
+      statusMessage(
+        [
+          { tabId: "tab-1", title: "文档", url: "https://a.example/", active: false },
+          { tabId: "tab-2", title: "控制台", url: "https://b.example/", active: true },
+        ],
+        "tab-2",
+      ),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [{ op: "subscribe" }, { op: "subscribe", target: "tab-2" }]);
+    assert.equal(statuses[0].streaming, false);
+
+    // 被观看的 tab-2 被桌面关闭：主进程清理指针后广播，跟随连接退订旧目标、
+    // 改订剩余的默认（激活）标签；死指针（即使残留）也不阻断回退。
+    runtime.handleStatus(
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        null,
+      ),
+    );
+    await delay(0);
+    assert.deepEqual(controls, [
+      { op: "subscribe" },
+      { op: "subscribe", target: "tab-2" },
+      { op: "unsubscribe", target: "tab-2" },
+      { op: "subscribe", target: "tab-1" },
+    ]);
+    conn.close();
+  });
+
+  it("观看中标签被关闭：显式目标退订且死目标流信息被清理，不再误报有流", async () => {
+    const { runtime, controls, watch } = createHarness();
+    const conn = runtime.createConnection("conn-1", "tab-1");
+    watch(conn, 0);
+    runtime.handleStatus(
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        "tab-1",
+      ),
+    );
+    runtime.handleFrame(
+      frameMessage({ tabId: "tab-1", seq: 1, meta: { codec: "mjpeg", width: 640, height: 480 } }),
+    );
+    await delay(0);
+    assert.deepEqual(await conn.service.getStatus(), {
+      streaming: true,
+      stream: { codec: "mjpeg", width: 640, height: 480 },
+    });
+
+    // tab-1 被桌面关闭：退订显式目标；残留的流信息同步清理，连接回到"无流"
+    // 而不是拿旧 meta 冻着最后一帧。
+    runtime.handleStatus(statusMessage([], null));
+    await delay(0);
+    assert.deepEqual(controls, [
+      { op: "subscribe" },
+      { op: "subscribe", target: "tab-1" },
+      { op: "unsubscribe", target: "tab-1" },
+    ]);
+    assert.deepEqual(await conn.service.getStatus(), { streaming: false });
+    conn.close();
+  });
+
   it("RPC 服务投影只承载标签事实；dispose 收口全部连接", async () => {
     const { runtime, controls } = createHarness();
     const statusEvents: Array<{ tabs: unknown[]; lastOperatedTabId: string | null }> = [];
@@ -382,7 +484,10 @@ describe("浏览器画面预览宿主核心", () => {
     runtime.service.onDidChangeStatus(listener);
     const conn = runtime.createConnection("conn-1", null);
     runtime.handleStatus(
-      statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+      statusMessage(
+        [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+        "tab-1",
+      ),
     );
     assert.deepEqual(await runtime.service.getStatus(), {
       tabs: [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
@@ -441,13 +546,17 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
     get onClose(): Event<void> {
       return (listener) => {
         this.closeListeners.push(listener);
-        return { dispose: () => void this.closeListeners.splice(this.closeListeners.indexOf(listener), 1) };
+        return {
+          dispose: () => void this.closeListeners.splice(this.closeListeners.indexOf(listener), 1),
+        };
       };
     }
     get onError(): Event<void> {
       return (listener) => {
         this.errorListeners.push(listener);
-        return { dispose: () => void this.errorListeners.splice(this.errorListeners.indexOf(listener), 1) };
+        return {
+          dispose: () => void this.errorListeners.splice(this.errorListeners.indexOf(listener), 1),
+        };
       };
     }
     get onBufferedAmountLow(): Event<void> {
@@ -466,7 +575,9 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
     const controls: RecordedControl[] = [];
     const runtime = createBrowserPreviewRuntime({
       postControl: (control) => {
-        controls.push({ ...control });
+        // 记录剥离请求标识的形状：订阅断言只关心操作与目标。
+        const { requestId: _requestId, ...rest } = control;
+        controls.push(rest as RecordedControl);
       },
       logger: silentLogger,
     });
@@ -537,7 +648,9 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
     const controls: RecordedControl[] = [];
     const runtime = createBrowserPreviewRuntime({
       postControl: (control) => {
-        controls.push({ ...control });
+        // 记录剥离请求标识的形状：订阅断言只关心操作与目标。
+        const { requestId: _requestId, ...rest } = control;
+        controls.push(rest as RecordedControl);
       },
       logger: silentLogger,
     });
@@ -548,7 +661,10 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
     });
     try {
       runtime.handleStatus(
-        statusMessage([{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }], "tab-1"),
+        statusMessage(
+          [{ tabId: "tab-1", title: "文档", url: "https://a.example/", active: true }],
+          "tab-1",
+        ),
       );
       transport.receive(encodePhoneConnectVideoControl({ op: "subscribe" }));
       await delay(0);
@@ -582,5 +698,65 @@ describe("浏览器预览 WebRTC 数据通道附着", () => {
     } finally {
       runtime.dispose();
     }
+  });
+
+  it("画面参数请求：转发带请求标识，回执按标识落到等待中的调用；越界在宿主侧先拒", async () => {
+    const { runtime, sent } = createHarness();
+    try {
+      const config = { fps: 15, quality: 75, maxWidth: 1600, maxHeight: 900 };
+      // 查询：转发请求标识，回执按标识解等待。
+      const getPending = runtime.service.getCaptureConfig();
+      await delay(0);
+      const sentGet = sent.at(-1)!;
+      assert.equal(sentGet.op, "get-capture-config");
+      assert.notEqual(sentGet.requestId, "");
+      runtime.handleCaptureConfigResult({
+        type: "browser-preview-capture-config-result",
+        requestId: sentGet.requestId,
+        ok: true,
+        config,
+      });
+      assert.deepEqual(await getPending, config);
+
+      // 应用：越界参数在宿主侧就被拒绝，不发请求（sent 不增长）。
+      const before = sent.length;
+      await assert.rejects(
+        runtime.service.applyCaptureConfig({ fps: 0, quality: 75, maxWidth: 1600, maxHeight: 900 }),
+        /out of range/,
+      );
+      assert.equal(sent.length, before);
+
+      // 应用合法参数被主进程拒绝：服务调用拒绝（观看端保持原值）。
+      const applyPending = runtime.service.applyCaptureConfig(config);
+      await delay(0);
+      const sentApply = sent.at(-1)!;
+      assert.equal(sentApply.op, "apply-capture-config");
+      assert.deepEqual(sentApply.config, config);
+      runtime.handleCaptureConfigResult({
+        type: "browser-preview-capture-config-result",
+        requestId: sentApply.requestId,
+        ok: false,
+        config,
+      });
+      await assert.rejects(applyPending, /capture config request failed/);
+
+      // 未知请求标识的回执安全忽略，不抛错。
+      runtime.handleCaptureConfigResult({
+        type: "browser-preview-capture-config-result",
+        requestId: "unknown",
+        ok: true,
+        config,
+      });
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("宿主退出时未决的参数请求明确失败，不挂死调用方", async () => {
+    const { runtime } = createHarness();
+    const pending = runtime.service.getCaptureConfig();
+    await delay(0);
+    runtime.dispose();
+    await assert.rejects(pending, /capture config request/);
   });
 });

@@ -15,6 +15,8 @@ import {
 export interface PhoneConnectVideoHttpSourceOptions {
   readonly fetchFn: PhoneConnectVideoFetch | null;
   readonly streamUrl: string;
+  /** 致命错误文案里的流名称（"手机画面流"/"浏览器画面流"），按实例传入。 */
+  readonly streamLabel?: string;
   readonly retryDelaysMs: readonly number[];
   readonly schedule: (handler: () => void, timeoutMs: number) => ReturnType<typeof setTimeout>;
   readonly cancel: (handle: ReturnType<typeof setTimeout>) => void;
@@ -39,8 +41,11 @@ interface HttpTransportState {
 
 export class PhoneConnectVideoHttpSource {
   private state: HttpTransportState | null = null;
+  private readonly streamLabel: string;
 
-  constructor(private readonly options: PhoneConnectVideoHttpSourceOptions) {}
+  constructor(private readonly options: PhoneConnectVideoHttpSourceOptions) {
+    this.streamLabel = options.streamLabel ?? "手机画面流";
+  }
 
   start(): void {
     if (this.state) return;
@@ -83,7 +88,7 @@ export class PhoneConnectVideoHttpSource {
     while (this.isCurrent(state)) {
       if (!this.options.fetchFn) {
         this.stop();
-        this.options.onFatalError("当前环境无法获取手机画面流");
+        this.options.onFatalError(`当前环境无法获取${this.streamLabel}`);
         return;
       }
       const abort = new AbortController();
@@ -110,7 +115,7 @@ export class PhoneConnectVideoHttpSource {
         void response.body?.cancel().catch(() => undefined);
         const status = response.status;
         this.stop();
-        this.options.onFatalError(`无法获取手机画面流（HTTP ${status}）`);
+        this.options.onFatalError(`无法获取${this.streamLabel}（HTTP ${status}）`);
         return;
       }
       if (!response.ok || !response.body) {

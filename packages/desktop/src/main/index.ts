@@ -492,6 +492,8 @@ const browserPreviewBridge = createBrowserPreviewBridge({
   log: (message) => logger.debug(message),
   warn: (message) => logger.warn(message),
 });
+// 采集参数真值在采集桥（观看面板调试区运行时调整），采集会话经读取口活读。
+browserGuestManager.setPreviewCaptureConfigProvider(() => browserPreviewBridge.getCaptureConfig());
 setBrowserUseGuestWebContentsIdsProvider(() => browserGuestManager.listGuestWebContentsIds());
 
 // browser-use：带诊断日志地执行 browser 命令（两处 spawnHostProcess wiring 共用）。
@@ -1009,10 +1011,7 @@ async function reapplyDesktopChromiumNetworkPolicy() {
 function syncImmediateAppSettings(patch: Partial<AppSettings>) {
   syncCloseToTrayOnWindows(patch.closeToTrayOnWindows);
 
-  if (
-    typeof patch.httpProxyEnabled === "boolean" ||
-    patch.embeddedBrowserProxy !== undefined
-  ) {
+  if (typeof patch.httpProxyEnabled === "boolean" || patch.embeddedBrowserProxy !== undefined) {
     // 设置页切换「为全局启用」或改「内置浏览器代理」后即时切换 renderer 出口代理；
     // 其余链路由设置页 toast 提示重启后完全生效。
     void reapplyDesktopChromiumNetworkPolicy();

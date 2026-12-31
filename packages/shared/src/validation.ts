@@ -9,6 +9,7 @@ import { diskIoMetricBatchSchema } from "./diskIoTelemetry.js";
 import { zcodeProcessDiagnosticSchema } from "./process-diagnostic.js";
 import { browserCommandSchema } from "./browser-use/commands.js";
 import { browserCommandResultSchema } from "./browser-use/result.js";
+import { BROWSER_PREVIEW_CAPTURE_RANGES } from "./browserPreviewVideo.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
 import { PROCESS_RESOURCE_CLI_LANES } from "./processResourceTelemetry.js";
 import { isKnownRemoteResourcePackageId } from "./remoteResourcePackages.js";
@@ -454,8 +455,47 @@ export const hostBrowserPreviewStatusMessageSchema = z
     lastOperatedTabId: nonEmptyStringSchema.nullable(),
   })
   .strict();
-export type HostBrowserPreviewStatusMessage = z.infer<
-  typeof hostBrowserPreviewStatusMessageSchema
+export type HostBrowserPreviewStatusMessage = z.infer<typeof hostBrowserPreviewStatusMessageSchema>;
+
+// 画面采集参数（观看面板调试区可运行时调整；范围与默认值见 browserPreviewVideo.ts）。
+export const browserPreviewCaptureConfigSchema = z
+  .object({
+    fps: z
+      .number()
+      .int()
+      .min(BROWSER_PREVIEW_CAPTURE_RANGES.fps.min)
+      .max(BROWSER_PREVIEW_CAPTURE_RANGES.fps.max),
+    quality: z
+      .number()
+      .int()
+      .min(BROWSER_PREVIEW_CAPTURE_RANGES.quality.min)
+      .max(BROWSER_PREVIEW_CAPTURE_RANGES.quality.max),
+    maxWidth: z
+      .number()
+      .int()
+      .min(BROWSER_PREVIEW_CAPTURE_RANGES.size.min)
+      .max(BROWSER_PREVIEW_CAPTURE_RANGES.size.max),
+    maxHeight: z
+      .number()
+      .int()
+      .min(BROWSER_PREVIEW_CAPTURE_RANGES.size.min)
+      .max(BROWSER_PREVIEW_CAPTURE_RANGES.size.max),
+  })
+  .strict();
+export type BrowserPreviewCaptureConfigWire = z.infer<typeof browserPreviewCaptureConfigSchema>;
+
+// main → host：画面采集参数请求的回执（查询/应用/恢复默认共用，按 requestId 关联）。
+// ok=false 表示应用被拒（参数非法等），config 恒为当前生效值，宿主据此如实展示。
+export const hostBrowserPreviewCaptureConfigResultMessageSchema = z
+  .object({
+    type: z.literal("browser-preview-capture-config-result"),
+    requestId: nonEmptyStringSchema,
+    ok: z.boolean(),
+    config: browserPreviewCaptureConfigSchema,
+  })
+  .strict();
+export type HostBrowserPreviewCaptureConfigResultMessage = z.infer<
+  typeof hostBrowserPreviewCaptureConfigResultMessageSchema
 >;
 
 export const hostLocalMediaPreviewPathAuthorizeResultMessageSchema = z
@@ -591,6 +631,7 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
   hostBrowserExecuteResultMessageSchema,
   hostBrowserPreviewFrameMessageSchema,
   hostBrowserPreviewStatusMessageSchema,
+  hostBrowserPreviewCaptureConfigResultMessageSchema,
   hostLocalMediaPreviewPathAuthorizeResultMessageSchema,
   hostCuaPipFocusChangedMessageSchema,
   hostProviderProvisioningExecuteMessageSchema,
@@ -997,15 +1038,24 @@ export const hostBrowserExecuteRequestResponseSchema = z.object({
   command: browserCommandSchema,
 });
 
-// host → main：浏览器画面预览订阅控制。target 缺省 = 事实登记（只登记并回推当前
-// 标签事实，不启动采集；冷启动契约见 docs/specs/browser-use-preview-stream.md）；
-// 带目标 = 采集订阅该标签。
+// host → main：浏览器画面预览订阅控制与采集参数请求。target 缺省的 subscribe =
+// 事实登记（只登记并回推当前标签事实，不启动采集；冷启动契约见
+// docs/specs/browser-use-preview-stream.md）；带目标 = 采集订阅该标签。
+// 参数三操作按 requestId 关联回执（browser-preview-capture-config-result），
+// apply 携带目标参数，主进程再校验一遍；失败保持原值。
 export const hostBrowserPreviewControlResponseSchema = z
   .object({
     type: z.literal("browser-preview-control"),
     requestId: nonEmptyStringSchema,
-    op: z.enum(["subscribe", "unsubscribe"]),
+    op: z.enum([
+      "subscribe",
+      "unsubscribe",
+      "get-capture-config",
+      "apply-capture-config",
+      "reset-capture-config",
+    ]),
     target: nonEmptyStringSchema.optional(),
+    config: browserPreviewCaptureConfigSchema.optional(),
   })
   .strict();
 export type HostBrowserPreviewControlResponse = z.infer<

@@ -16,10 +16,15 @@
 import { randomUUID } from "node:crypto";
 import { Emitter, type Event } from "@zcode/rpc";
 import type {
+  HostBrowserPreviewCaptureConfigResultMessage,
   HostBrowserPreviewFrameMessage,
   HostBrowserPreviewStatusMessage,
 } from "@zcode/shared";
-import type { BrowserPreviewStatus } from "@zcode/shared";
+import {
+  parseBrowserPreviewCaptureConfig,
+  type BrowserPreviewCaptureConfig,
+  type BrowserPreviewStatus,
+} from "@zcode/shared";
 import {
   createPhoneConnectVideoSession,
   type PhoneConnectVideoLogger,
@@ -34,8 +39,24 @@ interface TargetMeta {
   height: number;
 }
 
+/** host → main 的控制操作：订阅/退订与画面采集参数请求。 */
+export type BrowserPreviewControlOp =
+  | "subscribe"
+  | "unsubscribe"
+  | "get-capture-config"
+  | "apply-capture-config"
+  | "reset-capture-config";
+
+/** 参数请求的回执等待上限：与 browser-use 命令同一量级，超时明确报错不挂死。 */
+const CAPTURE_CONFIG_TIMEOUT_MS = 30_000;
+
 export interface BrowserPreviewControlSender {
-  (control: { op: "subscribe" | "unsubscribe"; target?: string }): void;
+  (control: {
+    requestId: string;
+    op: BrowserPreviewControlOp;
+    target?: string;
+    config?: BrowserPreviewCaptureConfig;
+  }): void;
 }
 
 interface Connection {
@@ -63,10 +84,13 @@ export interface BrowserPreviewConnection {
 }
 
 export interface BrowserPreviewRuntime {
-  /** RPC 服务投影（只承载标签事实）。 */
+  /** RPC 服务投影（标签事实 + 画面采集参数查询/应用/恢复默认）。 */
   readonly service: {
     getStatus(): Promise<BrowserPreviewStatus>;
     readonly onDidChangeStatus: Event<BrowserPreviewStatus>;
+    getCaptureConfig(): Promise<BrowserPreviewCaptureConfig>;
+    applyCaptureConfig(config: BrowserPreviewCaptureConfig): Promise<BrowserPreviewCaptureConfig>;
+    resetCaptureConfig(): Promise<BrowserPreviewCaptureConfig>;
   };
   /** 为一条观看连接（HTTP 请求 / WebRTC 通道）创建目标投影。 */
   createConnection(key: string, target: string | null): BrowserPreviewConnection;
@@ -74,6 +98,8 @@ export interface BrowserPreviewRuntime {
   handleFrame(message: HostBrowserPreviewFrameMessage): void;
   /** main → host：标签事实快照。 */
   handleStatus(message: HostBrowserPreviewStatusMessage): void;
+  /** main → host：画面采集参数请求的回执（按 requestId 关联到等待中的调用）。 */
+  handleCaptureConfigResult(message: HostBrowserPreviewCaptureConfigResultMessage): void;
   dispose(): void;
 }
 
@@ -89,6 +115,57 @@ export function createBrowserPreviewRuntime(options: {
   const connections = new Map<string, ConnectionEntry>();
   const onDidChangeStatus = new Emitter<BrowserPreviewStatus>();
 
+  // 画面采集参数请求（查询/应用/恢复默认）：requestId → 等待中的调用方。
+  interface PendingCaptureConfig {
+    resolve(config: BrowserPreviewCaptureConfig): void;
+    reject(error: Error): void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+  const pendingCaptureConfig = new Map<string, PendingCaptureConfig>();
+
+  const settleCaptureConfig = (
+    requestId: string,
+    message: HostBrowserPreviewCaptureConfigResultMessage | null,
+  ): void => {
+    const pending = pendingCaptureConfig.get(requestId);
+    if (!pending) return;
+    pendingCaptureConfig.delete(requestId);
+    clearTimeout(pending.timer);
+    if (message && message.ok) {
+      pending.resolve(message.config);
+      return;
+    }
+    // 超时或应用被拒（主进程校验不过保持原值）：明确报错，观看端保持原值。
+    pending.reject(
+      new Error(message ? "capture config request failed" : "capture config request timed out"),
+    );
+  };
+
+  const requestCaptureConfig = (
+    op: BrowserPreviewControlOp,
+    config?: BrowserPreviewCaptureConfig,
+  ): Promise<BrowserPreviewCaptureConfig> =>
+    new Promise<BrowserPreviewCaptureConfig>((resolve, reject) => {
+      const requestId = randomUUID();
+      const timer = setTimeout(() => {
+        logger.warn("browser preview capture config request timed out", { op });
+        settleCaptureConfig(requestId, null);
+      }, CAPTURE_CONFIG_TIMEOUT_MS);
+      (timer as { unref?: () => void }).unref?.();
+      pendingCaptureConfig.set(requestId, { resolve, reject, timer });
+      try {
+        postControl({ requestId, op, ...(config ? { config } : {}) });
+      } catch (error) {
+        // 出口不可用：清掉等待项并以原始错误拒绝，不留超时假象。
+        const pending = pendingCaptureConfig.get(requestId);
+        if (pending) {
+          pendingCaptureConfig.delete(requestId);
+          clearTimeout(pending.timer);
+        }
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+
   // 冷启动契约（spec）：main 只向有登记的宿主推送标签事实；宿主若等解析出标签再订阅，
   // 两侧从零开始互相等待，标签事实永远过不来。网页端打开页面时先读取状态、
   // 拿到标签后才建立观看连接，所以首次读取状态/订阅状态事件就要登记，不能等到
@@ -99,7 +176,7 @@ export function createBrowserPreviewRuntime(options: {
     if (factsRegistered) return;
     factsRegistered = true;
     try {
-      postControl({ op: "subscribe" });
+      postControl({ requestId: randomUUID(), op: "subscribe" });
     } catch (error) {
       factsRegistered = false;
       logger.warn("browser preview facts registration failed", {
@@ -112,12 +189,13 @@ export function createBrowserPreviewRuntime(options: {
     if (conn.target) {
       return status.tabs.some((tab) => tab.tabId === conn.target) ? conn.target : null;
     }
-    // 跟随模式：最近被 AI 操作的标签优先，退而取任一激活标签。
+    // 跟随模式：最近被 AI 操作的标签优先（main 保证存活，这里再校验一层，
+    // 死指针不退订不重解析会让连接卡在关掉的标签上），退而取任一激活标签。
+    const operated = status.lastOperatedTabId;
+    const operatedLive =
+      operated !== null && status.tabs.some((tab) => tab.tabId === operated) ? operated : null;
     return (
-      status.lastOperatedTabId ??
-      status.tabs.find((tab) => tab.active)?.tabId ??
-      status.tabs[0]?.tabId ??
-      null
+      operatedLive ?? status.tabs.find((tab) => tab.active)?.tabId ?? status.tabs[0]?.tabId ?? null
     );
   };
 
@@ -146,7 +224,7 @@ export function createBrowserPreviewRuntime(options: {
     conn.resolvedTarget = next;
     if (previous) {
       try {
-        postControl({ op: "unsubscribe", target: previous });
+        postControl({ requestId: randomUUID(), op: "unsubscribe", target: previous });
       } catch (error) {
         logger.warn("browser preview unsubscribe failed", {
           errorName: error instanceof Error ? error.name : typeof error,
@@ -155,7 +233,7 @@ export function createBrowserPreviewRuntime(options: {
     }
     if (next) {
       try {
-        postControl({ op: "subscribe", target: next });
+        postControl({ requestId: randomUUID(), op: "subscribe", target: next });
       } catch (error) {
         logger.warn("browser preview subscribe failed", {
           errorName: error instanceof Error ? error.name : typeof error,
@@ -167,6 +245,12 @@ export function createBrowserPreviewRuntime(options: {
 
   const handleStatus = (message: HostBrowserPreviewStatusMessage): void => {
     status = { tabs: message.tabs, lastOperatedTabId: message.lastOperatedTabId };
+    // 标签事实变化即清理死目标残留的流信息：否则标签被关后连接仍以旧 meta
+    // 误报"有流"，观看端冻在最后一帧且不退订（spec：宿主残留的死目标流信息同步清理）。
+    const liveTabIds = new Set(message.tabs.map((tab) => tab.tabId));
+    for (const tabId of Array.from(metaByTarget.keys())) {
+      if (!liveTabIds.has(tabId)) metaByTarget.delete(tabId);
+    }
     onDidChangeStatus.fire(status);
     for (const [key, entry] of connections) {
       applyResolvedTarget(entry.conn, key);
@@ -203,7 +287,7 @@ export function createBrowserPreviewRuntime(options: {
       conn.resolvedTarget = null;
       if (previous) {
         try {
-          postControl({ op: "unsubscribe", target: previous });
+          postControl({ requestId: randomUUID(), op: "unsubscribe", target: previous });
         } catch {
           // 关闭路径的退订失败不影响资源回收；main 侧由进程退出兜底。
         }
@@ -247,16 +331,34 @@ export function createBrowserPreviewRuntime(options: {
         ensureFactsRegistration();
         return onDidChangeStatus.event(listener);
       },
+      // 参数真值在主进程采集桥：查询/应用/恢复默认都转发并等回执；应用前先在
+      // 宿主侧按共享层校验口拒绝越界值，不发无效请求。
+      getCaptureConfig: () => requestCaptureConfig("get-capture-config"),
+      applyCaptureConfig: (config) => {
+        const parsed = parseBrowserPreviewCaptureConfig(config);
+        if (!parsed) {
+          return Promise.reject(new Error("capture config out of range"));
+        }
+        return requestCaptureConfig("apply-capture-config", parsed);
+      },
+      resetCaptureConfig: () => requestCaptureConfig("reset-capture-config"),
     },
     createConnection,
     handleFrame,
     handleStatus,
+    handleCaptureConfigResult: (message: HostBrowserPreviewCaptureConfigResultMessage) => {
+      settleCaptureConfig(message.requestId, message);
+    },
     dispose() {
       for (const entry of connections.values()) {
         entry.close();
       }
       connections.clear();
       metaByTarget.clear();
+      // 宿主退出时未决的参数请求明确失败，不留挂着不落的调用方。
+      for (const requestId of Array.from(pendingCaptureConfig.keys())) {
+        settleCaptureConfig(requestId, null);
+      }
       onDidChangeStatus.dispose();
     },
   };

@@ -125,15 +125,30 @@ export function registerBrowserPreviewVideoRoutes(
       target = null;
     }
 
+    // 目标必须存在（spec：目标不存在 404）；缺省目标同样要求有可看标签，
+    // 否则连接建立后既无帧也无结束，观看端会挂死。
+    const status = await deps.runtime.service.getStatus();
+    const watchableAtStart =
+      target !== null ? status.tabs.some((tab) => tab.tabId === target) : status.tabs.length > 0;
+    if (!watchableAtStart) {
+      return new Response(null, { status: 404 });
+    }
+
     const connKey = createBrowserPreviewConnectionKey("http");
     const connection = deps.runtime.createConnection(connKey, target);
 
     const passThrough = new PassThrough({ highWaterMark: HTTP_WRITE_HIGH_WATER_BYTES });
     const sink = createPassThroughSink(passThrough);
     let closed = false;
+    // 观看中目标消失 → 长连接自然结束（spec）：显式目标从标签事实中移除，
+    // 或跟随模式没有任何可看标签时，结束响应并释放订阅；跟随模式目标换代
+    // （还有其它标签可看）时流继续，不结束。
+    let factsSubscription: { dispose(): void } | null = null;
     const closeEntry = (): void => {
       if (closed) return;
       closed = true;
+      factsSubscription?.dispose();
+      factsSubscription = null;
       activeSessions.delete(closeEntry);
       signal.removeEventListener("abort", closeEntry);
       passThrough.off("close", closeEntry);
@@ -156,6 +171,11 @@ export function registerBrowserPreviewVideoRoutes(
     signal.addEventListener("abort", closeEntry, { once: true });
     passThrough.once("close", closeEntry);
     passThrough.once("error", closeEntry);
+    factsSubscription = deps.runtime.service.onDidChangeStatus((next) => {
+      const watchable =
+        target !== null ? next.tabs.some((tab) => tab.tabId === target) : next.tabs.length > 0;
+      if (!watchable) closeEntry();
+    });
 
     session.start();
     const body = Readable.toWeb(passThrough) as ReadableStream<Uint8Array>;
