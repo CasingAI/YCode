@@ -1063,12 +1063,31 @@ struct Lease {
     pointer_resolution: Option<(u32, u32)>,
 }
 
+/// 上次因投屏会话停止被清掉的租约：谁持有、为什么被清。随无活跃租约的
+/// `status` 回复与租约类错误回复下发，宿主据此区分「投屏断开」与
+/// 「用户夺权/释放/过期」（规格：投屏会话断开区分报错）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleasedLease {
+    client: String,
+    reason: &'static str,
+    detail: String,
+}
+
+impl ReleasedLease {
+    fn to_json(&self) -> Value {
+        json!({"client": self.client, "reason": self.reason, "detail": self.detail})
+    }
+}
+
 /// Mutable control-plane state owned by the mirror-serve main loop.
 #[derive(Debug, Default)]
 struct ControlState {
     lease: Option<Lease>,
     /// 当前 WFD 码率覆盖的设置者：挂在租约上，租约离开该 client 即恢复默认。
     stream_config_owner: Option<String>,
+    /// `Stopped` 清除存在租约时留下的记录；不变式：有活跃租约时必为空
+    /// （`mirror-start` 成功即清空）。
+    cleared: Option<ReleasedLease>,
 }
 
 /// Normalizes an optional wire client id to the lease key.
@@ -1079,14 +1098,23 @@ fn normalize_client(client: Option<&str>) -> String {
         .map_or_else(|| "default".to_owned(), str::to_owned)
 }
 
-fn busy_reply(owner: Option<(&str, u64)>) -> Value {
-    let owner = owner.map_or(Value::Null, |(client, last_seen_mono)| {
-        json!({"client": client, "last_seen_ms": last_seen_mono})
-    });
-    json!({"ok": false, "error": "busy", "owner": owner})
-}
-
 impl ControlState {
+    /// 租约类错误的统一形状；`cleared` 有记录时附带 `released`，让宿主知道
+    /// 上一次租约是因投屏会话停止被清而不是被释放/夺权（不变式：有记录时
+    /// 无活跃租约，因此 busy 的 owner 侧与 released 侧不会同时出现）。
+    fn busy_reply(&self, owner: Option<(&str, u64)>) -> Value {
+        let owner = owner.map_or(Value::Null, |(client, last_seen_mono)| {
+            json!({"client": client, "last_seen_ms": last_seen_mono})
+        });
+        let mut reply = json!({"ok": false, "error": "busy", "owner": owner});
+        if let Some(released) = &self.cleared
+            && let Some(object) = reply.as_object_mut()
+        {
+            object.insert("released".to_owned(), released.to_json());
+        }
+        reply
+    }
+
     /// Returns the active lease, dropping it when its TTL elapsed.
     fn active_lease(&mut self, now: u64) -> Option<&mut Lease> {
         let expired = self
@@ -1114,7 +1142,7 @@ impl ControlState {
             && lease.client != id
         {
             let owner = (lease.client.clone(), lease.last_seen_mono);
-            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+            return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
         }
         Ok(())
     }
@@ -1126,13 +1154,15 @@ impl ControlState {
         if let Some(lease) = self.active_lease(now) {
             if lease.client != id {
                 let owner = (lease.client.clone(), lease.last_seen_mono);
-                return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+                return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
             }
             lease.last_seen_mono = now;
             lease.pointer = None;
             lease.pointer_resolution = None;
             return Ok(());
         }
+        // 新租约建立：上一次的停止清除记录随新所有权一并作废。
+        self.cleared = None;
         self.lease = Some(Lease {
             client: id,
             last_seen_mono: now,
@@ -1153,11 +1183,13 @@ impl ControlState {
         if let Some(lease) = self.active_lease(now) {
             if lease.client != id {
                 let owner = (lease.client.clone(), lease.last_seen_mono);
-                return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+                return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
             }
             lease.last_seen_mono = now;
             return Ok(());
         }
+        // 新租约建立：上一次的停止清除记录随新所有权一并作废。
+        self.cleared = None;
         self.lease = Some(Lease {
             client: id,
             last_seen_mono: now,
@@ -1181,11 +1213,11 @@ impl ControlState {
     fn check_owner(&mut self, client: Option<&str>, now: u64) -> Result<(), Value> {
         let id = normalize_client(client);
         let Some(lease) = self.active_lease(now) else {
-            return Err(busy_reply(None));
+            return Err(self.busy_reply(None));
         };
         if lease.client != id {
             let owner = (lease.client.clone(), lease.last_seen_mono);
-            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+            return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
         }
         lease.last_seen_mono = now;
         Ok(())
@@ -1202,11 +1234,11 @@ impl ControlState {
     ) -> Result<(), Value> {
         let id = normalize_client(client);
         let Some(lease) = self.active_lease(now) else {
-            return Err(busy_reply(None));
+            return Err(self.busy_reply(None));
         };
         if lease.client != id {
             let owner = (lease.client.clone(), lease.last_seen_mono);
-            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+            return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
         }
         lease.last_seen_mono = now;
         lease.pointer = Some((x, y));
@@ -1235,7 +1267,7 @@ impl ControlState {
         };
         if lease.client != id {
             let owner = (lease.client.clone(), lease.last_seen_mono);
-            return Err(busy_reply(Some((owner.0.as_str(), owner.1))));
+            return Err(self.busy_reply(Some((owner.0.as_str(), owner.1))));
         }
         self.lease = None;
         Ok(())
@@ -1269,6 +1301,29 @@ impl ControlState {
     fn clear(&mut self) {
         self.lease = None;
         self.stream_config_owner = None;
+    }
+
+    /// `Stopped`（手机断开/锁屏/传输断，含主动 mirror-stop 后的收尾事件）清除
+    /// **存在的**租约时记录原因，宿主据此把这种失效报为「投屏会话断开」而非
+    /// 「用户夺权」。租约本就不存在时不覆盖旧记录；码率覆盖与 `clear()` 同口径
+    /// 一并作废。
+    fn clear_on_mirror_stop(&mut self, detail: &str) {
+        self.stream_config_owner = None;
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        self.cleared = Some(ReleasedLease {
+            client: lease.client,
+            reason: "mirror_stopped",
+            detail: detail.to_owned(),
+        });
+    }
+
+    /// `released` 记录的 JSON 形状；仅在无活跃租约且有记录时非空。
+    fn released_reply(&self) -> Value {
+        self.cleared
+            .as_ref()
+            .map_or(Value::Null, ReleasedLease::to_json)
     }
 }
 
@@ -1732,14 +1787,18 @@ impl FastControl {
         let (meta, frames, bytes) = self.shared.stats();
         let running = self.session_alive.load(Ordering::SeqCst);
         let display = effective_display_size(&self.shared);
-        let owner = self
-            .control
-            .lock()
-            .expect("control mutex")
-            .owner_info(now)
-            .map(|(client, last_seen_ms)| {
-                json!({"client": client, "last_seen_ms": last_seen_ms})
-            });
+        let (owner, released) = {
+            let mut control = self.control.lock().expect("control mutex");
+            let owner = control
+                .owner_info(now)
+                .map(|(client, last_seen_ms)| {
+                    json!({"client": client, "last_seen_ms": last_seen_ms})
+                });
+            // 无活跃租约时补发「上次因投屏停止被清」的记录；有活跃租约时记录
+            // 必为空（mirror-start 即清），宿主只在与自己 owner 不符时读取它。
+            let released = control.released_reply();
+            (owner, released)
+        };
         json!({
             "ok": true,
             "running": running,
@@ -1754,6 +1813,7 @@ impl FastControl {
             "state": self.status.lock().expect("status mutex").as_ref(),
             "state_seq": self.state_seq.load(Ordering::SeqCst),
             "control": owner,
+            "released": released,
             "locked": self.locked.load(Ordering::SeqCst),
         })
     }
@@ -2711,10 +2771,14 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                     // GOP ring；watcher 立即收到空 meta 帧 → Host 投影
                     // streaming=false → 面板退出画面回到设备列表。不动
                     // session：回调运行在 controller 线程内，take 会在此线程
-                    // 里 drop controller。
-                    MirrorStateEvent::Stopped { .. } => {
+                    // 里 drop controller。清的是存在的租约时记录原因（谁、为何
+                    // 被清），宿主据此区分「投屏断开」与「用户夺权」。
+                    MirrorStateEvent::Stopped { reason } => {
                         state_shared.clear_streaming();
-                        stop_control.lock().expect("control mutex").clear();
+                        stop_control
+                            .lock()
+                            .expect("control mutex")
+                            .clear_on_mirror_stop(&reason);
                         locked_slot.store(false, Ordering::SeqCst);
                         *displayed_slot.lock().expect("display size mutex") = None;
                         *stopped_phone_ip.lock().expect("session phone mutex") = None;
@@ -4505,6 +4569,121 @@ mod tests {
         control.check_owner(Some("host"), now).unwrap();
         assert!(control.release(Some("host"), now).is_ok());
         assert!(control.check_owner(Some("host"), now).is_err());
+    }
+
+    #[test]
+    fn mirror_stop_records_the_cleared_lease_in_error_and_status_replies() {
+        let mut control = ControlState::default();
+        control.acquire(Some("ai"), 1_000).unwrap();
+        // 手机侧投屏停止清掉 ai 的租约：记录谁、为何被清。
+        control.clear_on_mirror_stop("session: sequence 22 was retransmitted too many times");
+
+        // 租约类错误回复带 released，owner 为空（租约已不存在）。
+        let busy = control.check_owner(Some("ai"), 1_100).unwrap_err();
+        assert_eq!(busy["error"], "busy");
+        assert!(busy["owner"].is_null());
+        assert_eq!(busy["released"]["client"], "ai");
+        assert_eq!(busy["released"]["reason"], "mirror_stopped");
+        assert_eq!(
+            busy["released"]["detail"],
+            "session: sequence 22 was retransmitted too many times"
+        );
+
+        // status 回复（无活跃租约时）带同一记录。
+        assert_eq!(control.owner_info(1_200), None);
+        assert_eq!(control.released_reply()["reason"], "mirror_stopped");
+        assert_eq!(control.released_reply()["client"], "ai");
+    }
+
+    #[test]
+    fn new_acquire_clears_the_released_record() {
+        let mut control = ControlState::default();
+        control.acquire(Some("ai"), 1_000).unwrap();
+        control.clear_on_mirror_stop("screen locked");
+
+        // 重新 mirror-start：记录随新所有权作废，busy 回复恢复裸形状。
+        control.acquire(Some("host"), 2_000).unwrap();
+        let busy = control.check_owner(Some("ai"), 2_100).unwrap_err();
+        assert_eq!(busy["error"], "busy");
+        assert_eq!(busy["owner"]["client"], "host");
+        assert!(busy.get("released").is_none());
+        assert!(control.released_reply().is_null());
+
+        // 同一 client 失而复得后自身命令恢复正常。
+        control.clear_on_mirror_stop("wifi drop");
+        control.acquire(Some("ai"), 3_000).unwrap();
+        assert!(control.check_owner(Some("ai"), 3_100).is_ok());
+        assert!(control.released_reply().is_null());
+    }
+
+    #[test]
+    fn plain_clear_and_release_do_not_record_a_release_reason() {
+        let mut control = ControlState::default();
+        control.acquire(Some("ai"), 1_000).unwrap();
+        // 主动 mirror-stop / daemon 退出走 clear()：不产生 released 记录。
+        control.clear();
+        let busy = control.check_owner(Some("ai"), 1_100).unwrap_err();
+        assert_eq!(busy["error"], "busy");
+        assert!(busy["owner"].is_null());
+        assert!(busy.get("released").is_none());
+        assert!(control.released_reply().is_null());
+
+        // owner 主动 lease-release 同样不产生记录。
+        control.acquire(Some("ai"), 2_000).unwrap();
+        control.release(Some("ai"), 2_100).unwrap();
+        let busy = control.check_owner(Some("ai"), 2_200).unwrap_err();
+        assert_eq!(busy["error"], "busy");
+        assert!(busy.get("released").is_none());
+
+        // 无租约时的 Stopped（如主动停止后的收尾事件）不覆盖旧记录：
+        // 记录保留首次真实停止的原因，直到下一次 mirror-start 才清空。
+        control.acquire(Some("ai"), 3_000).unwrap();
+        control.clear_on_mirror_stop("screen locked");
+        control.clear();
+        control.clear_on_mirror_stop("later event");
+        let released = control.released_reply();
+        assert_eq!(released["client"], "ai");
+        assert_eq!(released["detail"], "screen locked");
+    }
+
+    #[test]
+    fn status_reply_carries_the_released_record_next_to_control() {
+        let shared = Arc::new(StreamShared::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fast = FastControl {
+            status: Arc::new(Mutex::new(None)),
+            state_seq: Arc::new(AtomicU64::new(0)),
+            shared: Arc::clone(&shared),
+            control: Arc::new(Mutex::new(ControlState::default())),
+            locked: Arc::new(AtomicBool::new(false)),
+            session_alive: Arc::new(AtomicBool::new(false)),
+            devices: DeviceRegistry::new(dir.path().join("known-devices.json")),
+        };
+        fast.control
+            .lock()
+            .expect("control mutex")
+            .acquire(Some("ai"), 1_000)
+            .unwrap();
+        fast.control
+            .lock()
+            .expect("control mutex")
+            .clear_on_mirror_stop("phone disconnected");
+
+        let status = fast.status_reply(Some("ai"), 1_100);
+        assert_eq!(status["control"], Value::Null);
+        assert_eq!(status["released"]["client"], "ai");
+        assert_eq!(status["released"]["reason"], "mirror_stopped");
+        assert_eq!(status["released"]["detail"], "phone disconnected");
+
+        // 重新获取后记录清空，released 为 null。
+        fast.control
+            .lock()
+            .expect("control mutex")
+            .acquire(Some("ai"), 1_200)
+            .unwrap();
+        let status = fast.status_reply(Some("ai"), 1_300);
+        assert_eq!(status["control"]["client"], "ai");
+        assert_eq!(status["released"], Value::Null);
     }
 
     #[test]

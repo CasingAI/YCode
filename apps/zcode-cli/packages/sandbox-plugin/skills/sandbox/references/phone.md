@@ -14,7 +14,10 @@ const phone = await new Phone(list[0].hash);
 - The session uses one fixed client identifier (`sandbox-<sessionId>`). A second `new Phone(hash)` in the same session releases the first lease and invalidates its pointer handles.
 - If `devices()` fails with `PHONE_DAEMON_UNAVAILABLE` even after the automatic retry, the bundled binary is missing or failed to start; ask the user to open the desktop Phone Connect panel.
 - If `devices()` succeeds but the list is empty, the daemon is up but has not discovered the phone yet: wait a few seconds and retry, then ask the user to check the phone preconditions (same Xiaomi account, 互联/跨屏协作 enabled, same network, companion app「YCode 互联」installed with every permission enabled — after installation it wakes the phone automatically without ADB; while charging it shows a screensaver that a single tap dismisses without unlocking; during screen mirroring, if the system briefly turns the screen off after a remote tap, the companion app re-lights it without bringing the screensaver back) or to log in via the desktop panel.
-- If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone side-pane tab). Explain and ask before continuing.
+- If control is lost mid-task, the error code tells you what happened:
+  - `PHONE_MIRROR_DROPPED`: the mirroring session itself dropped (network, phone side, or the phone screen locked). This is not something the user did — re-acquire control with `new Phone(hash)` and continue the task without asking; only explain to the user if it keeps dropping or re-acquiring fails (for example the screen stays locked).
+  - `PHONE_NO_LEASE`: control was released, expired, or taken over (for example the user closed the phone side-pane tab). Do not re-acquire automatically: explain and ask before continuing.
+- The user touching or swiping on the phone screen never revokes control and does not disturb the AI session; do not stop or ask for confirmation just because the user interacted with the phone.
 
 ## Instance methods
 
@@ -171,7 +174,8 @@ Errors carry a `.code` property. Common codes:
 - `PHONE_STREAM_NOT_READY`: resolution was not ready within 5 seconds.
 - `PHONE_INVALID_HANDLE`, `PHONE_RESOLUTION_CHANGED`: re-run `movePointer`.
 - `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, notification filters/options, or a malformed/rejected settings patch or stream-config patch (the message carries the phone's reason for settings).
-- `PHONE_NO_LEASE`: the Phone instance's control was released, or clearing notifications without a lease while a mirror session is active.
+- `PHONE_MIRROR_DROPPED`: the mirroring session dropped and the control lease died with it; re-acquire with `new Phone(hash)` and continue without asking.
+- `PHONE_NO_LEASE`: control was released, expired, or taken over (release the lease again before continuing; see the guidance above), or clearing notifications without a lease while a mirror session is active.
 - `PHONE_NOTIF_NO_LISTENER`, `PHONE_NOTIF_UNSUPPORTED`, `PHONE_NOTIF_NOT_FOUND`: notification permission off on the phone, outdated companion app, or key no longer present; `PHONE_DEVICE_OFFLINE` when the phone cannot be located/reached.
 
 ## Operating rules

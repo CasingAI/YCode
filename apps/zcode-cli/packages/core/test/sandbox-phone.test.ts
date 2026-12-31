@@ -129,6 +129,8 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
   ];
   let owner: string | undefined;
   let pointer: { x: number; y: number } | undefined;
+  // 模拟 daemon 的"租约因投屏会话停止被清"记录：记录存在 ⇒ 无活跃租约。
+  let released: { client: string; reason: string; detail: string } | null = null;
   // display 是原始显示分辨率（坐标/截图基准），stream 是预览编码分辨率，两者独立。
   let displayWidth = options.width ?? 360;
   let displayHeight = options.height ?? 640;
@@ -182,6 +184,10 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     if (owner && owner !== client) {
       return { ok: false, error: "busy", owner: { client: owner, last_seen_ms: 1 } };
     }
+    if (released) {
+      // 无租约且有停止记录：真实 daemon 会在租约类错误回复里附带 released。
+      return { ok: false, error: "busy", owner: null, released: { ...released } };
+    }
     return undefined;
   };
 
@@ -207,6 +213,7 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         }
         owner = client;
         pointer = undefined;
+        released = null;
         return { ok: true };
       }
       case "status":
@@ -218,6 +225,7 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
           state: null,
           state_seq: 0,
           control: owner ? { client: owner, last_seen_ms: 1 } : null,
+          released: released ? { ...released } : null,
           locked: owner !== undefined,
         };
       case "lease-release": {
@@ -270,7 +278,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
       }
       case "get-settings": {
         const controlBusy = !owner
-          ? { ok: false, error: "busy", owner: null }
+          ? released
+            ? { ok: false, error: "busy", owner: null, released: { ...released } }
+            : { ok: false, error: "busy", owner: null }
           : owner !== client
             ? {
                 ok: false,
@@ -283,7 +293,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
       }
       case "update-settings": {
         const controlBusy = !owner
-          ? { ok: false, error: "busy", owner: null }
+          ? released
+            ? { ok: false, error: "busy", owner: null, released: { ...released } }
+            : { ok: false, error: "busy", owner: null }
           : owner !== client
             ? {
                 ok: false,
@@ -361,6 +373,17 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     setOwner(nextOwner: string | undefined) {
       owner = nextOwner;
       if (!nextOwner) pointer = undefined;
+    },
+    /** 模拟投屏会话 Stopped：清租约；仅当清的是存在的租约时记录停止原因。 */
+    stopSession(reason: string) {
+      if (owner) {
+        released = { client: owner, reason: "mirror_stopped", detail: reason };
+      }
+      owner = undefined;
+      pointer = undefined;
+    },
+    get released() {
+      return released ? { ...released } : null;
     },
     get pointer() {
       return pointer;
@@ -1371,6 +1394,128 @@ test("SandboxPhoneHost：心跳发现 daemon 控制权丢失后停止心跳并�
     } finally {
       host.dispose();
     }
+  }
+});
+
+test("SandboxPhoneHost：投屏会话断开清租约后按 PHONE_MIRROR_DROPPED 分类，与夺权对照", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_mirror_dropped");
+  const client = `sandbox-${sessionId}`;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+    heartbeatIntervalMs: 15,
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    const statusCount = () =>
+      daemon.commands.filter(
+        (command) => command.command === "status" && command.client === client,
+      ).length;
+    const before = statusCount();
+    daemon.stopSession("sequence 22 was retransmitted too many times");
+    // 心跳读到 status 里的 released 记录：按投屏断开分类清租约并停止心跳。
+    await waitFor(() => statusCount() >= before + 1);
+    await delay(10);
+    const afterDetection = statusCount();
+    await delay(60);
+    assert.equal(statusCount(), afterDetection, "租约丢失后必须停止心跳");
+    await assert.rejects(host.action(token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      assert.match((error as Error).message, /投屏会话已断开/);
+      assert.match((error as Error).message, /重新获取控制权/);
+      assert.match((error as Error).message, /无需向用户确认/);
+      return true;
+    });
+
+    // 对照组：被桌面端夺权（无 released 记录）仍按 PHONE_NO_LEASE 收口，不自动重抢。
+    const reopened = await host.open("0123456789abcdef");
+    assert.equal(daemon.owner, client, "重新获取后新租约生效");
+    const statusReply = await daemon.sendCommand({ command: "status", client });
+    assert.equal(statusReply.released, null, "新租约建立必须清空 released 记录");
+    const heartbeatHost = statusCount();
+    daemon.setOwner("desktop-host");
+    await waitFor(() => statusCount() >= heartbeatHost + 1);
+    await delay(60);
+    await assert.rejects(host.action(reopened.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      assert.match((error as Error).message, /不要自动重新获取/);
+      return true;
+    });
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：投屏断开后重新获取控制权即可恢复正常操作", async () => {
+  const daemon = createFakePhoneDaemon();
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_mirror_reopen"),
+    sendCommand: daemon.sendCommand,
+    heartbeatIntervalMs: 15,
+  });
+  try {
+    const first = await host.open("0123456789abcdef");
+    daemon.stopSession("screen locked");
+    await assert.rejects(host.action(first.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      assert.match((error as Error).message, /原因：screen locked/);
+      return true;
+    });
+    // 重新 open：新租约建立，旧记录作废，任务按同一流程继续。
+    const second = await host.open("0123456789abcdef");
+    const shot = await host.action(second.token, "screenshot", []);
+    assert.ok(shot.image);
+    await host.action(second.token, "movePointer", [10, 20]);
+    assert.deepEqual(daemon.pointer, { x: 10, y: 20 });
+    await host.stop(second.token);
+    assert.equal(daemon.owner, undefined);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：busy 回复附带本会话投屏停止记录时直接分类为 PHONE_MIRROR_DROPPED", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_busy_released");
+  let override: PhoneControlReply | undefined;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: async (command) => (override ? override : daemon.sendCommand(command)),
+  });
+  try {
+    const { token } = await host.open("0123456789abcdef");
+    // 不等心跳：daemon 直接在 busy 回复里带 released，宿主立即按投屏断开分类。
+    daemon.stopSession("phone screen locked");
+    await assert.rejects(host.action(token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      assert.match((error as Error).message, /原因：phone screen locked/);
+      return true;
+    });
+    // released 记录不属于本会话（如被其他会话拿走后残留）时不命中新分类。
+    override = {
+      ok: false,
+      error: "busy",
+      owner: null,
+      released: { client: "sandbox-sess_other", reason: "mirror_stopped", detail: "x" },
+    };
+    await assert.rejects(host.action(token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+    // reason 不是 mirror_stopped 的记录同样不命中。
+    override = {
+      ok: false,
+      error: "busy",
+      owner: null,
+      released: { client: `sandbox-${sessionId}`, reason: "unknown", detail: "x" },
+    };
+    await assert.rejects(host.action(token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_NO_LEASE");
+      return true;
+    });
+  } finally {
+    host.dispose();
   }
 });
 

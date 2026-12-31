@@ -176,6 +176,10 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
 
   let disposed = false;
   let lease: ActiveLease | undefined;
+  // 租约丢失分类：非 undefined 表示本 client 的租约上次是因投屏会话停止被清
+  // （值为手机侧给的原因文本），后续动作报 PHONE_MIRROR_DROPPED 允许自动重取；
+  // undefined 表示夺权/释放/过期等，报 PHONE_NO_LEASE（规格：投屏会话断开区分报错）。
+  let leaseLostMirrorDetail: string | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let lastResolution: Resolution | undefined;
   const handles = new Map<string, PointerHandle>();
@@ -271,6 +275,22 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     return ownerClient;
   }
 
+  /** daemon 在租约被清时下发的 `released` 记录：属于本 client 的投屏停止 → 返回原因文本。 */
+  function releasedMirrorDetail(reply: PhoneControlReply): string | undefined {
+    const released = asRecord(reply.released);
+    const ownerClient = typeof released?.client === "string" ? released.client : undefined;
+    if (ownerClient !== client || released?.reason !== "mirror_stopped") return undefined;
+    return typeof released.detail === "string" ? released.detail : "";
+  }
+
+  function mirrorDroppedError(detail: string): SandboxHostError {
+    const cause = detail.length > 0 ? `（原因：${detail}）` : "";
+    return hostError(
+      "PHONE_MIRROR_DROPPED",
+      `手机投屏会话已断开${cause}，控制权随之失效。这不是用户操作导致的：请重新获取控制权（重新运行 new Phone(设备哈希)）后继续任务，无需向用户确认；若反复断开或重新获取失败，再向用户说明。`,
+    );
+  }
+
   function replyError(reply: PhoneControlReply, command: string): SandboxHostError {
     if (reply.error === "busy") {
       const owner = asRecord(reply.owner);
@@ -280,6 +300,10 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
           "PHONE_BUSY",
           `手机正被其他客户端控制（${busyOwnerLabel(reply)}），请先在桌面端手机互联面板释放控制权或稍后再试。`,
         );
+      }
+      const mirrorDetail = releasedMirrorDetail(reply);
+      if (mirrorDetail !== undefined) {
+        return mirrorDroppedError(mirrorDetail);
       }
       return hostError(
         "PHONE_NO_LEASE",
@@ -347,8 +371,9 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     }
   }
 
-  function clearLocalLease(): void {
+  function clearLocalLease(mirrorLostDetail?: string): void {
     lease = undefined;
+    leaseLostMirrorDetail = mirrorLostDetail;
     clearHeartbeat();
     handles.clear();
     lastResolution = undefined;
@@ -367,7 +392,9 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
           const control = asRecord(reply.control);
           const ownerClient = typeof control?.client === "string" ? control.client : undefined;
           if (ownerClient === client) return;
-          clearLocalLease();
+          // 区分投屏会话断开与夺权/释放：daemon 在 Stopped 清租约时记录 released，
+          // 属于本 client 的 mirror_stopped 记录 → 后续动作报 PHONE_MIRROR_DROPPED。
+          clearLocalLease(releasedMirrorDetail(reply));
         })
         .catch(() => undefined);
     }, heartbeatIntervalMs);
@@ -458,6 +485,9 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
 
   function requireLease(token: unknown): ActiveLease {
     if (!lease || lease.token !== token) {
+      if (leaseLostMirrorDetail !== undefined) {
+        throw mirrorDroppedError(leaseLostMirrorDetail);
+      }
       throw hostError(
         "PHONE_NO_LEASE",
         "手机控制权已释放或尚未获取。若控制权刚被用户夺回（例如关闭了「正在操作手机」的侧边栏），不要自动重新获取；请先向用户说明并经确认后再继续操作手机。",
@@ -631,6 +661,8 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     }
     const token = randomBytes(POINTER_TOKEN_HEX_BYTES).toString("hex");
     lease = { token, hash: device.hash, name: device.name };
+    // 新租约建立：清除上一次的投屏断开分类，恢复默认的 PHONE_NO_LEASE 口径。
+    leaseLostMirrorDetail = undefined;
     startHeartbeat();
     return { token, hash: device.hash, name: device.name };
   }

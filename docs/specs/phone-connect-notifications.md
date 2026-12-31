@@ -140,7 +140,7 @@ sequenceDiagram
   - `notif_unsupported` → `PHONE_NOTIF_UNSUPPORTED`
   - `offline` → `PHONE_DEVICE_OFFLINE`
   - `not_found` → `PHONE_NOTIF_NOT_FOUND`
-  - `busy` → 与既有命令一致：其他客户端持有租约 `PHONE_BUSY`；无租约/租约失效 `PHONE_NO_LEASE`
+  - `busy` → 与既有命令一致：其他客户端持有租约 `PHONE_BUSY`；无租约/租约失效 `PHONE_NO_LEASE`（通知清除仅在投屏会话存在时校验租约，会话已断开时不设卡，故不会出现 `PHONE_MIRROR_DROPPED`）
   - `notif_denied` / `notif_failed` → `PHONE_COMMAND_FAILED`
 
 ## 验收场景

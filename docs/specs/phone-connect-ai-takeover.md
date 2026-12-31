@@ -155,7 +155,7 @@ sequenceDiagram
 - 沙盒 `Phone` 实例方法新增（都返回 Promise，返回完整设置对象）：
   - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, ... }`；
   - `updateSettings(patch)`：`patch` 必须是非 null、非数组的普通对象；否则 `PHONE_INVALID_ARGUMENT`；只提交给出的键；
-  - 持有租约检查沿用现有 token 与 daemon `check_owner`；`stop()`/销毁/被夺权后调用报 `PHONE_NO_LEASE`；
+  - 持有租约检查沿用现有 token 与 daemon `check_owner`；`stop()`/销毁/被夺权后调用报 `PHONE_NO_LEASE`；租约因投屏会话断开失效时报 `PHONE_MIRROR_DROPPED`（语义见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「用户夺权与 AI 行为规则」）；
   - 手机返回设置格式/取值非法映射为 `PHONE_INVALID_ARGUMENT`（错误文案包含手机返回的中文原因）；旧版配套软件、手机不可达等映射为 `PHONE_COMMAND_FAILED` 并保留明确原因；busy 沿用 `PHONE_BUSY`/`PHONE_NO_LEASE` 语义；
   - 宿主 `phone.action` 新增方法名 `getSettings`、`updateSettings`；结果返回 `{ settings }`，guest 方法解包后直接返回设置对象；
   - guest 与宿主双侧校验参数形状；设置键、类型、范围以手机校验为准；宿主与沙盒不缓存任何设置。
