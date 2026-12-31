@@ -379,3 +379,146 @@ test("窗口关闭拆掉预览占用并广播标签消失", async () => {
     __clearWebContents();
   }
 });
+
+test("关闭标签先落状态再广播：广播快照不含被关标签、最近操作指针清空并释放占用", async () => {
+  const surface = createFakeCoordinator();
+  const { guest } = createFakeGuest({ id: 106 });
+  const snapshots: Array<{ tabIds: string[]; lastOperatedTabId: string | null }> = [];
+  let manager: BrowserGuestManager;
+  manager = new BrowserGuestManager(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    surface.coordinator,
+    undefined,
+    undefined,
+    5,
+    undefined,
+    undefined,
+    () => {
+      const status = manager.getPreviewStatus();
+      snapshots.push({
+        tabIds: status.tabs.map((tab) => tab.tabId),
+        lastOperatedTabId: status.lastOperatedTabId,
+      });
+    },
+  );
+  try {
+    assert.equal(attach(manager, guest).ok, true);
+    const result = await manager.execute(
+      {
+        requestId: "req-op-close",
+        browserId: "unclaimed-iab",
+        browserGeneration: 0,
+        windowId: 1,
+        workspaceKey: "/workspace",
+        sessionId: "session-1",
+        clientMode: "desktop-continuous",
+      },
+      { method: "playwrightWaitForTimeout", timeoutMs: 1 },
+    );
+    assert.equal(result.ok, true);
+    assert.equal(manager.getPreviewStatus().lastOperatedTabId, "tab-1");
+    const session = await manager.acquirePreviewCapture("tab-1");
+    assert.ok(session);
+    snapshots.length = 0;
+
+    await manager.closeTabFromRenderer({
+      tabId: "tab-1",
+      workspaceKey: "/workspace",
+      sessionId: "session-1",
+      windowId: 1,
+    });
+
+    // 广播回调看到的快照已经是关闭后的最终状态：死标签与死指针都不在投影里。
+    assert.deepEqual(snapshots, [{ tabIds: [], lastOperatedTabId: null }]);
+    assert.deepEqual(manager.getPreviewStatus(), { tabs: [], lastOperatedTabId: null });
+    assert.equal(session.invalidated.aborted, true);
+    assert.equal(surface.leases[0]?.releaseCount, 1);
+  } finally {
+    manager.disposeAll();
+    __clearWebContents();
+  }
+});
+
+test("采集参数：画质每次采帧活读，最大尺寸在会话开始快照并作用于下一次会话", async () => {
+  const surface = createFakeCoordinator();
+  const { guest, commands } = createFakeGuest({ id: 107 });
+  const manager = new BrowserGuestManager(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    surface.coordinator,
+    undefined,
+    undefined,
+    5,
+  );
+  try {
+    assert.equal(attach(manager, guest).ok, true);
+    let config = { fps: 3, quality: 70, maxWidth: 400, maxHeight: 300 };
+    manager.setPreviewCaptureConfigProvider(() => config);
+    await settle(30);
+    const screenshots = (): Array<{
+      quality: number;
+      clip: { x: number; y: number; width: number; height: number; scale: number };
+    }> =>
+      commands
+        .filter((entry) => entry.method === "Page.captureScreenshot")
+        .map((entry) => entry.params as never);
+
+    const session = await manager.acquirePreviewCapture("tab-1");
+    assert.ok(session);
+    await session.captureOnce();
+    assert.equal(screenshots()[0]?.quality, 70);
+    // 800×600 视口按 400×300 最大尺寸等比缩到 0.5 倍。
+    assert.deepEqual(screenshots()[0]?.clip, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+      scale: 0.5,
+    });
+
+    // 运行中改画质：同一会话下一次截帧立即改用新画质，不重启采集会话。
+    config = { ...config, quality: 85 };
+    await session.captureOnce();
+    assert.equal(screenshots()[1]?.quality, 85);
+    assert.equal(surface.prepares.length, 1);
+
+    // 运行中改最大尺寸：当前会话仍按开始时的快照，不改变正在看的规格。
+    config = { ...config, maxWidth: 200, maxHeight: 150 };
+    await session.captureOnce();
+    assert.deepEqual(screenshots()[2]?.clip, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+      scale: 0.5,
+    });
+
+    session.release();
+    await settle();
+    const next = await manager.acquirePreviewCapture("tab-1");
+    assert.ok(next);
+    await next.captureOnce();
+    assert.deepEqual(screenshots()[3]?.clip, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+      scale: 0.25,
+    });
+    next.release();
+  } finally {
+    manager.disposeAll();
+    __clearWebContents();
+  }
+});

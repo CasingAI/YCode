@@ -501,6 +501,33 @@ describe("浏览器画面预览通道", () => {
     }
   });
 
+  it("浏览器预览致命错误文案归属浏览器画面流；手机通道仍报手机画面流", async () => {
+    const failing: PhoneConnectVideoFetch = async () => new Response(null, { status: 404 });
+    const { client, view } = createBrowserClient({ fetch: failing });
+    try {
+      const errors: string[] = [];
+      const bridge = (
+        client.service as unknown as Record<symbol, PhoneConnectVideoErrorBridge | undefined>
+      )[BROWSER_PREVIEW_ERROR_BRIDGE];
+      bridge?.subscribe((message) => errors.push(message));
+      await view.openStream("browser");
+      await waitUntil(() => errors.length === 1);
+      assert.equal(errors[0], "无法获取浏览器画面流（HTTP 404）");
+      assert.ok(!errors[0]?.includes("手机画面流"));
+    } finally {
+      client.dispose();
+    }
+
+    const phone = createClient({ fetch: failing });
+    try {
+      await phone.client.service.openStream("s1");
+      await waitUntil(() => phone.errors.length === 1);
+      assert.equal(phone.errors[0], "无法获取手机画面流（HTTP 404）");
+    } finally {
+      phone.client.dispose();
+    }
+  });
+
   it("切换目标即换流：HTTP 拉流按新目标带 ?tab= 重建并中止旧流", async () => {
     const records: FetchRecord[] = [];
     const streams: ControlledResponse[] = [];

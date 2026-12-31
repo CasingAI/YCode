@@ -204,6 +204,35 @@ describe("浏览器预览主进程桥（订阅控制契约）", () => {
     bridge.dispose();
   });
 
+  it("多个观看宿主共享同一份采集参数：一个应用后另一个查询得到新值，恢复默认同样共享", () => {
+    const { bridge, makeChild } = createHarness();
+    const first = makeChild();
+    const second = makeChild();
+    const RESULT_TYPE = "browser-preview-capture-config-result";
+    const lastReply = (child: ReturnType<typeof makeChild>) =>
+      child.received.filter((message) => message.type === RESULT_TYPE).at(-1);
+
+    bridge.handleControl(first as never, {
+      op: "apply-capture-config",
+      requestId: "a1",
+      config: { fps: 12, quality: 75, maxWidth: 1000, maxHeight: 800 },
+    });
+    bridge.handleControl(second as never, { op: "get-capture-config", requestId: "g1" });
+    assert.equal(lastReply(second)?.ok, true);
+    assert.deepEqual(lastReply(second)?.config, {
+      fps: 12,
+      quality: 75,
+      maxWidth: 1000,
+      maxHeight: 800,
+    });
+
+    bridge.handleControl(second as never, { op: "reset-capture-config", requestId: "r1" });
+    bridge.handleControl(first as never, { op: "get-capture-config", requestId: "g2" });
+    assert.equal(lastReply(first)?.ok, true);
+    assert.deepEqual(lastReply(first)?.config, BROWSER_PREVIEW_CAPTURE_DEFAULTS);
+    bridge.dispose();
+  });
+
   it("改帧率即时改变采集节拍且不重启采集会话（不闪断）", async () => {
     const { bridge, makeChild, setStatus, acquireCalls } = createHarness();
     const child = makeChild();
