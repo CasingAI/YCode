@@ -115,7 +115,7 @@ test("resolveComposerSessionUsageSummary：分别保留输入/输出 Token 与�
   );
 });
 
-test("中文界面：输入、输出与平均缓存率三个数值，定位在输入卡片下方现有留白", () => {
+test("中文界面：输入、输出与平均缓存率三个数值，居中可选中并定位在输入卡片下方现有留白", () => {
   const markup = renderUsage(
     makeUsage({ inputTokens: 150_000, outputTokens: 50_000, hitRate: 0.456 }),
   );
@@ -125,7 +125,14 @@ test("中文界面：输入、输出与平均缓存率三个数值，定位在�
   assert.match(markup, /absolute/);
   assert.match(markup, /inset-x-0/);
   assert.match(markup, /top-full/);
-  assert.match(markup, /pointer-events-none/);
+  assert.match(markup, /justify-center/);
+  assert.match(markup, /text-center/);
+  assert.match(markup, /translate-y-px/);
+  assert.match(markup, /max-w-full/);
+  assert.match(markup, /select-text/);
+  assert.match(markup, /cursor-text/);
+  assert.doesNotMatch(markup, /pointer-events-none/);
+  assert.doesNotMatch(markup, /text-left|flex-1/);
   assert.match(markup, /h-4/);
   assert.match(markup, /text-ui-sm/);
   assert.match(markup, /leading-4/);

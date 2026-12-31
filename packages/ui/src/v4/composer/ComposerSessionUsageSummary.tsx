@@ -52,12 +52,13 @@ export function ComposerSessionUsageSummary({ usage }: { usage: SessionUsageStat
   );
   return (
     // 贴在输入卡片下方、dock 现有底部留白内的绝对定位行，不参与文档流，避免撑高输入区。
+    // 水平居中占满卡片宽度；translate-y-px 补偿字形视觉中心略偏上，使 16px 留白内垂直居中。
     <div
-      className="pointer-events-none absolute inset-x-0 top-full z-10 flex h-4 min-w-0 items-center px-1"
+      className="absolute inset-x-0 top-full z-10 flex h-4 min-w-0 items-center justify-center px-1"
       data-composer-session-usage-slot
     >
       <span
-        className="block min-w-0 flex-1 truncate whitespace-nowrap text-left text-ui-sm leading-4 tabular-nums text-foreground-subtle"
+        className="block max-w-full min-w-0 translate-y-px cursor-text truncate whitespace-nowrap text-center text-ui-sm leading-4 tabular-nums text-foreground-subtle select-text"
         data-testid="v4-composer-session-usage"
         title={text}
       >
