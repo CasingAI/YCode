@@ -434,13 +434,20 @@ test("冷恢复通过真实 resumeFromStore 还原锁，不自动解锁", async 
   // 活动分支经回调交付同代次后续消费者，内容与恢复口径一致。
   harness.store.decodeCounts.clear();
   let decodedBranch: unknown[] | undefined;
-  await resumed.resumeFromStore({
+  const resumeResult = await resumed.resumeFromStore({
     onDecodedActiveBranch: (messages) => {
       decodedBranch = messages;
     },
   });
 
   assert.equal((resumed as unknown as AgentRuntimeInternal).unattendedExecutionLocked, true);
+  // 冷恢复派生事实必须带上持久化累计消耗（输入 1 + 输出 1），供底栏会话消耗恢复展示。
+  assert.deepEqual(resumeResult.derivedFacts?.cumulativeUsage, {
+    inputTokens: 1,
+    outputTokens: 1,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  });
   assert.deepEqual(harness.store.lockValues(), [true]);
   assert.ok(harness.store.decodeCounts.size > 0, "冷恢复应实际解码活动分支消息");
   for (const [messageId, count] of harness.store.decodeCounts) {

@@ -562,10 +562,15 @@ export async function resumeFromStore(
     // 迭代序与仓储窄链一致：稳定序（activeIds 即有序 id 集序）正序累计 cache，
     // 尾候选从尾向前扫描首个可用 assistant / boundary。
     let cacheUsage: SessionSnapshotDerivedFacts["cacheUsage"];
+    let cumulativeUsage: SessionSnapshotDerivedFacts["cumulativeUsage"];
     {
       let inputTokens = 0;
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
+      let cumulativeInputTokens = 0;
+      let cumulativeOutputTokens = 0;
+      let cumulativeCacheReadTokens = 0;
+      let cumulativeCacheWriteTokens = 0;
       let requestCount = 0;
       let latestInputTokens = 0;
       let latestCacheReadTokens = 0;
@@ -575,8 +580,13 @@ export async function resumeFromStore(
         if (!message || message.info.role !== "assistant" || message.info.summary) continue;
         const tokens = message.info.tokens;
         const input = nonNegativeInt(tokens.input);
+        const output = nonNegativeInt(tokens.output);
         const read = nonNegativeInt(tokens.cache.read);
         const write = nonNegativeInt(tokens.cache.write);
+        cumulativeInputTokens += input;
+        cumulativeOutputTokens += output;
+        cumulativeCacheReadTokens += read;
+        cumulativeCacheWriteTokens += write;
         if (input <= 0 && read <= 0 && write <= 0) continue;
         requestCount += 1;
         inputTokens += input;
@@ -595,6 +605,19 @@ export async function resumeFromStore(
           latestInputTokens,
           latestCacheReadTokens,
           latestCacheWriteTokens,
+        };
+      }
+      if (
+        cumulativeInputTokens > 0 ||
+        cumulativeOutputTokens > 0 ||
+        cumulativeCacheReadTokens > 0 ||
+        cumulativeCacheWriteTokens > 0
+      ) {
+        cumulativeUsage = {
+          inputTokens: cumulativeInputTokens,
+          outputTokens: cumulativeOutputTokens,
+          cacheReadTokens: cumulativeCacheReadTokens,
+          cacheWriteTokens: cumulativeCacheWriteTokens,
         };
       }
     }
@@ -645,6 +668,7 @@ export async function resumeFromStore(
       rewindAckMessageIds: [],
       ...(contextUsageCandidate ? { contextUsageCandidate } : {}),
       ...(cacheUsage ? { cacheUsage } : {}),
+      ...(cumulativeUsage ? { cumulativeUsage } : {}),
     };
     // 内存材料不可用（活动分支为空）时回落仓储窄链自算：成员集仍为 activeIds，
     // 与内存口径逐字段等价，避免空材料时派生事实缺席与旧口径漂移。

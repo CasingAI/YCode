@@ -1378,6 +1378,16 @@ export interface SessionSnapshotDerivedFacts {
     latestCacheWriteTokens: number;
   };
   /**
+   * 活动分支非摘要 assistant 消息的持久化 tokens 累计（输入/输出/缓存读写），
+   * 供冷恢复填充 snapshot.usage.cumulative；全部为零时缺席。
+   */
+  cumulativeUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+  };
+  /**
    * 每条 assistant 的一行原始事实（稳定序），供 goal 轮次分桶与耗时/token 累加在
    * mapper 侧复用原纯函数；tokens 为原始值（含缺失子字段时由 mapper 按全量语义兜底）。
    */

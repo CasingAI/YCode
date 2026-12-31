@@ -7,7 +7,15 @@ import { ProductProjection } from "../src/zcode-protocol-v4/product-projection.j
 
 const SESSION_ID = "sess-usage-seed-merge";
 
-function seed(cache?: { hitRate: number | null }) {
+function seed(
+  cache?: { hitRate: number | null },
+  cumulative?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+  },
+) {
   return {
     contextWindow: {
       usedTokens: 45_300,
@@ -15,6 +23,7 @@ function seed(cache?: { hitRate: number | null }) {
       autoCompactThresholdTokens: null,
       ...(cache ? { cache } : {}),
     },
+    ...(cumulative ? { cumulative } : {}),
   };
 }
 
@@ -39,4 +48,43 @@ test("seedUsage 不覆盖已存在的缓存字段", () => {
   // 迟到的旧种子带更低命中率：已存在字段不被覆盖。
   projection.seedUsage(seed({ hitRate: 0.1 }));
   assert.equal(projection.getSnapshot().usage.contextWindow?.cache?.hitRate, 0.9);
+});
+
+test("seedUsage 冷恢复累计消耗逐字段取最大，迟到较小种子不覆盖", () => {
+  const projection = new ProductProjection(SESSION_ID, "epoch-1");
+  const initial = {
+    inputTokens: 1200,
+    outputTokens: 300,
+    cacheReadTokens: 800,
+    cacheWriteTokens: 100,
+  };
+  projection.seedUsage(seed(undefined, initial));
+  assert.deepEqual(projection.getSnapshot().usage.cumulative, initial);
+
+  // 迟到的较小种子不得回退累计消耗（实时事件或更完整历史已写入更大值）。
+  projection.seedUsage(
+    seed(undefined, {
+      inputTokens: 900,
+      outputTokens: 250,
+      cacheReadTokens: 600,
+      cacheWriteTokens: 80,
+    }),
+  );
+  assert.deepEqual(projection.getSnapshot().usage.cumulative, initial);
+
+  // 每个字段独立取最大：只更新更大的字段，不回退其余字段。
+  projection.seedUsage(
+    seed(undefined, {
+      inputTokens: 1500,
+      outputTokens: 200,
+      cacheReadTokens: 700,
+      cacheWriteTokens: 150,
+    }),
+  );
+  assert.deepEqual(projection.getSnapshot().usage.cumulative, {
+    inputTokens: 1500,
+    outputTokens: 300,
+    cacheReadTokens: 800,
+    cacheWriteTokens: 150,
+  });
 });

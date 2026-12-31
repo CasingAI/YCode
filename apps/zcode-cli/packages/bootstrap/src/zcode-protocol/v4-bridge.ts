@@ -129,10 +129,17 @@ function normalizeStoredTitleSource(
 function sessionUsageSeedFromRuntimeContextUsage(
   contextUsage: ZCodeSessionContextUsage | undefined,
   contextWindowOverride?: number,
+  cumulativeUsage?: SessionSnapshotDerivedFacts["cumulativeUsage"],
 ): SessionUsageSeed | null {
   if (!contextUsage || contextUsage.used <= 0) {
     return null;
   }
+  const hasCumulativeUsage =
+    cumulativeUsage !== undefined &&
+    (cumulativeUsage.inputTokens > 0 ||
+      cumulativeUsage.outputTokens > 0 ||
+      cumulativeUsage.cacheReadTokens > 0 ||
+      cumulativeUsage.cacheWriteTokens > 0);
   return {
     contextWindow: {
       usedTokens: contextUsage.used,
@@ -141,6 +148,7 @@ function sessionUsageSeedFromRuntimeContextUsage(
       ...(contextUsage.cache ? { cache: contextUsage.cache } : {}),
       ...(contextUsage.breakdown ? { breakdown: contextUsage.breakdown } : {}),
     },
+    ...(hasCumulativeUsage ? { cumulative: cumulativeUsage } : {}),
   };
 }
 
@@ -2039,12 +2047,13 @@ export function createConversationV4Gateway(
     getSessionUsageSeed: async (sessionId) => {
       const record = context.sessions.get(sessionId);
       if (!record) return null;
-      const contextUsage = await readSessionContextUsage(context, sessionId);
+      const usageFacts = await readSessionContextUsage(context, sessionId);
       // usage seed 会在 hydration 后再次覆盖首帧分母；必须与合成事件
       // 使用同一份当前模型 registry 真值，不能把旧 runtime projection 的窗口写回来。
       return sessionUsageSeedFromRuntimeContextUsage(
-        contextUsage,
+        usageFacts?.contextUsage,
         resolveSessionModelContextWindow(context, record),
+        usageFacts?.cumulativeUsage,
       );
     },
     // ── sessions-index hooks（workspace 分桶 + 冷启动 store 种子）──────────
@@ -2417,8 +2426,12 @@ export function createConversationV4Gateway(
         sessionId,
         scopedDerivedFacts ? { derivedFacts: scopedDerivedFacts } : undefined,
       )
-        .then((contextUsage) =>
-          sessionUsageSeedFromRuntimeContextUsage(contextUsage, contextWindow),
+        .then((usageFacts) =>
+          sessionUsageSeedFromRuntimeContextUsage(
+            usageFacts?.contextUsage,
+            contextWindow,
+            usageFacts?.cumulativeUsage,
+          ),
         )
         .catch((error: unknown) => {
           context.logger?.warn("v4 hydrate usage seed read failed", {

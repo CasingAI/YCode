@@ -5,6 +5,7 @@ import {
   type SessionEvent,
   type SessionId,
   type SessionInfo,
+  type SessionSnapshotDerivedFacts,
 } from "@zcode/contracts";
 import type { MessageWithParts } from "@zcode/contracts";
 import { conversationTopic } from "@zcode/shared/zcode-protocol-v4";
@@ -105,7 +106,12 @@ function parentRecord(childEvents: readonly SessionEvent[]): ZCodeProtocolSessio
       runtime: {
         listSessionPlanFileWrittenFacts: async () => [],
         getSessionModelSelection: () => undefined,
-        getProjection: async () => ({ status: "idle", backgroundTasks: [] }),
+        getProjection: async () => ({
+          status: "idle",
+          backgroundTasks: [],
+          contextUsed: 0,
+          contextWindow: 200_000,
+        }),
         getSessionLanguage: () => undefined,
       },
       getMode: () => undefined,
@@ -115,6 +121,7 @@ function parentRecord(childEvents: readonly SessionEvent[]): ZCodeProtocolSessio
     },
     eventStore: {
       getEvents: async () => [...childEvents],
+      eventsByType: async () => [],
       getLatestSequenceNumber: async () =>
         childEvents.reduce((maximum, item) => Math.max(maximum, item.sequenceNumber), 0),
     },
@@ -141,7 +148,11 @@ interface Harness {
   boundedCalls(): { orderedMessageIds: number; messagesPage: number };
 }
 
-function makeHarness(childEvents: readonly SessionEvent[] = [], rewind = false): Harness {
+function makeHarness(
+  childEvents: readonly SessionEvent[] = [],
+  rewind = false,
+  options: { derivedFacts?: SessionSnapshotDerivedFacts } = {},
+): Harness {
   const child = childSession();
   const rows = durableMessages();
   if (rewind) {
@@ -186,6 +197,9 @@ function makeHarness(childEvents: readonly SessionEvent[] = [], rewind = false):
       }
       return input.limit === undefined ? filtered : filtered.slice(0, input.limit);
     },
+    ...(options.derivedFacts
+      ? { sessionSnapshotDerivedFacts: async () => options.derivedFacts! }
+      : {}),
     readTarget: async () => null,
     listSessions: async () => [],
     sessionEntries: async () => [],
@@ -274,6 +288,49 @@ test("usage 窄链缺能力时显式报错（fail-closed），禁止回落全量
       /sessionSnapshotDerivedFacts/,
     );
     assert.equal(harness.storeMessagesCalls(), 0, "fail-closed 路径不得整包回落");
+  } finally {
+    harness.liveGateway.dispose();
+  }
+});
+
+test("冷恢复 usage 种子携带持久化累计消耗与平均缓存率", async () => {
+  const derivedFacts: SessionSnapshotDerivedFacts = {
+    contextUsageCandidate: {
+      kind: "assistantTokens",
+      tokens: {
+        total: 150,
+        input: 100,
+        output: 50,
+        reasoning: 0,
+        cache: { read: 40, write: 10 },
+      },
+    },
+    cacheUsage: {
+      totalInputTokens: 100,
+      totalCacheReadTokens: 40,
+      totalCacheWriteTokens: 10,
+      hitRateRequestCount: 1,
+      latestInputTokens: 100,
+      latestCacheReadTokens: 40,
+      latestCacheWriteTokens: 10,
+    },
+    cumulativeUsage: {
+      inputTokens: 160,
+      outputTokens: 70,
+      cacheReadTokens: 40,
+      cacheWriteTokens: 10,
+    },
+    goalAssistantRows: [],
+    todoWriteRows: [],
+    rewindAckMessageIds: [],
+  };
+  const harness = makeHarness([], false, { derivedFacts });
+  try {
+    const seed = await harness.host.getSessionUsageSeed!(PARENT_ID);
+    assert.ok(seed, "冷恢复 usage 种子应存在");
+    assert.equal(seed.contextWindow.usedTokens, 150);
+    assert.equal(seed.contextWindow.cache?.hitRate, 0.4);
+    assert.deepEqual(seed.cumulative, derivedFacts.cumulativeUsage);
   } finally {
     harness.liveGateway.dispose();
   }

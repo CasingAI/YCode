@@ -2348,11 +2348,14 @@ export async function readSessionContextUsage(
   // projection。运行中首订阅若恰逢 ModelComplete/rewind，不能因窄读把 projection
   // 提前到并行阶段而制造新的跨水位组合。
   const projection = await record.app.runtime.getProjection();
-  return resolveSessionContextUsage({
-    derivedFacts,
-    persistedContextUsageBreakdownEvents: events,
-    projection,
-  });
+  return {
+    contextUsage: resolveSessionContextUsage({
+      derivedFacts,
+      persistedContextUsageBreakdownEvents: events,
+      projection,
+    }),
+    ...(derivedFacts.cumulativeUsage ? { cumulativeUsage: derivedFacts.cumulativeUsage } : {}),
+  };
 }
 
 export async function readMessages(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {

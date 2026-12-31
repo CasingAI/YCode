@@ -861,6 +861,14 @@ test("sessionSnapshotDerivedFacts：与全量推导逐字段一致（首条/cach
       latestCacheReadTokens: 40,
       latestCacheWriteTokens: 10,
     });
+    // 累计消耗：包含第二轮仅输出 20 的 assistant（不因 cache 三项全零跳过），
+    // ack/noise 无 tokens 记零；压缩前历史同样累计（见 composer-session-token-usage.md）。
+    assert.deepEqual(facts.cumulativeUsage, {
+      inputTokens: 100,
+      outputTokens: 70,
+      cacheReadTokens: 40,
+      cacheWriteTokens: 10,
+    });
 
     // goal 行：四条 assistant（含 ack/noise），稳定序，tokens/tool 数与全量一致。
     const fullAssistants = full.filter((row) => row.info.role === "assistant");
@@ -910,6 +918,12 @@ test("sessionSnapshotDerivedFacts：与全量推导逐字段一致（首条/cach
     assert.equal(subset.goalAssistantRows.length, 1);
     assert.equal(subset.todoWriteRows.length, 2);
     assert.deepEqual(subset.rewindAckMessageIds, []);
+    assert.deepEqual(subset.cumulativeUsage, {
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 40,
+      cacheWriteTokens: 10,
+    });
 
     // 空集：activeMessageIds 限定到不存在 id → 空形状。
     assert.deepEqual(

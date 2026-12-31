@@ -985,11 +985,18 @@ export class ProductProjection {
     if (!Number.isFinite(seededContextWindow.usedTokens) || seededContextWindow.usedTokens <= 0) {
       return;
     }
+    // 累计消耗只增不减：迟到/较小的冷恢复种子不得覆盖实时事件已恢复的更大累计。
     const cumulative = {
-      inputTokens: seed.cumulative?.inputTokens ?? current.cumulative.inputTokens,
-      outputTokens: seed.cumulative?.outputTokens ?? current.cumulative.outputTokens,
-      cacheReadTokens: seed.cumulative?.cacheReadTokens ?? current.cumulative.cacheReadTokens,
-      cacheWriteTokens: seed.cumulative?.cacheWriteTokens ?? current.cumulative.cacheWriteTokens,
+      inputTokens: Math.max(current.cumulative.inputTokens, seed.cumulative?.inputTokens ?? 0),
+      outputTokens: Math.max(current.cumulative.outputTokens, seed.cumulative?.outputTokens ?? 0),
+      cacheReadTokens: Math.max(
+        current.cumulative.cacheReadTokens,
+        seed.cumulative?.cacheReadTokens ?? 0,
+      ),
+      cacheWriteTokens: Math.max(
+        current.cumulative.cacheWriteTokens,
+        seed.cumulative?.cacheWriteTokens ?? 0,
+      ),
     };
     // 字段级合并（见 docs/specs/context-usage-stale-display.md）：事件重放可能已恢复
     // 用量水位、但缺缓存/明细字段，整体提前返回会阻止缺失字段补齐。实时事件权威值

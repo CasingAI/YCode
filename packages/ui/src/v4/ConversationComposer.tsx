@@ -76,6 +76,10 @@ import {
 } from "@/ChatMediaAttachmentPreviewDialog.js";
 import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
 import { ChatPromptEditor } from "@/prompt-editor/ChatPromptEditor.js";
+import {
+  ComposerSessionUsageSummary,
+  resolveComposerSessionUsageSummary,
+} from "@/v4/composer/ComposerSessionUsageSummary.js";
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { advanceComposerDraftRevision } from "@/v4/composer/composerDraftRevision.js";
@@ -2219,6 +2223,13 @@ function ConversationComposerImpl({
   // 避免每个 token 批次都重建 Tooltip/Select 子树。
   const composerUsage = snapshot?.usage ?? null;
   const composerPhase = snapshot?.control.phase ?? null;
+  const composerSessionUsage = useMemo(
+    () =>
+      resolveComposerSessionUsageSummary(composerUsage) ? (
+        <ComposerSessionUsageSummary usage={composerUsage} />
+      ) : null,
+    [composerUsage],
+  );
   const handleSelectModelTrace = useCallback(
     (nextProvider: string, nextModel: string, sourceModel: ModelSelectionSource | null) =>
       runUserAction({
@@ -2495,6 +2506,7 @@ function ConversationComposerImpl({
           onCommandMentionChange={onCommandMentionChange}
           enableMentionPanel
           leadingActions={leadingActionsNode}
+          toolbarSummary={composerSessionUsage}
           submitControl={submitControlNode}
           className="p-0"
           onChange={handleEditorChange}

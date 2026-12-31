@@ -1248,10 +1248,15 @@ export async function sessionSnapshotDerivedFacts(
   // contextCacheUsageFromMessages 同迭代序（稳定序正序累计、尾部候选从尾向前）。
   let contextUsageCandidate: SessionSnapshotDerivedFacts["contextUsageCandidate"];
   let cacheUsage: SessionSnapshotDerivedFacts["cacheUsage"];
+  let cumulativeUsage: SessionSnapshotDerivedFacts["cumulativeUsage"];
   {
     let inputTokens = 0;
     let cacheReadTokens = 0;
     let cacheWriteTokens = 0;
+    let cumulativeInputTokens = 0;
+    let cumulativeOutputTokens = 0;
+    let cumulativeCacheReadTokens = 0;
+    let cumulativeCacheWriteTokens = 0;
     let requestCount = 0;
     let latestInputTokens = 0;
     let latestCacheReadTokens = 0;
@@ -1262,8 +1267,13 @@ export async function sessionSnapshotDerivedFacts(
       const cache = asRecord(tokens.cache) ?? {};
       // 与 contextCacheUsageFromMessages 同口径：非负整数才计入，非整数/负数记 0。
       const input = snapshotNonNegativeInteger(tokens.input) ?? 0;
+      const output = snapshotNonNegativeInteger(tokens.output) ?? 0;
       const read = snapshotNonNegativeInteger(cache.read) ?? 0;
       const write = snapshotNonNegativeInteger(cache.write) ?? 0;
+      cumulativeInputTokens += input;
+      cumulativeOutputTokens += output;
+      cumulativeCacheReadTokens += read;
+      cumulativeCacheWriteTokens += write;
       if (input <= 0 && read <= 0 && write <= 0) continue;
       requestCount += 1;
       inputTokens += input;
@@ -1282,6 +1292,19 @@ export async function sessionSnapshotDerivedFacts(
         latestInputTokens,
         latestCacheReadTokens,
         latestCacheWriteTokens,
+      };
+    }
+    if (
+      cumulativeInputTokens > 0 ||
+      cumulativeOutputTokens > 0 ||
+      cumulativeCacheReadTokens > 0 ||
+      cumulativeCacheWriteTokens > 0
+    ) {
+      cumulativeUsage = {
+        inputTokens: cumulativeInputTokens,
+        outputTokens: cumulativeOutputTokens,
+        cacheReadTokens: cumulativeCacheReadTokens,
+        cacheWriteTokens: cumulativeCacheWriteTokens,
       };
     }
     for (let index = orderedMessageRows.length - 1; index >= 0; index -= 1) {
@@ -1383,6 +1406,7 @@ export async function sessionSnapshotDerivedFacts(
     ...(firstUserMessage ? { firstUserMessage } : {}),
     ...(contextUsageCandidate ? { contextUsageCandidate } : {}),
     ...(cacheUsage ? { cacheUsage } : {}),
+    ...(cumulativeUsage ? { cumulativeUsage } : {}),
     goalAssistantRows,
     todoWriteRows,
     rewindAckMessageIds,
