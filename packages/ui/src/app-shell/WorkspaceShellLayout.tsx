@@ -114,7 +114,10 @@ import { shouldOpenAssistantHtmlInBrowser } from "@/lib/assistantPreviewCards.js
 import { setWorkspaceSidebarResizeActive } from "@/lib/workspaceSidebarResizeState.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
 import type { MessageSessionCitationTarget } from "@/components/ai-elements/message.js";
-import { resolveSessionCitationWorkspace } from "@/lib/sessionCitationWorkspace.js";
+import {
+  collectSessionCitationWorkspaceCandidates,
+  resolveSessionCitationWorkspace,
+} from "@/lib/sessionCitationWorkspace.js";
 import { citationJumpText } from "@/command-center/aiSearchAnswerContent.js";
 import { runWebNavigation } from "@/lib/webNavigationGuard.js";
 import {
@@ -135,6 +138,7 @@ import {
 } from "@/workspace-file-tree/model.js";
 import type { WorkspaceShellLayoutProps } from "@/app-shell/types.js";
 import { useTabStoreApi } from "@/store/TabStoreProvider.js";
+import { useTaskQueryCacheStore } from "@/store/taskQueryCacheStore.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import type { ComposerMentionPrefill } from "@/store/zcodeSessionStoreTypes.js";
 
@@ -1672,11 +1676,13 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayoutComponent(
       const workspaceState = useZCodeSessionStore
         .getState()
         .getWorkspaceState(workspaceAbsPath, workspaceIdentity);
-      const candidates: Array<{
-        taskId: string;
-        workspacePath: string;
-        workspaceIdentity?: string;
-      }> = workspaceState.taskListCache ?? [];
+      // 旧 taskListCache 在 V4 任务迁移后常为空；已加载的跨工作区任务只在全局任务查询缓存里，
+      // 两处合并作为候选，才能把其他工作区的引用跳到所属工作区。
+      const candidates = collectSessionCitationWorkspaceCandidates({
+        legacyTasks: workspaceState.taskListCache,
+        legacyWorkspacePath: workspaceAbsPath,
+        taskMetaByEntityKey: useTaskQueryCacheStore.getState().taskMetaByEntityKey,
+      });
       const resolved = resolveSessionCitationWorkspace(candidates, sessionId, {
         workspacePath: workspaceAbsPath,
         ...(workspaceIdentity ? { workspaceIdentity } : {}),

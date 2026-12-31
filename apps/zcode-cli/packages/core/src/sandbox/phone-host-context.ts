@@ -198,7 +198,17 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
   function busyOwnerLabel(reply: PhoneControlReply): string {
     const owner = asRecord(reply.owner);
     const ownerClient = typeof owner?.client === "string" ? owner.client : undefined;
-    return ownerClient && ownerClient.length > 0 ? ownerClient : "其他客户端";
+    if (!ownerClient || ownerClient.length === 0) return "其他客户端";
+    // 其他 AI 会话的 client 形如 sandbox-<sessionId>：写成会话引用链接，用户点击可跳到占用会话。
+    // 桌面端等其他控制方保留原 client 标识，不生成无法定位的链接。
+    const sandboxPrefix = "sandbox-";
+    if (ownerClient.startsWith(sandboxPrefix)) {
+      const ownerSessionId = ownerClient.slice(sandboxPrefix.length);
+      if (/^sess_[^\s/?#]+$/.test(ownerSessionId)) {
+        return `[${ownerSessionId}](ycode://session/open?sessionId=${encodeURIComponent(ownerSessionId)})`;
+      }
+    }
+    return ownerClient;
   }
 
   function replyError(reply: PhoneControlReply, command: string): SandboxHostError {

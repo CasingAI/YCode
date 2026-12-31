@@ -100,7 +100,7 @@ You cannot tap by raw coordinates. First obtain a handle with `movePointer(x, y)
 
 ## Control lease and lifecycle
 
-- Control is exclusive. While another client (for example the desktop panel) holds a live lease, `new Phone(hash)` and actions fail with a busy error that names the owner. Ask the user to release control in the desktop Phone Connect panel, or wait for the lease to expire.
+- Control is exclusive. While another client (for example the desktop panel) holds a live lease, `new Phone(hash)` and actions fail with a busy error that names the owner. Ask the user to release control in the desktop Phone Connect panel, or wait for the lease to expire. If the busy error names the owner as a Markdown link like `[sess_…](ycode://session/open?sessionId=sess_…)`, the owner is another AI session: copy that link unchanged into your reply (not inside backticks or a code block) so the user can click it to open that session.
 - A 10-second heartbeat keeps the session's lease fresh while it is open.
 - Call `await phone.stop()` when finished. Instance destruction, reset, and session close also release the lease automatically. Old handles and tokens stop working after release.
 

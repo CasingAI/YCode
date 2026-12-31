@@ -38,7 +38,10 @@ import {
   navigateTaskFindSelection,
 } from "@/quickpick/taskFindNavigationState.js";
 import { useSessionCitationDeepLinkStore } from "@/store/sessionCitationDeepLinkStore.js";
-import { resolveSessionCitationWorkspace } from "@/lib/sessionCitationWorkspace.js";
+import {
+  collectSessionCitationWorkspaceCandidates,
+  resolveSessionCitationWorkspace,
+} from "@/lib/sessionCitationWorkspace.js";
 import { citationJumpText } from "@/command-center/aiSearchAnswerContent.js";
 import { createQuickPickCommands } from "@/quickpick/quickPickCommands.js";
 import { CommandCenterDialog } from "@/command-center/CommandCenterDialog.js";
@@ -1031,20 +1034,19 @@ export function App({
     const trimmedId = sessionId.trim();
     if (!trimmedId) return;
     const store = useZCodeSessionStore.getState();
-    const candidates: Array<{
-      taskId: string;
-      workspacePath: string;
-      workspaceIdentity?: string;
-    }> = [];
-    for (const [workspacePath, workspaceState] of Object.entries(store.workspaces)) {
-      for (const task of workspaceState.taskListCache ?? []) {
-        candidates.push({
+    const legacyTasks = Object.entries(store.workspaces).flatMap(
+      ([workspacePath, workspaceState]) =>
+        (workspaceState.taskListCache ?? []).map((task) => ({
           taskId: task.taskId,
           workspacePath: task.workspacePath ?? workspacePath,
           ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
-        });
-      }
-    }
+        })),
+    );
+    // V4 已把任务列表收口到全局任务查询缓存；只扫旧 taskListCache 会漏掉其他工作区的会话。
+    const candidates = collectSessionCitationWorkspaceCandidates({
+      legacyTasks,
+      taskMetaByEntityKey: useTaskQueryCacheStore.getState().taskMetaByEntityKey,
+    });
     const resolved = resolveSessionCitationWorkspace(candidates, trimmedId, {
       workspacePath: workspaceAbsPath,
       ...(workspaceIdentity ? { workspaceIdentity } : {}),

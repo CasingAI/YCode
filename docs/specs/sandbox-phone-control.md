@@ -48,7 +48,7 @@
   - 设备哈希不存在（从未发现也未记住）→ 拒绝，错误提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；
   - 记住的设备确认连不上（`status` 为 offline 或 daemon 回复 `device offline`）→ 拒绝，错误提示手机已离线（`PHONE_DEVICE_OFFLINE`），不要自动重试唤醒；
   - 目标为 standby → daemon 在 `mirror-start` 时显式唤醒手机并建立投屏；唤醒被配套软件拒绝时拒绝并提示唤醒失败（`PHONE_WAKE_FAILED`），不自动反复重试；
-  - 手机正被其他客户端持有未过期的控制权 → 拒绝，错误提示已被其他客户端控制、需先在桌面手机互联面板释放控制权；
+  - 手机正被其他客户端持有未过期的控制权 → 拒绝，错误提示已被其他客户端控制、需先在桌面手机互联面板释放控制权。占用方为其他 AI 会话（`client` 形如 `sandbox-<sessionId>`）时，错误文案把占用方写成会话引用链接 `[<sessionId>](ycode://session/open?sessionId=<sessionId>)`（按 [`assistant-session-citation.md`](./assistant-session-citation.md) 契约），模型转述时原样保留该 Markdown 链接即可让用户点开对应会话；其他占用方（如 `desktop-host`）仍原样显示 client 标识。`mirror-start` 的 busy 与动作/通知清除的 busy 同一口径；
   - 成功获取控制权后才可调用实例方法。
 - 实例方法（全部返回 Promise）：
   - `movePointer(x, y)` → `{ image, position }`。`position` 是不透明字符串句柄（32 位小写 hex），不暴露坐标；`image` 是带指针叠层的当前画面。
@@ -165,7 +165,7 @@ sequenceDiagram
 ## 验收场景
 
 1. **设备列表**：`devices()` 返回 `[{hash, name, status}]`，不含 `did`；daemon 重启且手机熄屏不广播 mDNS 时仍返回记住的手机，`status` 为 `standby` 而不是消失；确认连不上时返回 `offline`；查询不触发唤醒；daemon 未运行且无法自动拉起时抛错并提示先在桌面端启动手机互联。
-2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；`offline` 设备拒绝并提示手机已离线（`PHONE_DEVICE_OFFLINE`）；`standby` 设备经 daemon 显式唤醒成功后获取控制权，唤醒被拒报 `PHONE_WAKE_FAILED`；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；成功后停止。
+2. **构造与拒绝**：`await new Phone(unknownHash)` 拒绝并提示设备未找到（`PHONE_DEVICE_NOT_FOUND`）；`offline` 设备拒绝并提示手机已离线（`PHONE_DEVICE_OFFLINE`）；`standby` 设备经 daemon 显式唤醒成功后获取控制权，唤醒被拒报 `PHONE_WAKE_FAILED`；目标手机被其他客户端占用时 `await new Phone(hash)` 拒绝并提示被其他客户端控制/桌面面板持有控制权；占用方为其他 AI 会话时提示含该会话的 ycode 会话引用链接（可在正文中点开跳转），占用方为 `desktop-host` 等客户端时保留原标识文本；成功后停止。
 3. **指针两步**：`const { image, position } = await phone.movePointer(x, y)` 得到的 `position` 是 32 位 hex；`await phone.clickPointer(position)` 的 daemon 命令顺序为 `status → input(tap) → capture(barrier_90k, pointer:true)`，`capture` 带 `input` 回复的屏障。
 3a. **参数上界**：`longPressPointer`/`swipe` 的 `ms > 2000` 在 guest 与宿主两侧都被拒（`PHONE_INVALID_ARGUMENT`），不会发到 daemon；daemon 解码层同样拒绝。
 3b. **open/dispose 竞态**：`open(hash)` 等待 `mirror-start` 期间 `dispose()`：`open` 结束前必须释放可能获得的租约，之后不再有心跳续租，本地不保留可用租约。

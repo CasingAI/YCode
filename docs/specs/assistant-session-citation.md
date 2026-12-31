@@ -163,6 +163,7 @@
   来源跳转一致；打开后会话内搜索框自动填入该片段。
 - 目标工作区按 sessionId 反查已加载会话索引
   （`packages/ui/src/lib/sessionCitationWorkspace.ts`，同 authority 优先）；
+  候选合并旧 `taskListCache` 与 V4 全局任务查询缓存（`taskMetaByEntityKey`）中已加载的任务，
   反查不到回退当前工作区。
 - 能搜到就能跳：不限制跨工作区，跨区时补开 tab。
 - 定位按原文文本匹配（`conversationFindIndex` / `useConversationTimelineFind`），

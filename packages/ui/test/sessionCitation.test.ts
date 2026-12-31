@@ -12,7 +12,10 @@ import {
   projectZCodeSessionCitations,
   stripLegacyZCodeSessionCitationDirectives,
 } from "../src/lib/zcodeSessionCitation.js";
-import { resolveSessionCitationWorkspace } from "../src/lib/sessionCitationWorkspace.js";
+import {
+  collectSessionCitationWorkspaceCandidates,
+  resolveSessionCitationWorkspace,
+} from "../src/lib/sessionCitationWorkspace.js";
 
 test("抽取：只收闭合 ycode 链接，非法 session 与代码块内丢掉", () => {
   const citations = extractZCodeSessionCitationLinks(
@@ -232,4 +235,27 @@ test("反查：优先同工作区，否则首条，找不到 null", () => {
   // 找不到 null；空 id null。
   assert.equal(resolveSessionCitationWorkspace(items, "sess_x"), null);
   assert.equal(resolveSessionCitationWorkspace(items, "  "), null);
+});
+
+test("反查候选：合并旧缓存与 V4 全局任务缓存，跨工作区仍可定位", () => {
+  const candidates = collectSessionCitationWorkspaceCandidates({
+    legacyTasks: [{ taskId: "sess_legacy", workspacePath: "/w1" }],
+    legacyWorkspacePath: "/w1",
+    taskMetaByEntityKey: {
+      "/w1::sess_legacy": { taskId: "sess_legacy", workspacePath: "/w1" },
+      "/w2::sess_owner": {
+        taskId: "sess_owner",
+        workspacePath: "/w2",
+        workspaceIdentity: "remote-2",
+      },
+    },
+  });
+  assert.deepEqual(
+    resolveSessionCitationWorkspace(candidates, "sess_owner", { workspacePath: "/w1" }),
+    { workspacePath: "/w2", workspaceIdentity: "remote-2" },
+  );
+  assert.deepEqual(
+    resolveSessionCitationWorkspace(candidates, "sess_legacy", { workspacePath: "/w1" }),
+    { workspacePath: "/w1" },
+  );
 });

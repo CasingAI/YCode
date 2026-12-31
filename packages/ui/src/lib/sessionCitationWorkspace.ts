@@ -14,6 +14,42 @@ export interface SessionCitationWorkspaceCandidate {
   workspaceIdentity?: string;
 }
 
+export interface SessionCitationTaskMetaLike {
+  taskId: string;
+  workspacePath?: string;
+  workspaceIdentity?: string;
+}
+
+/**
+ * 合并旧 taskListCache 与 V4 全局任务查询缓存作为反查候选。
+ * V4 任务列表迁移后旧缓存常为空，只扫旧缓存会漏掉其他工作区的已加载会话。
+ */
+export function collectSessionCitationWorkspaceCandidates(params: {
+  legacyTasks?: readonly SessionCitationTaskMetaLike[] | null;
+  legacyWorkspacePath?: string;
+  taskMetaByEntityKey?: Readonly<Record<string, SessionCitationTaskMetaLike>>;
+}): SessionCitationWorkspaceCandidate[] {
+  const candidates: SessionCitationWorkspaceCandidate[] = [];
+  for (const task of params.legacyTasks ?? []) {
+    const workspacePath = task.workspacePath ?? params.legacyWorkspacePath;
+    if (!workspacePath) continue;
+    candidates.push({
+      taskId: task.taskId,
+      workspacePath,
+      ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+    });
+  }
+  for (const task of Object.values(params.taskMetaByEntityKey ?? {})) {
+    if (!task.workspacePath) continue;
+    candidates.push({
+      taskId: task.taskId,
+      workspacePath: task.workspacePath,
+      ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+    });
+  }
+  return candidates;
+}
+
 /**
  * 从已加载的会话索引 items 里找 sessionId 所属的工作区。
  * 同一 sessionId 在多个 authority 下重复时优先返回与当前工作区同 key 的那条；

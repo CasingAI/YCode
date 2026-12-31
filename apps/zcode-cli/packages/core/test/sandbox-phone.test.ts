@@ -423,11 +423,15 @@ test("SandboxPhoneHost：open 获取租约、busy 拒绝、心跳刷新、stop �
     assert.equal(start?.peer, "did:ab12cd34");
     assert.equal(start?.client, `sandbox-${sessionA}`);
 
-    // 另一会话拿同一台手机：daemon busy → 明确归属错误，不产生本地租约。
+    // 另一会话拿同一台手机：daemon busy → 明确归属错误（占用会话写成可点会话引用链接），不产生本地租约。
     await assert.rejects(hostB.open("0123456789abcdef"), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.equal((error as { code?: string }).code, "PHONE_BUSY");
-      assert.match(error.message, /其他客户端/);
+      assert.ok(
+        error.message.includes(`[${sessionA}](ycode://session/open?sessionId=${sessionA})`),
+        error.message,
+      );
+      assert.ok(!error.message.includes(`sandbox-${sessionA}`), error.message);
       return true;
     });
     await assert.rejects(hostB.open("ffffffffffffffff"), (error: unknown) => {
@@ -754,6 +758,31 @@ test("SandboxPhoneHost：busy 外部占用与等待分辨率超时错误明确",
     assert.equal(busyDaemon.owner, undefined);
   } finally {
     busyHost.dispose();
+  }
+
+  // 占用方是其他 AI 会话：文案写成会话引用链接，用户可点击跳到占用会话。
+  const ownerSessionId = "sess_26891eef-90bd-4af8-ab29-59145cad81f1";
+  const sessionBusyDaemon = createFakePhoneDaemon({
+    busyOwner: `sandbox-${ownerSessionId}`,
+  });
+  const sessionBusyHost = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_busy_ai"),
+    sendCommand: sessionBusyDaemon.sendCommand,
+  });
+  try {
+    await assert.rejects(sessionBusyHost.open("0123456789abcdef"), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_BUSY");
+      assert.ok(
+        (error as Error).message.includes(
+          `[${ownerSessionId}](ycode://session/open?sessionId=${ownerSessionId})`,
+        ),
+        (error as Error).message,
+      );
+      assert.ok(!(error as Error).message.includes(`sandbox-${ownerSessionId}`));
+      return true;
+    });
+  } finally {
+    sessionBusyHost.dispose();
   }
 
   const zeroDaemon = createFakePhoneDaemon({ width: 0, height: 0 });
