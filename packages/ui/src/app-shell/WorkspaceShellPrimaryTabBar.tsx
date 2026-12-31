@@ -22,7 +22,8 @@ export function workspaceShellPrimaryTabTriggerClassName(params: {
     // 只留图标时收掉与文字的间距，五格更匀。
     "@max-[360px]/shell-primary-tab:gap-0",
     params.selected
-      ? "bg-card-selected text-foreground"
+      ? // 选中底色必须用半透明选中层：bg-card-selected 在 Zai 主题里等于外壳底色，深色下完全不可见。
+        "bg-selected font-medium text-foreground"
       : "text-foreground-subtle hover:bg-surface-hover hover:text-foreground",
     params.disabled && "pointer-events-none opacity-40",
     // 远控开启态必须压过未选中的 subtle 字色：这是侧栏里唯一的远控还开着信号。
