@@ -15,6 +15,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { presentJsonResultText, type JsonResultPresentation } from "@/lib/jsonResultText.js";
 import { ToolLayout } from "@/ToolCallBlocks/ToolLayout.js";
 import { ToolSnapshotFieldNotice } from "@/ToolCallBlocks/ToolSnapshotFieldNotice.js";
 import type { ToolCallBlockRenderContext } from "@/ToolCallBlocks/shared.js";
@@ -33,24 +34,13 @@ const COLLAPSIBLE_CODE_LAYOUT_STYLE = {
   contentVisibility: "visible",
 } as const;
 
-function looksLikeJson(value: string): boolean {
-  const trimmed = value.trim();
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return false;
-  try {
-    JSON.parse(trimmed);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isCompactResult(value: string): boolean {
+function isCompactResult(value: string, presentation: JsonResultPresentation): boolean {
   const trimmed = value.trim();
   return (
     trimmed.length > 0 &&
     trimmed.length <= COMPACT_RESULT_MAX_LENGTH &&
     !trimmed.includes("\n") &&
-    !looksLikeJson(trimmed)
+    presentation.kind !== "json"
   );
 }
 
@@ -200,8 +190,10 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
     </span>
   ) : undefined;
   const handleLoadFullToolCallFields = context.onLoadFullToolCallFields;
-  const renderContent = useCallback(
-    () => (
+  const renderContent = useCallback(() => {
+    // 只在展开渲染路径识别 JSON，折叠态不解析、不消耗缓存。
+    const resultPresentation = resultText ? presentJsonResultText(resultText) : undefined;
+    return (
       // MCP 详情之前先展示 description 和参数，用户展开后仍像 API 调试器。
       // 参考 BUA，把结果作为一级内容；调用元数据收进透明的二级折叠区。
       <div className="mb-2 space-y-3 py-1" data-testid="mcp-expanded-content">
@@ -215,14 +207,14 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
               {visibleError}
             </p>
           </section>
-        ) : resultText && isCompactResult(resultText) ? (
+        ) : resultText && resultPresentation && isCompactResult(resultText, resultPresentation) ? (
           <p
             className="break-words rounded-xl border border-border bg-card px-3 py-2 text-ui-base text-foreground-subtle"
             data-testid="mcp-result-surface"
           >
             {resultText.trim()}
           </p>
-        ) : resultText ? (
+        ) : resultText && resultPresentation ? (
           <div
             className="max-h-72 overflow-auto rounded-xl border border-border bg-card"
             data-testid="mcp-result-surface"
@@ -230,9 +222,9 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
             <CodeBlock
               appTheme={context.theme}
               className="bg-card"
-              code={resultText}
-              enableSyntaxHighlighting={looksLikeJson(resultText)}
-              language={looksLikeJson(resultText) ? "json" : "log"}
+              code={resultPresentation.text}
+              enableSyntaxHighlighting={resultPresentation.kind === "json"}
+              language={resultPresentation.kind === "json" ? "json" : "log"}
               renderMermaid={false}
               style={COLLAPSIBLE_CODE_LAYOUT_STYLE}
               wrapLongLines
@@ -314,24 +306,23 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
           }
         />
       </div>
-    ),
-    [
-      callDetailsLabel,
-      copyResultLabel,
-      context,
-      descriptionLabel,
-      handleLoadFullToolCallFields,
-      hasCallDetails,
-      hasPrimaryResult,
-      parametersLabel,
-      presentation?.description,
-      resultLabel,
-      resultText,
-      toolCall,
-      visibleError,
-      wrapLinesLabel,
-    ],
-  );
+    );
+  }, [
+    callDetailsLabel,
+    copyResultLabel,
+    context,
+    descriptionLabel,
+    handleLoadFullToolCallFields,
+    hasCallDetails,
+    hasPrimaryResult,
+    parametersLabel,
+    presentation?.description,
+    resultLabel,
+    resultText,
+    toolCall,
+    visibleError,
+    wrapLinesLabel,
+  ]);
 
   if (!presentation) return null;
 

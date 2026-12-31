@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/collapsible.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { cuaAppKeyToIconRequest } from "@/lib/cuaAppIconRequest.js";
+import { presentJsonResultText, type JsonResultPresentation } from "@/lib/jsonResultText.js";
 import { buildNodeReplDisplayModel, type NodeReplDisplayModel } from "@/lib/nodeReplToolDisplay.js";
 import { CuaAppSummaryIcon } from "@/ToolCallBlocks/renderers/cuaAppSummaryIcon.js";
 import { ToolSnapshotFieldNotice } from "@/ToolCallBlocks/ToolSnapshotFieldNotice.js";
@@ -35,27 +36,13 @@ const COLLAPSIBLE_CODE_LAYOUT_STYLE = {
 } as const;
 const COMPACT_RESULT_MAX_LENGTH = 160;
 
-function looksLikeJson(value: string): boolean {
-  const trimmed = value.trim();
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) {
-    return false;
-  }
-
-  try {
-    JSON.parse(trimmed);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isCompactResult(value: string): boolean {
+function isCompactResult(value: string, presentation: JsonResultPresentation): boolean {
   const trimmed = value.trim();
   return (
     trimmed.length > 0 &&
     trimmed.length <= COMPACT_RESULT_MAX_LENGTH &&
     !trimmed.includes("\n") &&
-    !looksLikeJson(trimmed)
+    presentation.kind !== "json"
   );
 }
 
@@ -229,8 +216,12 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
     ),
     [summary.detail, summary.status, summary.title],
   );
-  const renderContent = useCallback(
-    () => (
+  const renderContent = useCallback(() => {
+    // 只在展开渲染路径识别 JSON，折叠态不解析、不消耗缓存。
+    const resultPresentation = model.resultText
+      ? presentJsonResultText(model.resultText)
+      : undefined;
+    return (
       // ToolLayout 已提供展开间距，Node REPL 再叠加横向 padding 会让 BUA
       // 结果相对摘要行二次缩进，在窄屏消息流里尤其突兀。
       <div className="mb-2 space-y-3 py-1" data-testid="node-repl-expanded-content">
@@ -241,7 +232,9 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
               {visibleError}
             </p>
           </section>
-        ) : model.resultText && isCompactResult(model.resultText) ? (
+        ) : model.resultText &&
+          resultPresentation &&
+          isCompactResult(model.resultText, resultPresentation) ? (
           // BUA 常返回 done、标题或 URL 等短结果，完整代码块的标题栏、边框和
           // 操作按钮会让内容重量远大于信息本身；短结果按普通次级正文展示。
           <p
@@ -250,18 +243,18 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
           >
             {model.resultText.trim()}
           </p>
-        ) : model.resultText ? (
+        ) : model.resultText && resultPresentation ? (
           <div
             className="max-h-72 overflow-auto rounded-xl border border-border bg-card"
             data-testid="node-repl-result-surface"
           >
             <FriendlyCodeBlock
               cardSurface
-              code={model.resultText}
+              code={resultPresentation.text}
               copyLabel={copyResultLabel}
               eagerLayout
               label={resultLabel}
-              language={looksLikeJson(model.resultText) ? "json" : "log"}
+              language={resultPresentation.kind === "json" ? "json" : "log"}
               wrapLabel={wrapLinesLabel}
             />
           </div>
@@ -349,26 +342,25 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
           </Collapsible>
         ) : null}
       </div>
-    ),
-    [
-      context.isRunning,
-      context.onOpenCodeViewer,
-      copyDetailsLabel,
-      copyResultLabel,
-      detailContentLabel,
-      detailsLabel,
-      formatMessage,
-      fullResultLabel,
-      hasTechnicalDetails,
-      model,
-      noResultLabel,
-      resultImageLabel,
-      resultLabel,
-      technicalDetailsLabel,
-      visibleError,
-      wrapLinesLabel,
-    ],
-  );
+    );
+  }, [
+    context.isRunning,
+    context.onOpenCodeViewer,
+    copyDetailsLabel,
+    copyResultLabel,
+    detailContentLabel,
+    detailsLabel,
+    formatMessage,
+    fullResultLabel,
+    hasTechnicalDetails,
+    model,
+    noResultLabel,
+    resultImageLabel,
+    resultLabel,
+    technicalDetailsLabel,
+    visibleError,
+    wrapLinesLabel,
+  ]);
 
   if (model.displaySource === "browser_turn_end") {
     return <NodeReplImageGrid images={model.images} resultImageLabel={resultImageLabel} />;

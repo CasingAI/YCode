@@ -34,7 +34,7 @@
 
 - **模型通道零改动**：handler、Output schema、`formatModelContent` 文本投影保持原样；display 载荷只挂 `completedToolPartMetadata.display`，由渲染层消费。
 - **折叠行只显示必填说明**：模型传入的 `description`（一句话说明）是折叠行的唯一主体，渲染器直接从 `toolCall.input` 读（Bash 卡同款 `getExecuteDescription` 惯例），不经 display 载荷转手、不解析文本投影。display 载荷只带状态与后台 ID。
-- **展开态**：源码/路径 + 输出（return 文本 + console），渲染 wire 上已有的 `output.text`（即模型读到的同一段文本），不再 raw JSON 转储。后台态显示“已在后台”（带 task ID），不把代码当摘要。
+- **展开态**：源码/路径 + 输出（return 文本 + console），渲染 wire 上已有的 `output.text`（即模型读到的同一段文本），不再 raw JSON 转储。输出中的 JSON 对象/数组按 [`tool-result-json-presentation.md`](./tool-result-json-presentation.md) 格式化展示。后台态显示“已在后台”（带 task ID），不把代码当摘要。
 - **耗时**：折叠行尾部接与终端行同一套耗时段（运行中「持续了 N 秒」、结束定格「耗时 N 秒」），推导与措辞共用，口径见 [`tool-call-duration.md`](./tool-call-duration.md)；后台态不显示秒数——那个数字只是移交前的前台段，且摘要已换成「已在后台」。
 - **纯只读**：卡上无按钮、无跳转；只保留工具卡框架自带的展开/收起与失败状态。
 - **降级**：display 缺席时折叠行只剩 kindLabel（有输入兜底时显示 description），展开态仍显示文本投影；不出 raw JSON、不报错。

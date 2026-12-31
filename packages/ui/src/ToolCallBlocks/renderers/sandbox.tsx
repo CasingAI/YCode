@@ -2,6 +2,7 @@ import { Box } from "lucide-react";
 import { useMemo } from "react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useLiveDurationSeconds } from "@/hooks/useLiveDurationSeconds.js";
+import { presentJsonResultText } from "@/lib/jsonResultText.js";
 import { readToolResultDisplay } from "@/ToolCallBlocks/toolResultDisplay.js";
 import {
   readSandboxOutputProjection,
@@ -124,8 +125,10 @@ function SandboxTextProjection({ text }: { text: string }) {
   const projection = readSandboxOutputProjection(text);
   // 合卡：return 与 console 正文进同一个代码块（return 在上、console 在下，空一行分隔）；
   // 只有一个时只显示那个。用户侧不再看到两个拆开的块。
+  // 展开态才走到这里：JSON 对象/数组格式化成多行，其余文本保持原文。
   const combined = [projection.returnText, projection.consoleText]
-    .filter((part) => part !== undefined && part.trim().length > 0)
+    .filter((part): part is string => part !== undefined && part.trim().length > 0)
+    .map((part) => presentJsonResultText(part).text)
     .join("\n\n");
   if (combined.trim().length === 0) return null;
   return (

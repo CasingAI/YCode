@@ -177,6 +177,33 @@ test("展开 Sandbox 卡：源码在输出之前只读展示，折叠行仍只�
   assert.match(pathMarkup, /scripts\/job\.js/);
 });
 
+test("展开 Sandbox 卡：JSON 结果格式化为多行展示", () => {
+  const markup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "拉通知栏", code: "return data;" },
+    output: '<return>\n{"name":"抖音","items":[1,{"title":"你好"}]}\n</return>',
+    raw: { display: { kind: "sandbox", status: "success" } },
+    forceOpen: true,
+  });
+  const preBlocks = [...markup.matchAll(/<pre[^>]*>([\s\S]*?)<\/pre>/g)].map((m) => m[1]);
+  const resultPre = preBlocks.find((block) => block.includes("抖音"));
+  assert.ok(resultPre !== undefined);
+  // 展开态里的紧凑 JSON 被格式化成两空格缩进的多行文本。
+  assert.match(resultPre, /\n  &quot;name&quot;: &quot;抖音&quot;,/);
+  assert.match(resultPre, /\n  &quot;items&quot;: \[/);
+});
+
+test("折叠 Sandbox 卡：JSON 结果不在折叠态渲染", () => {
+  const markup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "拉通知栏", code: "return data;" },
+    output: '<return>\n{"name":"抖音","items":[1,2]}\n</return>',
+    raw: { display: { kind: "sandbox", status: "success" } },
+  });
+  assert.equal(markup.includes("抖音"), false);
+  assert.equal(markup.includes("&quot;items&quot;"), false);
+});
+
 test("展开 Sandbox 卡：return 与 console 合进同一个代码块", () => {
   const markup = renderCard(SandboxToolCallBlock, {
     toolName: "Sandbox",
