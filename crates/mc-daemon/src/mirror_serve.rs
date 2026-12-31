@@ -40,6 +40,7 @@ use crate::known_devices::{KnownDevice, KnownDevices};
 use crate::native_mirror::{
     MirrorController, MirrorInputCommand, MirrorOptions, MirrorStateEvent, PhoneApp, query_recent,
 };
+use crate::notif_client;
 use crate::raw_capture::RawCapture;
 
 /// How long a control client waits for an answer.
@@ -1881,6 +1882,20 @@ pub enum MirrorCommand {
     GetSettings,
     /// Submit a partial settings patch to the paired phone companion.
     UpdateSettings(Value),
+    /// Pull the phone's current notifications with optional AND filters.
+    ListNotifications {
+        /// Exact package name filter.
+        package: Option<String>,
+        /// Case-insensitive exact app display name filter.
+        app_name: Option<String>,
+        /// Case-insensitive substring filter over title or text.
+        content: Option<String>,
+    },
+    /// Clear one notification, one app's clearable notifications, or all.
+    ClearNotifications {
+        /// Target scope validated at decode time.
+        scope: crate::notif_client::NotifClearScope,
+    },
     /// Stop the daemon.
     Shutdown,
 }
@@ -2037,6 +2052,10 @@ impl DeviceRegistry {
 
     fn live_snapshot(&self) -> Vec<DiscoveredDevice> {
         self.live.lock().expect("discovery mutex").clone()
+    }
+
+    fn remembered_snapshot(&self) -> Vec<KnownDevice> {
+        self.known.snapshot()
     }
 
     fn resolve_live(&self, target: &str) -> Option<DiscoveredDevice> {
@@ -2666,6 +2685,63 @@ impl MirrorCommand {
                 }
                 Ok(Self::UpdateSettings(patch.clone()))
             }
+            "list-notifications" => {
+                let optional_filter = |key: &str| -> Result<Option<String>, String> {
+                    match value.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(text)) => Ok(Some(text.clone())),
+                        Some(_) => Err(format!("invalid {key}")),
+                    }
+                };
+                Ok(Self::ListNotifications {
+                    package: optional_filter("package")?,
+                    app_name: optional_filter("app_name")?,
+                    content: optional_filter("content")?,
+                })
+            }
+            "clear-notifications" => {
+                let scope = value
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing or invalid scope".to_owned())?;
+                let optional_string = |key: &str| -> Result<Option<&str>, String> {
+                    match value.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(text)) => Ok(Some(text.as_str())),
+                        Some(_) => Err(format!("invalid {key}")),
+                    }
+                };
+                let key = optional_string("key")?;
+                let package = optional_string("package")?;
+                let clear_scope = match scope {
+                    "key" => {
+                        if package.is_some() {
+                            return Err("scope key must not include package".to_owned());
+                        }
+                        let key = key
+                            .filter(|key| !key.is_empty() && key.len() <= 512)
+                            .ok_or_else(|| "missing or invalid key".to_owned())?;
+                        crate::notif_client::NotifClearScope::Key(key.to_owned())
+                    }
+                    "app" => {
+                        if key.is_some() {
+                            return Err("scope app must not include key".to_owned());
+                        }
+                        let package = package
+                            .filter(|package| valid_package_name(package))
+                            .ok_or_else(|| "missing or invalid package".to_owned())?;
+                        crate::notif_client::NotifClearScope::App(package.to_owned())
+                    }
+                    "all" => {
+                        if key.is_some() || package.is_some() {
+                            return Err("scope all must not include key or package".to_owned());
+                        }
+                        crate::notif_client::NotifClearScope::All
+                    }
+                    other => return Err(format!("unknown clear scope `{other}`")),
+                };
+                Ok(Self::ClearNotifications { scope: clear_scope })
+            }
             "apply-stream-config" => {
                 let field_u32 = |key: &str| -> Result<u32, String> {
                     value
@@ -2792,6 +2868,38 @@ impl MirrorCommand {
             Self::UpdateSettings(patch) => {
                 json!({"command": "update-settings", "patch": patch}).to_string()
             }
+            Self::ListNotifications {
+                package,
+                app_name,
+                content,
+            } => {
+                let mut body = json!({"command": "list-notifications"});
+                if let Some(package) = package {
+                    body["package"] = json!(package);
+                }
+                if let Some(app_name) = app_name {
+                    body["app_name"] = json!(app_name);
+                }
+                if let Some(content) = content {
+                    body["content"] = json!(content);
+                }
+                body.to_string()
+            }
+            Self::ClearNotifications { scope } => match scope {
+                crate::notif_client::NotifClearScope::Key(key) => {
+                    json!({"command": "clear-notifications", "scope": "key", "key": key})
+                        .to_string()
+                }
+                crate::notif_client::NotifClearScope::App(package) => json!({
+                    "command": "clear-notifications",
+                    "scope": "app",
+                    "package": package,
+                })
+                .to_string(),
+                crate::notif_client::NotifClearScope::All => {
+                    json!({"command": "clear-notifications", "scope": "all"}).to_string()
+                }
+            },
             Self::ApplyStreamConfig(config) => json!({
                 "command": "apply-stream-config",
                 "width": config.width,
@@ -3539,6 +3647,71 @@ fn handle_command(
             };
             settings_reply(result)
         }
+        MirrorCommand::ListNotifications {
+            package,
+            app_name,
+            content,
+        } => {
+            let Some(ip) = resolve_notification_phone(session_phone_ip, devices) else {
+                return notif_error_reply(notif_client::NotifError::Offline(
+                    "无法定位手机：请先连接过该手机，或让手机与电脑处在同一局域网后再试。"
+                        .to_owned(),
+                ));
+            };
+            let key = match companion::pairing_key() {
+                Ok(key) => key,
+                Err(error) => {
+                    return notif_error_reply(notif_client::NotifError::Failed(error));
+                }
+            };
+            match notif_client::list_notifications(ip, &key) {
+                Ok(value) => {
+                    let all = value
+                        .get("notifications")
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    let total = all.len();
+                    let filtered = filter_notifications(
+                        all,
+                        package.as_deref(),
+                        app_name.as_deref(),
+                        content.as_deref(),
+                    );
+                    json!({"ok": true, "notifications": filtered, "total": total})
+                }
+                Err(error) => notif_error_reply(error),
+            }
+        }
+        MirrorCommand::ClearNotifications { scope } => {
+            let session_running = session.lock().expect("session mutex").is_some();
+            if let Err(busy) = clear_notifications_lease_gate(session_running, control, client, now)
+            {
+                return busy;
+            }
+            let Some(ip) = resolve_notification_phone(session_phone_ip, devices) else {
+                return notif_error_reply(notif_client::NotifError::Offline(
+                    "无法定位手机：请先连接过该手机，或让手机与电脑处在同一局域网后再试。"
+                        .to_owned(),
+                ));
+            };
+            let key = match companion::pairing_key() {
+                Ok(key) => key,
+                Err(error) => {
+                    return notif_error_reply(notif_client::NotifError::Failed(error));
+                }
+            };
+            match notif_client::clear_notifications(ip, &key, &scope) {
+                Ok(value) => {
+                    let cleared = value.get("cleared").and_then(Value::as_u64).unwrap_or(0);
+                    let skipped = value
+                        .get("skipped")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    json!({"ok": true, "cleared": cleared, "skipped": skipped})
+                }
+                Err(error) => notif_error_reply(error),
+            }
+        }
         MirrorCommand::RecentApps => {
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
@@ -3662,6 +3835,142 @@ fn settings_reply(result: Result<Value, companion::SettingsError>) -> Value {
             json!({"ok": false, "error": "settings_failed", "message": message})
         }
     }
+}
+
+/// 通知命令定位手机时不唤醒设备，最多探测的记住设备数（按最近使用排序）。
+const NOTIF_REMEMBERED_PROBE_LIMIT: usize = 4;
+
+/// 与配套软件一致的包名合法性校验。
+fn valid_package_name(package: &str) -> bool {
+    package.len() <= 255
+        && package
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+        && package
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+}
+
+/// 按包名（精确）、应用显示名（忽略大小写精确）、内容（忽略大小写子串匹配
+/// 标题或正文）筛选通知；多条件同时满足（AND），保持手机返回的新到旧顺序。
+fn filter_notifications(
+    items: &[Value],
+    package: Option<&str>,
+    app_name: Option<&str>,
+    content: Option<&str>,
+) -> Vec<Value> {
+    let app_filter = app_name.map(str::to_lowercase);
+    let content_filter = content.map(str::to_lowercase);
+    items
+        .iter()
+        .filter(|item| {
+            if let Some(package) = package
+                && item.get("package").and_then(Value::as_str) != Some(package)
+            {
+                return false;
+            }
+            if let Some(app) = &app_filter {
+                let Some(item_app) = item.get("app_name").and_then(Value::as_str) else {
+                    return false;
+                };
+                if item_app.to_lowercase() != *app {
+                    return false;
+                }
+            }
+            if let Some(needle) = &content_filter {
+                let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                if !title.to_lowercase().contains(needle.as_str())
+                    && !text.to_lowercase().contains(needle.as_str())
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+/// 通知与清除共用的手机定位：会话手机 IP → 实时发现快照首台可用地址 →
+/// 记住设备按最近使用顺序做 TCP 可达性探测（最多 4 台，不发送唤醒）。
+fn resolve_notification_phone(
+    session_phone_ip: &Arc<Mutex<Option<IpAddr>>>,
+    devices: &DeviceRegistry,
+) -> Option<IpAddr> {
+    resolve_notification_phone_with(
+        *session_phone_ip.lock().expect("session phone mutex"),
+        devices,
+        probe_companion_port,
+    )
+}
+
+fn resolve_notification_phone_with(
+    session_ip: Option<IpAddr>,
+    devices: &DeviceRegistry,
+    probe: impl Fn(&str) -> bool,
+) -> Option<IpAddr> {
+    if let Some(ip) = session_ip {
+        return Some(ip);
+    }
+    if let Some(ip) = devices
+        .live_snapshot()
+        .iter()
+        .find_map(|device| device.ip.parse::<IpAddr>().ok())
+    {
+        return Some(ip);
+    }
+    for device in devices
+        .remembered_snapshot()
+        .into_iter()
+        .filter(|device| device.ip.parse::<IpAddr>().is_ok())
+        .take(NOTIF_REMEMBERED_PROBE_LIMIT)
+    {
+        if probe(&device.ip) {
+            return device.ip.parse::<IpAddr>().ok();
+        }
+    }
+    None
+}
+
+/// 清除通知仅在存在投屏会话时校验未过期租约 owner；无会话不校验。
+fn clear_notifications_lease_gate(
+    session_running: bool,
+    control: &Mutex<ControlState>,
+    client: Option<&str>,
+    now: u64,
+) -> Result<(), Value> {
+    if !session_running {
+        return Ok(());
+    }
+    control
+        .lock()
+        .expect("control mutex")
+        .check_owner(client, now)
+}
+
+fn notif_error_reply(error: notif_client::NotifError) -> Value {
+    use notif_client::NotifError;
+    let (code, message) = match error {
+        NotifError::Unsupported => (
+            "notif_unsupported",
+            "手机上的 YCode 互联版本过旧，请更新配套软件后再查询或清除通知。".to_owned(),
+        ),
+        NotifError::NoListener => (
+            "notif_no_listener",
+            "手机未开启通知使用权：请在「YCode 互联」中打开第 8 项「通知使用权」后重试。"
+                .to_owned(),
+        ),
+        NotifError::Offline(message) => ("offline", message),
+        NotifError::Denied(message) => ("notif_denied", message),
+        NotifError::NotFound => (
+            "not_found",
+            "该通知已不存在（可能已被清除或自行消失）。".to_owned(),
+        ),
+        NotifError::Failed(message) => ("notif_failed", message),
+    };
+    json!({"ok": false, "error": code, "message": message})
 }
 
 /// 手机单调时钟 + 250ms 稳定余量对应的 90kHz 新鲜画面屏障。
@@ -4184,6 +4493,25 @@ mod tests {
             MirrorCommand::ResetStreamConfig,
             MirrorCommand::GetSettings,
             MirrorCommand::UpdateSettings(json!({"aiTakeover.dimScreen": false})),
+            MirrorCommand::ListNotifications {
+                package: None,
+                app_name: None,
+                content: None,
+            },
+            MirrorCommand::ListNotifications {
+                package: Some("com.tencent.mm".to_owned()),
+                app_name: Some("微信".to_owned()),
+                content: Some("张三".to_owned()),
+            },
+            MirrorCommand::ClearNotifications {
+                scope: notif_client::NotifClearScope::Key("0|com.tencent.mm|1|null|1000".to_owned()),
+            },
+            MirrorCommand::ClearNotifications {
+                scope: notif_client::NotifClearScope::App("com.tencent.mm".to_owned()),
+            },
+            MirrorCommand::ClearNotifications {
+                scope: notif_client::NotifClearScope::All,
+            },
             MirrorCommand::Shutdown,
         ] {
             assert_eq!(MirrorCommand::decode(&command.encode()).unwrap(), command);
@@ -4615,6 +4943,261 @@ mod tests {
         let reply = settings_peer_and_owner(&session, &control, Some("sandbox-1"), 1_000)
             .expect_err("no session");
         assert_eq!(reply, json!({"ok": false, "error": "mirror session is not running"}));
+    }
+
+    #[test]
+    fn notification_commands_reject_invalid_input_at_decode_time() {
+        let reject = |line: &str, needle: &str| {
+            let error = MirrorCommand::decode(line).expect_err(line);
+            assert!(error.contains(needle), "unexpected error for {line}: {error}");
+        };
+        reject(
+            r#"{"command":"list-notifications","package":5}"#,
+            "package",
+        );
+        reject(
+            r#"{"command":"list-notifications","app_name":[]}"#,
+            "app_name",
+        );
+        reject(
+            r#"{"command":"list-notifications","content":{}}"#,
+            "content",
+        );
+        reject(r#"{"command":"clear-notifications"}"#, "scope");
+        reject(
+            r#"{"command":"clear-notifications","scope":"recent"}"#,
+            "unknown clear scope",
+        );
+        reject(r#"{"command":"clear-notifications","scope":"key"}"#, "key");
+        reject(
+            r#"{"command":"clear-notifications","scope":"key","key":""}"#,
+            "key",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"key","key":5}"#,
+            "key",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"key","key":"k","package":"com.foo"}"#,
+            "package",
+        );
+        let long_key = "x".repeat(513);
+        reject(
+            &json!({"command": "clear-notifications", "scope": "key", "key": long_key}).to_string(),
+            "key",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"app"}"#,
+            "package",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"app","package":"1bad"}"#,
+            "package",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"app","package":"com.foo","key":"k"}"#,
+            "key",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"all","key":"k"}"#,
+            "key",
+        );
+        reject(
+            r#"{"command":"clear-notifications","scope":"all","package":"com.foo"}"#,
+            "package",
+        );
+        assert_eq!(
+            MirrorCommand::decode(
+                r#"{"command":"list-notifications","package":null,"content":"hi"}"#
+            )
+            .unwrap(),
+            MirrorCommand::ListNotifications {
+                package: None,
+                app_name: None,
+                content: Some("hi".to_owned()),
+            }
+        );
+        assert_eq!(
+            MirrorCommand::decode(r#"{"command":"clear-notifications","scope":"all"}"#).unwrap(),
+            MirrorCommand::ClearNotifications {
+                scope: notif_client::NotifClearScope::All,
+            }
+        );
+    }
+
+    #[test]
+    fn filter_notifications_applies_and_rules_without_trimming() {
+        let items = vec![
+            json!({"package": "com.tencent.mm", "app_name": "微信", "title": "张三", "text": "晚上吃饭吗"}),
+            json!({"package": "com.tencent.mm", "app_name": "微信", "title": "群聊", "text": "Hello World"}),
+            json!({"package": "com.android.mms", "app_name": "信息", "title": "银行", "text": "验证码 1234"}),
+        ];
+        assert_eq!(filter_notifications(&items, None, None, None).len(), 3);
+        let by_package = filter_notifications(&items, Some("com.tencent.mm"), None, None);
+        assert_eq!(by_package.len(), 2);
+        let by_app = filter_notifications(&items, None, Some("微信"), None);
+        assert_eq!(by_app.len(), 2);
+        let content_title = filter_notifications(&items, None, None, Some("银行"));
+        assert_eq!(content_title.len(), 1);
+        assert_eq!(content_title[0]["package"], json!("com.android.mms"));
+        let content_text = filter_notifications(&items, None, None, Some("world"));
+        assert_eq!(content_text.len(), 1);
+        assert_eq!(content_text[0]["title"], json!("群聊"));
+        let combined = filter_notifications(
+            &items,
+            Some("com.tencent.mm"),
+            Some("微信"),
+            Some("hello"),
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0]["text"], json!("Hello World"));
+        // 空串不做裁剪：包名空串匹配不到，内容空串命中全部。
+        assert!(filter_notifications(&items, Some(""), Some(""), None).is_empty());
+        assert_eq!(filter_notifications(&items, None, None, Some("")).len(), 3);
+    }
+
+    #[test]
+    fn notif_error_reply_maps_every_variant_to_the_control_error_shape() {
+        let expected = [
+            (
+                notif_client::NotifError::Unsupported,
+                "notif_unsupported",
+                "手机上的 YCode 互联版本过旧，请更新配套软件后再查询或清除通知。",
+            ),
+            (
+                notif_client::NotifError::NoListener,
+                "notif_no_listener",
+                "手机未开启通知使用权：请在「YCode 互联」中打开第 8 项「通知使用权」后重试。",
+            ),
+            (
+                notif_client::NotifError::Offline("无法连接".to_owned()),
+                "offline",
+                "无法连接",
+            ),
+            (
+                notif_client::NotifError::Denied("密钥不匹配".to_owned()),
+                "notif_denied",
+                "密钥不匹配",
+            ),
+            (
+                notif_client::NotifError::NotFound,
+                "not_found",
+                "该通知已不存在（可能已被清除或自行消失）。",
+            ),
+            (
+                notif_client::NotifError::Failed("手机处理失败".to_owned()),
+                "notif_failed",
+                "手机处理失败",
+            ),
+        ];
+        for (error, code, message) in expected {
+            assert_eq!(
+                notif_error_reply(error),
+                json!({"ok": false, "error": code, "message": message})
+            );
+        }
+    }
+
+    #[test]
+    fn clear_notifications_lease_gate_only_checks_when_session_runs() {
+        let control = Arc::new(Mutex::new(ControlState::default()));
+        // 无投屏会话：即使他人持有租约也不拦截。
+        control
+            .lock()
+            .expect("control")
+            .acquire(Some("desktop-host"), 1_000)
+            .unwrap();
+        assert_eq!(
+            clear_notifications_lease_gate(false, &control, Some("sandbox-1"), 1_100),
+            Ok(())
+        );
+        // 有投屏会话：他人租约 busy；无租约 busy(owner=null)；owner 通过。
+        let busy = clear_notifications_lease_gate(true, &control, Some("sandbox-1"), 1_200)
+            .expect_err("other owner");
+        assert_eq!(busy["error"], json!("busy"));
+        assert_eq!(busy["owner"]["client"], json!("desktop-host"));
+        assert_eq!(
+            clear_notifications_lease_gate(true, &control, Some("desktop-host"), 1_300),
+            Ok(())
+        );
+        // 超过 TTL 后无活跃租约。
+        let expired = 1_300 + LEASE_TTL_MS + 1;
+        let no_owner = clear_notifications_lease_gate(true, &control, Some("desktop-host"), expired)
+            .expect_err("expired");
+        assert_eq!(no_owner["error"], json!("busy"));
+        assert_eq!(no_owner["owner"], Value::Null);
+        // 无活跃租约时任意 client 都被拒。
+        let fresh = 1_000_000;
+        assert!(clear_notifications_lease_gate(true, &control, None, fresh).is_err());
+        assert!(clear_notifications_lease_gate(true, &control, Some("default"), fresh).is_err());
+    }
+
+    #[test]
+    fn resolve_notification_phone_prefers_session_then_live_then_remembered_probe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = DeviceRegistry::new(dir.path().join("known-devices.json"));
+        let ip = |address: &str| address.parse::<IpAddr>().unwrap();
+
+        // 有会话手机地址时直接用，不探测也不看发现快照。
+        registry.update_live(
+            vec![DiscoveredDevice {
+                did: "ab12cd34".to_owned(),
+                name: "Xiaomi 15".to_owned(),
+                ip: "192.168.1.8".to_owned(),
+                port: 7788,
+                account_hash: None,
+            }],
+            100,
+        );
+        let probes = std::cell::RefCell::new(Vec::new());
+        let found = resolve_notification_phone_with(Some(ip("10.0.0.5")), &registry, |addr| {
+            probes.borrow_mut().push(addr.to_owned());
+            false
+        });
+        assert_eq!(found, Some(ip("10.0.0.5")));
+        assert!(probes.borrow().is_empty());
+
+        // 无会话地址时取实时发现快照的第一台可用地址。
+        let found = resolve_notification_phone_with(None, &registry, |addr| {
+            probes.borrow_mut().push(addr.to_owned());
+            false
+        });
+        assert_eq!(found, Some(ip("192.168.1.8")));
+        assert!(probes.borrow().is_empty());
+
+        // 无发现快照时按记住设备最近使用顺序探测，最多 4 台且不唤醒。
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let remembered = DeviceRegistry::new(empty_dir.path().join("known-devices.json"));
+        for index in 1..=5_u64 {
+            remembered.remember(
+                &DiscoveredDevice {
+                    did: format!("did{index}"),
+                    name: format!("Phone {index}"),
+                    ip: format!("10.0.0.{index}"),
+                    port: 7788,
+                    account_hash: None,
+                },
+                1_000 * index,
+            );
+        }
+        let probed = std::cell::RefCell::new(Vec::new());
+        let found = resolve_notification_phone_with(None, &remembered, |addr| {
+            probed.borrow_mut().push(addr.to_owned());
+            addr == "10.0.0.2"
+        });
+        assert_eq!(found, Some(ip("10.0.0.2")));
+        assert_eq!(
+            probed.borrow().as_slice(),
+            &["10.0.0.5", "10.0.0.4", "10.0.0.3", "10.0.0.2"]
+        );
+
+        let probed = std::cell::RefCell::new(Vec::new());
+        let found = resolve_notification_phone_with(None, &remembered, |addr| {
+            probed.borrow_mut().push(addr.to_owned());
+            addr == "10.0.0.1"
+        });
+        assert_eq!(found, None);
+        assert_eq!(probed.borrow().len(), NOTIF_REMEMBERED_PROBE_LIMIT);
     }
 
     #[test]

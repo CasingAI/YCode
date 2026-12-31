@@ -54,11 +54,43 @@ export interface SandboxPhoneMoveResult {
   position: string;
 }
 
+export interface SandboxPhoneNotification {
+  package: string;
+  app_name: string;
+  key: string;
+  id: number;
+  title: string;
+  text: string;
+  sub_text: string;
+  big_text: string;
+  post_time: number;
+  when: number;
+  clearable: boolean;
+}
+
+export interface SandboxPhoneNotificationsResult {
+  notifications: SandboxPhoneNotification[];
+  total: number;
+}
+
+export interface SandboxPhoneNotificationSkipped {
+  key: string;
+  package: string;
+  reason: string;
+}
+
+export interface SandboxPhoneClearNotificationsResult {
+  cleared: number;
+  skipped: SandboxPhoneNotificationSkipped[];
+}
+
 export interface SandboxPhoneHost {
   devices(): Promise<Array<{ hash: string; name: string; status: SandboxPhoneDeviceStatus }>>;
   open(hash: string): Promise<{ token: string; hash: string; name: string }>;
   action(token: string, method: string, args: unknown[]): Promise<Record<string, unknown>>;
   stop(token?: string): Promise<void>;
+  listNotifications(options?: unknown): Promise<SandboxPhoneNotificationsResult>;
+  clearNotifications(options: unknown): Promise<SandboxPhoneClearNotificationsResult>;
   dispose(): void;
 }
 
@@ -108,6 +140,11 @@ interface PointerHandle {
   expiresAt: number;
 }
 
+type NormalizedClearOptions =
+  | { scope: "key"; key: string }
+  | { scope: "app"; package: string }
+  | { scope: "all" };
+
 export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): SandboxPhoneHost {
   const client = `sandbox-${String(options.sessionId)}`;
   const sendRaw: PhoneDaemonCommandSender =
@@ -155,7 +192,10 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
   }
 
   /** guest 动作路径：服务未运行时先自动拉起，再把原命令重试一次（规格「daemon 自动拉起」）。 */
-  async function send(command: Record<string, unknown>): Promise<PhoneControlReply> {
+  async function send(
+    command: Record<string, unknown>,
+    sendOptions: { allowLeaseReset?: boolean } = {},
+  ): Promise<PhoneControlReply> {
     const attempt = async (): Promise<PhoneControlReply> => {
       try {
         return await sendRaw({ ...command, client });
@@ -186,10 +226,13 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
         // daemon 被重新拉起：旧租约在新 daemon 里必然不存在，按控制权被释放
         // 收口（规格：夺权后不自动重抢，由模型先向用户说明并确认）。
         clearLocalLease();
-        throw hostError(
-          "PHONE_NO_LEASE",
-          "手机互联服务被重新启动，原控制权已失效。不要自动重新获取控制权；请先向用户说明情况，经确认后再继续操作手机。",
-        );
+        // 通知读写本就不依赖租约；重启服务只清掉失效的本地租约，不阻断本次调用。
+        if (!sendOptions.allowLeaseReset) {
+          throw hostError(
+            "PHONE_NO_LEASE",
+            "手机互联服务被重新启动，原控制权已失效。不要自动重新获取控制权；请先向用户说明情况，经确认后再继续操作手机。",
+          );
+        }
       }
       return await attempt();
     }
@@ -817,6 +860,216 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     return { settings: readSettingsReply(reply) };
   }
 
+  // 通知读写：不依赖租约与投屏会话，不唤醒手机；参数与回复形状都在宿主侧复验。
+  function notificationReplyError(reply: PhoneControlReply, command: string): SandboxHostError {
+    if (reply.error === "busy") return replyError(reply, command);
+    const message =
+      typeof reply.message === "string" && reply.message.length > 0
+        ? reply.message
+        : typeof reply.error === "string"
+          ? reply.error
+          : "unknown error";
+    switch (reply.error) {
+      case "notif_no_listener":
+        return hostError("PHONE_NOTIF_NO_LISTENER", message);
+      case "notif_unsupported":
+        return hostError("PHONE_NOTIF_UNSUPPORTED", message);
+      case "offline":
+        return hostError("PHONE_DEVICE_OFFLINE", message);
+      case "not_found":
+        return hostError("PHONE_NOTIF_NOT_FOUND", message);
+      case "notif_denied":
+      case "notif_failed":
+        return hostError("PHONE_COMMAND_FAILED", message);
+      default:
+        return replyError(reply, command);
+    }
+  }
+
+  function requireNotificationFilterString(value: unknown, label: string): string {
+    if (typeof value !== "string" || value.length === 0) {
+      throw invalidArgumentError(`${label} 必须是非空字符串。`);
+    }
+    return value;
+  }
+
+  function validateNotificationFilters(value: unknown): {
+    package?: string;
+    appName?: string;
+    content?: string;
+  } {
+    if (value === undefined || value === null) return {};
+    if (!isPlainObject(value)) {
+      throw invalidArgumentError("通知筛选条件必须是非 null、非数组的 JSON 对象。");
+    }
+    const allowed = ["package", "appName", "content"] as const;
+    for (const key of Object.keys(value)) {
+      if (!(allowed as readonly string[]).includes(key)) {
+        throw invalidArgumentError(
+          `不支持的通知筛选字段：${key}。只允许 package、appName、content。`,
+        );
+      }
+    }
+    const filters: { package?: string; appName?: string; content?: string } = {};
+    if (Object.prototype.hasOwnProperty.call(value, "package")) {
+      filters.package = requireNotificationFilterString(value.package, "package");
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "appName")) {
+      filters.appName = requireNotificationFilterString(value.appName, "appName");
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "content")) {
+      filters.content = requireNotificationFilterString(value.content, "content");
+    }
+    return filters;
+  }
+
+  function validateClearNotificationOptions(value: unknown): NormalizedClearOptions {
+    if (!isPlainObject(value)) {
+      throw invalidArgumentError("clearNotifications 的 options 必须是非 null、非数组的 JSON 对象。");
+    }
+    const allowed = ["scope", "key", "package"] as const;
+    for (const key of Object.keys(value)) {
+      if (!(allowed as readonly string[]).includes(key)) {
+        throw invalidArgumentError(
+          `不支持的清除选项：${key}。只允许 scope、key、package。`,
+        );
+      }
+    }
+    const scope = value.scope;
+    if (scope !== "key" && scope !== "app" && scope !== "all") {
+      throw invalidArgumentError('scope 必须是 "key"、"app" 或 "all"。');
+    }
+    const hasKey = Object.prototype.hasOwnProperty.call(value, "key") && value.key !== undefined;
+    const hasPackage =
+      Object.prototype.hasOwnProperty.call(value, "package") && value.package !== undefined;
+    if (scope === "key") {
+      if (hasPackage) throw invalidArgumentError("scope 为 key 时不能同时提供 package。");
+      if (typeof value.key !== "string" || value.key.length === 0) {
+        throw invalidArgumentError("scope 为 key 时必须提供非空字符串 key。");
+      }
+      if (Buffer.byteLength(value.key, "utf8") > 512) {
+        throw invalidArgumentError("key 的 UTF-8 长度不能超过 512 字节。");
+      }
+      return { scope: "key", key: value.key };
+    }
+    if (scope === "app") {
+      if (hasKey) throw invalidArgumentError("scope 为 app 时不能同时提供 key。");
+      if (
+        typeof value.package !== "string" ||
+        !/^[A-Za-z][A-Za-z0-9_.]{0,254}$/.test(value.package)
+      ) {
+        throw invalidArgumentError("scope 为 app 时必须提供合法包名。");
+      }
+      return { scope: "app", package: value.package };
+    }
+    if (hasKey || hasPackage) {
+      throw invalidArgumentError("scope 为 all 时不能提供 key 或 package。");
+    }
+    return { scope: "all" };
+  }
+
+  function readNotificationListReply(reply: PhoneControlReply): SandboxPhoneNotificationsResult {
+    const malformed = hostError("PHONE_COMMAND_FAILED", "手机互联返回的通知列表格式不正确。");
+    const raw = reply.notifications;
+    const total = reply.total;
+    if (!Array.isArray(raw) || typeof total !== "number" || !Number.isInteger(total) || total < 0) {
+      throw malformed;
+    }
+    const notifications: SandboxPhoneNotification[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (!record) throw malformed;
+      const id = record.id;
+      const postTime = record.post_time;
+      const when = record.when;
+      if (
+        typeof record.package !== "string" ||
+        typeof record.app_name !== "string" ||
+        typeof record.key !== "string" ||
+        typeof id !== "number" ||
+        !Number.isInteger(id) ||
+        typeof record.title !== "string" ||
+        typeof record.text !== "string" ||
+        typeof record.sub_text !== "string" ||
+        typeof record.big_text !== "string" ||
+        typeof postTime !== "number" ||
+        !Number.isInteger(postTime) ||
+        typeof when !== "number" ||
+        !Number.isInteger(when) ||
+        typeof record.clearable !== "boolean"
+      ) {
+        throw malformed;
+      }
+      notifications.push({
+        package: record.package,
+        app_name: record.app_name,
+        key: record.key,
+        id,
+        title: record.title,
+        text: record.text,
+        sub_text: record.sub_text,
+        big_text: record.big_text,
+        post_time: postTime,
+        when,
+        clearable: record.clearable,
+      });
+    }
+    return { notifications, total };
+  }
+
+  function readNotificationClearReply(
+    reply: PhoneControlReply,
+  ): SandboxPhoneClearNotificationsResult {
+    const malformed = hostError("PHONE_COMMAND_FAILED", "手机互联返回的通知清除结果格式不正确。");
+    const cleared = reply.cleared;
+    const raw = reply.skipped;
+    if (
+      typeof cleared !== "number" ||
+      !Number.isInteger(cleared) ||
+      cleared < 0 ||
+      !Array.isArray(raw)
+    ) {
+      throw malformed;
+    }
+    const skipped: SandboxPhoneNotificationSkipped[] = [];
+    for (const item of raw) {
+      const record = asRecord(item);
+      if (
+        !record ||
+        typeof record.key !== "string" ||
+        typeof record.package !== "string" ||
+        typeof record.reason !== "string"
+      ) {
+        throw malformed;
+      }
+      skipped.push({ key: record.key, package: record.package, reason: record.reason });
+    }
+    return { cleared, skipped };
+  }
+
+  async function listNotifications(options?: unknown): Promise<SandboxPhoneNotificationsResult> {
+    ensureUsable();
+    const filters = validateNotificationFilters(options);
+    const command: Record<string, unknown> = { command: "list-notifications" };
+    if (filters.package !== undefined) command.package = filters.package;
+    if (filters.appName !== undefined) command.app_name = filters.appName;
+    if (filters.content !== undefined) command.content = filters.content;
+    const reply = await send(command, { allowLeaseReset: true });
+    if (!reply.ok) throw notificationReplyError(reply, "list-notifications");
+    return readNotificationListReply(reply);
+  }
+
+  async function clearNotifications(options: unknown): Promise<SandboxPhoneClearNotificationsResult> {
+    ensureUsable();
+    const parsed = validateClearNotificationOptions(options);
+    const command: Record<string, unknown> = { command: "clear-notifications", scope: parsed.scope };
+    if (parsed.scope === "key") command.key = parsed.key;
+    if (parsed.scope === "app") command.package = parsed.package;
+    const reply = await send(command, { allowLeaseReset: true });
+    if (!reply.ok) throw notificationReplyError(reply, "clear-notifications");
+    return readNotificationClearReply(reply);
+  }
+
   async function screenshot(token: unknown): Promise<Record<string, unknown>> {
     ensureUsable();
     requireLease(token);
@@ -894,6 +1147,8 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     open: async (hash: string) => open(hash),
     action: async (token: string, method: string, args: unknown[]) => action(token, method, args),
     stop: async (token?: string) => stop(token),
+    listNotifications: async (options?: unknown) => listNotifications(options),
+    clearNotifications: async (options: unknown) => clearNotifications(options),
     dispose,
   };
 }

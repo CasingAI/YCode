@@ -130,6 +130,34 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
   let streamWidth = options.streamWidth ?? 1080;
   let streamHeight = options.streamHeight ?? 2400;
   const pngBytes = options.pngBytes ?? [1, 2, 3];
+  const notifications = [
+    {
+      package: "com.tencent.mm",
+      app_name: "微信",
+      key: "0|com.tencent.mm|1|消息|1001",
+      id: 1,
+      title: "张三",
+      text: "在吗",
+      sub_text: "微信",
+      big_text: "",
+      post_time: 1_700_000_000_000,
+      when: 1_699_999_999_000,
+      clearable: true,
+    },
+    {
+      package: "com.example.music",
+      app_name: "音乐",
+      key: "0|com.example.music|2|播放中|1002",
+      id: 2,
+      title: "正在播放",
+      text: "歌曲",
+      sub_text: "",
+      big_text: "歌词内容",
+      post_time: 1_699_999_000_000,
+      when: 1_699_999_000_000,
+      clearable: false,
+    },
+  ];
   let settings: Record<string, unknown> = {
     "aiTakeover.dimScreen": true,
     "aiTakeover.screenBrightnessPercent": 0,
@@ -256,6 +284,28 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
         if (controlBusy) return controlBusy;
         settings = { ...settings, ...(command.patch as Record<string, unknown>) };
         return { ok: true, settings: { ...settings } };
+      }
+      case "list-notifications":
+        return {
+          ok: true,
+          notifications: notifications.map((item) => ({ ...item })),
+          total: notifications.length,
+        };
+      case "clear-notifications": {
+        if (command.scope === "all") {
+          return {
+            ok: true,
+            cleared: 1,
+            skipped: [
+              {
+                key: "0|com.example.music|2|播放中|1002",
+                package: "com.example.music",
+                reason: "ongoing",
+              },
+            ],
+          };
+        }
+        return { ok: true, cleared: 1, skipped: [] };
       }
       default:
         return { ok: false, error: `unknown command ${String(command.command)}` };
@@ -2002,6 +2052,451 @@ test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状�
       "aiTakeover.silenceAllSounds": true,
       "aiTakeover.soundVolumePercent": 0,
     });
+    assert.equal(daemon.owner, undefined);
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});
+
+
+test("SandboxPhoneHost：通知列表与清除不依赖租约，映射参数、后续调用与销毁语义", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_notif");
+  const client = `sandbox-${sessionId}`;
+  const host = createSandboxPhoneHost({ sessionId, sendCommand: daemon.sendCommand });
+  try {
+    // 未打开手机、没有租约时即可读取。
+    const all = await host.listNotifications();
+    assert.equal(all.total, 2);
+    assert.equal(all.notifications.length, 2);
+    assert.deepEqual(all.notifications[0], {
+      package: "com.tencent.mm",
+      app_name: "微信",
+      key: "0|com.tencent.mm|1|消息|1001",
+      id: 1,
+      title: "张三",
+      text: "在吗",
+      sub_text: "微信",
+      big_text: "",
+      post_time: 1_700_000_000_000,
+      when: 1_699_999_999_000,
+      clearable: true,
+    });
+    const listed = () =>
+      daemon.commands.filter((command) => command.command === "list-notifications");
+    assert.deepEqual(listed()[0], { command: "list-notifications", client });
+
+    const filtered = await host.listNotifications({
+      package: "com.tencent.mm",
+      appName: "微信",
+      content: "在",
+    });
+    assert.equal(filtered.total, 2);
+    assert.deepEqual(listed()[1], {
+      command: "list-notifications",
+      client,
+      package: "com.tencent.mm",
+      app_name: "微信",
+      content: "在",
+    });
+
+    // 三种清除范围映射为对应命令。
+    const clearedKey = await host.clearNotifications({
+      scope: "key",
+      key: "0|com.tencent.mm|1|消息|1001",
+    });
+    assert.deepEqual(clearedKey, { cleared: 1, skipped: [] });
+    const clearedApp = await host.clearNotifications({ scope: "app", package: "com.tencent.mm" });
+    assert.deepEqual(clearedApp, { cleared: 1, skipped: [] });
+    const clearedAll = await host.clearNotifications({ scope: "all" });
+    assert.deepEqual(clearedAll, {
+      cleared: 1,
+      skipped: [
+        {
+          key: "0|com.example.music|2|播放中|1002",
+          package: "com.example.music",
+          reason: "ongoing",
+        },
+      ],
+    });
+    const clearedCommands = daemon.commands.filter(
+      (command) => command.command === "clear-notifications",
+    );
+    assert.deepEqual(clearedCommands, [
+      { command: "clear-notifications", client, scope: "key", key: "0|com.tencent.mm|1|消息|1001" },
+      { command: "clear-notifications", client, scope: "app", package: "com.tencent.mm" },
+      { command: "clear-notifications", client, scope: "all" },
+    ]);
+
+    // 非法参数必须在宿主侧拒绝且不发请求。
+    const beforeInvalid = daemon.commands.length;
+    for (const bad of [
+      [],
+      "text",
+      7,
+      new Date(),
+      { unknown: "x" },
+      { package: "" },
+      { appName: 1 },
+      { content: null },
+    ]) {
+      await assert.rejects(host.listNotifications(bad), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        return true;
+      });
+    }
+    for (const bad of [
+      null,
+      undefined,
+      [],
+      "all",
+      {},
+      { scope: "bad" },
+      { scope: "key" },
+      { scope: "key", key: "" },
+      { scope: "key", key: "a", package: "com.example.app" },
+      { scope: "key", key: "中".repeat(171) },
+      { scope: "app" },
+      { scope: "app", package: "1bad" },
+      { scope: "app", package: "bad-name" },
+      { scope: "app", package: "com.example.app", key: "a" },
+      { scope: "all", key: "a" },
+      { scope: "all", package: "com.example.app" },
+      { scope: "all", extra: 1 },
+    ]) {
+      await assert.rejects(host.clearNotifications(bad), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_ARGUMENT");
+        return true;
+      });
+    }
+    assert.equal(daemon.commands.length, beforeInvalid, "非法通知参数不得发出 daemon 请求");
+
+    // 512 字节 ASCII key 与 510 字节中文 key 合法。
+    await host.clearNotifications({ scope: "key", key: "a".repeat(512) });
+    await host.clearNotifications({ scope: "key", key: "中".repeat(170) });
+
+    // 打开并停止控制后，静态方法仍可用；宿主销毁后拒绝。
+    const { token } = await host.open("0123456789abcdef");
+    await host.stop(token);
+    const afterStop = await host.listNotifications({ content: "在" });
+    assert.equal(afterStop.total, 2);
+    const afterStopClear = await host.clearNotifications({ scope: "all" });
+    assert.equal(afterStopClear.cleared, 1);
+
+    host.dispose();
+    const beforeDisposed = daemon.commands.length;
+    await assert.rejects(host.listNotifications(), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      return true;
+    });
+    await assert.rejects(host.clearNotifications({ scope: "all" }), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+      return true;
+    });
+    assert.equal(daemon.commands.length, beforeDisposed);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：通知错误码映射与回复形状校验", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_notif_errors");
+  let overrideCommand: string | undefined;
+  let override: PhoneControlReply | undefined;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: async (command) => {
+      if (override && command.command === overrideCommand) return override;
+      return daemon.sendCommand(command);
+    },
+  });
+  try {
+    const expectNotificationError = async (
+      command: "list-notifications" | "clear-notifications",
+      reply: PhoneControlReply,
+      code: string,
+      messagePattern?: RegExp,
+    ): Promise<void> => {
+      overrideCommand = command;
+      override = reply;
+      const call =
+        command === "list-notifications"
+          ? host.listNotifications()
+          : host.clearNotifications({ scope: "all" });
+      await assert.rejects(call, (error: unknown) => {
+        assert.equal((error as { code?: string }).code, code);
+        if (messagePattern) assert.match((error as Error).message, messagePattern);
+        return true;
+      });
+    };
+
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "notif_no_listener", message: "手机未开启通知使用权：请在「YCode 互联」中开启通知使用权。" },
+      "PHONE_NOTIF_NO_LISTENER",
+      /通知使用权/,
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "notif_unsupported", message: "手机上的 YCode 互联版本过旧，请更新配套软件。" },
+      "PHONE_NOTIF_UNSUPPORTED",
+      /版本过旧/,
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "offline", message: "无法定位手机。" },
+      "PHONE_DEVICE_OFFLINE",
+      /无法定位手机/,
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "notif_denied", message: "配对密钥被拒绝。" },
+      "PHONE_COMMAND_FAILED",
+      /配对密钥被拒绝/,
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "notif_failed", message: "手机处理通知请求失败。" },
+      "PHONE_COMMAND_FAILED",
+      /处理通知请求失败/,
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "busy", owner: { client: "desktop-host", last_seen_ms: 1 } },
+      "PHONE_BUSY",
+    );
+    await expectNotificationError(
+      "list-notifications",
+      { ok: false, error: "busy", owner: null },
+      "PHONE_NO_LEASE",
+    );
+    await expectNotificationError(
+      "clear-notifications",
+      { ok: false, error: "not_found", message: "该通知已不存在。" },
+      "PHONE_NOTIF_NOT_FOUND",
+      /已不存在/,
+    );
+    await expectNotificationError(
+      "clear-notifications",
+      { ok: false, error: "busy", owner: { client: "desktop-host", last_seen_ms: 1 } },
+      "PHONE_BUSY",
+    );
+    await expectNotificationError(
+      "clear-notifications",
+      { ok: false, error: "busy", owner: null },
+      "PHONE_NO_LEASE",
+    );
+
+    overrideCommand = "list-notifications";
+    for (const malformed of [
+      { ok: true, total: 1 },
+      { ok: true, notifications: {}, total: 0 },
+      { ok: true, notifications: [], total: -1 },
+      {
+        ok: true,
+        total: 1,
+        notifications: [
+          {
+            package: "com.tencent.mm",
+            app_name: "微信",
+            key: "k",
+            id: 1,
+            title: "t",
+            text: "x",
+            sub_text: "",
+            big_text: "",
+            post_time: 1,
+            when: 1,
+            clearable: "yes",
+          },
+        ],
+      },
+      {
+        ok: true,
+        total: 1,
+        notifications: [
+          {
+            package: "com.tencent.mm",
+            app_name: "微信",
+            key: "k",
+            id: 1,
+            title: "t",
+            text: "x",
+            sub_text: "",
+            big_text: "",
+            post_time: "1",
+            when: 1,
+            clearable: true,
+          },
+        ],
+      },
+    ]) {
+      override = malformed;
+      await assert.rejects(host.listNotifications(), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+        assert.match((error as Error).message, /格式不正确/);
+        return true;
+      });
+    }
+
+    overrideCommand = "clear-notifications";
+    for (const malformed of [
+      { ok: true },
+      { ok: true, cleared: -1, skipped: [] },
+      { ok: true, cleared: 1, skipped: {} },
+      { ok: true, cleared: 1, skipped: [{ key: "k" }] },
+      { ok: true, cleared: 1, skipped: [{ key: "k", package: "p", reason: 3 }] },
+    ]) {
+      override = malformed;
+      await assert.rejects(host.clearNotifications({ scope: "all" }), (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_COMMAND_FAILED");
+        assert.match((error as Error).message, /格式不正确/);
+        return true;
+      });
+    }
+  } finally {
+    host.dispose();
+  }
+});
+
+test("JSVM guest：Phone.listNotifications/clearNotifications 静态方法、参数校验与停止后可用", async () => {
+  const daemon = createFakePhoneDaemon();
+  const sessionId = freshSession("sess_phone_notif_guest");
+  const client = `sandbox-${sessionId}`;
+  const host = createSandboxPhoneHost({ sessionId, sendCommand: daemon.sendCommand });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const listAll = await Phone.listNotifications();
+      const listNull = await Phone.listNotifications(null);
+      const listFiltered = await Phone.listNotifications({
+        package: "com.tencent.mm",
+        appName: "微信",
+        content: "在",
+      });
+      const clearedKey = await Phone.clearNotifications({
+        scope: "key",
+        key: "0|com.tencent.mm|1|消息|1001",
+      });
+      const clearedApp = await Phone.clearNotifications({ scope: "app", package: "com.tencent.mm" });
+      const clearedAll = await Phone.clearNotifications({ scope: "all" });
+      const clearedLongKey = await Phone.clearNotifications({ scope: "key", key: "a".repeat(512) });
+      const phone = await new Phone("0123456789abcdef");
+      await phone.stop();
+      const afterStop = await Phone.listNotifications({ content: "x" });
+      const afterStopClear = await Phone.clearNotifications({ scope: "all" });
+      const badFilters = [];
+      for (const bad of [[], "x", 7, new Date(), { foo: "x" }, { package: "" }, { appName: "" }, { content: 1 }, { package: "x", extra: "y" }]) {
+        try {
+          await Phone.listNotifications(bad);
+          badFilters.push("resolved");
+        } catch (error) {
+          badFilters.push(error.name + ":" + error.code);
+        }
+      }
+      const badClear = [];
+      for (const bad of [null, undefined, [], "x", {}, { scope: "bad" }, { scope: "key" }, { scope: "key", key: "" }, { scope: "key", key: "a", package: "com.example.app" }, { scope: "key", key: "中".repeat(171) }, { scope: "app" }, { scope: "app", package: "1bad" }, { scope: "app", package: "bad-name" }, { scope: "app", package: "com.example.app", key: "a" }, { scope: "all", key: "a" }, { scope: "all", package: "com.example.app" }, { scope: "all", extra: 1 }]) {
+        try {
+          await Phone.clearNotifications(bad);
+          badClear.push("resolved");
+        } catch (error) {
+          badClear.push(error.name + ":" + error.code);
+        }
+      }
+      return JSON.stringify({
+        listAll,
+        listNull,
+        listFiltered,
+        clearedKey,
+        clearedApp,
+        clearedAll,
+        clearedLongKey,
+        afterStop,
+        afterStopClear,
+        badFilters,
+        badClear,
+      });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    const payload = JSON.parse(outcome.result.returnText ?? "{}") as {
+      listAll?: { notifications: Array<Record<string, unknown>>; total: number };
+      listNull?: { total: number };
+      listFiltered?: { total: number };
+      clearedKey?: unknown;
+      clearedApp?: unknown;
+      clearedAll?: unknown;
+      clearedLongKey?: unknown;
+      afterStop?: { total: number };
+      afterStopClear?: unknown;
+      badFilters?: string[];
+      badClear?: string[];
+    };
+    assert.equal(payload.listAll?.total, 2);
+    assert.equal(payload.listAll?.notifications.length, 2);
+    assert.deepEqual(payload.listAll?.notifications[0], {
+      package: "com.tencent.mm",
+      app_name: "微信",
+      key: "0|com.tencent.mm|1|消息|1001",
+      id: 1,
+      title: "张三",
+      text: "在吗",
+      sub_text: "微信",
+      big_text: "",
+      post_time: 1_700_000_000_000,
+      when: 1_699_999_999_000,
+      clearable: true,
+    });
+    assert.equal(payload.listNull?.total, 2);
+    assert.equal(payload.listFiltered?.total, 2);
+    assert.deepEqual(payload.clearedKey, { cleared: 1, skipped: [] });
+    assert.deepEqual(payload.clearedApp, { cleared: 1, skipped: [] });
+    assert.deepEqual(payload.clearedAll, {
+      cleared: 1,
+      skipped: [
+        {
+          key: "0|com.example.music|2|播放中|1002",
+          package: "com.example.music",
+          reason: "ongoing",
+        },
+      ],
+    });
+    assert.deepEqual(payload.clearedLongKey, { cleared: 1, skipped: [] });
+    assert.equal(payload.afterStop?.total, 2);
+    assert.deepEqual(payload.afterStopClear, payload.clearedAll);
+    assert.deepEqual(
+      payload.badFilters,
+      Array.from({ length: 9 }, () => "TypeError:PHONE_INVALID_ARGUMENT"),
+    );
+    assert.deepEqual(
+      payload.badClear,
+      Array.from({ length: 17 }, () => "TypeError:PHONE_INVALID_ARGUMENT"),
+    );
+
+    const listCommands = daemon.commands.filter(
+      (command) => command.command === "list-notifications" && command.client === client,
+    );
+    assert.deepEqual(listCommands, [
+      { command: "list-notifications", client },
+      { command: "list-notifications", client },
+      { command: "list-notifications", client, package: "com.tencent.mm", app_name: "微信", content: "在" },
+      { command: "list-notifications", client, content: "x" },
+    ]);
+    const clearCommands = daemon.commands.filter(
+      (command) => command.command === "clear-notifications" && command.client === client,
+    );
+    assert.deepEqual(clearCommands, [
+      { command: "clear-notifications", client, scope: "key", key: "0|com.tencent.mm|1|消息|1001" },
+      { command: "clear-notifications", client, scope: "app", package: "com.tencent.mm" },
+      { command: "clear-notifications", client, scope: "all" },
+      { command: "clear-notifications", client, scope: "key", key: "a".repeat(512) },
+      { command: "clear-notifications", client, scope: "all" },
+    ]);
     assert.equal(daemon.owner, undefined);
   } finally {
     instance.dispose();

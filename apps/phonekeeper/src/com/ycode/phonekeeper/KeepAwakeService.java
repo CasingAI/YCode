@@ -43,6 +43,7 @@ public class KeepAwakeService extends Service {
   private ScreenCaptureEngine captureEngine;
   private CaptureStreamServer captureServer;
   private RawCaptureServer rawServer;
+  private NotificationServer notifServer;
   private PowerManager.WakeLock wakeLock;
   private PowerManager.WakeLock screenLock;
   private WifiManager.WifiLock wifiLock;
@@ -467,6 +468,8 @@ public class KeepAwakeService extends Service {
     rawServer.start();
     captureServer = new CaptureStreamServer(this, captureEngine);
     captureServer.start();
+    notifServer = new NotificationServer(this);
+    notifServer.start();
     ensureTouchWatcher();
     handler.post(loop);
   }
@@ -506,6 +509,10 @@ public class KeepAwakeService extends Service {
     if (captureServer != null) {
       captureServer.stop();
       captureServer = null;
+    }
+    if (notifServer != null) {
+      notifServer.stop();
+      notifServer = null;
     }
     if (captureEngine != null) {
       captureEngine.shutdown();

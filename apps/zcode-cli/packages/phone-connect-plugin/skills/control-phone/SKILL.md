@@ -60,6 +60,8 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.startApp("com.example.app")` | Launch an app on the phone display; returns `{ image, fresh }` |
 | `await phone.recentApps()` | List recent apps as `{ name, package }` |
 | `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
+| `await Phone.listNotifications(filters?)` | Static: list current phone notifications with optional `package` / `appName` / `content` filters |
+| `await Phone.clearNotifications(options)` | Static: clear a notification (`scope: "key"`), one app's notifications (`scope: "app"`), or all clearable ones (`scope: "all"`) |
 | `await phone.getSettings()` | Read the four companion settings from the phone as a JSON object |
 | `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
@@ -79,6 +81,31 @@ The phone companion app「YCode 互联」stores one JSON settings object in its 
 - While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect screenshots, raw captures, or future internal audio capture.
 - The user can change the same settings with graphical controls in the phone app; the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
 - Read or update settings only when it serves the user's request (for example changing how AI takeover behaves); do not change them silently as a side effect of unrelated phone work.
+
+### Notifications
+
+`Phone.listNotifications(filters?)` and `Phone.clearNotifications(options)` are static methods on `Phone`: they work without `new Phone(hash)`, do not require a control lease, and do not wake the phone.
+
+```js
+const { notifications, total } = await Phone.listNotifications({
+  package: "com.tencent.mm",
+  content: "转账",
+});
+const { cleared, skipped } = await Phone.clearNotifications({
+  scope: "key",
+  key: notifications[0].key,
+});
+```
+
+- `filters` may be omitted or `null`; otherwise a plain object with any of `package` (exact, case-sensitive), `appName` (official app display name, exact ignoring case), `content` (substring ignoring case, matched against `title` or `text`). Multiple filters must all match. Values must be non-empty strings.
+- Result: `{ notifications, total }`. `total` is the count before filtering. Each item has `package`, `app_name`, `key`, `id`, `title`, `text`, `sub_text`, `big_text`, `post_time` (system arrival time, ms), `when` (app-declared display time, ms), `clearable` (false for ongoing/foreground notifications that cannot be cleared). Snapshots keep at most the newest 100 notifications and truncate text fields to 500 characters.
+- `clearNotifications(options)` requires a plain object with `scope`:
+  - `{ scope: "key", key }`: clear one notification using a `key` from the current list; must not include `package`. If the notification is gone, fails with `PHONE_NOTIF_NOT_FOUND`.
+  - `{ scope: "app", package }`: clear all clearable notifications of one app; must not include `key`.
+  - `{ scope: "all" }`: clear all clearable notifications; must not include `key` or `package`.
+- Clear returns `{ cleared, skipped }`. Non-clearable notifications are listed in `skipped` as `{ key, package, reason: "ongoing" }` and are not counted in `cleared`. Cancellation is asynchronous; verify with a fresh `listNotifications()` call.
+- Clearing with no mirror session needs no lease. While a mirror session exists, clearing must come from the current lease owner, otherwise it fails with `PHONE_BUSY` / `PHONE_NO_LEASE`; listing always works regardless of the lease.
+- Errors: `PHONE_NOTIF_NO_LISTENER` means 「通知使用权」(permission row 8) is not enabled in「YCode 互联」; `PHONE_NOTIF_UNSUPPORTED` means the companion app is outdated and must be updated; `PHONE_DEVICE_OFFLINE` means the phone could not be located/reached (never woken); `PHONE_NOTIF_NOT_FOUND` means the key is no longer active; `PHONE_INVALID_ARGUMENT` means invalid filters/options and no request was sent. For notifications this is a one-shot read on demand, not a subscription.
 
 ### Images and freshness
 
@@ -103,6 +130,7 @@ The phone companion app「YCode 互联」stores one JSON settings object in its 
 - If `new Phone(hash)` fails with `PHONE_WAKE_FAILED`, the companion app rejected the wake request; surface the error and ask the user to open「YCode 互联」and confirm it is enabled. Do not automatically retry in a loop.
 - If control is lost mid-task (`PHONE_NO_LEASE`), do not re-acquire automatically: the user may have taken control back (for example by closing the phone tab in the side pane). Explain what happened and ask before continuing phone operations.
 - If `getSettings()` / `updateSettings()` fails with `PHONE_COMMAND_FAILED` saying the companion app is outdated, tell the user to update「YCode 互联」on the phone. If it fails with `PHONE_INVALID_ARGUMENT`, quote the returned reason and fix the patch keys/types/ranges before retrying.
+- If notification calls fail with `PHONE_NOTIF_NO_LISTENER`, ask the user to open「YCode 互联」and enable permission item 8「通知使用权」; with `PHONE_NOTIF_UNSUPPORTED`, tell the user to update the companion app. Never retry a clear in a loop; when a key is missing, re-list first.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
 - This plugin injects inputs and reads the screen; it has no OCR or element tree. Locate UI elements visually from the captured images.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

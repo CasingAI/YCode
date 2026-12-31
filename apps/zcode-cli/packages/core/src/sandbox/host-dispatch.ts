@@ -141,6 +141,10 @@ export class SandboxHostDispatcher {
         return runPhoneAction(this.lookups.phone, args);
       case "phone.stop":
         return runPhoneStop(this.lookups.phone, args);
+      case "phone.listNotifications":
+        return runPhoneListNotifications(this.lookups.phone, args);
+      case "phone.clearNotifications":
+        return runPhoneClearNotifications(this.lookups.phone, args);
       default:
         return runFsOperation(this.lookups.fs, op, args, signal, sync);
     }
@@ -198,6 +202,35 @@ async function runPhoneStop(
   const token = args[0] && args[0].kind === "string" ? args[0].value : undefined;
   await host.stop(token);
   return undefined;
+}
+
+function parsePhoneJsonArg(arg: HostArg | undefined, label: string): unknown {
+  if (!arg || arg.kind === "undefined" || arg.kind === "null") return undefined;
+  if (arg.kind === "object") return arg.value;
+  if (arg.kind === "string") {
+    try {
+      return JSON.parse(arg.value);
+    } catch {
+      throw new SandboxHostError("PHONE_INVALID_ARGUMENT", `${label}不是合法 JSON。`);
+    }
+  }
+  throw new SandboxHostError("PHONE_INVALID_ARGUMENT", `${label}必须是 JSON 字符串或对象。`);
+}
+
+async function runPhoneListNotifications(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+  args: HostArg[],
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  return host.listNotifications(parsePhoneJsonArg(args[0], "通知筛选条件"));
+}
+
+async function runPhoneClearNotifications(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+  args: HostArg[],
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  return host.clearNotifications(parsePhoneJsonArg(args[0], "通知清除选项"));
 }
 
 // 图片通道：guest 已做形态与上限校验；这里复验并用 ImageProcessorPort 规范化

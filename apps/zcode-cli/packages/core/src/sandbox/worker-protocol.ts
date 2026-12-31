@@ -78,7 +78,9 @@ export type SandboxHostOperation =
   | "phone.devices"
   | "phone.open"
   | "phone.action"
-  | "phone.stop";
+  | "phone.stop"
+  | "phone.listNotifications"
+  | "phone.clearNotifications";
 
 /** 同步桥信号：Worker 侧等待，主线程写完后 notify。 */
 export interface SandboxSyncHostCallSignal {

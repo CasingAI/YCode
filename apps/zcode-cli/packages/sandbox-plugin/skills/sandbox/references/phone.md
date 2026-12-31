@@ -36,6 +36,28 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged four-key settings |
 | `stop()` | `Promise<void>` | Release control; idempotent, and does not stop the mirror stream |
 
+## Static notification methods
+
+`Phone.listNotifications(filters?)` and `Phone.clearNotifications(options)` are static methods on the `Phone` constructor. They need no `new Phone(hash)`, no mirror session, and no control lease, and they never wake the phone.
+
+```js
+const { notifications, total } = await Phone.listNotifications({
+  package: "com.tencent.mm",
+  content: "转账",
+});
+const cleared = await Phone.clearNotifications({ scope: "key", key: notifications[0].key });
+```
+
+| Call | Result | Purpose |
+| --- | --- | --- |
+| `Phone.listNotifications(filters?)` | `{ notifications, total }` | List current phone notifications; `filters` may be omitted/`null` or a plain object with `package` (exact), `appName` (app display name, exact ignoring case), `content` (substring ignoring case over title or text); all provided filters must match |
+| `Phone.clearNotifications(options)` | `{ cleared, skipped }` | Clear notifications; `options` is a plain object with `scope`: `"key"` + `key` (no `package`), `"app"` + `package` (no `key`), or `"all"` (no `key`/`package`) |
+
+- Each notification: `{ package, app_name, key, id, title, text, sub_text, big_text, post_time, when, clearable }`. `post_time` is the system arrival time in ms and `when` is the app-declared display time in ms. At most the newest 100 notifications are returned, newest first, with text fields truncated to 500 characters. `total` is the count before filtering.
+- `skipped` lists notifications the system does not allow clearing as `{ key, package, reason: "ongoing" }`; `cleared` counts cancellations initiated. Clearing is asynchronous: re-list to verify.
+- With no mirror session clearing needs no lease; while a mirror session exists, clearing requires the current lease owner, otherwise `PHONE_BUSY` / `PHONE_NO_LEASE`. Listing is never lease-gated.
+- Filter/clear values are validated in both guest and host; invalid input fails with `PHONE_INVALID_ARGUMENT` without sending a request. Error codes: `PHONE_NOTIF_NO_LISTENER` (permission item 8「通知使用权」not enabled on the phone), `PHONE_NOTIF_UNSUPPORTED` (outdated companion app), `PHONE_DEVICE_OFFLINE` (phone not located/reached; not woken), `PHONE_NOTIF_NOT_FOUND` (cleared key no longer active).
+
 ### Companion settings and AI takeover
 
 The companion app「YCode 互联」owns a JSON settings file on the phone. `await phone.getSettings()` returns all four keys; `await phone.updateSettings(patch)` accepts a plain JSON object (not an array or null) containing any subset of the keys and returns the full merged object. The allowed keys, types, and defaults are:
@@ -113,8 +135,9 @@ Errors carry a `.code` property. Common codes:
 - `PHONE_BUSY`: another client owns the control lease.
 - `PHONE_STREAM_NOT_READY`: resolution was not ready within 5 seconds.
 - `PHONE_INVALID_HANDLE`, `PHONE_RESOLUTION_CHANGED`: re-run `movePointer`.
-- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, or a malformed/rejected settings patch (the message carries the phone's reason for settings).
-- `PHONE_NO_LEASE`: the Phone instance's control was released.
+- `PHONE_INVALID_ARGUMENT`: invalid coordinates, text, package, unsupported key/nav name, notification filters/options, or a malformed/rejected settings patch (the message carries the phone's reason for settings).
+- `PHONE_NO_LEASE`: the Phone instance's control was released, or clearing notifications without a lease while a mirror session is active.
+- `PHONE_NOTIF_NO_LISTENER`, `PHONE_NOTIF_UNSUPPORTED`, `PHONE_NOTIF_NOT_FOUND`: notification permission off on the phone, outdated companion app, or key no longer present; `PHONE_DEVICE_OFFLINE` when the phone cannot be located/reached.
 
 ## Operating rules
 

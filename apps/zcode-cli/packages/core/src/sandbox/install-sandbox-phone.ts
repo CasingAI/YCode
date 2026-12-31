@@ -64,6 +64,40 @@ export function installSandboxPhone(vm: QuickJS, host: SandboxHostCaller): void 
   });
   vm.setProp(vm.global, "__sandboxPhoneStop", stopFn);
 
+  using listNotificationsFn = hostAsyncFunction(
+    vm,
+    "__sandboxPhoneListNotifications",
+    async (args) => {
+      const payload = args[0];
+      if (!payload || payload.kind !== "string") {
+        throw new SandboxHostError(
+          "PHONE_INVALID_ARGUMENT",
+          "通知筛选条件必须序列化为 JSON 字符串",
+        );
+      }
+      const result = await host.call("phone.listNotifications", [payload]);
+      return vm.newString(JSON.stringify(result));
+    },
+  );
+  vm.setProp(vm.global, "__sandboxPhoneListNotifications", listNotificationsFn);
+
+  using clearNotificationsFn = hostAsyncFunction(
+    vm,
+    "__sandboxPhoneClearNotifications",
+    async (args) => {
+      const payload = args[0];
+      if (!payload || payload.kind !== "string") {
+        throw new SandboxHostError(
+          "PHONE_INVALID_ARGUMENT",
+          "通知清除选项必须序列化为 JSON 字符串",
+        );
+      }
+      const result = await host.call("phone.clearNotifications", [payload]);
+      return vm.newString(JSON.stringify(result));
+    },
+  );
+  vm.setProp(vm.global, "__sandboxPhoneClearNotifications", clearNotificationsFn);
+
   vm.evalCode(PHONE_GUEST_BOOTSTRAP).dispose();
 }
 
@@ -186,6 +220,182 @@ const PHONE_GUEST_BOOTSTRAP = `
   function requireString(value, name) {
     if (typeof value !== "string") throw new TypeError(name + " must be a string");
     return value;
+  }
+  function invalidNotificationArgument(message) {
+    var error = new TypeError(message);
+    error.code = "PHONE_INVALID_ARGUMENT";
+    return error;
+  }
+  function isPlainJsonObject(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    var prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  }
+  function hasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+  }
+  function utf8ByteLength(text) {
+    var bytes = 0;
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        var next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+  function requireNotificationString(value, name) {
+    if (typeof value !== "string" || value.length === 0) {
+      throw invalidNotificationArgument(name + " must be a non-empty string");
+    }
+    return value;
+  }
+  function normalizeNotificationFilters(filters) {
+    if (filters === undefined || filters === null) return {};
+    if (!isPlainJsonObject(filters)) {
+      throw invalidNotificationArgument("filters must be a plain object");
+    }
+    var allowed = { package: true, appName: true, content: true };
+    var keys = Object.keys(filters);
+    var out = {};
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!hasOwn(allowed, key)) {
+        throw invalidNotificationArgument("unsupported notification filter: " + key);
+      }
+      out[key] = requireNotificationString(filters[key], key);
+    }
+    return out;
+  }
+  function normalizeClearOptions(options) {
+    if (!isPlainJsonObject(options)) {
+      throw invalidNotificationArgument("options must be a plain object");
+    }
+    var allowed = { scope: true, key: true, "package": true };
+    var keys = Object.keys(options);
+    for (var i = 0; i < keys.length; i++) {
+      var optionKey = keys[i];
+      if (!hasOwn(allowed, optionKey)) {
+        throw invalidNotificationArgument("unsupported clear option: " + optionKey);
+      }
+    }
+    var scope = options.scope;
+    if (scope !== "key" && scope !== "app" && scope !== "all") {
+      throw invalidNotificationArgument("scope must be key, app, or all");
+    }
+    var hasKey = hasOwn(options, "key") && options.key !== undefined;
+    var hasPackage = hasOwn(options, "package") && options.package !== undefined;
+    if (scope === "key") {
+      if (hasPackage) {
+        throw invalidNotificationArgument("scope key cannot include package");
+      }
+      if (typeof options.key !== "string" || options.key.length === 0) {
+        throw invalidNotificationArgument("scope key requires a non-empty key");
+      }
+      if (utf8ByteLength(options.key) > 512) {
+        throw invalidNotificationArgument("key must be at most 512 UTF-8 bytes");
+      }
+      return { scope: "key", key: options.key };
+    }
+    if (scope === "app") {
+      if (hasKey) {
+        throw invalidNotificationArgument("scope app cannot include key");
+      }
+      if (typeof options.package !== "string" || !/^[A-Za-z][A-Za-z0-9_.]{0,254}$/.test(options.package)) {
+        throw invalidNotificationArgument("scope app requires a valid package name");
+      }
+      return { scope: "app", "package": options.package };
+    }
+    if (hasKey || hasPackage) {
+      throw invalidNotificationArgument("scope all cannot include key or package");
+    }
+    return { scope: "all" };
+  }
+  function isJsonInteger(value) {
+    return typeof value === "number" && isFinite(value) && Math.floor(value) === value;
+  }
+  function malformedNotificationReply(message) {
+    var error = new Error(message);
+    error.code = "PHONE_COMMAND_FAILED";
+    return error;
+  }
+  function readNotificationsReply(raw) {
+    var malformed = function () {
+      return malformedNotificationReply("phone host returned malformed notifications");
+    };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw malformed();
+    if (!Array.isArray(raw.notifications)) throw malformed();
+    if (!isJsonInteger(raw.total) || raw.total < 0) throw malformed();
+    var notifications = [];
+    for (var i = 0; i < raw.notifications.length; i++) {
+      var item = raw.notifications[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw malformed();
+      if (
+        typeof item["package"] !== "string" ||
+        typeof item.app_name !== "string" ||
+        typeof item.key !== "string" ||
+        !isJsonInteger(item.id) ||
+        typeof item.title !== "string" ||
+        typeof item.text !== "string" ||
+        typeof item.sub_text !== "string" ||
+        typeof item.big_text !== "string" ||
+        !isJsonInteger(item.post_time) ||
+        !isJsonInteger(item.when) ||
+        typeof item.clearable !== "boolean"
+      ) {
+        throw malformed();
+      }
+      notifications.push({
+        "package": item["package"],
+        app_name: item.app_name,
+        key: item.key,
+        id: item.id,
+        title: item.title,
+        text: item.text,
+        sub_text: item.sub_text,
+        big_text: item.big_text,
+        post_time: item.post_time,
+        when: item.when,
+        clearable: item.clearable
+      });
+    }
+    return { notifications: notifications, total: raw.total };
+  }
+  function readClearNotificationsReply(raw) {
+    var malformed = function () {
+      return malformedNotificationReply("phone host returned malformed clear result");
+    };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw malformed();
+    if (!isJsonInteger(raw.cleared) || raw.cleared < 0) throw malformed();
+    if (!Array.isArray(raw.skipped)) throw malformed();
+    var skipped = [];
+    for (var i = 0; i < raw.skipped.length; i++) {
+      var item = raw.skipped[i];
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        typeof item.key !== "string" ||
+        typeof item["package"] !== "string" ||
+        typeof item.reason !== "string"
+      ) {
+        throw malformed();
+      }
+      skipped.push({ key: item.key, "package": item["package"], reason: item.reason });
+    }
+    return { cleared: raw.cleared, skipped: skipped };
   }
   var KEY_CODES = {
     "enter": 66,
@@ -320,6 +530,18 @@ const PHONE_GUEST_BOOTSTRAP = `
       if (self._closed) return undefined;
       self._closed = true;
       return __sandboxPhoneStop(self._token);
+    });
+  };
+  Phone.listNotifications = function (filters) {
+    var normalized = normalizeNotificationFilters(filters);
+    return __sandboxPhoneListNotifications(JSON.stringify(normalized)).then(function (raw) {
+      return readNotificationsReply(JSON.parse(raw));
+    });
+  };
+  Phone.clearNotifications = function (options) {
+    var normalized = normalizeClearOptions(options);
+    return __sandboxPhoneClearNotifications(JSON.stringify(normalized)).then(function (raw) {
+      return readClearNotificationsReply(JSON.parse(raw));
     });
   };
   globalThis.devices = devices;
