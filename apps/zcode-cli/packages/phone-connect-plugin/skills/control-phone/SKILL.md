@@ -1,12 +1,12 @@
 ---
 name: control-phone
 title: Phone control
-description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: reading the screen and UI text with offline OCR, taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, reading or clearing notifications, or driving a mobile app through its real UI. This skill drives the phone from JSVM through the `devices()` and `Phone` APIs backed by the desktop phone-connect daemon."
+description: "Use when the user asks to see, verify, or operate a Xiaomi/HyperOS phone from Y Code: reading the screen as UI text elements with snapshot and offline OCR, taking phone screenshots, tapping/swiping/typing on the phone, launching phone apps, reading recent apps, reading or clearing notifications, or driving a mobile app through its real UI. This skill drives the phone from JSVM through the `devices()` and `Phone` APIs backed by the desktop phone-connect daemon."
 ---
 
 # Phone control (phone-connect)
 
-Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, reading the screen text and coordinates with the built-in offline OCR, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, listing recent apps, and reading or updating the phone companion's settings. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
+Use this skill for Xiaomi/HyperOS phone tasks from `JSVM` calls: listing discovered phones, reading the screen as compact text elements with `phone.snapshot()` and built-in offline OCR, viewing the screen, clicking, swiping, typing, pressing keys, launching apps, listing recent apps, and reading or updating the phone companion's settings. The phone must be a Xiaomi/HyperOS device signed into the same Xiaomi account as this machine and reachable over the network.
 
 ## Before you start
 
@@ -50,20 +50,17 @@ Common blockers: the browser may start with a welcome/consent page (dismiss it);
 const list = await devices();
 const phone = await new Phone(list[0].hash);
 
-const { image } = await phone.screenshot();
-const { text, lines } = await image.ocr();
-const match = lines.find((line) => line.text.includes("目标文字"));
+const before = await phone.snapshot();
+const match = before.elements.find((element) => element.text.includes("目标文字"));
 if (!match) throw new Error("目标文字未出现在当前屏幕");
 
-const x = Math.round(match.box.x + match.box.width / 2);
-const y = Math.round(match.box.y + match.box.height / 2);
-const { position } = await phone.movePointer(x, y);
+const { position } = await phone.movePointer(match.center.x, match.center.y);
 const result = await phone.clickPointer(position);
-const after = await result.image.ocr();
-return { before: text, after: after.text, fresh: result.fresh };
+const after = await phone.snapshot();
+return { before: before.elements, after: after.elements, fresh: result.fresh };
 ```
 
-Each action result already contains a local `TinyImage` in `image`; read it with `await image.ocr()` instead of sending the picture. `emitImage(image)` is the only way to deliver a picture to the model, at most 4 images per eval; call it only when the next step needs to see non-text visuals (icons, images, layout, or OCR failed). For scanning multiple screens or long lists, keep the loop inside the script, accumulate only OCR text/lines, and do not call `emitImage` in the loop.
+`phone.snapshot()` is the default way to read the screen: it captures the current frame and runs offline OCR, returning `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }`. Each `center` is the text box center in phone pixels, ready for `movePointer`; no image is delivered. `emitImage(image)` is the only way to deliver a picture to the model, at most 4 images per eval; call `screenshot()` / `emitImage` only when the next step needs to see non-text visuals (icons, images, layout, or OCR found nothing). Action results still contain a local `TinyImage` in `image`; use `await image.ocr()` on it only when you need raw boxes, confidence, `region` / `scale`, or a crop/resize—not for ordinary screen reading. For scanning multiple screens or long lists, keep the loop inside the script, accumulate only snapshot elements or needed text, and do not call `emitImage` in the loop.
 
 Call `await phone.stop()` when finished. Without it, control is released when the `JSVM` instance is destroyed, reset, or the session closes. To continue over several `JSVM` calls, keep the `Phone` instance on a global; after `stop()` create a new `Phone` instead of reusing the closed one.
 
@@ -83,6 +80,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.startApp("com.example.app")` | Launch an app by non-empty package name on the phone display; returns `{ image, fresh }` |
 | `await phone.recentApps()` | List recent apps as `{ name, package }` |
 | `await phone.screenshot()` | Capture the current frame without waiting for an input barrier; returns `{ image, fresh }` |
+| `await phone.snapshot()` | Capture the current frame and run offline OCR; returns `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }`, no image |
 | `await phone.getSettings()` | Read the seven companion settings from the phone as a JSON object |
 | `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await phone.getStreamConfig()` | Read the WFD video bitrate ceiling in bits/s as `{ maxBitrateBps }` |
@@ -93,19 +91,26 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await Phone.installServer()` | Static: start or reuse the LAN install server and return `{ url }` (the install page address for the phone browser) |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
 
-### Images, OCR, and coordinates
+### Screen snapshot, images, OCR, and coordinates
+
+`await phone.snapshot()` is the default way to inspect the phone screen as text. It is equivalent to taking a screenshot and running offline OCR on that same frame, but returns only compact text elements:
+
+- `screen: { width, height }` is the current frame's size in phone display pixels (useful for swipes and screen-range calculations).
+- `elements` contains recognized lines in order (top-to-bottom, then left-to-right), each only `{ text, center: { x, y } }`; `center` is the geometric center of the OCR line box rounded to integer pixels and can be passed directly to `movePointer`.
+- It returns no image, no joined full text, no per-element width/height, no confidence, and no raw box. It never delivers a picture and does not change pointer handles or the control lease. When nothing is recognized, `elements` is `[]`.
+- `center` exists only on snapshot elements. Do not confuse it with `image.ocr()`, whose `lines[].box` has `x` / `y` at the top-left corner.
 
 Every phone action returns `image` as a `TinyImage` (immutable, not a plain object); read-only `width`, `height`, `mimeType`, `byteLength`, and `bytes` (a fresh copy on each read). The image stays inside the sandbox and is never delivered to the model unless you explicitly call `emitImage(image)`; at most 4 images are delivered per eval. `emitImage` belongs to the current eval and returns `undefined`.
 
-- `await image.ocr(options?)` runs offline Chinese/English OCR on the host and returns `{ text, lines, width, height }`.
+- `await image.ocr(options?)` is the raw image OCR API (use it when you need boxes, confidence, `region` / `scale`, or a crop/resized image) and returns `{ text, lines, width, height }`.
   - `options.region?: { x, y, width, height }` limits OCR to a rectangle in the current image's pixels; `options.scale?: number` scales the selected region before recognition (`0 < scale <= 4`, default `1`), useful for small text.
   - `width` / `height` are the current image's dimensions, not the region or scaled dimensions.
   - `lines` is sorted top-to-bottom, then left-to-right; each line is `{ text, box: { x, y, width, height }, confidence }` with integer pixel boxes in the current image and `confidence` between 0 and 1. `text` joins the line texts with `\n`; it is `""` and `lines` is `[]` when nothing is recognized.
   - Limits: 2000 lines and 200,000 UTF-16 code units of text; exceeding a limit throws instead of truncating. OCR runs locally with bundled models and never calls a cloud service or OS text recognizer.
 - `await image.crop({ x, y, width, height })` and `await image.resize({ width } | { height } | { scale })` return new `TinyImage` values and leave the original unchanged. Crop or restrict `region` to read only the area you need, or scale up small text before OCR. OCR/crop/resize are independent of pointer handles and control leases, but the image is a snapshot: capture again after actions.
-- To tap an OCR line, compute the center of its `box`, call `movePointer(x, y)` to obtain a pointer handle, then `clickPointer(position)`; raw coordinates cannot be tapped directly.
-- Return only the text, matched lines, or boxes the model needs. Do not send a screenshot every step or call `emitImage` inside an OCR loop. Use `emitImage` (optionally on a crop) only when icons, images, layout, or visual confirmation matter, or when OCR returns nothing useful.
-- The first OCR call loads the local models and can take noticeably longer than crop/resize; allow for it in eval timeouts and run long OCR loops in the background when needed. `crop` / `resize` / `ocr` failures carry `TINY_IMAGE_*` error codes (for example `TINY_IMAGE_OCR_FAILED`, `TINY_IMAGE_INVALID_ARGUMENT`, `TINY_IMAGE_TOO_LARGE`); catch them in the script and fall back to `emitImage` when visual inspection can still complete the task.
+- To tap a snapshot element, pass its `center.x` / `center.y` to `movePointer(x, y)` to obtain a pointer handle, then `clickPointer(position)`; raw coordinates cannot be tapped directly. If you use raw `image.ocr()` instead, compute the center from `box` yourself.
+- Return only the text, matched elements, or boxes the model needs. Do not send a screenshot every step or call `emitImage` inside a snapshot/OCR loop. Use `emitImage` (optionally on a crop) only when icons, images, layout, or visual confirmation matter, or when snapshot returns nothing useful.
+- The first snapshot/OCR call loads the local models and can take noticeably longer than crop/resize; allow for it in eval timeouts and run long snapshot/OCR loops in the background when needed. `crop` / `resize` / `ocr` failures carry `TINY_IMAGE_*` error codes (for example `TINY_IMAGE_OCR_FAILED`, `TINY_IMAGE_INVALID_ARGUMENT`, `TINY_IMAGE_TOO_LARGE`); catch them in the script and fall back to `emitImage` when visual inspection can still complete the task.
 
 ### Companion settings and AI takeover
 
@@ -174,9 +179,9 @@ const { cleared, skipped } = await Phone.clearNotifications({
 
 ## Operating rules
 
-- Inspect the screen before acting: call `screenshot()` or `movePointer()` first and read the returned image with `await image.ocr()`; locate targets from the OCR line boxes, and re-capture and OCR after each action to verify the result instead of assuming it worked.
-- Default to OCR text, not pictures: action results already carry a local `TinyImage`, so only call `emitImage(image)` when the next step truly needs to see a picture (icons, images, layout, visual confirmation, or OCR found nothing). Never call `emitImage` once per step or inside an OCR loop; at most 4 images are delivered per eval.
-- Coordinates are mirror-stream pixels (the phone's negotiated display resolution). Use the returned image's `width` and `height` and OCR `box` values to scale from a normalized position.
+- Inspect the screen before acting: call `await phone.snapshot()` first, locate targets by `elements[].text`, and tap at `center.x` / `center.y`; call `snapshot()` again after each action to verify the result instead of assuming it worked. Use `image.ocr()` only when you need raw boxes, confidence, `region` / `scale`, or crop/resize.
+- Default to snapshot text, not pictures: action results already carry a local `TinyImage`, so only call `emitImage(image)` when the next step truly needs to see a picture (icons, images, layout, visual confirmation, or snapshot found no useful text). Never call `emitImage` once per step or inside an OCR loop; at most 4 images are delivered per eval.
+- Coordinates are mirror-stream pixels (the phone's negotiated display resolution). Use snapshot `elements[].center` for text targets and snapshot `screen.width` / `screen.height` for relative swipe positions; raw OCR `box.x/y` is the top-left corner, not the center.
 - The mirror session is exclusive. If the phone is controlled by another client, `new Phone(hash)` or an action fails with a busy error naming the owner; ask the user to release control in the desktop Phone Connect panel or wait for the lease to expire. Surface the error instead of retrying in a loop. If the busy error names another AI session as a Markdown link like `[sess_…](ycode://session/open?sessionId=…)`, copy that link unchanged into your reply (not inside backticks or a code block) so the user can click it to open that session.
 - If `new Phone(hash)` fails with `PHONE_DEVICE_OFFLINE`, the remembered phone is unreachable; surface the error and ask the user to check that the phone is powered on and on the same Wi-Fi. Do not automatically retry waking it.
 - If `new Phone(hash)` fails with `PHONE_DEVICE_NOT_FOUND`, the hash is not in the current device list; call `devices()` again and use a listed hash rather than retrying the same one.
@@ -190,5 +195,5 @@ const { cleared, skipped } = await Phone.clearNotifications({
 - If notification calls fail with `PHONE_NOTIF_NO_LISTENER`, ask the user to open「YCode 互联」and enable permission item 8「通知使用权」; with `PHONE_NOTIF_UNSUPPORTED`, tell the user to update the companion app. Never retry a clear in a loop; when a key is missing, re-list first.
 - Hiding the phone panel in the UI does not necessarily stop the backend session; do not stop a session just because a panel was closed.
 - If an action fails with `PHONE_STREAM_NOT_READY`, the phone display resolution was not reported within 5 seconds; wait briefly and retry once, and surface the error if it persists. If `Phone.installServer()` fails with `PHONE_INSTALL_SERVER_FAILED`, the bundled companion APK or local install server failed to start; report the error instead of guessing a URL.
-- This plugin injects inputs and reads the screen. It has no accessibility tree or structured element hierarchy: `image.ocr()` returns plain text lines with boxes (Chinese and English), not buttons, roles, or an XML view. Use OCR first to locate text and coordinates; use `emitImage` for icons, images, layout, or visual confirmation when OCR is insufficient.
+- This plugin injects inputs and reads the screen. It has no accessibility tree or structured element hierarchy: `phone.snapshot()` returns recognized text lines with `center` points (Chinese and English), not buttons, roles, or an XML view; `image.ocr()` returns raw text lines with top-left `box` values and confidence. Use `snapshot()` first to locate text; use `emitImage` for icons, images, layout, or visual confirmation when snapshot is insufficient.
 - Never use CDP, DevTools, or UI automation to drive Y Code itself while working with the phone; phone control goes exclusively through this API.

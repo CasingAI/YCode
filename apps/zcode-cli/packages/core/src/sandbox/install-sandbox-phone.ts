@@ -588,6 +588,27 @@ const PHONE_GUEST_BOOTSTRAP = `
   Phone.prototype.screenshot = function () {
     return this._call("screenshot", []).then(makeImageResult);
   };
+  Phone.prototype.snapshot = function () {
+    return this.screenshot().then(function (shot) {
+      return shot.image.ocr().then(function (result) {
+        var elements = [];
+        for (var i = 0; i < result.lines.length; i++) {
+          var line = result.lines[i];
+          elements.push({
+            text: line.text,
+            center: {
+              x: Math.round(line.box.x + line.box.width / 2),
+              y: Math.round(line.box.y + line.box.height / 2)
+            }
+          });
+        }
+        return {
+          screen: { width: result.width, height: result.height },
+          elements: elements
+        };
+      });
+    });
+  };
   Phone.prototype.stop = function () {
     var self = this;
     return this._ready.then(function () {

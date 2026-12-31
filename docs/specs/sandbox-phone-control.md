@@ -93,6 +93,7 @@
   - `startApp(pkg)` → `{ image, fresh }`；包名必须是非空字符串。
   - `recentApps()` → `Array<{ name: string; package: string }>`。
   - `screenshot()` → `{ image, fresh }`；无屏障直接从投屏流当前 GOP 解码取当前帧。
+  - `snapshot()` → `{ screen: { width, height }, elements: Array<{ text, center: { x, y } }> }`：语义等价于先 `screenshot()` 取当前帧、再对同一图片执行 `image.ocr()` 的语法糖；复用同一次截图和 OCR 能力，不交付图片、不修改指针句柄或控制租约。`center` 是 OCR 行框的几何中心四舍五入后的整数像素坐标（可直接传给 `movePointer`）；`elements` 保持 OCR 行序（从上到下、从左到右）。不返回整段拼接文本、逐元素宽高、置信度或原始左上角 `box`，避免与 `image.ocr()` 的 `lines[].box` 结构混淆；`screen` 是当前帧的原始显示像素宽高，供滑动与屏幕范围计算。无识别文字时返回 `{ screen, elements: [] }`；截图或 OCR 失败沿用原错误码拒绝，不自动改发图片。
   - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number, "screensaver.enabled": boolean, "screensaver.brightnessPercent": number, "screensaver.showHint": boolean }`；读取手机配套软件设置文件的完整配置，不缓存。
   - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键与三个 `screensaver.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音、屏保行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
   - `getStreamConfig()` → `{ maxBitrateBps: number }`：读取当前 WFD 流码率上限（daemon 回复透传，不缓存）。
@@ -101,6 +102,7 @@
   - 流参数与关键帧的错误映射：非法 `patch`（非对象/数组、未知键、越界或非整数 `maxBitrateBps`）在 guest 与宿主两侧以 `PHONE_INVALID_ARGUMENT` 拒绝且不发 daemon 请求；无租约/被夺权 `PHONE_NO_LEASE`（租约因投屏会话断开失效时为 `PHONE_MIRROR_DROPPED`）；daemon `busy` → `PHONE_BUSY`；其他失败 `PHONE_COMMAND_FAILED`。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
 - `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为 WFD 原始显示分辨率（daemon `status.display`），即投屏流原始解码分辨率，不受 Web 压缩参数影响。
+- `image.ocr()` 保持原始识别结构：`{ text, lines: [{ text, box: { x, y, width, height }, confidence }], width, height }`，其中 `box.x/y` 是文本框左上角；`snapshot()` 的 `elements[].center` 才是中心点，两者结构不同，不要混用。需要 `region` / `scale`、原始 `box` 或置信度时使用图片 OCR。
 - `fresh` 语义：`true` 表示该帧确实达到请求屏障（无屏障请求立即取当前最新可解码帧，恒为 `true`）；`false` 表示带屏障等待投屏流新帧超时，返回的是未达到屏障的最新可解码帧。投屏流无可解码 GOP（等下一个 IDR 超时）时报明确错误，不得返回 `fresh: true` 的旧帧，由模型/宿主重试或向用户报告。不存在 `"degraded"` 降级路径。
 - 不允许直接以坐标点击：只有先 `movePointer` 得到句柄后，才能以句柄触发点击/长按/滑动。
 
@@ -240,6 +242,7 @@ sequenceDiagram
 13c. **局域网安装服务**：`Phone.installServer()` 返回 `{ url }` 且形如 `http://<IP>:<端口>/phonekeeper/`；`GET /phonekeeper/` 返回含下载按钮与配对深链的 HTML，深链 key 等于身份文件 SHA-256 且 64 位小写 hex；`GET /phonekeeper/download/phonekeeper.apk` 返回安装包字节；其余路径（含 `/`、`/phonekeeper`、`/phonekeeper/download/../x`）均 404；并发调用复用同一服务与地址；安装包缺失时返回明确错误。
 13d. **流码率与关键帧**：`phone.getStreamConfig()` 返回当前 `{ maxBitrateBps }`；`phone.updateStreamConfig({ maxBitrateBps: 2_000_000 })` 后 daemon 以新码率重连视频流（真机上断流 1～2 秒内恢复，截图分辨率仍为原始分辨率）；非对象/数组 `patch`、未知键、越界或非整数 `maxBitrateBps` 在 guest 与宿主两侧被拒（`PHONE_INVALID_ARGUMENT`）且不发 daemon 请求；`stop()`、实例销毁、被夺权后调用失败且不发请求；`requestKeyframe()` 走 `request-idr`（500ms 节流）；租约离开沙盒 client 后 daemon 恢复默认 4_000_000（宿主不发恢复请求，恢复由 daemon 侧自动完成）。
 13e. **投屏会话断开区分报错**：手机侧投屏停止（断开/锁屏/传输重传超限）清租约后，daemon 的 `status`（无活跃租约时）与租约类错误回复带 `released: {client, reason: "mirror_stopped", detail}`；宿主心跳据此清本地租约，下一个动作报 `PHONE_MIRROR_DROPPED`（文案说明与用户操作无关、重新获取控制权即可继续），重新 `new Phone(hash)` 成功后记录被清、操作恢复正常；对照组：用户夺权（`lease-release`）后同样的心跳路径报 `PHONE_NO_LEASE` 且不自动重取。用户在手机上的触摸/手势不上报、不清租约、不断投屏。
+13f. **screen snapshot**：`phone.snapshot()` 等价于对当前帧调用 `screenshot()` 再执行 `image.ocr()`，返回 `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }`；`center.x/y` 为对应 OCR 行框中心四舍五入后的整数像素坐标，元素顺序与 OCR 行序一致；不返回整段拼接 `text`、`width`/`height`、`confidence` 或原始 `box`，结构上与 `image.ocr()` 的 `lines[].box` 明确区分；无文字时 `elements` 为空；`screen` 使用当前帧原始显示宽高；调用过程只发一次 `capture` 和一次图片 OCR，不交付图片、不修改句柄/租约；截图或 OCR 错误原样拒绝。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 15. **卡死强重启与整套恢复**：daemon 控制面卡死（如 `lease-release` 后不再响应）导致 `status` 连续两次短超时后，自动拉起校验 `mirror-serve.pid` 的进程名为 `mcl`，终止旧进程并 spawn 新 daemon，返回 `"restarted"`；原持有租约的会话自动清旧句柄/分辨率，重新 `devices` → `mirror-start` 拿回同一手机控制权，保持原 guest token 并重试原命令成功；旧指针句柄失效。重启后的全流程无需用户确认；`PHONE_DAEMON_PROTOCOL`、短暂单次慢响应、无 PID/进程名不符/终止失败均不触发强杀；强重启后新进程启动失败进入冷却且原租约按 `PHONE_MIRROR_DROPPED` 收口；用户主动关闭侧边栏夺权（`lease-release`）仍按 `PHONE_NO_LEASE` 不自动重抢。
 16. **控制面不卡死**：`lease-release` 在有无活跃租约、是否匹配当前 client 时都在瞬间回复，不再自死锁；释放后默认码率恢复仍执行，后续 `status`/`devices` 与其他命令持续正常响应，连接不堆积。相关回归测试带超时验证，挂死则测试失败。
@@ -254,4 +257,6 @@ sequenceDiagram
 4. **租约与重开保留参数**：桌面面板与 JSVM 同时操作同一台手机，后到方收到 `busy`；AI 重新接管同一设备保留当前 Web 串流参数；停止/实例销毁后另一方立即可获取；超过 30 秒无活动按 TTL 过期。
 5. **指针与分辨率切换**：真机横竖屏或原始显示分辨率切换后旧 `position` 句柄报 `PHONE_RESOLUTION_CHANGED`，重新 `movePointer` 可恢复；修改 Web 串流目标不清空句柄；确认 `image` 是 `TinyImage`，直接传入 `emitImage` 后模型能看到带指针叠层的画面，且 `await image.ocr()` 返回原图坐标的识别结果。
 6. **预览 AI 指针**：AI 执行 `movePointer`/`clickPointer`/`swipe` 期间，「正在操作手机」侧边 Tab 预览上能看到箭头指针平滑移动、点击处涟漪反馈、滑动沿起终点动画；Web 远控页打开预览同样可见；AI 停止操作或控制权被夺回后覆盖层消失；桌面用户在手机互联面板自己操作时预览不出现该指针。
+8. **screen snapshot**：真机在设置页等含中文文字的界面调用 `phone.snapshot()`，返回的 `screen` 与截图一致，`elements[].center` 可直接 `movePointer` 后点按目标任务；`snapshot()` 不产生图片交付；同一界面用 `image.ocr()` 仍返回带原始 `box` 的结构。
+
 7. **流码率与传输**：默认码率上限 4 Mbps 实测流码率不超过且动态画面清晰度可接受；AI 调 1/8 Mbps 后实测码率随之变化，改码率重连在 1～2 秒内恢复出帧，期间截图与输入不报错、分辨率始终为原始分辨率；AI `stop()` 或侧边 Tab 夺权后 daemon 恢复默认 4 Mbps；UDP 优先在 Wi-Fi 下画面连续，461/5 秒静默回退 TCP 生效；`requestKeyframe()` 即时出新帧（500ms 节流）。

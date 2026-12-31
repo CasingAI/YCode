@@ -52,19 +52,18 @@ const { text, lines, width, height } = await image.ocr();
 
 ## Images and OCR loops
 
-`TinyImage` construction, `crop`, `resize`, `ocr`, and phone action results stay inside the sandbox. They are **never sent to the model automatically**: only an explicit `emitImage(image)` call delivers pictures, up to 4 per eval. Do not call `emitImage` inside an OCR/search loop. For a long list, process each screenshot for OCR, keep only the recognized text/boxes or matches you need, let each image go out of scope, and return a text summary or hit coordinates:
+`TinyImage` construction, `crop`, `resize`, `ocr`, and phone action results stay inside the sandbox. They are **never sent to the model automatically**: only an explicit `emitImage(image)` call delivers pictures, up to 4 per eval. Do not call `emitImage` inside an OCR/search loop. On phones, use `phone.snapshot()` by default for UI text; it runs OCR on one capture and returns only `{ screen: { width, height }, elements: [{ text, center: { x, y } }] }` with no image. For a long list, process each snapshot (or screenshot) for OCR, keep only the recognized text/elements or matches you need, let each image go out of scope, and return a text summary or hit coordinates:
 
 ```js
 const hits = [];
 for (let i = 0; i < 40; i++) {
-  const shot = await phone.screenshot();
-  const { text, lines } = await shot.image.ocr();
-  const match = lines.find((line) => line.text.includes("目标文字"));
+  const { elements } = await phone.snapshot();
+  const match = elements.find((el) => el.text.includes("目标文字"));
   if (match) {
-    hits.push({ page: i, text, box: match.box });
+    hits.push({ page: i, text: match.text, center: match.center });
     break;
   }
-  // move/scroll for the next page, then capture the next screenshot
+  // move/scroll for the next page, then snapshot again
 }
 return hits; // no image blocks delivered
 ```
@@ -73,22 +72,24 @@ If you actually need the model to see one final screen or region for visual conf
 
 ## Use with phone screenshots
 
-Phone action results return a `TinyImage` directly in `image`:
+On phones, prefer `await phone.snapshot()` for text and coordinates; use `screenshot()` when you need a `TinyImage` for visual inspection, raw `image.ocr()` (`box`/`confidence`/`region`/`scale`), or crop/resize. Phone action results return a `TinyImage` directly in `image`:
 
 ```js
 const list = await devices();
 const phone = await new Phone(list[0].hash);
-const shot = await phone.screenshot();
+const { elements, screen } = await phone.snapshot();
 
+const shot = await phone.screenshot();
 const { text, lines, width, height } = await shot.image.ocr();
 const title = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 240 });
 const small = await shot.image.resize({ width: 540 });
-return { text, lines, width, height };
+return { elements, screen, text, lines, width, height };
 ```
 
-- Phone `image.width` / `image.height` and all OCR boxes are in phone display pixels.
+- `snapshot()` elements use `center` (rounded line-box center, ready for `movePointer`); raw `image.ocr()` lines use `box.x` / `box.y` (top-left corner). Do not mix them.
+- Phone `image.width` / `image.height`, snapshot `screen`, and all OCR boxes/centers are in phone display pixels.
 - `emitImage(image)` accepts a `TinyImage` directly and uses its current format and bytes without re-encoding; `emitImage(image.bytes)` also works.
-- `crop` / `resize` / `ocr` are independent of pointer handles and control leases, but the phone image is a snapshot: capture again after actions.
+- `crop` / `resize` / `ocr` are independent of pointer handles and control leases, but the phone image/snapshot is a capture: capture again after actions.
 
 ## Errors and limits
 
@@ -119,10 +120,15 @@ try {
 ```
 
 ```js
+const { elements } = await phone.snapshot();
+return elements; // OCR only: no image delivered
+```
+
+```js
 const shot = await phone.screenshot();
 const topBar = await shot.image.crop({ x: 0, y: 0, width: shot.image.width, height: 300 });
 const { text } = await topBar.ocr();
-return text; // OCR only: no image delivered
+return text; // raw OCR with crop: no image delivered
 ```
 
 ```js

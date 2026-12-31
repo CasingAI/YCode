@@ -1116,6 +1116,98 @@ test("JSVM guest：手机动作与 OCR 不自动发图，不触发模型图片�
   }
 });
 
+test("JSVM guest：phone.snapshot 返回中心点元素且不交付图片", async () => {
+  const daemon = createFakePhoneDaemon({ pngBytes: [1, 2, 3], width: 360, height: 640 });
+  const sessionId = freshSession("sess_phone_snapshot");
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+  });
+  const processor = fakeImageProcessor();
+  const basePort = fakeTinyImagePort(360, 640);
+  const ocrRequests: unknown[] = [];
+  let ocrCalls = 0;
+  const tinyImagePort: SandboxTinyImagePort = {
+    ...basePort,
+    ocr: async (request) => {
+      ocrRequests.push(request);
+      ocrCalls += 1;
+      if (ocrCalls === 1) {
+        return {
+          text: "网易云音乐\n登录",
+          lines: [
+            {
+              text: "网易云音乐",
+              box: { x: 10, y: 21, width: 101, height: 40 },
+              confidence: 0.99,
+            },
+            {
+              text: "登录",
+              box: { x: 50, y: 300, width: 61, height: 41 },
+              confidence: 0.97,
+            },
+          ],
+          width: 360,
+          height: 640,
+        };
+      }
+      return { text: "", lines: [], width: 360, height: 640 };
+    },
+  };
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+    imageProcessorPort: processor.port,
+    tinyImagePort,
+  });
+  try {
+    const outcome = await instance.eval(`
+      const list = await devices();
+      const phone = await new Phone(list[0].hash);
+      const first = await phone.snapshot();
+      const second = await phone.snapshot();
+      await phone.stop();
+      return JSON.stringify({ first, second });
+    `);
+    assert.equal(outcome.result.kind, "completed");
+    if (outcome.result.kind !== "completed") return;
+    const payload = JSON.parse(outcome.result.returnText ?? "{}") as Record<string, unknown>;
+    assert.deepEqual(payload.first, {
+      screen: { width: 360, height: 640 },
+      elements: [
+        { text: "网易云音乐", center: { x: 61, y: 41 } },
+        { text: "登录", center: { x: 81, y: 321 } },
+      ],
+    });
+    assert.deepEqual(payload.second, {
+      screen: { width: 360, height: 640 },
+      elements: [],
+    });
+    assert.equal(outcome.result.images, undefined);
+    assert.equal(outcome.result.imagesDropped, undefined);
+    assert.equal(processor.requests.length, 0);
+    assert.equal(daemon.owner, undefined);
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "capture").length,
+      2,
+    );
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "pointer-move").length,
+      0,
+    );
+    assert.equal(
+      daemon.commands.filter((command) => command.command === "input").length,
+      0,
+    );
+    assert.equal(ocrRequests.length, 2);
+    const firstOcr = ocrRequests[0] as { data?: Uint8Array };
+    assert.deepEqual(Array.from(firstOcr.data ?? []), [1, 2, 3]);
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});
+
 test("实例表：实例销毁 / reset 自动释放租约；resolvePhoneHost 缺席时调用报明确错误", async () => {
   const daemon = createFakePhoneDaemon();
   const sessionId = freshSession("sess_phone_table");
