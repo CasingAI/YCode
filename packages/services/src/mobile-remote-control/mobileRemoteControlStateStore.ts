@@ -31,6 +31,9 @@ const mobileRemoteControlStateFileSchema = z.object({
   enabled: z.boolean(),
   port: z.number().int().min(1).max(65535).optional(),
   token: z.string().min(1).optional(),
+  // 公网开启意图（v3 内追加的可选字段）：旧文件缺省 = 从未创建过公网链接。
+  publicEnabled: z.boolean().optional(),
+  publicProvider: z.enum(["cloudflare-quick", "localtunnel", "cloudflare-named"]).optional(),
   publicSubdomain: z.string().min(1).optional(),
   preferredAddress: z.string().min(1).optional(),
   defaultPublicProvider: z.enum(["cloudflare-quick", "localtunnel", "cloudflare-named"]).optional(),
@@ -64,6 +67,8 @@ async function readStateFile(filePath: string): Promise<MobileRemoteControlPersi
       enabled: parsed.enabled,
       ...(parsed.port === undefined ? {} : { port: parsed.port }),
       ...(parsed.token === undefined ? {} : { token: parsed.token }),
+      ...(parsed.publicEnabled === undefined ? {} : { publicEnabled: parsed.publicEnabled }),
+      ...(parsed.publicProvider === undefined ? {} : { publicProvider: parsed.publicProvider }),
       ...(parsed.publicSubdomain === undefined ? {} : { publicSubdomain: parsed.publicSubdomain }),
       ...(parsed.preferredAddress === undefined ? {} : { preferredAddress: parsed.preferredAddress }),
       ...(parsed.defaultPublicProvider === undefined
@@ -98,6 +103,8 @@ export function createFileMobileRemoteControlStateStore(
         enabled: state.enabled,
         ...(state.port === undefined ? {} : { port: state.port }),
         ...(state.token === undefined ? {} : { token: state.token }),
+        ...(state.publicEnabled === undefined ? {} : { publicEnabled: state.publicEnabled }),
+        ...(state.publicProvider === undefined ? {} : { publicProvider: state.publicProvider }),
         ...(state.publicSubdomain === undefined ? {} : { publicSubdomain: state.publicSubdomain }),
         ...(state.preferredAddress === undefined ? {} : { preferredAddress: state.preferredAddress }),
         ...(state.defaultPublicProvider === undefined

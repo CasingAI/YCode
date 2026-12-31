@@ -83,7 +83,7 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 - 服务：`packages/services/src/mobile-remote-control/mobileRemoteControl.ts` 定义 `MobileRemoteControlStatus`（含 `enabled`）、`MobileRemoteControlPersistedState` 与 `IMobileRemoteControlService`（`getStatus` / `start` / `stop` / `resetToken` / `onDidChangeStatus`），`createServiceDescriptor` 同名合并。
 - 频道：`packages/shared/src/channels.ts` 的 `ServiceChannels.MobileRemoteControl`。
 - 纯逻辑：`packages/services/src/mobile-remote-control/lanAccess.ts` 导出 `createAccessToken()`、`pickFreePort()`、`listLanAddresses()`、`detectEgressAddress()`（默认路由探测，UDP connect 不发包）、`rankAddresses()`（把探测到的地址排到首位）、`listLanAddressesPrioritized()`（枚举 + 探测 + 排序的组合入口，可注入接口表与探测结果测试）、`buildAccessUrl()`、`buildLanAccessView()`，与 RPC、Electron 无关，可直接 `node:test` 覆盖。`lanUrls` 语义：**全部候选的完整链接（含 token），按连通概率排序**，第一项与 `accessUrl` 同地址。
-- 落盘：`packages/services/src/mobile-remote-control/mobileRemoteControlStateStore.ts`，默认文件 `{dataBaseDir}/.zcode/v2/mobile-remote-control.json`，内容 `{ version: 3, enabled, port?, token?, publicSubdomain?, preferredAddress?, defaultPublicProvider?, cloudflareNamedToken?, cloudflarePublicUrl? }`（读取兼容 v1/v2，缺省字段等价于尚未配置；写入统一 v3）；文件缺失或损坏等价于"从未开启"，写盘串行化 + 原子写。单独一个文件而不是塞进 `setting.json`：token、named connector token 都是可直接访问桌面 Host 的凭据，不该跟着会导出/迁移的通用配置走。
+- 落盘：`packages/services/src/mobile-remote-control/mobileRemoteControlStateStore.ts`，默认文件 `{dataBaseDir}/.zcode/v2/mobile-remote-control.json`，内容 `{ version: 3, enabled, port?, token?, publicEnabled?, publicProvider?, publicSubdomain?, preferredAddress?, defaultPublicProvider?, cloudflareNamedToken?, cloudflarePublicUrl? }`（读取兼容 v1/v2，缺省字段等价于尚未配置；写入统一 v3）；文件缺失或损坏等价于"从未开启"，写盘串行化 + 原子写。单独一个文件而不是塞进 `setting.json`：token、named connector token 都是可直接访问桌面 Host 的凭据，不该跟着会导出/迁移的通用配置走。
 - 浏览器凭据：共享 HTTP 鉴权在首次验证时设置一年期 `zcode_lite_token` HttpOnly Cookie；Cookie 不是 Host 状态，也不进入 `mobile-remote-control.json`，具体期限、撤销和负面边界见 `web-lite-token-auth.md`。
 - 复用点：`packages/services/src/collection.ts` 的 `exposeOnChannelServer` 新增 `excludeChannelNames` 选项；`packages/server/src/http.ts` 抽出 `createLanHttpServer`，`createHttpServer` 基于它实现，保证静态服务与鉴权只有一条实现路径。
 - 产物根：Host 环境变量 `ZCODE_MOBILE_WEB_ROOT`，由 main 进程在启动 Host 时注入。解析顺序（`desktopRuntimeEnv.ts` 的 `resolveBundledMobileWebRoot`，命中即止）：打包态 `resources/mobile-web`；开发态按产物位置定位的 `<repo>/packages/web/dist`；cwd 兜底 `<cwd>/packages/web/dist` 与 `<cwd>/../web/dist`。都要求目录内有 `index.html`，否则不注入该变量，Host 在 `start()` 时报「未找到远程控制页面的 Web 产物」。开发态因此需要先执行一次 `pnpm --filter @zcode/web build`，且该变量在 main 启动时求值，构建后要重启 dev 才会生效。
@@ -163,6 +163,12 @@ UI（底栏「更多」菜单项 / MobileRemoteControlDialog）
 
 - 只有远控处于 `running` 时才允许创建公网链接；未开启时按钮禁用并给出提示。理由：隧道转发的目标就是远控服务，远控没开时隧道没有意义。
 - **同一时刻最多一个隧道**。`createPublicUrl` 幂等：已有 `running` 隧道时直接返回当前状态，不换地址、不换 Provider。
+- **公网开启意图落盘（2026-12）**：隧道进程本身不落盘，但「公网应处于开启状态」这个意图落盘（`publicEnabled` + 实际运行的 `publicProvider`），与局域网恢复构成同一个闭环：
+  - 创建成功（`public.state === "running"`）即落盘意图，记录的是实际运行隧道的 Provider（并发去重时可能与请求参数不同）；意图值没变化时不重复写盘。
+  - 显式关闭公网链接（`closePublicUrl`）与停止远控（`stop()`）都撤销意图——用户亲手关掉的东西，重启后不该悄悄回来。
+  - 窗口销毁（suspend/dispose）与隧道意外退出**不改**意图：前者等下次启动恢复，后者远控还开着，弹窗里重试即可。
+  - named 凭据变化（含清除）时，属于 `cloudflare-named` 的公网意图一并撤销：凭据变了需要用户重新创建，不能让下次启动用新凭据悄悄拉起一条用户没确认过的公网入口。
+  - 重启自动恢复：监听自动恢复成功后按落盘意图自动重建公网链接（localtunnel 沿用落盘子域名、named 沿用落盘凭据、quick 重新申请临时域名）。token 轮换与端口修改的监听重建走同一条路径，隧道也随之自动重建（公网地址携带新 token）。恢复是异步的，结果经 `public` 增量字段广播；失败只进公网这一段状态（意图保留、局域网照常可用），与手动创建同一套语义。
 - 创建过程经过 `starting`：UI 转圈，并在创建按钮旁提供独立的「取消」按钮（经 `closePublicUrl` 立即作废在途创建）；创建是用户可等待、可取消的长操作，不能把「停止远控」「取消」一起锁住。
 - 关闭公网链接立即生效：终止隧道，公网地址随即不可达。**关闭远控、窗口销毁、App 退出都会连带终止隧道**——不能让用户关掉 App 后公网入口还活着。
 - `cloudflared` 子进程意外退出（用户手动 kill、崩溃）时，公网状态回落为 `stopped`，由 Host 广播。localtunnel 没有子进程：它的客户端会自己重连（服务端掐空闲连接时触发），因此连接短暂中断不改变公网状态，只记录日志。
@@ -215,6 +221,7 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
                                               │        localtunnel：连客户端，等 'url' 事件，再比对子域名
                                               │     6. 成功 → 代次仍有效？localtunnel 且地址命中候选 → 落盘 publicSubdomain；
                                               │        publish(public = {provider, state:"running", url})
+                                              │        → 落盘公网意图（publicEnabled + 实际 Provider）
                                               │        代次已作废 → 停止迟到的句柄，不发布、不落盘
                                               │        失败/超时 → 回收隧道 → publish(public = error)，不改落盘子域名
                                               ├─ closePublicUrl()
@@ -223,31 +230,35 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
                                               │     3. 终止隧道（cloudflared：SIGTERM → 宽限 → SIGKILL；
                                               │        localtunnel：关闭客户端，断开全部转发连接）
                                               │     4. publish(public = undefined)
+                                              │     5. 撤销公网意图（publicEnabled = false）
                                               ├─ updateConfig(patch)
-                                              │     1. 契约层校验（端口范围、named 凭据配对、https origin）
+                                              │     1. 契约校验（端口范围、named 凭据配对、https origin）
                                               │     2. 落盘（v3）
                                               │     3. named 凭据实际变化且当前 public.provider === "cloudflare-named"
-                                              │        → 关闭并清空该公网状态
+                                              │        → 关闭并清空该公网状态；公网意图属于 named 时一并撤销
                                               │     4. 端口变化且 running：closeListener() + start(同 token 同 workspace)
                                               │     5. publish 带 config 快照
                                               └─ stop() / suspend() / dispose()
                                                     → 经 closeListener() 连带终止隧道
+                                              监听重建成功后（start/resume/重建共用 doStart 尾部）
+                                                    → restorePublicUrlIfEnabled()：意图开启且无在途隧道时
+                                                      按落盘 Provider 自动 createPublicUrl
 ```
 
-- 不变式：`public.state === "running"` ⟹ 远控 `state === "running"`；同一时刻最多一个隧道；**关闭返回后没有隧道存活**；`public` 可能在远控 stopped 时保留一次创建调用产生的 error（下次启动前清空）。
+- 不变式：`public.state === "running"` ⟹ 远控 `state === "running"`；同一时刻最多一个隧道；**关闭返回后没有隧道存活**；`public` 可能在远控 stopped 时保留一次创建调用产生的 error（下次启动前清空）；公网意图只有创建成功、显式关闭、停止远控、named 凭据变更四个变更入口，隧道意外退出与窗口销毁都不动它。
 - UI 不持有公网状态：全部经 `onDidChangeStatus` 事件回流。
 
 ## 接口
 
 - 契约：`packages/services/src/mobile-remote-control/publicTunnel.ts` 定义 `PublicTunnelProviderId`、`PUBLIC_TUNNEL_PROVIDERS`、`PublicTunnelCreateParams`、`PublicTunnelStatus`，以及纯函数 `parseQuickTunnelUrl()`、`buildTunnelArgs()`、`buildNamedTunnelArgs()`、`normalizeLocaltunnelSubdomain()`、`generateLocaltunnelSubdomain()`、`buildLocaltunnelOptions()`、`isExpectedLocaltunnelUrl()`、`validatePublicTunnelParams()`、`validatePublicTunnelPort()`（named 固定端口漂移校验）、`isNamedPublicTunnelConfigured()`（token 与公网地址完整性判定，设置徽标与弹窗共用）、`validateNamedPublicUrl()`、`describeQuickTunnelFailure()`。与 RPC、Electron 无关，可直接 `node:test` 覆盖。
 - 服务：`IMobileRemoteControlService` 提供 `createPublicUrl(params)`、`closePublicUrl()` 与 `updateConfig(patch)`；`MobileRemoteControlStatus` 增加 `public?: PublicTunnelStatus` 与 `config` 快照（端口、首选地址、默认服务商、named 凭据是否已配置与公网地址——**token 原文不回流 UI**，只回 `cloudflareNamedTokenSet` 布尔）。`updateConfig` 是高级配置的唯一命令入口：UI 不走全局 settings patch，凭据因此不经过 settings.json 的读写链路。
-- 落盘：`MobileRemoteControlPersistedState` 增加 `publicSubdomain?`、`preferredAddress?`、`defaultPublicProvider?`、`cloudflareNamedToken?`、`cloudflarePublicUrl?`；`mobile-remote-control.json` 的 schema 升到 **version 3**，读时兼容 version 1/2（缺省字段等价于"还没配置过"），写时一律写 version 3。
+- 落盘：`MobileRemoteControlPersistedState` 增加 `publicEnabled?`、`publicProvider?`、`publicSubdomain?`、`preferredAddress?`、`defaultPublicProvider?`、`cloudflareNamedToken?`、`cloudflarePublicUrl?`；`mobile-remote-control.json` 的 schema 升到 **version 3**（公网意图是 v3 内追加的可选字段），读时兼容 version 1/2（缺省字段等价于"还没配置过"），写时一律写 version 3。
 - 桌面端：
   - `packages/desktop/src/host/publicTunnelTypes.ts`：`PublicTunnelHandle`、`PublicTunnelLogger`（两个 launcher 的公共形状）。
   - `packages/desktop/src/host/publicTunnelCloudflared.ts`：spawn cloudflared、解析输出、终止子进程；接受 `AbortSignal`，取消时终止子进程并让启动失败；失败文本按「首行摘要 + 换行 + 原始输出」组装。
   - `packages/desktop/src/host/publicTunnelLocaltunnel.ts`：起 localtunnel 客户端、等 `url` 事件、比对子域名、关闭客户端；接受 `AbortSignal`，取消时关闭客户端并让启动失败。
   - `packages/desktop/src/host/mobileRemoteControlPublicUrl.ts`：Provider 分派与生命周期（起、停、状态回报）；**生命周期代次、作废与排队都在这里**，宿主不另写一份判断；启动 named 前用 `validatePublicTunnelPort` 拦住端口漂移。
-  - `packages/desktop/src/host/mobileRemoteControlService.ts`：子域名候选的决定与成功后的落盘（落盘状态的唯一所有者在这里）；named 凭据变更时关闭当前 named 公网状态。
+  - `packages/desktop/src/host/mobileRemoteControlService.ts`：子域名候选的决定与成功后的落盘（落盘状态的唯一所有者在这里）；公网意图的落盘与撤销也在这里；named 凭据变更时关闭当前 named 公网状态并撤销 named 公网意图；监听重建成功后按意图自动恢复公网链接。
 - 二进制：`packages/desktop/scripts/prepare-cloudflared.mjs` 沿用 `prepare-cli-proxy.mjs` 的下载 + sha256 校验 + 解压 + macOS ad-hoc 签名 + `VERSION` 标记范式，产物在 `bundled-tools/<platform-key>/cloudflared/`；`electron-builder.config.js` 的 `extraResources` 收录，打包期缺资产即失败；运行时由 `desktopRuntimeEnv.ts` 的 `resolveBundledRuntimeToolBinaryPath` 解析。localtunnel 不需要任何本地二进制。
 - **下载策略（cloudflared 与 CLI Proxy 共用一套实现）**：由 `packages/desktop/scripts/release-download.mjs` 统一承担，两个准备脚本不再各写一份下载逻辑。
   - **代理来源（按优先级）**：显式代理环境变量（`http_proxy`/`https_proxy`/`HTTP_PROXY`/`HTTPS_PROXY`）→ 应用代理配置（`ZCODE_APP_HTTP_PROXY`/`ZCODE_SYSTEM_HTTP_PROXY`）→ 本机系统代理设置（Windows 注册表 `Internet Settings`、macOS `scutil --proxy`）→ 本机常见代理端口探测（`127.0.0.1` 上的 7890/7897/10809/1080/8888/8118/10808）。**使用者在系统里挂着代理客户端即可，构建期下载不需要额外配置任何环境变量**（本仓库不要求也不修改使用者的系统代理设置）。
@@ -306,6 +317,9 @@ UI（MobileRemoteControlDialog 的「公网链接」区块）
 42. localtunnel 子域名落盘时机：填一个已被占用的子域名创建失败后，落盘状态里不写入该子域名；留空自动生成创建失败同样不落盘，下一次重试自动生成新的候选；创建成功后才落盘，关闭再创建或重启后沿用成功落盘值。刷新重开弹窗不残留失败前的候选。
 43. 设置里填写的 named 公网地址包含路径、查询参数、片段或用户名密码（如 `https://rme.example.com/path?x=1`、`https://user:pass@rme.example.com`）时当场报可读错误且不保存；只填 `https://rme.example.com/` 时归一化为 `https://rme.example.com` 并保存成功；直接粘贴面板的裸域名 `ycode.casing-ai.com`（或带端口的裸域名）时按 `https://` 补齐、校验通过并归一化为 `https://ycode.casing-ai.com` 保存；显式写 `http://ycode.casing-ai.com` 仍当场报必须是 https 的错误。
 44. named 隧道就绪后公网地址访问 `/api/server-info` 返回的不是本机 YCode 的 401 JSON 指纹（例如域名已被既有网站占用返回 200 HTML）：创建失败、隧道被终止、公网状态为 error，错误文案明确说明「返回的不是本机 YCode」并给出 Cloudflare Public Hostname 绑定与 `http://127.0.0.1:<固定端口>` 指引；探测期间关闭创建则回收隧道且不发布 running；公网地址确实回到本机时照常 running。
+45. 公网意图自动恢复闭环（2026-12）：创建公网链接成功 → 退出 App → 重新打开：远控自动恢复监听的同时公网链接也自动重建，localtunnel/named 的公网地址与退出前一致（子域名与凭据沿用落盘值），无需手动重新创建；点「关闭公网链接」或点「停止」远控后再重启 App：公网链接不再自动出现。
+46. 公网自动恢复失败不影响局域网：named 凭据未配置（或配置被清）时重启 App，远控照常自动恢复、局域网 tab 可用，公网 tab 显示「尚未配置」的可读错误且提供「去设置配置」入口；落盘意图保留，凭据补齐并重启（或在弹窗重试）后公网链接恢复。
+47. token 轮换或运行中修改固定端口导致监听重建时：公网隧道随之自动重建，公网地址携带新 token（localtunnel 子域名不变）；重建期间公网状态短暂清空后回到 running，不需要用户手动干预。
 
 ## 验收场景：工作区文件下载（2026-12）
 

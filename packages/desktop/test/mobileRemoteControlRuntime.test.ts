@@ -329,6 +329,161 @@ describe("mobile remote control runtime", () => {
     }
   });
 
+  it("创建公网链接成功后落盘公网意图，显式关闭即撤销", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async () => ({
+        url: "https://demo-sub.loca.lt",
+        stop: async () => undefined,
+      }),
+    });
+    try {
+      await runtime.service.start();
+      const created = await runtime.service.createPublicUrl({
+        provider: "localtunnel",
+        subdomain: "demo-sub",
+      });
+      assert.equal(created.public?.state, "running");
+      // 意图与实际 Provider 一起落盘：重启恢复远控时据此自动重建。
+      assert.equal((await stateStore.read())?.publicEnabled, true);
+      assert.equal((await stateStore.read())?.publicProvider, "localtunnel");
+
+      await runtime.service.closePublicUrl();
+      assert.equal((await stateStore.read())?.publicEnabled, false);
+      assert.equal((await stateStore.read())?.publicProvider, undefined);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("重启后按公网意图自动恢复 localtunnel：子域名与 token 沿用落盘值", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore({
+      enabled: true,
+      token: "persisted-token",
+      publicEnabled: true,
+      publicProvider: "localtunnel",
+      publicSubdomain: "demo-sub",
+    });
+    const tunnelParams: PublicTunnelCreateParams[] = [];
+    const second = createRuntime({
+      stateStore,
+      startPublicTunnel: async (params) => {
+        tunnelParams.push(params);
+        return { url: "https://demo-sub.loca.lt", stop: async () => undefined };
+      },
+    });
+    try {
+      await second.resumeIfEnabled({ workspacePath: "/tmp/demo-project" });
+      const resumed = await waitForStatus(second, (s) => s.public?.state === "running");
+      // 隧道转发的是远控监听端口，子域名沿用落盘值：收藏的公网链接跨重启不变。
+      assert.equal(tunnelParams.length, 1);
+      assert.equal(tunnelParams[0]?.provider, "localtunnel");
+      assert.equal(tunnelParams[0]?.subdomain, "demo-sub");
+      assert.match(resumed.public?.url ?? "", /demo-sub\.loca\.lt/);
+      assert.match(resumed.public?.url ?? "", /token=persisted-token/);
+      // 恢复成功不改意图。
+      assert.equal((await stateStore.read())?.publicEnabled, true);
+    } finally {
+      second.dispose();
+    }
+  });
+
+  it("named 凭据缺失时公网自动恢复失败只进公网段，意图保留", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore({
+      enabled: true,
+      token: "persisted-token",
+      publicEnabled: true,
+      publicProvider: "cloudflare-named",
+    });
+    let tunnelCalls = 0;
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async () => {
+        tunnelCalls += 1;
+        return { url: "https://rme.example.com", stop: async () => undefined };
+      },
+    });
+    try {
+      await runtime.resumeIfEnabled({ workspacePath: "/tmp/demo-project" });
+      const resumed = await waitForStatus(runtime, (s) => s.public?.state === "error");
+      // 远控本身照常 running，局域网链接不受公网失败影响；凭据缺失不起隧道。
+      assert.equal(resumed.state, "running");
+      assert.match(resumed.public?.error ?? "", /尚未配置/);
+      assert.equal(tunnelCalls, 0);
+      // 意图保留：凭据补齐后（重启或重试）还能自动/手动恢复。
+      assert.equal((await stateStore.read())?.publicEnabled, true);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("stop 撤销公网意图：再次开启远控不再自动起隧道", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore({
+      enabled: true,
+      token: "persisted-token",
+      publicEnabled: true,
+      publicProvider: "cloudflare-quick",
+    });
+    let tunnelCalls = 0;
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async () => {
+        tunnelCalls += 1;
+        return { url: "https://quick.trycloudflare.com", stop: async () => undefined };
+      },
+    });
+    try {
+      await runtime.resumeIfEnabled({ workspacePath: "/tmp/demo-project" });
+      await waitForStatus(runtime, (s) => s.public?.state === "running");
+      assert.equal(tunnelCalls, 1);
+
+      await runtime.service.stop();
+      assert.equal((await stateStore.read())?.publicEnabled, false);
+
+      const restarted = await runtime.service.start({ workspacePath: "/tmp/demo-project" });
+      assert.equal(restarted.state, "running");
+      assert.equal(restarted.public, undefined);
+      assert.equal(tunnelCalls, 1);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("resetToken 重建监听后按公网意图自动恢复，公网地址换成新 token", async () => {
+    const stateStore = createMemoryMobileRemoteControlStateStore();
+    let stopCount = 0;
+    const runtime = createRuntime({
+      stateStore,
+      startPublicTunnel: async (params) => ({
+        url: `https://${params.subdomain ?? "demo-sub"}.loca.lt`,
+        stop: async () => {
+          stopCount += 1;
+        },
+      }),
+    });
+    try {
+      await runtime.service.start({ workspacePath: "/tmp/demo-project" });
+      await runtime.service.createPublicUrl({ provider: "localtunnel", subdomain: "demo-sub" });
+      assert.equal((await runtime.service.getStatus()).public?.state, "running");
+
+      const rotated = await runtime.service.resetToken();
+      assert.equal(rotated.state, "running");
+      // token 轮换重建监听，旧隧道随之终止。
+      assert.equal(stopCount, 1);
+      // 意图还在：监听重建后隧道跟着自动重建，公网地址携带新 token。
+      const restored = await waitForStatus(
+        runtime,
+        (s) =>
+          s.public?.state === "running" &&
+          (s.public.url ?? "").includes(tokenOf(rotated.accessUrl)),
+      );
+      assert.match(restored.public?.url ?? "", /demo-sub\.loca\.lt/);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it("固定端口被占用时本次让位，但不覆盖落盘端口", async () => {
     const blocker = createServer();
     await new Promise<void>((resolve) => blocker.listen(0, "0.0.0.0", () => resolve()));
@@ -423,6 +578,9 @@ describe("mobile remote control runtime", () => {
       const created = await runtime.service.createPublicUrl({ provider: "cloudflare-named" });
       assert.equal(created.public?.state, "running");
       assert.equal(stopCount, 0);
+      // 创建成功即落盘公网意图（含 Provider）。
+      assert.equal((await stateStore.read())?.publicEnabled, true);
+      assert.equal((await stateStore.read())?.publicProvider, "cloudflare-named");
 
       const changed = await runtime.service.updateConfig({
         cloudflarePublicUrl: "https://new.example.com",
@@ -430,6 +588,9 @@ describe("mobile remote control runtime", () => {
       assert.equal(changed.state, "running");
       assert.equal(changed.public, undefined);
       assert.equal(stopCount, 1);
+      // named 凭据变化撤销 named 公网意图：下次启动不会用新凭据自动拉起公网入口。
+      assert.equal((await stateStore.read())?.publicEnabled, false);
+      assert.equal((await stateStore.read())?.publicProvider, undefined);
 
       const quick = await runtime.service.createPublicUrl({ provider: "cloudflare-quick" });
       assert.equal(quick.public?.state, "running");
@@ -440,6 +601,9 @@ describe("mobile remote control runtime", () => {
       assert.equal(cleared.public?.state, "running");
       assert.match(cleared.public?.url ?? "", /quick\.trycloudflare\.com/);
       assert.equal(stopCount, 1);
+      // 凭据清除只影响 named：quick 的意图不受影响。
+      assert.equal((await stateStore.read())?.publicEnabled, true);
+      assert.equal((await stateStore.read())?.publicProvider, "cloudflare-quick");
     } finally {
       runtime.dispose();
     }

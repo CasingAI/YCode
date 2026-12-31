@@ -51,7 +51,8 @@ export interface MobileRemoteControlStatus {
    * 只能出现在远控 `state === "running"` 时；远控停止/暂停会清空 `public`。
    * 对 stopped 状态直接调用 `createPublicUrl` 只在该增量字段上报 error，
    * 不改变远控 `state`（下次启动前清空），因此 `public` 存在不等价于 running。
-   * 公网链接不落盘，重启后不恢复。
+   * 隧道进程本身不落盘；落盘的是「公网应处于开启状态」的意图
+   * （`MobileRemoteControlPersistedState.publicEnabled`），App 重启后按它自动恢复。
    */
   public?: PublicTunnelStatus;
   /**
@@ -112,6 +113,20 @@ export interface MobileRemoteControlPersistedState {
   /** 固定 token；只有 resetToken() 会换。 */
   token?: string;
   /**
+   * 公网链接的开启意图。
+   *
+   * 状态里的 `public` 是隧道进程的实时视图，不落盘；这里落的是「用户创建过公网链接
+   * 且没有显式关闭」这个意图。App 重启自动恢复监听成功后按它重建公网链接，
+   * 与局域网恢复构成同一个闭环。创建成功、显式关闭、停止远控是它的三个变更入口。
+   */
+  publicEnabled?: boolean;
+  /**
+   * 公网意图对应的隧道服务商；恢复公网链接时按它重起，不弹回默认选项。
+   *
+   * 与 `defaultPublicProvider`（弹窗下拉的初始选中项）不同轴：那是配置，这是意图。
+   */
+  publicProvider?: PublicTunnelProviderId;
+  /**
    * 固定公网子域名（localtunnel）。
    *
    * 子域名决定公网地址本身：`https://<子域名>.loca.lt`。它必须跨重启固定，
@@ -161,12 +176,14 @@ export interface IMobileRemoteControlService {
    * 幂等：已有 running 的公网隧道时直接返回当前状态，不换地址、不起第二个隧道进程。
    * 只有远控处于 running 时才允许创建——隧道转发的就是远控服务，远控没开时没有意义。
    * 隧道只做端口转发，token 与会话全部复用远控本身，不新增账号或存储。
+   * 创建成功后把「公网开启」意图落盘（含所用 Provider），App 重启恢复远控时自动重建。
    */
   createPublicUrl(params: PublicTunnelCreateParams): Promise<MobileRemoteControlStatus>;
   /**
    * 关闭公网链接：终止隧道进程，公网地址立即失效。
    *
    * 幂等：没有公网链接时直接返回。远控停止、窗口销毁也会连带终止隧道。
+   * 显式关闭同时撤销落盘的公网开启意图，下次启动不再自动恢复。
    */
   closePublicUrl(): Promise<MobileRemoteControlStatus>;
   /**

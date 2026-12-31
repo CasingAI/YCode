@@ -30,6 +30,7 @@ import {
   type MobileRemoteControlStartParams,
   type MobileRemoteControlStatus,
   type PublicTunnelCreateParams,
+  type PublicTunnelProviderId,
   type PublicTunnelStatus,
   type ServiceCollection,
 } from "@zcode/services";
@@ -303,6 +304,31 @@ export function createMobileRemoteControlRuntime(
         message: errorMessage(error),
       });
     }
+  };
+
+  /**
+   * 落盘「公网应处于开启状态」的意图；值没变时跳过写盘。
+   *
+   * 意图与隧道进程的实时状态分两轴：创建成功=开，显式关闭/停止远控=关；
+   * 隧道意外退出不改意图——远控还开着，用户在弹窗里重试即可。
+   */
+  const persistPublicIntent = async (
+    enabled: boolean,
+    provider?: PublicTunnelProviderId,
+  ): Promise<void> => {
+    const next: MobileRemoteControlPersistedState = {
+      ...persisted,
+      publicEnabled: enabled,
+    };
+    if (enabled && provider) {
+      next.publicProvider = provider;
+    } else {
+      delete next.publicProvider;
+    }
+    if (persisted.publicEnabled === next.publicEnabled && persisted.publicProvider === next.publicProvider) {
+      return;
+    }
+    await persistState(next);
   };
 
   const fail = (code: MobileRemoteControlErrorCode, detail: string): MobileRemoteControlStatus => {
@@ -605,7 +631,7 @@ export function createMobileRemoteControlRuntime(
     options.logger.info(
       `mobile remote control started, port=${startedPort}, addresses=${addresses.length}`,
     );
-    return publish({
+    const runningStatus = publish({
       state: "running",
       enabled: true,
       accessUrl: view.accessUrl,
@@ -613,6 +639,11 @@ export function createMobileRemoteControlRuntime(
       port: startedPort,
       connectedClients: 0,
     });
+    // 公网意图恢复：监听起来之后按落盘意图重建公网链接。重启自动恢复、token 轮换
+    // 与端口修改的重建共用这一条路径；创建是异步的，结果经 publishPublic 事件下发，
+    // 失败只进公网这一段状态，远控本身照常 running（与手动创建同一套语义）。
+    restorePublicUrlIfEnabled();
+    return runningStatus;
   };
 
   const startInternal = (
@@ -629,8 +660,10 @@ export function createMobileRemoteControlRuntime(
     await closeListener();
     workspace = undefined;
     startParams = undefined;
-    // 端口与 token 保持不变（手机端链接固定），这里只把用户意图落成关闭。
+    // 端口与 token 保持不变（手机端链接固定），这里把用户意图落成关闭。
+    // 公网意图一并撤销：用户显式停了远控，重启后就不该再自动拉起公网链接。
     await persistState({ ...persisted, enabled: false });
+    await persistPublicIntent(false);
     options.logger.info("mobile remote control stopped");
     return publish(idleStatus(false));
   };
@@ -739,8 +772,13 @@ export function createMobileRemoteControlRuntime(
 
     // named 凭据变更（含清除）后，旧 named 隧道不能继续按旧配置运行，
     // 旧错误也不能继续展示：当前 public 属于 named 就关闭清空。
+    // 落盘的公网意图若也属于 named，同样一并撤销——凭据变了需要用户重新创建，
+    // 否则下次启动会用新凭据悄悄拉起一条用户没确认过的公网入口。
     if (namedCredentialsChanged && publicUrl.status?.provider === "cloudflare-named") {
       await publicUrl.close();
+    }
+    if (namedCredentialsChanged && persisted.publicProvider === "cloudflare-named") {
+      await persistPublicIntent(false);
     }
 
     const wasRunning = status.state === "running" || status.state === "starting";
@@ -829,13 +867,42 @@ export function createMobileRemoteControlRuntime(
       // 子域名是用户收藏链接的一部分：只有隧道真正拿到这个名字后才落盘。
       await persistState({ ...persisted, publicSubdomain: pendingSubdomain });
     }
+    if (activePublic?.state === "running") {
+      // 创建成功=公网意图落盘（含实际运行的 Provider，并发去重时可能与请求参数不同）：
+      // 重启恢复远控时按它自动重建。幂等路径（同 Provider 重复创建）值没变化，跳过写盘。
+      await persistPublicIntent(true, activePublic.provider);
+    }
     return status;
   };
 
-  /** 关闭公网链接：终止隧道进程，公网地址立即失效。 */
+  /** 关闭公网链接：终止隧道进程，公网地址立即失效，并撤销落盘的公网开启意图。 */
   const closePublicUrl = async (): Promise<MobileRemoteControlStatus> => {
     await publicUrl.close();
+    await persistPublicIntent(false);
     return status;
+  };
+
+  /**
+   * 监听起来之后按落盘意图自动恢复公网链接；没有意图或已在恢复中就不动。
+   *
+   * 只在隧道进程不存在时发起：意外退出留下的 stopped 状态同样值得按意图重试一次，
+   * 但手动创建在途（starting）时不能并发起第二条——publicUrl 控制器会去重，
+   * 这里再加一道判断让语义更直白。
+   */
+  const restorePublicUrlIfEnabled = (): void => {
+    if (disposed || !persisted.publicEnabled) return;
+    if (publicUrl.status?.state === "running" || publicUrl.status?.state === "starting") return;
+    const provider =
+      persisted.publicProvider ??
+      persisted.defaultPublicProvider ??
+      DEFAULT_PUBLIC_TUNNEL_PROVIDER;
+    options.logger.info("mobile remote control restoring public link", { provider });
+    void createPublicUrl({ provider }).catch((error: unknown) => {
+      // createPublicUrl 正常把失败落进公网状态不抛错；这里兜住意外异常，不影响远控。
+      options.logger.warn("mobile remote control public link restore failed", {
+        message: errorMessage(error),
+      });
+    });
   };
 
   const runtime: MobileRemoteControlRuntime = {
