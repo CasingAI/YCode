@@ -26,6 +26,8 @@ export function phoneStreamCodecString(codec: string): string | null {
   // decoder 只用这个字符串做能力探测与初始化。
   if (codec === "h264") return "avc1.640034";
   if (codec === "hevc") return "hev1.1.6.L150.B0";
+  // Web 压缩流在 H.264 编码不可用时由渲染进程回退 VP8；浏览器预览只解它。
+  if (codec === "vp8") return "vp8";
   return null;
 }
 
@@ -155,12 +157,17 @@ export class PhoneScreenDecoder {
           },
         });
         this.decoder = decoder;
-        decoder.configure({
-          codec: codecString,
-          // Annex-B：参数集在流内，不传 description。
-          // 项目 lib.dom 的 VideoDecoderConfig 还没收录 format 字段，运行时必须有。
-          format: "annexb",
-        } as VideoDecoderConfig);
+        // H.264/HEVC 是 Annex-B（参数集在流内，不传 description）；VP8 无此格式字段。
+        const annexb = codecString.startsWith("avc") || codecString.startsWith("hev");
+        decoder.configure(
+          (annexb
+            ? {
+                codec: codecString,
+                // 项目 lib.dom 的 VideoDecoderConfig 还没收录 format 字段，运行时必须有。
+                format: "annexb",
+              }
+            : { codec: codecString }) as VideoDecoderConfig,
+        );
         this.pendingKey = false;
       } catch (cause: unknown) {
         this.callbacks.onError(

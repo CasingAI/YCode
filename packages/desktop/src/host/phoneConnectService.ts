@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- 窗口级 daemon 进程轴、状态投影发布与 Web 压缩协调共用一份可变状态，拆文件会引入双写。 */
 /**
  * 小米手机互联（phone-connect）runtime —— 桌面 Host 进程内的窗口级服务。
  *
@@ -46,6 +47,11 @@ import {
 } from "./phoneConnectLiveness.js";
 import { runWithSpawnLock } from "./phoneConnectSpawnLock.js";
 import { disposePhoneConnectRuntime } from "./phoneConnectDispose.js";
+import {
+  createPhoneConnectWebVideo,
+  type PhoneConnectWebVideo,
+} from "./phoneConnectWebVideo.js";
+import type { PhoneConnectVideoService } from "./phoneConnectVideoSession.js";
 
 export { createNodeDaemonPorts, type PhoneConnectDaemonPorts, type PhoneConnectStreamSocket };
 
@@ -56,8 +62,6 @@ const COMMAND_TIMEOUT_MS = 15_000;
 /** watcher 意外断开后的重连退避：初始值与上限。 */
 const DEFAULT_STREAM_RECONNECT_INITIAL_MS = 500;
 const DEFAULT_STREAM_RECONNECT_MAX_MS = 5_000;
-/** 预览收到视频帧时刷新实测参数的间隔：只在可见预览真正收帧时触发，隐藏后停止。 */
-const STREAM_TELEMETRY_REFRESH_INTERVAL_MS = 1_000;
 
 export interface PhoneConnectRuntimeOptions {
   /** 解析到的 `mcl` 二进制路径（main 经 ZCODE_PHONE_CONNECT_BINARY 下发）；undefined 表示未内置。 */
@@ -76,6 +80,8 @@ export interface PhoneConnectRuntimeOptions {
 
 export interface PhoneConnectRuntime {
   service: IPhoneConnectService;
+  /** 远端视频会话消费的 Web 压缩视频源（Host 分发，WFD 原始流不经过它）。 */
+  webVideo: PhoneConnectVideoService;
   /** 窗口销毁：断流、停自己 spawn 的 daemon；复用的外部实例不动。 */
   dispose(): Promise<void>;
 }
@@ -115,21 +121,61 @@ export function createPhoneConnectRuntime(
   let lastHandledStopSeq: number | null = null;
   // stream watcher：由独立控制器管理订阅计数、重连、meta 闸门与 socket 生命周期。
   let stream!: PhoneConnectStreamController;
-  let lastTelemetryRefreshAt = 0;
   const onDidChangeStatus = new Emitter<PhoneConnectStatus>();
   const onVideo = new Emitter<PhoneConnectVideoChunk>();
+  // 发布重入防护：Web 压缩状态变化（编码器回传/目标修改）可能在状态事件
+  // 分发期间请求重新发布，必须合并到下一轮而不是递归覆盖当前快照。
+  let publishing = false;
+  let republishRequested = false;
+  let webVideo!: PhoneConnectWebVideo;
 
   const bumpStateEpoch = (): void => {
     stateEpoch += 1;
   };
 
-  const publish = (next: PhoneConnectStatus): PhoneConnectStatus => {
-    status = next;
-    // 记录已发布归属：心跳据此判断「归属变化」，只有变化才触发刷新发布。
-    lastPublishedControlOwner = next.controlOwner ?? null;
-    onDidChangeStatus.fire(next);
-    return next;
+  const publishNow = (next: PhoneConnectStatus): PhoneConnectStatus => {
+    let current = next;
+    publishing = true;
+    try {
+      do {
+        republishRequested = false;
+        status = current;
+        // 先按新状态同步 WFD 原始流来源（可能触发编码器启停），再一次性
+        // 合成 Web 压缩状态，避免把旧源的 effective/actual 发出去。
+        webVideo.syncSource();
+        republishRequested = false;
+        current = { ...current, streamConfig: webVideo.getConfigStatus() };
+        status = current;
+        // 记录已发布归属：心跳据此判断「归属变化」，只有变化才触发刷新发布。
+        lastPublishedControlOwner = current.controlOwner ?? null;
+        onDidChangeStatus.fire(current);
+      } while (republishRequested);
+    } finally {
+      publishing = false;
+    }
+    return status;
   };
+
+  const publish = (next: PhoneConnectStatus): PhoneConnectStatus => publishNow(next);
+
+  const republishStatus = (): void => {
+    if (disposed) return;
+    if (publishing) {
+      republishRequested = true;
+      return;
+    }
+    publishNow(status);
+  };
+
+  webVideo = createPhoneConnectWebVideo({
+    getSource: () => {
+      const current = status;
+      return current.streaming && current.stream ? current.stream : null;
+    },
+    onStatusChange: republishStatus,
+  });
+  // 初始快照也带 Host 合成的 Web 压缩状态，保证 getStatus 契约完整（未运行时 effective=true）。
+  status = { ...status, streamConfig: webVideo.getConfigStatus() };
 
   // 存活感知（心跳 + 外部守望）定时器：细节在 phoneConnectLiveness，
   // 这里只接线——心跳发现归属变化、守望发现外部 daemon 都走同一条
@@ -224,16 +270,8 @@ export function createPhoneConnectRuntime(
       void refreshFromDaemon();
     },
     onVideo: (chunk) => {
-      // 实测帧率/码率由 daemon 按帧累计，apply 返回时首帧尚未到达；可见预览
-      // 收帧期间按秒补拉状态，才能把真实输出更新到界面，隐藏后自然不会触发。
-      const now = Date.now();
-      if (
-        status.streamConfig !== undefined &&
-        now - lastTelemetryRefreshAt >= STREAM_TELEMETRY_REFRESH_INTERVAL_MS
-      ) {
-        lastTelemetryRefreshAt = now;
-        void refreshFromDaemon();
-      }
+      // WFD 原始 AU 直通本地 PC 预览与渲染进程 Web 编码器订阅；Web 压缩实测
+      // 由 submitWebVideoChunk 统计，原始帧不再触发 daemon 状态刷新。
       onVideo.fire(chunk);
     },
     reconnectInitialMs: streamReconnectInitialMs,
@@ -401,6 +439,7 @@ export function createPhoneConnectRuntime(
     isDisposed: () => disposed,
     getCachedUidHash: () => cachedUidHash,
     stream,
+    webVideo,
   });
 
   const service: IPhoneConnectService = {
@@ -446,11 +485,23 @@ export function createPhoneConnectRuntime(
     cancelLogin: () => loginController.cancelLogin(),
     onVideo: onVideo.event,
     onDidChangeStatus: onDidChangeStatus.event,
+    onWebEncoderControl: webVideo.onWebEncoderControl,
+    getWebEncoderControl: async () => webVideo.getControl(),
+    submitWebVideoMeta: async (meta) => {
+      webVideo.submitWebVideoMeta(meta);
+    },
+    submitWebVideoChunk: async (chunk) => {
+      webVideo.submitWebVideoChunk(chunk);
+    },
+    reportWebEncoderError: async (error) => {
+      webVideo.reportWebEncoderError(error);
+    },
     onDidChangeLogin: loginController.onDidChangeLogin,
   };
 
   return {
     service,
+    webVideo,
     async dispose() {
       if (disposed) return;
       disposed = true;
@@ -467,6 +518,7 @@ export function createPhoneConnectRuntime(
         setDaemonRunning,
         closeStream: () => stream.closeSocket(),
         disposeListeners: () => {
+          webVideo.dispose();
           onVideo.dispose();
           onDidChangeStatus.dispose();
           loginController.dispose();

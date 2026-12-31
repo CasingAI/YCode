@@ -6,12 +6,23 @@
 
 实现复用仓库内 `crates/` Rust workspace（mi-connect-lite 源码化，见 M4「插件形态」）的 `mcl mirror-serve` 常驻服务：daemon 负责小米 Lyra/miexpress 私有协议握手、WFD 投屏会话与输入注入；YCode 负责插件封装、daemon 生命周期、AU 流消费与 UI。产品全貌与分期见 mi-connect-lite 上游 PRD（v0.2，未随源码搬入）。
 
+## 用户已确认的画面分辨率与压缩决策（2026-12-31）
+
+> **以下四条为用户明确要求，修改任一条须先与用户单独确认，不得在实现或重构中顺手改动。**
+> 来源会话：
+> - `sess_a3034237-f63d-4319-8104-bed76faf7c50`（2026-12-29）：AI 必须看到原始未压缩画面，串流/视频编码不应影响 AI 操作；默认预览分辨率取较低档（300 多宽），帧率最低要能调到 1 帧。
+> - `sess_88eb8374-e1a5-4a86-8cb2-e4587daf7220`（2026-12-31，第 132、136 条消息）：AI 看到的画面必须是原始分辨率，压缩只在 Web 端发生；PC 端用户看画面也不压缩；并要求把这些决策连同会话 ID、用户明确要求标注写入规范，以后要改必须与用户单独确认。
+
+1. **WFD 投屏流（小米妙享）**：始终按手机当前原始显示分辨率协商和编码，不设固定默认分辨率（不默认 1080×2400，也不在会话启动时下发尺寸提示），不跟预览/Web 串流参数走。
+2. **AI 截图**：从 WFD 投屏流按原始分辨率解码为 PNG，坐标按原始分辨率计算；串流参数与预览压缩不影响 AI 截图。
+3. **桌面 PC 端预览**：直接显示 WFD 原始分辨率画面，不压缩、不缩小。
+4. **Web 端**：唯一允许压缩的地方。分辨率、码率、帧率、编码等串流参数只作用于 Web 端视频通道（默认低分辨率 360×800、码率自动、编码自动、帧率 60；帧率范围 1～60，最低可调到 1 帧）；只有在 Web 端观看画面时才压缩，绝不影响 AI 与桌面 PC 预览。
+
 ## 已决事项（与 PRD 一致）
 
-- 传输纯 TCP：手机配套软件与 daemon 之间走 TCP；桌面本地窗口的画面与控制经本地进程内通道，远端浏览器经既有远控鉴权后从独立视频通道取画面、从控制通道收发控制与状态（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
-- 编码支持 H.264 与 HEVC（手机实际协商哪个都可用；视频编码只服务预览/转发），AV1 后置（无硬编需求）。
-- daemon 转发视频编码流时零解码零重编码：手机编码的 H.264/HEVC Annex-B AU 原样转发，前端 WebCodecs 解码。
-- **画面只有一路**：小米互联投屏会话（WFD，H.264/HEVC）既是预览也是 AI 截图的唯一来源。配套软件「YCode 互联」**不采集屏幕、不持有 MediaProjection、不请求录屏授权**（2026-12-31 用户决策：绝不允许我们自己做录屏，画面必须来自小米妙享的投屏通道，操作问题一律从自身代码修复）。AI 截图从投屏流当前 GOP 解码，「真新帧」屏障基于流 PTS 偏移窗口。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器；PNG 解码目前仅 Windows 提供，其他平台明确报错并支持导出 `.h264/.hevc` 调试。
+- 传输：手机与 daemon 之间的 WFD 投屏/控制直接走小米互联协议（RTSP/RTP + 输入注入）；手机配套软件只在独立 TCP 端口提供保活、设置/通知、拉起应用与唤醒，不参与画面链路。桌面本地窗口的画面与控制经本地进程内通道，远端浏览器经既有远控鉴权后从独立视频通道取 Web 压缩画面、从控制通道收发控制与状态（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
+- 编码支持 H.264 与 HEVC（手机实际协商哪个都可用）；daemon 转发 WFD 视频编码流时零解码零重编码：手机编码的 H.264/HEVC Annex-B AU 原样转发，桌面预览与浏览器 WebCodecs 解码。Web 端压缩流由桌面渲染进程用 WebCodecs 再编码（`auto` 优先 H.264、不支持时回退 VP8）。AV1 后置（无硬编需求）。
+- **原始画面来源唯一（WFD）**：小米互联投屏会话（WFD，H.264/HEVC）的原始分辨率画面是 AI 截图、桌面预览与 Web 压缩流（作为其输入源）的唯一来源；只有 Web 端观看会产生一份独立的压缩编码流。配套软件「YCode 互联」**不采集屏幕、不持有 MediaProjection、不请求录屏授权**（2026-12-31 用户决策：绝不允许我们自己做录屏，画面必须来自小米妙享的投屏通道，操作问题一律从自身代码修复）。AI 截图从投屏流当前 GOP 按原始分辨率解码，「真新帧」屏障基于流 PTS 偏移窗口。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器；PNG 解码目前仅 Windows 提供，其他平台明确报错并支持导出 `.h264/.hevc` 调试。
 - 弱网三层策略：丢 GOP（停转发 + 主动 IDR）→ 降分辨率 → 掐断重连（新连接从最新 IDR + 降级配置起步）。细节后置到流传输调优里程碑。
 - 投屏会话与预览显隐分离：手机投屏/控制会话由 AI 或其他消费者驱动，不随预览显隐启停；预览画面这一路只在用户实际可见时订阅，隐藏即断开并停止向界面推送画面。
 - 并发：单会话独占，其他会话无法接管；已接受的 busy/running 输入沿用 `CommandInbox` 串行 admission。
@@ -28,7 +39,7 @@
 - 界面为主页加子页：主页显示运行状态与四个入口（权限、AI 接管、屏保、配对）；权限子页自动检测权限（通知、悬浮窗/后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置），每个未开启项显示状态与「去开启」按钮并跳转到对应系统/MIUI 页面，返回后每 1.5 秒自动刷新，全部开启显示「权限已齐全，电源键正常息屏，插电闲置超时显示屏保」。未开启「修改系统设置」时 AI 接管只跳过亮度调整，静音仍生效。
 - 保活行为：前台服务常驻（持 PARTIAL_WAKE_LOCK 与高性能 WIFI 锁）、`BOOT_COMPLETED` 后自启服务、任务移除后重启服务；不解除锁屏、不申请设备管理员、不启动解锁页面。屏幕亮灭遵循系统规则：按电源键息屏后保持熄灭，不自动点亮，不伪造唤醒锁；未插电息屏也不自动点亮。
 - 充电屏保：HyperOS 关闭了系统屏保的自动触发（2026-12-31 真机复核：系统屏保设置页可打开、屏保可手动预览，但闲置超时后系统只进入息屏显示，不自动触发系统屏保），因此由配套软件自己提供屏保。屏保行为由屏保设置控制（设置键见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)，手机是唯一所有者）：`screensaver.enabled` 关闭时闲置不再进入屏保、按系统默认规则息屏。总开关开启（默认）时，仅在插着电源、达到系统屏幕超时设置且确认无操作（通过全局触控观察，且设备未处于锁屏状态）时，保活服务拉起全屏「YCode 屏保」并保持屏幕常亮（保持设备可被互联服务发现，不进入锁屏）；屏保以纯黑为底，亮度取 `screensaver.brightnessPercent`（默认 6%，可调 0～100%）；`screensaver.showHint` 开启（默认）时，屏保在纯黑底上以浅灰显示一句「现在处在屏保模式」，文字位置每 5 秒随机换一次（便于远程截图识别屏保状态，也避免小区域长期静止）；关闭提示文字时完全纯黑（OLED 黑色像素不发光，耗电最低）；轻触任意位置退出屏保，回到进入屏保前的界面，不弹出锁屏或解锁页。手动按电源键息屏时闲置时间未到系统超时，不拉起屏保，屏幕保持熄灭；屏幕点亮期间无操作达到系统超时（包括 HyperOS 协同/挂起状态阻止系统自动息屏的情况）也会拉起屏保，避免 OLED 长期停留在静态画面。屏保期间按电源键立即息屏并关闭屏保，之后保持熄灭；屏保期间拔电自动退出；设备已锁屏时不拉起屏保。投屏/协同会话不再改变上述规则，不在息屏后自动点亮或常亮当前应用；远程打开投屏或受控启动应用时显式唤醒；截图与预览直接呈现当前画面，不单独退出屏保，屏保状态靠提示文字识别、轻触即退。未授予悬浮窗（全局触控观察）权限时屏保不自动触发，优先保证电源键息屏不被干扰。屏保设置页提供「立即预览」直接打开屏保界面。
-- 串流参数：预览与 AI 截图共用投屏流，参数由投屏会话协商确定（会话启动时按目标参数下发尺寸提示，默认 1080×2400）。运行中修改目标参数不改变当前画面，状态立即回报 `effective:false` 与原因「投屏画面参数由会话协商确定，下次连接时生效」；自定义目标跨会话保留，`reset-stream-config` 恢复默认（跟随系统投屏）。帧率校验范围 1～60。分辨率宽高需同时自定义或同时留空（留空即跟随系统投屏，可仅自定义码率/编码/帧率）；`effective` 只按分辨率与编码对照投屏协商结果评估，码率与帧率不受投屏协商控制、不参与匹配。
+- 串流参数（**只作用于 Web 端压缩流**，用户明确要求，见上方决策）：目标参数由桌面 Host 持有（默认 360×800、码率自动、编码自动、帧率 60），只在 Web 端观看时下发给桌面渲染进程的 WebCodecs 编码器；手机 WFD 会话始终使用原始显示分辨率，AI 截图与桌面 PC 预览不受这些参数影响。运行中修改目标参数只重配 Web 编码器（进行中短暂重算），不重连手机投屏、不改变 AI 坐标与画面；`resetStreamConfig()` 恢复默认 360×800。帧率校验范围 1～60。分辨率宽高需同时自定义或同时留空（留空 `0×0` 表示 Web 压缩流保持手机原始分辨率，可仅自定义码率/编码/帧率）；码率 0 为自动，非 0 范围 200～20000 kbps；宽度 240～2400、高度 240～3200、偶数、像素总数不超过 400 万；编码只允许 `auto`、`h264`、`hevc`。目标只保存在运行中的桌面 Host 内存里，不写配置文件。
 - 源码与构建：`apps/phonekeeper/`（AndroidManifest、Java 源文件、`build.sh`），产物由 `bash apps/phonekeeper/build.sh` 生成。验收：真机安装后七项权限全部可检测/开启；按电源键息屏后保持熄灭且不会被自动点亮或拉起界面（锁屏关闭时保持黑屏休眠）；屏保设置页的总开关、亮度、提示文字可修改持久化，「立即预览」直接打开屏保；插电且无触控达到系统屏幕超时后进入「YCode 屏保」（纯黑底、提示文字每 5 秒随机换位），轻触退出到原界面且不显示锁屏；关闭屏保总开关后闲置按系统规则息屏；屏保期间按电源键立即息屏并保持熄灭，拔电后退出屏保并正常休眠；未插电息屏不自动点亮；投屏/协同期间不常亮当前应用，远程打开投屏或受控启动应用能显式唤醒，mcl `devices` 能发现手机并建立投屏流；重启后服务自动恢复。设置文件、AI 接管效果、配对命令与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 
 ## 状态所有者与事件顺序
@@ -44,30 +55,63 @@ mcl mirror-serve（crates/ daemon）
   ├─ StreamServer：loopback TCP 出口，[kind u8][flags u8][seq u64 LE][len u32 BE][payload]
   │     kind 1=AU（flags bit0=keyframe）、2=meta JSON（codec/width/height）
   │     慢消费者只在自身 TCP backpressure 阻塞，落后即 resync 到最新 IDR
-  ├─ 串流参数：会话启动时按目标下发尺寸提示；运行中修改只记录目标并回报未生效
+  ├─ WFD 会话：始终按手机原始显示分辨率协商与编码，不设尺寸提示
   ├─ control 端点：Windows loopback TCP + token（端点文件
   │     %APPDATA%\mcl\mirror-serve\control.json / stream.json）；一行 JSON 命令一行 JSON 回复
-  └─ screenshot / capture：投屏流当前 GOP 解码为 PNG（叠指针可选）；
-       display = 投屏协商尺寸，是 AI 坐标唯一基准
+  └─ screenshot / capture：投屏流当前 GOP 按原始分辨率解码为 PNG（叠指针可选）；
+       display = 原始显示分辨率，是 AI 坐标唯一基准
 
 YCode Host（desktop main / host）
   └─ PhoneConnectService：daemon 生命周期（spawn/健康检查/重启）、
        control 客户端（状态/启动/停止/注入/截图/IDR 转发）、
-       AU 流消费（一条 watcher 连接 → RPC 二进制通道 / 远控链路转发）
-       —— 不保存投屏业务状态，只做转发与生命周期
+       AU 流消费（一条 watcher 连接 → 桌面本地 RPC 二进制通道 / 远控链路转发）、
+       Web 压缩目标与 Web 编码协调（streamConfig 状态唯一所有者；向桌面渲染进程下发编码控制、
+       接收编码后的 Web 视频帧并分发给远端视频会话）
+       —— 不保存 WFD 原始流事实（透传 daemon status/meta）；只额外拥有 Web 压缩目标与编码协调状态
 
-Renderer（桌面）/ 远端浏览器（web-remote-replayable）
-  └─ WebCodecs VideoDecoder（avc.format:"annexb"）解码渲染；
-     面板显隐纯前端状态；触控坐标按手机像素坐标映射后经 Host 转发
+桌面 Renderer（PC 预览 / Web 编码器）
+  ├─ PC 预览：WebCodecs VideoDecoder 直接解码 WFD 原始 AU，原始分辨率渲染，不压缩不缩小
+  └─ Web 编码器（仅桌面渲染进程）：收到 Host 编码控制后订阅 WFD 原始 AU → 解码 →
+      按 Web 目标参数缩放/限帧 → WebCodecs VideoEncoder 编码 → 回传 Host 供远端视频通道分发
+
+远端浏览器（web-remote-replayable）
+  └─ 经独立视频通道（WebRTC 视频数据通道 / HTTP 拉流）接收 Web 压缩流，WebCodecs 解码渲染；
+     控制与状态仍走 RPC；触控坐标按手机原始像素坐标映射后经 Host 转发
 ```
 
-- 会话唯一所有者是 daemon：同一时刻一条手机投屏流，YCode Host 崩溃重启后通过 `status` 命令重新发现会话，不重建第无数条控制器路径。
-- Host 不在 daemon 之外维护镜像分辨率/编码参数等事实；一切以 `status` 回复与 stream meta 为准。
+- WFD 会话唯一所有者是 daemon：同一时刻一条手机投屏原始流，YCode Host 崩溃重启后通过 `status` 命令重新发现会话，不重建第无数条控制器路径。
+- Host 不维护 WFD 原始分辨率/编码的第二份事实（以 `status` 回复与 stream meta 为准）；Host 只额外拥有 Web 压缩目标参数与 Web 编码协调状态（`streamConfig`）。AI 截图与 PC 预览恒为原始画面，不读取 Web 压缩参数。
 - 前端不直接连 daemon（loopback 边界）：桌面 renderer 与远端浏览器统一走 Host 转发，远端场景天然复用既有远控鉴权链路。
+
+```mermaid
+sequenceDiagram
+    participant Phone as 手机（WFD 原始画面）
+    participant D as mcl mirror-serve（daemon）
+    participant H as 桌面 Host（PhoneConnectService）
+    participant R as 桌面渲染进程（Web 编码器）
+    participant PC as 桌面 PC 预览
+    participant W as 远端浏览器（Web 端）
+    Phone->>D: WFD 按手机原始显示分辨率编码（H.264/HEVC AU）
+    D-->>PC: watcher 原始 AU（onVideo，零解码零重编码）
+    PC->>PC: WebCodecs 解码，原始分辨率渲染，不压缩不缩小
+    D-->>D: AI 截图：当前 GOP 按原始分辨率解码 PNG（叠指针可选）
+    W->>H: 视频会话 openStream（HTTP / WebRTC 视频通道）
+    H->>R: onWebEncoderControl {running:true, target, source}
+    R->>H: openStream("web-encoder") 订阅原始 AU
+    D-->>R: 原始 AU
+    R->>R: 解码 → 按 Web 目标缩放/限帧 → WebCodecs VideoEncoder 编码
+    R->>H: submitWebVideoMeta + submitWebVideoChunk（Web 压缩流）
+    H-->>W: 流信息 + Web 压缩 AU（独立视频通道）
+    H->>H: 更新 streamConfig actual/measured
+    W->>H: 关闭预览 / 断连 → 最后一个 Web 订阅释放
+    H->>R: onWebEncoderControl {running:false}
+    R->>H: closeStream("web-encoder") 并释放编解码器
+    Note over D,PC: 修改 Web 串流参数只重配 R 的编码器；<br/>WFD 原始流、AI 截图与 PC 预览始终不变
+```
 
 ## 控制协议（crates/ 已实现，YCode 消费）
 
-`mcl mirror-serve` 子命令：`--to <did|name|ip:port>`（缺省则等 control 命令）、`--did/--name/--width/--height`。
+`mcl mirror-serve` 子命令：`--to <did|name|ip:port>`（缺省则等 control 命令）、`--did/--name`。投屏分辨率始终由手机当前原始显示状态决定，不接受也不发送宽高提示；桌面 Host 与 JSVM 拉起 daemon 时都不传宽高参数。
 
 命令（一行 JSON，回复一行 JSON）：
 
@@ -75,7 +119,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `status`       | —                                                                                                                             | 会话/流/ring 状态（含 stream codec/width/height/frames/bytes、独立 `display:{width,height}` 投屏协商尺寸、state 事件、`state_seq` 会话事件序号——每次状态事件递增）。手机端断开（`Stopped` 事件）后流 meta 清空（codec 空/尺寸 0），watcher 立即收到空 meta 帧。`mirror-start` 建新会话前清空旧 state 槽（上一会话遗留的 Stopped 不能算作本次结果） |
 | `devices`      | —                                                                                                                             | 局域网设备列表：实时 mDNS 发现与 daemon 记住的历史设备按 did 去重合并。每项 `{did, hash, name, ip, port, account_hash, online, discovered, last_connected_ms}`；`discovered=true` 表示当前 mDNS 可见；`online=false` 仅在确认连不上配套端口或显式连接失败后出现；`last_connected_ms` 为最近一次显式连接成功的时间（epoch 毫秒，从未连接成功过为 `null`）；后台只做 TCP 可达性探测，绝不发送唤醒 |
-| `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名 | 打开投屏会话。查询目标先匹配实时 mDNS；未广播但记住的设备用上次地址经配套软件显式唤醒（只有此显式连接动作会唤醒手机）；两者都没有时最多等 4s 发现，仍无则报 `device not found: <target>`；记住的设备配套端口连不上报 `device offline: <target>`，唤醒被拒报 `wake failed: <reason>`。同一设备且会话仍存活时幂等复用：不停止控制器、不清空编码流，不重置串流目标；仅在换设备/显式停止/会话已断开时重建会话，自定义目标按当前设置作为尺寸提示下发 |
+| `mirror-start` | `peer`: `"ip:port"` 或 `"did:xxx"` / `"name:xxx"` / 裸目标名 | 打开投屏会话。查询目标先匹配实时 mDNS；未广播但记住的设备用上次地址经配套软件显式唤醒（只有此显式连接动作会唤醒手机）；两者都没有时最多等 4s 发现，仍无则报 `device not found: <target>`；记住的设备配套端口连不上报 `device offline: <target>`，唤醒被拒报 `wake failed: <reason>`。WFD 会话始终按手机当前原始显示分辨率协商，不携带也不下发任何尺寸提示。同一设备且会话仍存活时幂等复用：不停止控制器、不清空编码流；仅在换设备/显式停止/会话已断开时重建会话 |
 | `mirror-stop`  | —                                                                                                                             | 关闭会话                                                                                                                                                                                                                                                                                               |
 | `input`        | `kind: tap\|swipe\|long-press\|text\|key\|nav` + 坐标/文本/码                                                                 | 注入；坐标为手机像素坐标                                                                                                                                                                                                                                                                               |
 | `screenshot`   | `out`                                                                                                                         | `.h264/.hevc/.264` dump GOP 调试；其余扩展名从投屏流当前 GOP 解码为 PNG（等待可解码 GOP，不依赖预览订阅）                                                                                                                                                           |
@@ -84,9 +128,9 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `list-notifications` | `package?` / `app_name?` / `content?`                                                                                   | 拉取手机当前通知并按包名（精确）、应用显示名（忽略大小写精确）、内容（忽略大小写匹配标题或正文）组合筛选。回复 `{ok:true, notifications, total}`，`total` 为筛选前条数。不要求投屏会话或租约，不唤醒手机；详情见 [`phone-connect-notifications.md`](./phone-connect-notifications.md) |
 | `clear-notifications` | `scope`: `"key"` / `"app"` / `"all"` + `key` / `package`                                                             | 清除单条（key 不在当前快照回复 `not_found`）、某应用全部可清除通知、全部可清除通知。回复 `{ok:true, cleared, skipped:[{key,package,reason}]}`；不可清除的只列入 `skipped`。不唤醒手机；存在投屏会话时必须由未过期租约 owner 发起，无会话时不校验租约 |
 | `request-idr`  | —                                                                                                                             | 主动请求 IDR（弱网重同步入口）                                                                                                                                                                                                                                                                         |
-| `apply-stream-config` | `width` / `height` / `bitrate_kbps` / `codec`（`auto\|h264\|hevc`）/ `fps`（1～60）                                                                                              | 记录画面目标参数并按当前投屏流实际值评估：运行中修改不改当前画面，立即回报 `effective:false` 与原因（目标参数在下次连接会话时作为尺寸提示下发）；与当前画面一致则回报 `effective:true`。目标跨会话保留；目标只存在运行中的 daemon 内存，不写配置文件。回复 `{ok, stream_config}`（失败也带恢复后的 `stream_config` 与 `error`）                                                                                 |
-| `reset-stream-config` | —                                                                                                                         | 恢复默认目标（跟随系统投屏，下次连接不再下发自定义尺寸提示），回复 `{ok, stream_config}` 或 `{ok:false,error,stream_config}`；不改控制权租约（只有投屏协商尺寸变化才使旧指针失效）                                                                                                                                                                                                         |
 | `shutdown`     | —                                                                                                                             | 停止 daemon                                                                                                                                                                                                                                                                                            |
+
+> daemon 不再提供 `apply-stream-config` / `reset-stream-config`，`status` 也不再返回 `stream_config`：串流目标参数只作用于 Web 端压缩流，由桌面 Host 持有并协调（见「服务契约」与 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）。
 
 ## AI 控制协议（M2，crates/ 已实现）
 
@@ -97,8 +141,8 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 - 租约由 `mirror-start` 隐式获取（含 `auto_start`，client 为 `"default"`）；`mirror-start` 遇到**未过期的他人租约**时不再静默抢占，回复 `{ok:false, error:"busy", owner:{client, last_seen_ms}}`。
 - 租约 TTL 30 秒；owner 的任意命令（带同一 `client`）刷新 `last_seen`。
 - `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
-- `apply-stream-config` / `reset-stream-config` 不做 owner 校验：桌面调试面板可在 AI 持有控制权时调整画面参数；切换期间保留现有租约，分辨率变化时只使旧指针坐标失效，不把控制权交给别人。
-- `status` 回复新增 `stream_config`：`{target:{width,height,bitrate_kbps,codec,fps}, actual:{width,height,codec,fps,bitrate_kbps}|null, measured:{fps,bitrate_kbps}|null, effective, applying, error, source:"wfd"}`；`actual` 是投屏协商的实际值，`measured` 是最近 3 秒实测帧率与码率，`source` 恒为 `"wfd"`。目标为默认值时表示跟随系统投屏（`effective=true`）；自定义目标与投屏协商结果不一致时 `effective=false` 并附原因，下次连接会话按下发尺寸提示生效。
+- `status` 回复不包含 `stream_config`（daemon 没有串流参数状态）；桌面服务层对外 `PhoneConnectStatus.streamConfig` 由 Host 合成，`source` 恒为 `"web"`（见「服务契约」）。
+- 修改 Web 压缩目标（`applyStreamConfig` / `resetStreamConfig`）是桌面 Host 的服务方法，不是 daemon 命令、不做 owner 校验：桌面调试面板可在 AI 持有控制权时调整 Web 端压缩参数；只重配 Web 编码器，不重连手机 WFD 会话、不改变租约、不改变 AI 坐标或原始画面。
 - `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
 - 会话结束（`Stopped` 回调）、`mirror-stop`、`mirror-start` 均无条件清除租约、指针、流 meta 与 GOP ring（含偏移窗口）：上一会话的帧不会泄漏到新会话或新 watcher。
 - `status` 回复新增 `control`（`null` 或 `{client,last_seen_ms}`）与 `locked`（最近一次 `TrustStatus` 投影的锁屏布尔值，会在会话重启时重置为 false）。Host 投影 `controlOwner` 区分三种状态：缺省 = 旧版 daemon 未返回字段（UI 兼容不做 owner 限制）；`null` = 新版 daemon 当前无活跃租约（本窗口没有控制权）；字符串 = 当前 owner。
@@ -108,8 +152,8 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ### 投屏流画面语义与状态所有者
 
-- 唯一所有者：daemon 的投屏流（`AuRingBuffer` GOP + 流 meta）是预览与 AI 截图的共同事实源；`display`（投屏协商尺寸）是 AI 坐标唯一基准。配套软件不参与画面链路。
-- 事件顺序：`mirror-start` → WFD 协商完成 `Streaming{width,height,codec}` → `status.display`/流 meta 就绪 → `input` 注入完成后按流 PTS 偏移窗口生成屏障 → `capture {barrier_90k}` 从当前 GOP 解码到屏障帧。流失败只让该次截图/操作报明确原因（如”无可解码 GOP，等待下一个 IDR”），不伪装成其他错误。
+- 唯一所有者：daemon 的 WFD 投屏流（`AuRingBuffer` GOP + 流 meta）是原始画面（AI 截图、桌面预览、Web 压缩流的输入）的唯一事实源；`display`（原始显示分辨率）是 AI 坐标唯一基准。Web 压缩目标参数与 Web 编码协调状态唯一归桌面 Host；Web 编码执行者是桌面渲染进程（WebCodecs）。配套软件不参与画面链路。
+- 事件顺序：`mirror-start` → 手机按原始显示分辨率建立 WFD `Streaming{width,height,codec}` → `status.display`/流 meta 就绪 → `input` 注入完成后按流 PTS 偏移窗口生成屏障 → `capture {barrier_90k}` 从当前 GOP 按原始分辨率解码到屏障帧。流失败只让该次截图/操作报明确原因（如”无可解码 GOP，等待下一个 IDR”），不伪装成其他错误。
 
 ### `input` 与「真新帧」屏障
 
@@ -145,7 +189,7 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 
 ### 截图与捕获解码
 
-- AI 的 `screenshot`（PNG 扩展名）与 `capture` 主路径从投屏流当前 GOP 解码：按屏障（或立即）取最新达标帧，从当前 GOP 的 IDR 起解码为 RGBA 后编码 PNG，指针叠层在同一解码输出上完成。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器（不依赖 Windows「HEVC 视频扩展」），统一输出 BGRA / BT.709 limited-range，失败返回明确原因；PNG 编码目前仅 Windows 提供，其他平台明确报错并保留 `.h264/.hevc/.264` dump 调试路径。
+- AI 的 `screenshot`（PNG 扩展名）与 `capture` 主路径从投屏流当前 GOP 按原始分辨率解码：按屏障（或立即）取最新达标帧，从当前 GOP 的 IDR 起解码为 RGBA 后编码 PNG，指针叠层在同一解码输出上完成；PNG 的 width/height 与坐标基准均为 WFD 原始显示分辨率（用户明确要求，见顶部决策）。解码能力随平台：H.264 走 Windows Media Foundation，HEVC 走内置纯 Rust 解码器（不依赖 Windows「HEVC 视频扩展」），统一输出 BGRA / BT.709 limited-range，失败返回明确原因；PNG 编码目前仅 Windows 提供，其他平台明确报错并保留 `.h264/.hevc/.264` dump 调试路径。
 - 验收：预览隐藏/重连、watcher 断开期间，真机 AI `capture`/`screenshot` 仍从投屏流拿到当前画面 PNG 且坐标正确（daemon 侧 AU ring 独立于 watcher 订阅）；`capture {pointer:true}` 叠层正常；投屏会话不存在或无可解码 GOP 时返回明确原因，不伪装成其他错误；`cargo test -p mc-daemon` 覆盖 PTS 偏移窗口、屏障等待与失败分支。
 
 ### 桌面 Host 适配（`phoneConnectService.ts`）
@@ -155,6 +199,10 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 - 桌面 Host 暴露 `releaseControl()`：只发送 `lease-release`（不断开投屏流），供面板「释放控制权」按钮把控制权让给 JSVM/其他客户端。
 - daemon 的 `busy` 回复投影为新的 `PhoneConnectErrorCode: "busy"`，locale 增加 `phoneConnect.error.busy` 文案；设备列表上方横幅可见（行为变更：原先 `mirror-start` 静默抢占，现在被其他客户端占用时报错并保留原因）。`busy` 错误横幅展示期间与 `command-failed` 一样暂停设备列表轮询，避免状态刷新把错误静默冲掉。
 - watcher 连接后先收到当前 meta 快照（首个连接即使 generation 为 0 也先发 meta），再收到从当前 GOP 头（keyframe）开始的 AU；behind 重同步若 ring 头部已被逐出到非 keyframe，则跳过至下一个 IDR。meta 变化发送的是加锁时读到的快照 generation，发送期间再次变化会触发下一轮重发。
+- Web 压缩目标与编码桥接（Host 侧）：
+  - Host 持有 `streamConfig` 目标（默认 360×800、码率自动、编码自动、帧率 60）与 Web 编码协调状态：`actual`（当前 Web 编码器实际输出的分辨率/编码）、`measured`（最近约 3 秒编码 chunks 实测帧率/码率）、`applying`/`error`/`effective`；`effective` 在 Web 编码器实际输出满足目标（宽高 `0×0` 匹配任意原始尺寸；编码 `auto` 匹配任意输出编码）且无错误时为 true；未在 Web 观看（无 Web 视频订阅、未启动编码器）时为 true（没有应生效的压缩流）。
+  - Web 编码控制走服务事件/方法：Host 在存在远端 Web 视频会话订阅且原始 WFD 流就绪时通过 `onWebEncoderControl` 下发 `{running:true, target, source, requestKeyframeId}`；订阅归零或原始流停止时下发 `running:false`；`requestIdr()` 对 Web 编码器递增 `requestKeyframeId` 强制下一帧关键帧。桌面渲染进程（仅桌面实例挂载）由 `usePhoneWebEncoder` 监听该事件：`running:true` 时调用 `openStream("web-encoder")` 订阅原始 AU、用 `PhoneScreenDecoder` 解码、缩放到目标分辨率（`0×0` 保持原始尺寸）并按目标帧率限帧、用 WebCodecs `VideoEncoder` 编码（`auto` 优先 H.264 Annex-B，能力不支持时回退 VP8；显式 `hevc` 需要编码器支持，否则报错），编码后通过 `submitWebVideoMeta`（编码配置就绪/清空）、`submitWebVideoChunk`（`[seq, keyframe, data]`）、`reportWebEncoderError` 回传 Host。`running:false` 或卸载时关闭原始订阅并释放解码器/编码器、清空 Web meta。
+  - 远端视频会话（HTTP 拉流 / WebRTC 视频数据通道）只订阅 Host 的 Web 压缩源，不直接消费 WFD 原始 `onVideo`；桌面本地 PC 预览仍消费 `onVideo` 原始流并直接解码渲染，不经过 Web 编码器。
 
 ### 验收场景（M2）
 
@@ -162,9 +210,9 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 2. 屏障与截图：`input` 成功回复附带基于流 PTS 偏移窗口的 `fresh_barrier_90k`；`capture` 有屏障时等待投屏流出现达标帧并从 GOP IDR 起解码，超时返回最新可解码帧并 `fresh:false`，无屏障立即返回当前帧；无可解码 GOP 时继续等下一个 IDR，超时报明确错误；预览订阅断开/重连不影响 `capture` 与 `screenshot`。
 3. 指针与坐标：`pointer-move` 按投屏协商尺寸校验、越界被拒；`capture {pointer:true}` 输出像素含黑填充与白描边、画面其余区域不变；投屏协商尺寸变化/释放/换设备时指针清除，同一设备存活会话再次 `mirror-start` 不清指针。
 4. 设备哈希：`devices` 每项含 16 位 hex `hash` 且等于 SHA-256(did) 前缀；`recent-apps` 不含 `icon` 字段。
-5. 串流默认与范围：默认目标为跟随系统投屏（不下发自定义尺寸提示，`effective` 恒 true）；帧率 1 与 60 合法，0/61 拒绝；运行中 `apply-stream-config` 不改当前画面、立即回报 `effective:false` 与原因，自定义目标跨会话保留，`reset-stream-config` 恢复默认；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流、不重置串流目标。
+5. 串流默认与范围（Web 压缩参数）：默认目标 360×800、码率自动、编码自动、帧率 60；帧率 1 与 60 合法，0/61 拒绝；分辨率宽高需同时自定义或同时留空（留空语义为保持原始分辨率）；宽高/码率/编码/像素上限校验与 UI `parseStreamDraft` 一致；修改目标只重配 Web 编码器，不改变 WFD 原始分辨率、AI 截图/坐标与桌面预览；`resetStreamConfig()` 恢复默认；同设备存活会话再次 `mirror-start` 不重建控制器、不清空流、不重置 Web 目标。
 6. 命令编解码往返覆盖 `capture`、`pointer-move`、`lease-release` 与 `client` 字段；`cargo test -p mc-daemon` 通过。
-7. 真机验证（投屏流截图在预览隐藏/重连时可用、PTS 屏障等待、默认跟随系统投屏与调参下次生效、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
+7. 真机验证（投屏流截图在预览隐藏/重连时可用、PTS 屏障等待、默认 Web 压缩目标 360×800 与改目标只重配 Web 编码器、租约抢占与释放）见 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 的「真机验收清单」。
 8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
 10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status`、唤醒行为与 `lastConnectedMs`；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
@@ -190,12 +238,17 @@ Renderer（桌面）/ 远端浏览器（web-remote-replayable）
 | `releaseControl()`                                           | 只发 `lease-release`（带 desktop-host），释放控制权但不断开投屏流；之后 `status.controlOwner` 变化，面板禁用输入直到重新连接/获取控制权                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `revokeSandboxControl(sessionId)`                            | 「正在操作手机」侧边 Tab 的关闭动作（见「AI 操作手机侧边 Tab」）：校验当前 `controlOwner` 确为 `sandbox-<sessionId>` 后，以该会话名义发 `lease-release`（daemon 客户端身份即自报字符串，无需 daemon 改动），随后刷新状态；归属不符（已被释放/被他人接管）视为已夺权成功，不报错。投屏流不断，面板不受影响                                                                                                                                                                                                                                          |
 | `requestIdr()`                                               | 转发 `request-idr`（带 desktop-host）；解码器重同步/重开面板时请求新 IDR。失败不抛错也不改写状态（如当前 owner 不是桌面端时静默忽略）；daemon 内部 watcher 也可在自身缺少关键帧时自主请求新 IDR，不需要 UI 持有控制权                                                                                                                                                                                                                                                                                                                              |
-| `applyStreamConfig(config)` / `resetStreamConfig()`          | 更新/恢复默认的目标串流参数（分辨率、码率、编码、帧率），校验失败直接报原因；应用会要求手机重新协商画面，短暂的画面重连不得改变现有控制权归属（AI 正在操作时保留其租约），失败则恢复旧目标参数并返回明确错误。目标只保存在运行中的 daemon 进程里，不写配置文件                                                                                                                                                                                                                                                                                     |
-| `openStream(subscriptionId)` / `closeStream(subscriptionId)` | 每次可见预览用自己的订阅标识登记/释放（重复打开同一标识幂等；同一连接内多个可见预览共用一条 watcher，最后一个订阅释放即断开 watcher TCP 并取消自动重连）。连接断开/页面崩溃时 Host 自动释放该连接的全部订阅。`openStream` 失败不抛错、不回滚订阅（daemon 后起属于标准时序，watcher 由 Host 状态刷新按需补连）                                                                                                                                                                                                                                      |
+| `applyStreamConfig(config)` / `resetStreamConfig()`          | 更新/恢复默认的 Web 端压缩目标（分辨率、码率、编码、帧率），只保存在运行中的桌面 Host 内存里，不写配置文件；校验失败直接报原因（中文原因与 UI `parseStreamDraft` 同一套规则），成功立即返回带新 `streamConfig` 的状态。只重配 Web 编码器：不重连手机 WFD 会话、不改变现有控制权归属（AI 持租约时保留）、不改变 AI 截图/坐标与桌面 PC 原始预览。`resetStreamConfig()` 恢复默认 360×800/码率自动/编码自动/帧率 60。`streamConfig.source` 恒为 `"web"`；`actual` 是 Web 编码器当前输出，`measured` 是最近约 3 秒实测值，`error` 为编码器/参数生效失败原因                                                                                                                                                                                                                                                                                                         |
+| `openStream(subscriptionId)` / `closeStream(subscriptionId)` | 每次可见预览用自己的订阅标识登记/释放（重复打开同一标识幂等；同一连接内多个可见预览共用一条 watcher，最后一个订阅释放即断开 watcher TCP 并取消自动重连）。连接断开/页面崩溃时 Host 自动释放该连接的全部订阅。`openStream` 失败不抛错、不回滚订阅（daemon 后起属于标准时序，watcher 由 Host 状态刷新按需补连）。桌面本地 PC 预览与渲染进程 Web 编码器（`web-encoder` 订阅）消费原始 WFD 流；远端浏览器视频会话不消费原始 `onVideo`，只消费 Host 分发的 Web 压缩流 |
 | `getAccount()`                                               | 本地小米账号状态：`mcl account`（退出码 0 = 已登录）+ `mcl cert-status`（退出码 0 = 设备证书包在，并从 `uid hash` 行解析账号哈希缓存于 Host 供设备比对）；二进制缺失时返回未登录，不抛错。**「已登录」≠「可用」**：账号在、证书包缺失（`--no-enroll` 登录过或 enroll 失败过）时 `loggedIn=true, certOk=false`，UI 显示证书缺失态                                                                                                                                                                                                                   |
 | `startLogin()` / `cancelLogin()`                             | 扫码登录：spawn `mcl login --force`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。**`--force` 硬要求**：mcl 换账号时覆盖账号材料但检测到证书包已存在就跳过重办，不带 `--force` 的重扫会留下旧账号证书、UI 误报「已登录」而 mirror 握手必失败；首次登录（无证书包）`--force` 无行为差异，同账号重扫 = 重办证书（与证书缺失修复语义一致）。cancel 杀进程。同一时刻只允许一个登录流程                                                                                                                                                                                                                                                                        |
 | `onVideo`                                                    | 桌面本地窗口经本地通道消费的 AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）。远端 attachment 隐藏该事件，浏览器端改从独立视频通道取画面（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）                                                                                                                                                          |
 | `onDidChangeStatus`                                          | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `onWebEncoderControl`                                        | Host → 桌面渲染进程的 Web 编码控制事件（Event 属性）：`{running, target, source:{codec,width,height}|null, requestKeyframeId}`；仅在存在远端 Web 视频订阅且 WFD 原始流就绪时 `running:true`，订阅归零/原始流停止时 `running:false`；`requestKeyframeId` 递增触发强制关键帧。没有桌面渲染进程挂载编码器时 Web 端无画面，但 AI 截图与 PC 预览不受影响                                                                                                                                                                                                                                                                                                                                                             |
+| `getWebEncoderControl()`                                     | 返回当前 Web 编码控制快照（渲染进程挂载/重连后先取快照再监听事件，避免错过早期控制）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `submitWebVideoMeta(meta)`                                   | 桌面渲染进程向 Host 提交 Web 编码器实际输出流信息 `{codec,width,height}`（`null` 表示编码器停止/清空）；Host 以此更新远端视频会话流信息与 `streamConfig.actual`                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `submitWebVideoChunk(chunk)`                                 | 桌面渲染进程提交编码后的 Web 视频帧 `[seq, keyframe, Uint8Array]`（tuple 约定同 `onVideo`）；Host 分发给所有远端视频会话并计入 `measured`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `reportWebEncoderError(error)`                               | 桌面渲染进程上报 Web 编码器错误（如浏览器不支持所选编码）；`null` 清除错误；错误写入 `streamConfig.error` 且 `effective:false`，不影响 WFD 原始流、AI 与 PC 预览                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `onDidChangeLogin`                                           | 登录流程事件：`{phase: idle\|waiting\|enrolling\|success\|failed, qrUrl?, expiresAt?, errorCode?, error?}`；`waiting` 携带登录链接（`Login URL:` 行，即二维码内容本体）与 `expiresAt`（解析 `expires in Ns` 行，收到行时刻 + N 秒），UI 在**设置页账号管理卡内**自绘二维码并显示剩余时长，不跳外部浏览器；`failed` 携带人话分类 `errorCode`（`qr-expired`/`cancelled`/`generic`），原始输出降级为 `error` 技术详情；`success` 后 Host 会停掉自己 spawn 且未在投屏的 daemon，**在投屏则置 `pendingDaemonRestart`，停止投屏后再重启**（避免复用旧身份的 daemon） |
 
 ### 状态所有者与事件序
@@ -215,7 +268,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 - watcher socket 与 daemon 时序解耦（订阅意愿归可见预览，连接建立归 Host）：`openStream(id)` 登记订阅并尝试连接，失败保留订阅；`refreshFromDaemon` 仅在 daemon 健康且仍有订阅时补连；socket 意外断开（`streamSocket === socket` 判定）清空引用，但只有订阅数 >0 才按退避自动重连。订阅归零立即断开 socket 并取消所有补连定时器；`openStreamSocket` 在 `await` 之后重检订阅计数与连接代次，快速释放不会残留 socket；旧 socket 的 data 回调按 `streamSocket === socket` 丢弃。每条 Web/桌面连接持有自己的订阅集合，连接异常关闭时由 Host 一次性释放，避免页面崩溃后继续转发流量。
 - 首帧顺序屏障：watcher 每个新连接关闭视频闸门并丢弃任何非关键帧，直到收到与当前 meta 匹配的关键帧；收到 meta 帧后 Host 先同步 publish 含 stream meta 的 `running` 状态（值未变复用 stream 引用），再打开闸门仅在下一帧是关键帧时放行并进入正常转发，否则保持等待。空 meta 清空队列并投影 `streaming:false`。保证 UI 在收到任何 AU 前已拿到 codec/分辨率；重开预览或重连后也不会把旧 GOP 残帧或旧参数画面配着新 meta 发出去。
 - daemon watcher 关键帧与 meta 一致性：每次新连接/重连从关键帧开始；当前 ring 没有可用关键帧时主动请求新 IDR 并等待，绝不向 watcher 发送缺少关键帧的 delta；meta（分辨率/编码）变化时作废旧 GOP 与旧转发进度，等待新参数下的新关键帧再恢复；watcher 断开（含静帧期间对端关闭）必须在下一次发送前及时感知并结束转发，不能在无订阅者或页面已断开时堆积。
-- 调试参数生效规则：daemon 是目标参数与实际遥测的唯一所有者。状态同时回报目标值（分辨率宽高、码率、编码、帧率）与实际值（实际分辨率/编码、实测码率与帧率），手机不接受目标时 `effective:false` 并保留原因；分辨率变化同步更新触控坐标映射并令旧 AI 指针句柄失效。
+- 调试参数生效规则（用户明确要求：串流参数只作用于 Web 端压缩流）：桌面 Host 是 Web 压缩目标参数、Web 编码协调状态与 `streamConfig` 状态的唯一所有者；daemon 不持有串流参数，WFD 原始流与 `status.display` 始终是手机当前原始显示分辨率。状态同时回报 Web 目标值（分辨率宽高、码率、编码、帧率）、Web 编码器实际值（实际分辨率/编码）与实测值（最近约 3 秒实测帧率与码率）；Web 编码参数未被满足或编码器报错时 `effective:false` 并保留原因。只有原始显示分辨率真实变化（手机横竖屏/显示尺寸切换）才更新触控坐标映射并令旧 AI 指针句柄失效；修改 Web 压缩目标不影响 AI 坐标、AI 截图与桌面 PC 预览。
 - 状态刷新 epoch：`refreshFromDaemon` 捕获调用时的命令 epoch 与刷新序号；命令失败/停止/daemon 退出会推进 epoch，旧回复不得覆盖更新的状态；较早的并发刷新在更晚的刷新已发出时被丢弃。
 - 多窗口生命周期：spawn 通过进程内串行锁并二次 ping，避免两个窗口同时删除端点/各起一个 daemon；窗口 `dispose()` 在 daemon 仍在投屏或控制权属于其他 client 时不关闭 daemon，只发 `lease-release` 并留待其他窗口/JSVM 继续使用。JSVM 侧拉起的外部实例同语义（复用、不接管）；JSVM 侧的拉起顺序与冷却规则见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「daemon 自动拉起」。
 - 会话结束的投影归零（daemon → Host → UI 单链路）：手机端断开/锁屏/网络断时 daemon 的 `Stopped` 事件**清空流 meta**（codec 空 / 尺寸 0），watcher 立即收到空 meta 帧 → Host `refreshFromDaemon` → `streaming=false` → 面板退出画面回设备列表。不清 session（回调在 controller 线程内，不能自锁 drop），`running` 保持 true 但 Host 投影由 codec 决定；再次 `mirror-start` 时 daemon take 旧 controller 换新。
@@ -334,8 +387,8 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
    - 已登录账号的设备列表中，同账号设备带「同一账号」标记排前，其他账号设备标「其他账号」排后，设备行不展示 ip:port；
    - 插件商店能搜到 phone-connect（两处注册清单生效，Agent 可用 control-phone skill 操控手机）。
    - 「正在操作手机」侧边 Tab（与 [`sandbox-phone-control.md`](./sandbox-phone-control.md) 验收 10–13 联动）：AI 会话经 JSVM 拿到控制权后 ≤1 个心跳周期，桌面侧边 Tab 条出现「正在操作手机」Tab 且**面板不自动展开**；点开且可见时显示只读实时画面；关 Tab → 控制权回到无主，AI 下一步操作失败并按「先报告再问」规则提示，投屏流与面板不受影响；AI 主动释放/会话结束 → Tab 自动消失；同一归属持续期间手动关掉的 Tab 不重建；侧栏收起、切换标签/对话、窗口最小化或页面进后台时预览连接必须断开且清空旧画面，重新可见先等待再从新关键帧恢复，期间 AI 与手机连接保持、AI 操作继续；多个可见预览共用一个接收通道，关闭一个不影响另一个；最后一个预览关闭或 Web 连接异常断开后不再接收/推送画面流量；桌面与手机 Web 远控两侧行为一致。
-   - 预览调试参数：侧边预览与手动面板的折叠调试区可设置分辨率（档位/自定义，默认跟随系统投屏）、码率、编码（自动/H.264/HEVC）、帧率（1～60；分辨率宽高需同时自定义或同时留空，留空即跟随系统投屏）；非法输入给出明确原因；应用后保留当前控制权与现有画面，状态立即显示 `effective:false` 与原因「投屏画面参数由会话协商确定，下次连接时生效」，并显示目标值与当前投屏实际分辨率/编码/实测码率/实测帧率；目标只存于运行中的 daemon 内存，恢复默认（跟随系统投屏）或 daemon 重启后回到默认值；投屏协商尺寸变化时旧 AI 指针句柄失效。
-   - 投屏流截图解耦：预览隐藏/重连、watcher 断开、调串流目标期间，真机 AI 截图和操作仍正常且画面正确（全部来自投屏流 GOP 解码）；同设备重新接管/打开手机不重置自定义串流目标；新会话建立后自定义目标作为尺寸提示生效，协商结果与目标一致时 `effective` 回到 true。
+   - Web 压缩调试参数：侧边预览与手动面板的折叠调试区可设置 Web 压缩流的分辨率（档位/自定义；默认 360×800；留空 `0×0` 表示保持原始分辨率）、码率、编码（自动/H.264/HEVC）、帧率（1～60）；非法输入给出明确原因；应用后保留当前控制权、现有画面与手机投屏会话，不改变 AI 截图/坐标与桌面 PC 原始预览；状态显示目标值、Web 编码器实际值（输出分辨率/编码）与实测帧率/码率，编码器未满足目标或报错时显示 `未生效` 与原因；目标只存于运行中的桌面 Host 内存，恢复默认（360×800）或 Host 重启后回到默认值；只有原始显示分辨率变化时旧 AI 指针句柄才失效。
+   - 原始画面解耦：预览隐藏/重连、watcher 断开、修改 Web 压缩参数期间，真机 AI 截图和操作仍正常且画面为原始分辨率（全部来自 WFD 投屏流 GOP 解码）；桌面 PC 预览始终显示 WFD 原始分辨率且不压缩；同设备重新接管/打开手机不重置 Web 压缩目标；Web 端观看时才按目标参数压缩，且不影响 AI 与 PC。
 
 ## 边界
 

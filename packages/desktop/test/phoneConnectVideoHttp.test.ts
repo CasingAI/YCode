@@ -20,6 +20,7 @@ import {
   type AuStreamFrame,
 } from "@zcode/shared";
 import { createMobileRemoteControlRuntime } from "../src/host/mobileRemoteControlService.js";
+import type { PhoneConnectVideoService } from "../src/host/phoneConnectVideoSession.js";
 
 const TOKEN_COOKIE = "zcode_lite_token";
 const silentLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
@@ -88,9 +89,13 @@ function createFakePhoneConnectService() {
   };
 }
 
-function createRuntime(services: ServiceCollection) {
+function createRuntime(
+  services: ServiceCollection,
+  getPhoneWebVideoService?: () => PhoneConnectVideoService | null,
+) {
   return createMobileRemoteControlRuntime({
     getServices: () => services,
+    getPhoneWebVideoService,
     resolveWebRoot: () => webRoot,
     exposeServices: () => () => undefined,
     logger: silentLogger,
@@ -159,7 +164,7 @@ describe("手机互联独立 HTTP 视频拉流", () => {
   it("有服务时流式发送流信息与画面帧，响应头齐全，断开后释放订阅", async () => {
     const fake = createFakePhoneConnectService();
     const services = new ServiceCollection().register(IPhoneConnectService, fake.service);
-    const runtime = createRuntime(services);
+    const runtime = createRuntime(services, () => fake.service as unknown as PhoneConnectVideoService);
     const controller = new AbortController();
     try {
       const started = await runtime.service.start();
@@ -215,7 +220,7 @@ describe("手机互联独立 HTTP 视频拉流", () => {
   it("多观看会话共享手机流、各自释放自己的订阅", async () => {
     const fake = createFakePhoneConnectService();
     const services = new ServiceCollection().register(IPhoneConnectService, fake.service);
-    const runtime = createRuntime(services);
+    const runtime = createRuntime(services, () => fake.service as unknown as PhoneConnectVideoService);
     const firstAbort = new AbortController();
     const secondAbort = new AbortController();
     try {
@@ -270,7 +275,7 @@ describe("手机互联独立 HTTP 视频拉流", () => {
   it("远控停止与令牌轮换会结束活动响应并释放全部订阅", async () => {
     const fake = createFakePhoneConnectService();
     const services = new ServiceCollection().register(IPhoneConnectService, fake.service);
-    const runtime = createRuntime(services);
+    const runtime = createRuntime(services, () => fake.service as unknown as PhoneConnectVideoService);
     try {
       const started = await runtime.service.start();
       const port = started.port;

@@ -8,8 +8,13 @@
  */
 import { randomUUID } from "node:crypto";
 import { Emitter } from "@zcode/rpc";
-import type { IPhoneConnectService, PhoneConnectVideoChunk } from "@zcode/services";
+import type {
+  IPhoneConnectService,
+  PhoneConnectVideoChunk,
+  PhoneConnectWebEncoderControl,
+} from "@zcode/services";
 import { createServiceLogger } from "@zcode/services/node";
+import { DEFAULT_WEB_STREAM_TARGET } from "./phoneConnectWebVideo.js";
 
 const logger = createServiceLogger("phone-connect");
 
@@ -37,6 +42,17 @@ export function scopePhoneConnectServiceForAttachment(
   let disposed = false;
   // 远端 attachment 只隐藏视频事件；事件函数本身仍存在，ProxyChannel 可正常注册 listen。
   const hiddenVideo = options.hideVideo ? new Emitter<PhoneConnectVideoChunk>() : undefined;
+  // Web 编码器只由桌面本地渲染进程持有：远端 attachment 不接收编码控制事件，
+  // 也不能提交编码结果或错误影响其他观看者。
+  const hiddenEncoderControl = options.hideVideo
+    ? new Emitter<PhoneConnectWebEncoderControl>()
+    : undefined;
+  const idleEncoderControl = (): PhoneConnectWebEncoderControl => ({
+    running: false,
+    target: { ...DEFAULT_WEB_STREAM_TARGET },
+    source: null,
+    requestKeyframeId: 0,
+  });
 
   const globalId = (localId: string): string => `${prefix}:${localId}`;
 
@@ -66,6 +82,17 @@ export function scopePhoneConnectServiceForAttachment(
       if (property === "openStream") return handleOpen;
       if (property === "closeStream") return handleClose;
       if (property === "onVideo" && hiddenVideo) return hiddenVideo.event;
+      if (hiddenEncoderControl) {
+        if (property === "onWebEncoderControl") return hiddenEncoderControl.event;
+        if (property === "getWebEncoderControl") return async () => idleEncoderControl();
+        if (
+          property === "submitWebVideoMeta" ||
+          property === "submitWebVideoChunk" ||
+          property === "reportWebEncoderError"
+        ) {
+          return async () => undefined;
+        }
+      }
       return Reflect.get(target, property, receiver);
     },
   });
@@ -76,6 +103,7 @@ export function scopePhoneConnectServiceForAttachment(
       if (disposed) return;
       disposed = true;
       hiddenVideo?.dispose();
+      hiddenEncoderControl?.dispose();
       const ids = [...subscriptions];
       subscriptions.clear();
       anonymous.length = 0;

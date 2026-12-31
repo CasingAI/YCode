@@ -46,12 +46,7 @@ export async function refreshPhoneConnectStatus(
     // 面板的标准时序），或 daemon 重启换端口后，订阅意愿仍在时在这里补连。
     ctx.retryStream();
     const status = ctx.getStatus();
-    const projection = projectDaemonReply(
-      reply,
-      status.stream,
-      status.streamConfig,
-      status.display,
-    );
+    const projection = projectDaemonReply(reply, status.stream, status.display);
     const stopFailure = projection.streaming ? undefined : sessionStopFailure(reply);
     if (stopFailure) {
       let lastStopSeq = ctx.getLastStopSeq();

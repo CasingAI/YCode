@@ -11,14 +11,21 @@ import {
   sameStreamTarget,
 } from "../src/phone-connect/phoneStreamDebugModel.js";
 
-test("草稿与目标参数互转：默认跟随系统投屏，自定义分辨率识别为自定义档", () => {
+test("草稿与目标参数互转：默认 360×800 Web 压缩目标，自定义分辨率识别为自定义档", () => {
   const draft = draftFromTarget(DEFAULT_STREAM_TARGET);
   assert.deepEqual(draft, {
-    width: "0",
-    height: "0",
+    width: "360",
+    height: "800",
     bitrateKbps: "",
     codec: "auto",
     fps: "60",
+  });
+  assert.deepEqual(DEFAULT_STREAM_TARGET, {
+    width: 360,
+    height: 800,
+    bitrateKbps: 0,
+    codec: "auto",
+    fps: 60,
   });
   assert.equal(presetIdForResolution(0, 0), "follow");
   assert.equal(presetIdForResolution(1080, 2400), "1080x2400");
@@ -29,7 +36,7 @@ test("草稿与目标参数互转：默认跟随系统投屏，自定义分辨�
     sameStreamTarget(DEFAULT_STREAM_TARGET, { ...DEFAULT_STREAM_TARGET, fps: 30 }),
     false,
   );
-  assert.equal(draftResolutionPresetId(draft), "follow");
+  assert.equal(draftResolutionPresetId(draft), "360x800");
   assert.equal(
     draftResolutionPresetId({ width: "700", height: "1500" }),
     CUSTOM_RESOLUTION_PRESET_ID,
@@ -50,7 +57,7 @@ test("草稿与目标参数互转：默认跟随系统投屏，自定义分辨�
     config: { width: 720, height: 1600, bitrateKbps: 2000, codec: "hevc", fps: 30 },
     errorId: null,
   });
-  // 宽高同时为 0 = 跟随系统投屏，仅自定义帧率也合法。
+  // 宽高同时为 0 = 保持原始分辨率，仅自定义帧率也合法。
   const follow = parseStreamDraft({
     width: "0",
     height: "0",
@@ -64,7 +71,7 @@ test("草稿与目标参数互转：默认跟随系统投屏，自定义分辨�
   });
 });
 
-test("校验错误与手机服务规则一致并给出明确错误 key", () => {
+test("校验错误与桌面 Host 规则一致并给出明确错误 key", () => {
   const base = draftFromTarget({
     width: 720,
     height: 1600,

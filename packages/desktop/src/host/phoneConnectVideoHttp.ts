@@ -9,10 +9,10 @@
 import { PassThrough, Readable } from "node:stream";
 import { PHONE_CONNECT_VIDEO_STREAM_PATH } from "@zcode/shared";
 import type { LanHttpConfigureApp } from "@zcode/server";
-import type { IPhoneConnectService } from "@zcode/services";
 import {
   createPhoneConnectVideoSession,
   type PhoneConnectVideoLogger,
+  type PhoneConnectVideoService,
   type PhoneConnectVideoSink,
 } from "./phoneConnectVideoSession.js";
 
@@ -21,8 +21,8 @@ const HTTP_WRITE_HIGH_WATER_BYTES = 256 * 1024;
 const HTTP_WRITE_LOW_WATER_BYTES = 64 * 1024;
 
 export interface PhoneConnectVideoHttpDeps {
-  /** 当前可用手机互联服务；未就绪返回 null，路由回 404。 */
-  getService: () => IPhoneConnectService | null;
+  /** 当前可用的 Host Web 压缩视频源；未就绪返回 null，路由回 404。 */
+  getService: () => PhoneConnectVideoService | null;
   logger: PhoneConnectVideoLogger;
 }
 

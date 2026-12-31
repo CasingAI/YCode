@@ -29,7 +29,7 @@ export function PhoneStreamDebugStatusCard({
   const targetText =
     target.width === 0 && target.height === 0
       ? intl.formatMessage(
-          { id: "phoneStreamDebug.targetFollow" },
+          { id: "phoneStreamDebug.targetOriginal" },
           {
             codec: codecLabel(target.codec),
             fps: target.fps,

@@ -163,6 +163,7 @@ export type {
   PhoneConnectStreamMeasured,
   PhoneConnectStreamTargetConfig,
   PhoneConnectVideoChunk,
+  PhoneConnectWebEncoderControl,
 } from "./phone-connect/phoneConnect.js";
 export {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,

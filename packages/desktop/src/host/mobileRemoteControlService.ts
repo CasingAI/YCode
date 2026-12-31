@@ -20,7 +20,6 @@ import { createLanHttpServer, type LanHttpConfigureApp, type LanHttpServer } fro
 import {
   DEFAULT_PUBLIC_TUNNEL_PROVIDER,
   IMobileRemoteControlService,
-  IPhoneConnectService,
   isExpectedLocaltunnelUrl,
   normalizeNamedPublicUrl,
   validatePublicTunnelParams,
@@ -65,6 +64,7 @@ import { resolvePublicSubdomain } from "./mobileRemoteControlPublicSubdomain.js"
 import { registerHostFileDownloadRoutes } from "./mobileRemoteFileDownload.js";
 import { registerPhoneConnectVideoRoutes } from "./phoneConnectVideoHttp.js";
 import { attachPhoneConnectVideoChannel } from "./phoneConnectVideoChannel.js";
+import type { PhoneConnectVideoService } from "./phoneConnectVideoSession.js";
 import type { LocaltunnelClientFactory } from "./publicTunnelLocaltunnel.js";
 
 export interface MobileRemoteControlLogger {
@@ -134,6 +134,11 @@ export interface MobileRemoteControlRuntimeOptions {
    * 隔离规则与手机视频通道一致：故障只关通道，不回收 RPC 或整条连接。
    */
   attachBrowserVideoDataChannel?: (channel: DataChannelTransport) => MobileRemoteWebRtcVideoAttachment | void;
+  /**
+   * 手机互联 Web 压缩视频源（桌面 Host 分发、桌面渲染进程编码后回传）；
+   * 未就绪返回 null。远端 HTTP/WebRTC 视频会话只消费它，不直接消费 WFD 原始流。
+   */
+  getPhoneWebVideoService?: () => PhoneConnectVideoService | null;
 }
 
 export interface MobileRemoteControlRuntime {
@@ -378,7 +383,7 @@ export function createMobileRemoteControlRuntime(
     attachDataChannel: (socket) => attachments.attach(socket, { counted: false }),
     attachVideoDataChannel: (channel) =>
       attachPhoneConnectVideoChannel(channel, {
-        getService: () => options.getServices()?.getOptional(IPhoneConnectService) ?? null,
+        getService: () => options.getPhoneWebVideoService?.() ?? null,
         logger: options.logger,
       }),
     attachBrowserVideoDataChannel: options.attachBrowserVideoDataChannel,
@@ -500,7 +505,7 @@ export function createMobileRemoteControlRuntime(
           });
           // 手机互联独立视频拉流：活动会话表同样属于本次监听，关闭/轮换即全部结束。
           const videoRoutes = registerPhoneConnectVideoRoutes(app, {
-            getService: () => options.getServices()?.getOptional(IPhoneConnectService) ?? null,
+            getService: () => options.getPhoneWebVideoService?.() ?? null,
             logger: options.logger,
           });
           listener.closeVideoSessions = () => videoRoutes.closeAll();

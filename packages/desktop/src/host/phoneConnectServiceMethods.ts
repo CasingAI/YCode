@@ -20,8 +20,6 @@ import type { PhoneConnectDaemonPorts } from "./phoneConnectPorts.js";
 
 /** control 命令超时（daemon 侧同款上限）。 */
 const COMMAND_TIMEOUT_MS = 15_000;
-/** 应用画面参数可能包含新连接协商和回滚重试，给足等待时间。 */
-const APPLY_STREAM_CONFIG_TIMEOUT_MS = 25_000;
 
 /** 所有发往 daemon 的控制命令都带固定客户端 id（控制权租约归属桌面 Host）。 */
 export function hostCommand(command: string, fields: Record<string, unknown> = {}): string {
@@ -46,6 +44,11 @@ export interface PhoneConnectServiceMethodsDeps {
   stream: {
     open(subscriptionId?: string): Promise<void>;
     close(subscriptionId?: string): Promise<void>;
+  };
+  /** Web 压缩目标（只作用于远端 Web 视频通道，不经过 daemon）。 */
+  webVideo: {
+    applyTarget(config: PhoneConnectStreamTargetConfig): void;
+    resetTarget(): void;
   };
 }
 
@@ -99,73 +102,15 @@ export function createPhoneConnectServiceMethods(
     },
     async applyStreamConfig(config: PhoneConnectStreamTargetConfig) {
       if (deps.isDisposed()) return deps.getStatus();
-      const ensured = await deps.ensureDaemon();
-      if (ensured.state !== "running") {
-        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
-      }
-      deps.bumpStateEpoch();
-      let reply: ControlReply;
-      try {
-        reply = await ports.sendCommand(
-          hostCommand("apply-stream-config", {
-            width: config.width,
-            height: config.height,
-            bitrate_kbps: config.bitrateKbps,
-            codec: config.codec,
-            fps: config.fps,
-          }),
-          APPLY_STREAM_CONFIG_TIMEOUT_MS,
-        );
-      } catch (cause: unknown) {
-        await deps.refreshFromDaemon();
-        throw new Error(cause instanceof Error ? cause.message : String(cause));
-      }
-      if (reply.ok !== true) {
-        // 应用失败时 daemon 已恢复旧参数；先刷新让界面看到恢复后的状态，
-        // 不把整个会话投影成错误态（投屏画面和 AI 控制都不应因调试参数失败中断）。
-        const next = await deps.refreshFromDaemon();
-        const restoredError = next.streamConfig?.error;
-        throw new Error(
-          restoredError && restoredError !== ""
-            ? restoredError
-            : typeof reply.error === "string" && reply.error !== ""
-              ? reply.error
-              : "daemon 拒绝了画面参数",
-        );
-      }
-      return deps.refreshFromDaemon();
+      // Web 压缩目标归桌面 Host 所有：只校验并重配渲染进程 Web 编码器，
+      // 不向 daemon 发命令、不要求 daemon 在跑，也不影响 WFD 原始流与 AI/PC。
+      deps.webVideo.applyTarget(config);
+      return deps.getStatus();
     },
     async resetStreamConfig() {
       if (deps.isDisposed()) return deps.getStatus();
-      const ensured = await deps.ensureDaemon();
-      if (ensured.state !== "running") {
-        throw new Error(ensured.error ?? "mirror-serve daemon 未运行");
-      }
-      deps.bumpStateEpoch();
-      let reply: ControlReply;
-      try {
-        reply = await ports.sendCommand(
-          hostCommand("reset-stream-config"),
-          APPLY_STREAM_CONFIG_TIMEOUT_MS,
-        );
-      } catch (cause: unknown) {
-        await deps.refreshFromDaemon();
-        throw new Error(cause instanceof Error ? cause.message : String(cause));
-      }
-      if (reply.ok !== true) {
-        // 恢复默认失败同样不改写会话投影：投屏和 AI 控制不能被调试参数操作打断，
-        // 先刷新获取 daemon 恢复后的状态，再把明确错误抛给调用方。
-        const next = await deps.refreshFromDaemon();
-        const detail = typeof reply.error === "string" ? reply.error : "";
-        throw new Error(
-          detail !== ""
-            ? detail
-            : next.streamConfig?.error !== undefined && next.streamConfig.error !== null
-              ? next.streamConfig.error
-              : "daemon 拒绝了恢复默认画面参数",
-        );
-      }
-      return deps.refreshFromDaemon();
+      deps.webVideo.resetTarget();
+      return deps.getStatus();
     },
     async input(action: PhoneConnectInputAction) {
       // 注入是高频操作（每次 tap/swipe 一条命令）：不 ensureDaemon（投屏中

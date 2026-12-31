@@ -2360,14 +2360,6 @@ fn mirror_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let peer = flag_value(args, "--to")
         .map(|target| resolve_native_peer(identity, Some(target.as_str()), Duration::from_secs(5)))
         .transpose()?;
-    let width = flag_value(args, "--width")
-        .map(|raw| raw.parse::<u32>())
-        .transpose()?
-        .unwrap_or(1080);
-    let height = flag_value(args, "--height")
-        .map(|raw| raw.parse::<u32>())
-        .transpose()?
-        .unwrap_or(2400);
     let stop = mc_daemon::install_signal_flag().map_err(std::io::Error::other)?;
     mirror_serve::run(
         &mirror_serve::MirrorServeOptions {
@@ -2375,8 +2367,6 @@ fn mirror_serve_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
             name,
             peer,
             identity_bundle,
-            width,
-            height,
             auto_start: peer.is_some(),
         },
         &stop,
@@ -2433,8 +2423,6 @@ fn native_mirror_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
             name,
             peer,
             identity_bundle,
-            width: 1080,
-            height: 2400,
             duration,
             trust_rsa_pub_pkcs1: None,
             touch_id_available: false,

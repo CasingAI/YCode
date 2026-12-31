@@ -5,9 +5,11 @@ import { createServiceDescriptor } from "../descriptors.js";
 /**
  * 小米手机互联（phone-connect）——桌面 Host 的窗口级服务契约。
  *
- * 会话唯一所有者是 `mcl mirror-serve` daemon（fork 的 mirror-serve 子命令）：
- * Host 只做 daemon 生命周期管理、control 命令转发与 AU 流转发，
- * 不在 daemon 之外保存投屏业务状态（分辨率/编码等事实一律透传 daemon）。
+ * WFD 原始画面（手机原始显示分辨率）的唯一所有者是 `mcl mirror-serve` daemon：
+ * AI 截图、桌面 PC 预览与 Web 压缩流输入都直接消费它，不压缩、不缩小。
+ * Host 负责 daemon 生命周期、control 命令转发与 AU 流转发，并唯一持有 Web
+ * 端压缩目标参数与 Web 编码协调状态（`streamConfig`，`source:"web"`）——
+ * Web 是唯一允许压缩的地方，串流参数只作用于远端 Web 视频通道。
  * 见 docs/specs/phone-connect-mirror-plugin.md。
  */
 
@@ -39,50 +41,70 @@ export interface PhoneConnectDisplayInfo {
   height: number;
 }
 
-/** 调试区的目标画面参数；只保存在运行中的手机服务内存里，不写配置文件。 */
+/**
+ * Web 端压缩流的目标画面参数；只保存在运行中的桌面 Host 内存里，不写配置文件。
+ *
+ * 只作用于远端 Web 视频通道（桌面渲染进程 Web 编码器），不影响 WFD 原始
+ * 画面、AI 截图与桌面 PC 预览。默认 360×800、码率自动、编码自动、帧率 60。
+ */
 export interface PhoneConnectStreamTargetConfig {
-  /** 目标宽度（像素）；`0` 表示跟随系统投屏（宽高需同时为 0）。 */
+  /** 目标宽度（像素）；`0` 表示保持 WFD 原始分辨率（宽高需同时为 0）。 */
   width: number;
-  /** 目标高度（像素）；`0` 表示跟随系统投屏（宽高需同时为 0）。 */
+  /** 目标高度（像素）；`0` 表示保持 WFD 原始分辨率（宽高需同时为 0）。 */
   height: number;
   /** 目标码率（kbps），`0` 表示自动。 */
   bitrateKbps: number;
-  /** 目标编码：`auto`、`h264` 或 `hevc`。 */
+  /** 目标编码：`auto`（优先 H.264，不支持时回退 VP8）、`h264` 或 `hevc`。 */
   codec: "auto" | "h264" | "hevc";
-  /** 目标帧率。 */
+  /** 目标帧率（1～60，最低 1 帧）。 */
   fps: number;
 }
 
-/** 手机实际输出的画面参数（来自手机回报）。 */
+/** Web 编码器实际输出的画面参数。 */
 export interface PhoneConnectStreamActual {
   width: number;
   height: number;
   codec: string;
-  /** 手机确认的目标帧率；系统投屏不返回时为空。 */
+  /** Web 编码器回报的帧率；未提供时为空。 */
   fps?: number | null;
-  /** 手机确认的目标码率（kbps）；自动码率或系统投屏时为空。 */
+  /** Web 编码器回报的码率（kbps）；自动码率或未提供时为空。 */
   bitrateKbps?: number | null;
 }
 
-/** 实际测得的码率与帧率。 */
+/** 实际测得的码率与帧率（Web 编码器输出 chunks 最近约 3 秒统计）。 */
 export interface PhoneConnectStreamMeasured {
   fps: number;
   bitrateKbps: number;
 }
 
-/** 调试面板展示的画面参数状态。 */
+/** Web 压缩流状态（`streamConfig`）。 */
 export interface PhoneConnectStreamConfigStatus {
   target: PhoneConnectStreamTargetConfig;
   actual: PhoneConnectStreamActual | null;
   measured: PhoneConnectStreamMeasured | null;
-  /** 目标参数是否已在实际画面生效。 */
+  /** 目标参数是否已在 Web 压缩流生效（未在 Web 观看时恒为 true）。 */
   effective: boolean;
-  /** 是否正在按新参数协商画面。 */
+  /** 是否正在按新目标重配 Web 编码器。 */
   applying: boolean;
-  /** 最近一次应用/回退的失败原因；无错误为空。 */
+  /** 最近一次 Web 编码失败的失败原因；无错误为空。 */
   error: string | null;
-  /** 当前画面来源：恒为投屏流（画面只有小米互联投屏一路）。 */
-  source: "wfd";
+  /** 来源恒为 `"web"`：串流参数只作用于 Web 端压缩流。 */
+  source: "web";
+}
+
+/**
+ * Host → 桌面渲染进程的 Web 编码控制负载。
+ *
+ * `running:true` 时渲染进程订阅 WFD 原始 AU、解码并按 `target` 缩放/限帧后
+ * 用 WebCodecs `VideoEncoder` 编码回传；`running:false` 时停止编码并关闭原始
+ * 订阅。`requestKeyframeId` 递增要求编码器下一帧输出关键帧。
+ */
+export interface PhoneConnectWebEncoderControl {
+  running: boolean;
+  target: PhoneConnectStreamTargetConfig;
+  /** 当前 WFD 原始流信息；缺少原始流时为 null。 */
+  source: PhoneConnectStreamInfo | null;
+  requestKeyframeId: number;
 }
 
 /**
@@ -162,9 +184,9 @@ export interface PhoneConnectStatus {
   streaming: boolean;
   /** 流元信息；仅在 streaming 时提供。 */
   stream?: PhoneConnectStreamInfo;
-  /** 手机原始显示分辨率；原始画面服务探测成功后提供，与预览流分辨率无关。 */
+  /** 手机原始显示分辨率（WFD 原始画面尺寸）；原始画面就绪后提供。 */
   display?: PhoneConnectDisplayInfo;
-  /** 画面调试参数状态；旧版 daemon 未返回时缺省。 */
+  /** Web 压缩流目标与状态；由 Host 持有并合成（`source:"web"`）。 */
   streamConfig?: PhoneConnectStreamConfigStatus;
   /**
    * 当前控制权租约持有者的 client id（daemon `status.control` 投影）。
@@ -275,11 +297,13 @@ export interface IPhoneConnectService {
   /** 关闭投屏会话（daemon 保留在跑）。 */
   stopMirror(): Promise<PhoneConnectStatus>;
   /**
-   * 应用画面调试参数：让手机按目标分辨率/码率/编码/帧率重新输出画面。
-   * 会短暂中断并重连；失败时手机服务恢复原参数并抛明确错误，不改变控制权归属。
+   * 更新 Web 端压缩目标（分辨率/码率/编码/帧率），只保存在运行中的桌面
+   * Host 内存里。校验失败直接抛中文原因；成功只重配桌面渲染进程的 Web
+   * 编码器，不重连手机 WFD 会话、不改变控制权归属、不影响 AI 截图/坐标与
+   * 桌面 PC 原始预览。
    */
   applyStreamConfig(config: PhoneConnectStreamTargetConfig): Promise<PhoneConnectStatus>;
-  /** 恢复默认画面参数（360×800、自动码率与编码、60fps，由手机配套软件采集编码）。 */
+  /** 恢复默认 Web 压缩目标（360×800、码率自动、编码自动、帧率 60）。 */
   resetStreamConfig(): Promise<PhoneConnectStatus>;
   /**
    * 停止 daemon。只对自己 spawn 的实例生效；复用的外部实例拒绝，
@@ -329,12 +353,40 @@ export interface IPhoneConnectService {
   /** 释放一个预览订阅（归零断开 watcher 并取消自动重连）。 */
   closeStream(subscriptionId?: string): Promise<void>;
   /**
-   * AU 帧事件。仅在存在可见预览订阅时转发；首帧总是与当前 meta 对应的关键帧。
-   * tuple 形状的原因见 PhoneConnectVideoChunk 注释。
+   * WFD 原始 AU 帧事件（手机原始显示分辨率，零重编码）。
+   *
+   * 仅在存在原始流订阅时转发；首帧总是与当前 meta 对应的关键帧。
+   * 桌面本地 PC 预览与渲染进程 Web 编码器（`openStream("web-encoder")`）
+   * 消费它；远端 attachment 隐藏该事件。tuple 形状的原因见
+   * PhoneConnectVideoChunk 注释。
    */
   readonly onVideo: Event<PhoneConnectVideoChunk>;
   /** 状态变更事件（事件属性，ProxyChannel `on*` 约定）。 */
   readonly onDidChangeStatus: Event<PhoneConnectStatus>;
+  /**
+   * Host → 桌面渲染进程的 Web 编码控制事件（`on*` 约定）。
+   *
+   * 仅在存在远端 Web 视频订阅且 WFD 原始流就绪时下发 `running:true`；
+   * 订阅归零或原始流停止时下发 `running:false`。远端 attachment 隐藏该事件。
+   */
+  readonly onWebEncoderControl: Event<PhoneConnectWebEncoderControl>;
+  /** 当前 Web 编码控制快照（渲染进程挂载/重连后先取快照再监听事件）。 */
+  getWebEncoderControl(): Promise<PhoneConnectWebEncoderControl>;
+  /**
+   * 桌面渲染进程提交 Web 编码器实际输出流信息（`null` 清空）。
+   * Host 以此更新远端视频会话流信息与 `streamConfig.actual`。
+   */
+  submitWebVideoMeta(meta: PhoneConnectStreamInfo | null): Promise<void>;
+  /**
+   * 桌面渲染进程提交编码后的 Web 压缩帧（tuple 约定同 `onVideo`）。
+   * Host 分发给所有远端 Web 视频会话并计入 `streamConfig.measured`。
+   */
+  submitWebVideoChunk(chunk: PhoneConnectVideoChunk): Promise<void>;
+  /**
+   * 桌面渲染进程上报 Web 编码错误（`null` 清除）。
+   * 写入 `streamConfig.error` 且 `effective:false`，不影响 WFD 原始流、AI 与 PC 预览。
+   */
+  reportWebEncoderError(error: string | null): Promise<void>;
   /**
    * 扫码登录流程事件。
    *

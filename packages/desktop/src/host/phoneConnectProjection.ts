@@ -8,7 +8,6 @@
 import type {
   PhoneConnectDisplayInfo,
   PhoneConnectStatus,
-  PhoneConnectStreamConfigStatus,
   PhoneConnectStreamInfo,
 } from "@zcode/services";
 import type { ControlReply } from "@zcode/services/node";
@@ -32,57 +31,6 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : undefined;
-}
-
-/** daemon `status.stream_config` 投影；字段不全时返回 undefined。 */
-export function parseStreamConfigReply(
-  reply: ControlReply,
-): PhoneConnectStreamConfigStatus | undefined {
-  const raw = asRecord(reply.stream_config);
-  if (!raw) return undefined;
-  const target = asRecord(raw.target);
-  if (!target) return undefined;
-  const { width, height, bitrate_kbps: bitrateKbps, codec, fps } = target;
-  if (
-    typeof width !== "number" ||
-    typeof height !== "number" ||
-    typeof bitrateKbps !== "number" ||
-    typeof fps !== "number" ||
-    (codec !== "auto" && codec !== "h264" && codec !== "hevc")
-  ) {
-    return undefined;
-  }
-  const actualRaw = asRecord(raw.actual);
-  const actual =
-    actualRaw &&
-    typeof actualRaw.width === "number" &&
-    typeof actualRaw.height === "number" &&
-    typeof actualRaw.codec === "string"
-      ? {
-          width: actualRaw.width,
-          height: actualRaw.height,
-          codec: actualRaw.codec,
-          fps: typeof actualRaw.fps === "number" ? actualRaw.fps : null,
-          bitrateKbps: typeof actualRaw.bitrate_kbps === "number" ? actualRaw.bitrate_kbps : null,
-        }
-      : null;
-  const measuredRaw = asRecord(raw.measured);
-  const measured =
-    measuredRaw &&
-    typeof measuredRaw.fps === "number" &&
-    typeof measuredRaw.bitrate_kbps === "number"
-      ? { fps: measuredRaw.fps, bitrateKbps: measuredRaw.bitrate_kbps }
-      : null;
-  return {
-    target: { width, height, bitrateKbps, codec, fps },
-    actual,
-    measured,
-    effective: raw.effective === true,
-    applying: raw.applying === true,
-    error: typeof raw.error === "string" ? raw.error : null,
-    // 画面只有投屏一路，daemon 恒回报 "wfd"。
-    source: "wfd",
-  };
 }
 
 /** daemon `status.display` 投影；宽度或高度非正整数时返回 undefined。 */
@@ -110,47 +58,6 @@ export function reuseDisplay(
 ): PhoneConnectDisplayInfo | undefined {
   if (!previous || !next) return next;
   return previous.width === next.width && previous.height === next.height ? previous : next;
-}
-
-/** 值未变时复用旧 streamConfig 引用，避免状态刷新带动调试表单重算。 */
-export function reuseStreamConfig(
-  previous: PhoneConnectStreamConfigStatus | undefined,
-  next: PhoneConnectStreamConfigStatus | undefined,
-): PhoneConnectStreamConfigStatus | undefined {
-  if (!previous || !next) return next;
-  const sameTarget =
-    previous.target.width === next.target.width &&
-    previous.target.height === next.target.height &&
-    previous.target.bitrateKbps === next.target.bitrateKbps &&
-    previous.target.codec === next.target.codec &&
-    previous.target.fps === next.target.fps;
-  const sameActual =
-    previous.actual === next.actual ||
-    (previous.actual !== null &&
-      next.actual !== null &&
-      previous.actual.width === next.actual.width &&
-      previous.actual.height === next.actual.height &&
-      previous.actual.codec === next.actual.codec &&
-      (previous.actual.fps ?? null) === (next.actual.fps ?? null) &&
-      (previous.actual.bitrateKbps ?? null) === (next.actual.bitrateKbps ?? null));
-  const sameMeasured =
-    previous.measured === next.measured ||
-    (previous.measured !== null &&
-      next.measured !== null &&
-      previous.measured.fps === next.measured.fps &&
-      previous.measured.bitrateKbps === next.measured.bitrateKbps);
-  if (
-    sameTarget &&
-    sameActual &&
-    sameMeasured &&
-    previous.effective === next.effective &&
-    previous.applying === next.applying &&
-    previous.error === next.error &&
-    previous.source === next.source
-  ) {
-    return previous;
-  }
-  return next;
 }
 
 /** 保持 streaming 投影不变、只改 daemon 进程轴的基础状态。 */
@@ -198,7 +105,6 @@ export function projectStreamMetaStatus(
 export function projectDaemonReply(
   reply: ControlReply,
   previous?: PhoneConnectStreamInfo,
-  previousConfig?: PhoneConnectStreamConfigStatus,
   previousDisplay?: PhoneConnectDisplayInfo,
 ): Pick<
   PhoneConnectStatus,
@@ -236,8 +142,8 @@ export function projectDaemonReply(
   const controlOwner = controlOwnerFromReply(reply);
   if (controlOwner !== undefined) projected.controlOwner = controlOwner;
   if (typeof reply.locked === "boolean") projected.locked = reply.locked;
-  const streamConfig = reuseStreamConfig(previousConfig, parseStreamConfigReply(reply));
-  if (streamConfig !== undefined) projected.streamConfig = streamConfig;
+  // 串流参数归桌面 Host（Web 压缩流），daemon status 不再包含 stream_config；
+  // publish 会统一附加 Host 合成的 streamConfig。
   return projected;
 }
 

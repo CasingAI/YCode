@@ -6,11 +6,11 @@
  * peer 回收或远控停止都会释放订阅；规则见 docs/specs/phone-connect-video-channel.md。
  */
 import type { DataChannelTransport } from "@zcode/rpc";
-import type { IPhoneConnectService } from "@zcode/services";
 import { AU_KIND_CONTROL, AuStreamAssembler, parsePhoneConnectVideoControl } from "@zcode/shared";
 import {
   createPhoneConnectVideoSession,
   type PhoneConnectVideoLogger,
+  type PhoneConnectVideoService,
   type PhoneConnectVideoSession,
   type PhoneConnectVideoSink,
 } from "./phoneConnectVideoSession.js";
@@ -22,7 +22,8 @@ export const VIDEO_CHANNEL_HIGH_WATER_BYTES = 256 * 1024;
 export const VIDEO_CHANNEL_LOW_WATER_BYTES = 64 * 1024;
 
 export interface PhoneConnectVideoChannelDeps {
-  getService(): IPhoneConnectService | null;
+  /** Host 持有的 Web 压缩视频源；未就绪返回 null。 */
+  getService(): PhoneConnectVideoService | null;
   logger: PhoneConnectVideoLogger;
 }
 

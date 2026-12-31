@@ -9,9 +9,11 @@
 1. **独立 HTTP 拉流**：桌面端远控服务提供一个受现有 Cookie 鉴权保护的长连接拉流入口，浏览器用单独的 HTTP 请求持续接收画面。
 2. **WebRTC 视频专用数据通道**：浏览器与桌面端建立 WebRTC 直连时，使用一条与普通业务数据分开的可靠有序二进制数据通道承载画面；直连不可用、失败或断开时回退独立 HTTP 拉流。
 
-桌面应用本地窗口的预览仍走本地进程内通道（原有 `onVideo` 事件），不绕到 HTTP；本规格约束的是远端浏览器（局域网或公网远控页面）与桌面 Host 之间的视频路径。
+桌面应用本地窗口的预览仍走本地进程内通道（原有 `onVideo` 事件），直接解码渲染 WFD 原始分辨率画面（不压缩、不缩小），不绕到 HTTP；本规格约束的是远端浏览器（局域网或公网远控页面）与桌面 Host 之间的视频路径。
 
-手机配套软件与 daemon 之间仍为纯 TCP 的原有链路，不改编码、不改关键帧策略、不引入媒体权限或媒体轨道。
+> **用户明确要求（2026-12-31）**：AI 与桌面 PC 看到的画面必须是手机原始分辨率、不压缩；**Web 端是唯一允许压缩的地方**，分辨率/码率/帧率/编码等串流参数只作用于 Web 端视频通道，绝不影响 AI 与桌面 PC 预览。来源会话 `sess_a3034237-f63d-4319-8104-bed76faf7c50`（2026-12-29）与 `sess_88eb8374-e1a5-4a86-8cb2-e4587daf7220`（2026-12-31，第 132、136 条消息）；要改本条须先与用户单独确认。详见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「用户已确认的画面分辨率与压缩决策」。
+
+手机与 daemon 之间仍是 WFD 原始编码流（固定由手机按当前原始显示分辨率编码，不改手机编码与关键帧策略、不引入媒体权限或媒体轨道）；Web 视频通道传输的是桌面渲染进程按 Web 目标参数再编码的压缩流（默认 360×800、码率自动、编码自动、帧率 60，帧率范围 1～60）。
 
 帧信封、流信息/控制帧格式、关键帧闸门与视频会话机制是通用设施：浏览器操控的画面预览流（`browser-use-preview-stream.md`）共用同一套实现，仅在目标选择与编码上不同。
 
@@ -20,10 +22,11 @@
 - 远端浏览器不再从远控的普通业务通道接收视频帧：Host 对远端 attachment 隐藏手机互联的 `onVideo` 事件订阅；桌面本地 attachment 保持原有 `onVideo`。控制方法、状态快照与 `requestIdr` 仍走原 RPC 通道。
 - HTTP 拉流入口为 `GET /api/phone-connect/stream`，位于既有 `/api/*` 鉴权中间件之后，凭页面 Cookie 访问；不要求 URL 携带主 token，不新增凭据、配置项或开关。
 - 视频帧格式统一为二进制信封：`[kind u8][flags u8][seq u64 LE][len u32 BE][payload]`，长度最多 4 GiB；帧类型 `kind=1` 为视频 AU（`flags bit0` 表示关键帧），`kind=2` 为流信息 JSON（`{codec,width,height}`），`kind=3` 为控制 JSON（仅 WebRTC 视频通道的浏览器到桌面端方向，`{op:"subscribe"}` / `{op:"unsubscribe"}`）。HTTP 拉流响应体只包含 `kind=2` 与 `kind=1`。
+- Web 压缩来源：远端视频会话只消费桌面 Host 持有的 **Web 压缩流**（由桌面渲染进程 WebCodecs 编码后回传 Host 分发），不直接消费手机 WFD 原始 AU。仅在存在远端 Web 视频会话订阅且 WFD 原始流就绪时，Host 通过 `onWebEncoderControl` 通知桌面渲染进程启动 Web 编码（`running:true`，携带目标参数与原始流信息）；订阅归零或原始流停止时通知停止（`running:false`）。编码目标参数归桌面 Host 所有（默认 360×800、码率自动、编码自动、帧率 60；分辨率 `0×0` 表示保持原始分辨率；帧率 1～60），本次观看期间修改目标只重配编码器并重新发流信息/等关键帧，不影响 WFD 原始流、AI 截图与桌面 PC 预览。
 - 每条观看连接（一次 HTTP 请求或一条 WebRTC 视频通道会话）是独立的视频会话：
   - 会话在开始接收（HTTP 请求建立 / WebRTC 收到 `subscribe`）时向桌面手机互联服务登记一条独立订阅，并在结束（HTTP 请求断开/取消、WebRTC 收到 `unsubscribe`、视频通道关闭、WebRTC 连接回收、远控停止、令牌轮换、监听关闭）时释放该订阅；释放幂等。
-  - 多个观看会话共享手机采集流：手机互联服务按订阅计数管理 watcher，最后一个订阅释放后断开手机画面流并取消重连。
-  - 视频会话不缓存手机状态：流信息来自手机互联服务的状态投影；每个会话只在自身内存里维护关键帧闸门与背压状态。
+  - 多个观看会话共享同一路 Web 压缩流：桌面 Host 按 Web 视频订阅计数管理与桌面渲染进程的编码控制，最后一个订阅释放后通知编码器停止并释放原始 watcher 订阅（桌面本地面板或 AI 的原始流订阅不受影响）。
+  - 视频会话不缓存手机状态：流信息来自 Host 的 Web 压缩流状态投影；每个会话只在自身内存里维护关键帧闸门与背压状态。
 - 帧顺序与关键帧闸门（每个视频会话独立执行）：
   - 流信息确定后才发送画面帧；流信息到达或变化时先发送一帧新的流信息，再丢弃画面帧直到下一个关键帧。
   - 新会话、参数变化或背压恢复后，只发送与当前流信息匹配的关键帧及其后续 delta 帧；中途加入的观看者不会收到旧 GOP 的残帧。
@@ -48,7 +51,7 @@
 ## 状态所有者与事件顺序
 
 - 桌面远控服务是每条视频会话（HTTP 响应或 WebRTC 视频通道）及其订阅生命周期的唯一所有者；远控停止、令牌轮换、监听重建与 peer 回收都必须关闭对应会话并释放订阅。
-- 桌面手机互联服务是手机画面订阅计数与 watcher 的唯一所有者，不保存第二份视频会话状态。
+- 桌面手机互联服务是 WFD 原始流订阅计数、watcher、Web 压缩目标参数与 Web 编码协调状态的唯一所有者，不保存第二份视频会话状态；桌面渲染进程是 Web 编码器（解码原始 WFD → 按 Web 目标缩放/限帧 → WebCodecs 编码）的持有者与执行者；手机与 daemon 是 WFD 原始画面唯一来源，AI 截图与桌面本地预览直接使用原始流。
 - 浏览器端视频通道管理是本地预览订阅与当前传输选择（视频通道 / HTTP 拉流）的唯一所有者；界面只负责打开/关闭预览与消费帧。
 - WebRTC 连接选择器只负责 peer 与两条数据通道的生命周期；视频通道失败不改变 RPC 服务代次，RTC 整体失败回退 WSS 时浏览器重建本地视频会话（改走 HTTP 拉流）。
 
@@ -57,8 +60,9 @@ sequenceDiagram
     participant P as 浏览器手机面板
     participant V as 浏览器视频通道管理
     participant D as 桌面远控视频会话
-    participant S as 桌面手机互联服务
-    participant M as 手机配套服务
+    participant S as 桌面手机互联服务（Host）
+    participant R as 桌面渲染进程（Web 编码器）
+    participant M as 小米投屏（WFD，原始画面）/daemon
     P->>V: 打开预览（本地订阅）
     alt WebRTC 视频通道已打开
         V->>D: 视频数据通道发送 subscribe
@@ -66,16 +70,22 @@ sequenceDiagram
         V->>D: 建立独立 HTTP 拉流
     end
     D->>S: openStream(会话独立订阅标识)
-    S->>M: 首个订阅时连接手机画面流
-    M-->>S: 流信息（编码/分辨率）
-    S-->>D: 状态更新
-    D-->>V: 流信息帧，随后仅从关键帧开始发送 AU
-    V-->>P: 解码并显示
+    S->>R: onWebEncoderControl {running:true, target, source}
+    R->>S: openStream("web-encoder") 订阅原始 AU
+    S->>M: 首个原始流订阅时连接 WFD 画面流
+    M-->>S: WFD 原始流（手机当前显示分辨率/编码）
+    S-->>R: 原始 AU（onVideo）
+    R->>R: WebCodecs 解码 → 按 Web 目标缩放/限帧 → VideoEncoder 编码
+    R->>S: submitWebVideoMeta + submitWebVideoChunk
+    S-->>D: Web 压缩流状态与帧
+    D-->>V: 流信息帧，随后仅从关键帧开始发送 Web 压缩 AU
+    V-->>P: 解码并显示（Web 端压缩画面）
     P->>V: 隐藏/关闭预览
     V->>D: 中断 HTTP / 发送 unsubscribe
     D->>S: closeStream(会话订阅标识)
-    S->>M: 最后一个订阅释放后断开画面流
-    Note over V,D: 视频通道关闭时切回 HTTP 拉流并重新等待关键帧；<br/>直连恢复后再切回视频通道
+    S->>R: 最后一个 Web 订阅释放 → onWebEncoderControl {running:false}
+    R->>S: closeStream("web-encoder") 并释放编解码器
+    Note over V,D: 视频通道关闭时切回 HTTP 拉流并重新等待关键帧；<br/>直连恢复后再切回视频通道。桌面本地预览与 AI 截图<br/>始终消费 WFD 原始分辨率，不受 Web 目标参数影响
 ```
 
 ## 接口契约
@@ -84,7 +94,8 @@ sequenceDiagram
 - 桌面端视频会话接受一个字节流接收端（HTTP 响应或 WebRTC 视频数据通道）与手机互联服务，负责流信息帧、关键帧闸门、背压策略、订阅打开/关闭与清理；HTTP 与 WebRTC 共用同一份会话实现。
 - HTTP 响应头固定 `Content-Type: application/octet-stream`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；无可用手机互联服务时返回 404，鉴权失败由既有中间件返回 401。
 - 远控的 `configureApp` 同时注册文件下载路由与手机视频拉流路由；视频路由的活动会话随监听关闭、`stop()`、`resetToken()` 一起结束，重建监听时重新创建会话表。
-- 桌面端 `phoneConnectService` 的远端 attachment 包装隐藏 `onVideo`（订阅后不产生事件），本地桌面 attachment 保留原事件；`openStream`/`closeStream` 的按连接隔离逻辑保持不变。
+- 桌面端 `phoneConnectService` 的远端 attachment 包装隐藏 `onVideo`（订阅后不产生事件），本地桌面 attachment 保留原事件；`openStream`/`closeStream` 的按连接隔离逻辑保持不变。远端视频会话使用 Host 的 Web 压缩源（`streamConfig` 归 Host，`source:"web"`），不直接读取 daemon `stream_config`；daemon 已移除串流参数命令。
+- Web 编码器桥接（`IPhoneConnectService` 成员）：`onWebEncoderControl` / `getWebEncoderControl()`（Host→渲染进程控制：`{running, target, source, requestKeyframeId}`）、`submitWebVideoMeta(meta|null)`、`submitWebVideoChunk([seq, keyframe, Uint8Array])`、`reportWebEncoderError(error|null)`（渲染进程→Host）。桌面渲染进程由 `usePhoneWebEncoder` 挂载（仅桌面实例）；浏览器端 `PhoneScreenDecoder` 支持 `h264`/`hevc` Annex-B 与 `vp8`（`auto` 在 H.264 编码不可用时的回退）。
 
 ## 验收与证据
 
@@ -94,7 +105,7 @@ sequenceDiagram
 2. 桌面视频会话：无流信息不发画面；流信息后只从关键帧开始；参数变化重新发流信息并等待新关键帧；中途加入丢弃旧 GOP 残帧并请求关键帧；背压时丢帧、等待回落并请求关键帧，不部分发送；关闭/释放幂等且只释放自己的订阅。
 3. HTTP 拉流：无 Cookie 401；有 Cookie 返回流式响应，帧顺序满足流信息在关键帧之前；请求取消/连接断开后订阅立即释放；远控停止、令牌轮换、监听关闭会结束活动响应并释放全部订阅；无服务返回 404；多观看会话共享 watcher，最后一个释放才断开手机流。
 4. WebRTC 双通道：桌面端接受 `zcode-rpc` 与 `zcode-phone-video` 各一条，拒绝重复、未知 label、非可靠有序通道；视频通道关闭或出错不影响 `zcode-rpc` 与 RPC 服务；视频通道收到 `subscribe` 才打开手机订阅，`unsubscribe`/通道关闭/peer 关闭释放；真实 Node peer 完成双通道 offer-answer、大帧分片重组与双向控制帧。
-5. 远端 attachment：RPC 上订阅手机互联 `onVideo` 不再收到任何视频帧；桌面本地 attachment 仍能收到；`openStream`/`closeStream` 订阅隔离与断连释放保持通过。
+5. 远端 attachment：RPC 上订阅手机互联 `onVideo` 不再收到任何视频帧；桌面本地 attachment 仍能收到原始 WFD 帧；`openStream`/`closeStream` 订阅隔离与断连释放保持通过；Web 视频会话收到的是 Host 的 Web 压缩流（默认目标 360×800、帧率 1～60、码率与编码可配），桌面 PC 预览与 AI 截图/坐标始终为 WFD 原始分辨率。
 6. 浏览器端选择与回退：无 WebRTC 时走 HTTP 拉流；视频通道可用时优先视频通道；通道打开/关闭时自动切换并重新从关键帧开始；HTTP 断流自动重连，401/404 停止重连；关闭预览/页面隐藏/连接换代立即中断并清理；解码器在流信息晚于首个关键帧时仍能解码。
 7. 非安全上下文（局域网普通 HTTP）也会尝试 WebRTC；缺少 `randomUUID` 时用安全随机数生成合法临时标识；浏览器不支持 WebRTC 时只保留原 WebSocket 与 HTTP 视频拉流。
 8. 真机/真实浏览器：局域网普通 HTTP 页面打开预览，确认 WebRTC 直连建立、画面走视频专用数据通道且控制通道没有画面数据；阻断直连后回退独立 HTTP 拉流；隐藏/关闭预览与断开连接后订阅释放；公网 HTTPS 入口与桌面本地窗口行为不变。没有真机或无法自动化浏览器时记录未执行，不操作、重启或关闭正在运行的 YCode，不使用 CDP/UI 自动化。
@@ -102,4 +113,4 @@ sequenceDiagram
 
 ## 非目标
 
-不改变手机编码、GOP 或串流目标；不增加 TURN/STUN、媒体轨道、媒体权限或浏览器配置；不改变远控鉴权、Cookie 期限、会话所有权与命令队列；不修改桌面本地窗口的预览通道。
+不改变手机 WFD 原始编码与 GOP，不向手机下发尺寸/码率提示；不把 Web 压缩参数作用于 AI 截图或桌面本地预览；不增加 TURN/STUN、媒体轨道、媒体权限或浏览器配置；不改变远控鉴权、Cookie 期限、会话所有权与命令队列；不修改桌面本地窗口的预览通道（仍为 WFD 原始分辨率直出）。

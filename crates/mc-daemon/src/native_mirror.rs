@@ -59,10 +59,6 @@ pub struct MirrorOptions {
     pub peer: SocketAddr,
     /// Optional Xiaomi-signed certificate bundle for same-account `AccountPairHandshake`.
     pub identity_bundle: Option<IdentityCertBundle>,
-    /// Requested logical width hint (pixels).
-    pub width: u32,
-    /// Requested logical height hint (pixels).
-    pub height: u32,
     /// Optional auto-stop timeout (used by CLI diagnostics).
     pub duration: Option<Duration>,
     /// Optional cached local RSA-2048 PKCS#1 public key (270B DER) for `MiTrustService`.
@@ -554,8 +550,10 @@ fn run_mirror_with_audio(
 
     let mut active_session_id = initial_session_id;
     let mut active_screen_id = 0_u32;
-    let mut active_width = options.width;
-    let mut active_height = options.height;
+    // 原始显示分辨率完全由手机在 ProtoScreenConfigurationChanged 中给出；
+    // 会话启动时不预设任何默认尺寸。
+    let mut active_width = 0_u32;
+    let mut active_height = 0_u32;
     let mut active_mirror_port = 0_u32;
     let mut got_config = false;
     let mut reopen_attempts = 0_u8;
@@ -747,14 +745,16 @@ fn run_mirror_with_audio(
                             active_height = cfg.height;
                         }
                         if cfg.configuration == ScreenConfiguration::PrepareCheck as u32 {
+                            // 原始画面按手机当前显示分辨率协商与编码：回显手机给出的
+                            // 显示尺寸并声明不支持调整显示参数，让手机保持原生分辨率。
                             let prep = ProtoScreenAction {
                                 session_id: active_session_id,
                                 screen_id: active_screen_id,
                                 action: ScreenActionKind::PrepareResult as u32,
-                                width: options.width,
-                                height: options.height,
+                                width: active_width,
+                                height: active_height,
                                 prepare_result: 1,
-                                is_support_display_adjust: true,
+                                is_support_display_adjust: false,
                                 ..ProtoScreenAction::default()
                             };
                             send_control(&mut channel, MSG_SCREEN_ACTION, &prep.encode())?;
@@ -1112,8 +1112,8 @@ fn run_mirror_with_audio(
                             }
                             _ => {}
                         }
-                        // 画面流分辨率可能小于手机显示分辨率（配套软件按目标参数采集），
-                        // 发往手机前把流像素坐标线性换算到当前显示坐标。
+                        // WFD 画面流即手机原始显示分辨率；若流尺寸与显示尺寸不一致
+                        // （如协商期间尺寸更新），发往手机前仍线性换算到当前显示坐标。
                         let scaled = scale_input_command(
                             &other,
                             load_stream_size(stream_size),

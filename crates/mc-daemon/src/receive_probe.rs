@@ -1001,8 +1001,6 @@ fn query_notification_apps(
         name: options.name.to_owned(),
         peer,
         identity_bundle: options.identity_bundle.clone(),
-        width: 0,
-        height: 0,
         duration: None,
         trust_rsa_pub_pkcs1: None,
         touch_id_available: false,

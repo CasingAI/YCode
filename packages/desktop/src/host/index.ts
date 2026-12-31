@@ -2008,8 +2008,21 @@ const browserPreviewRuntime = createBrowserPreviewRuntime({
   logger,
 });
 
+/**
+ * 手机互联（phone-connect）runtime（窗口级）。
+ *
+ * 只拥有 daemon 进程轴与 Web 压缩协调：会话/流事实一律透传 daemon，Host
+ * 不缓存第二份。mcl 二进制由 main 经 ZCODE_PHONE_CONNECT_BINARY 下发；未解析到时
+ * ensureDaemon 明确报 binary-missing，不崩溃（spec「YCode 集成」）。
+ */
+const phoneConnectRuntime = createPhoneConnectRuntime({
+  resolveBinaryPath: () => process.env.ZCODE_PHONE_CONNECT_BINARY,
+});
+
 const mobileRemoteControlRuntime = createMobileRemoteControlRuntime({
   getServices: () => activeServices,
+  // 远端 HTTP/WebRTC 视频会话消费 Host 持有的 Web 压缩流（桌面渲染进程编码后回传）。
+  getPhoneWebVideoService: () => phoneConnectRuntime.webVideo,
   resolveWebRoot: () => process.env.ZCODE_MOBILE_WEB_ROOT,
   // 内置 cloudflared 由 main 解析后经环境变量下发；解析不到就是"没内置"，
   // Host 侧给明确提示而不是崩溃。
@@ -2053,17 +2066,6 @@ const mobileRemoteControlRuntime = createMobileRemoteControlRuntime({
   },
   logger,
   logRpc,
-});
-
-/**
- * 手机互联（phone-connect）runtime（窗口级）。
- *
- * 只拥有 daemon 进程轴：会话/流事实一律透传 daemon，Host 不缓存第二份。
- * mcl 二进制由 main 经 ZCODE_PHONE_CONNECT_BINARY 下发；未解析到时
- * ensureDaemon 明确报 binary-missing，不崩溃（spec「YCode 集成」）。
- */
-const phoneConnectRuntime = createPhoneConnectRuntime({
-  resolveBinaryPath: () => process.env.ZCODE_PHONE_CONNECT_BINARY,
 });
 
 /**

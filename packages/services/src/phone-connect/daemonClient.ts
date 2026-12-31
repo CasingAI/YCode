@@ -365,9 +365,10 @@ export interface MirrorServeDaemon {
 /** spawn `mcl mirror-serve`（不带 --to：起一个等 control 命令的常驻服务）。 */
 export function spawnMirrorServeDaemon(binaryPath: string): MirrorServeDaemon {
   // stdio 明确：stdin 关闭（daemon 不读交互输入），stdout/stderr 管道给 Host 日志。
+  // WFD 始终按手机当前原始显示分辨率协商与编码，不向 daemon 传宽高提示。
   const child: ChildProcessByStdio<null, Readable, Readable> = spawn(
     binaryPath,
-    ["mirror-serve", "--width", "1080", "--height", "2400"],
+    ["mirror-serve"],
     { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
   const exitListeners = new Set<(code: number | null) => void>();

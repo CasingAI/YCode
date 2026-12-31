@@ -7494,9 +7494,9 @@ const enUS: Record<string, string> = {
   "browserPreviewStreamDebug.error.resetFailed": "Reset failed",
   "phoneStreamDebug.title": "Stream settings",
   "phoneStreamDebug.hint":
-    "Settings only live in the running phone service. The default follows the system projection; a custom target is delivered as a size hint on the next connect.",
+    "Settings only live in the running desktop service and only compress the stream watched in a browser; AI screenshots and desktop preview are unaffected. Default 360×800.",
   "phoneStreamDebug.resolution": "Resolution",
-  "phoneStreamDebug.resolutionFollow": "Follow system projection",
+  "phoneStreamDebug.resolutionOriginal": "Original resolution",
   "phoneStreamDebug.resolutionCustom": "Custom",
   "phoneStreamDebug.width": "Width",
   "phoneStreamDebug.height": "Height",
@@ -7507,7 +7507,7 @@ const enUS: Record<string, string> = {
   "phoneStreamDebug.targetLabel": "Target",
   "phoneStreamDebug.actualLabel": "Effective",
   "phoneStreamDebug.measuredLabel": "Measured",
-  "phoneStreamDebug.targetFollow": "Follow system projection · {codec} · {fps} fps · bitrate {bitrate}",
+  "phoneStreamDebug.targetOriginal": "Original resolution · {codec} · {fps} fps · bitrate {bitrate}",
   "phoneStreamDebug.targetValue": "{width}×{height} · {codec} · {fps} fps · bitrate {bitrate}",
   "phoneStreamDebug.actualValue": "{width}×{height} · {codec}",
   "phoneStreamDebug.measuredValue": "{fps} fps · {bitrate} kbps",
@@ -7519,7 +7519,7 @@ const enUS: Record<string, string> = {
   "phoneStreamDebug.error.integer":
     "Width, height, bitrate and frame rate must be whole numbers (leave bitrate empty for auto)",
   "phoneStreamDebug.error.sizePair":
-    "Width and height must be customized together, or both 0 to follow the system projection",
+    "Width and height must be customized together, or both left empty to keep the original resolution",
   "phoneStreamDebug.error.widthRange": "Width must be between 240 and 2400",
   "phoneStreamDebug.error.heightRange": "Height must be between 240 and 3200",
   "phoneStreamDebug.error.even": "Width and height must be even numbers",
