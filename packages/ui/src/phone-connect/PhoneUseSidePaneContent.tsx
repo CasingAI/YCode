@@ -37,11 +37,12 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
-      <div className="relative flex min-h-40 flex-1 items-center justify-center rounded-xl border border-border bg-black/80 p-2">
+      {/* 画面充满预览区：保持手机画面比例缩放，放不下的部分居中裁掉，不留黑边；overflow-hidden 让圆角裁齐满幅画面。 */}
+      <div className="relative min-h-40 flex-1 overflow-hidden rounded-xl border border-border bg-black/80">
         <canvas
           ref={canvasRef}
           data-testid="phone-use-screen"
-          className="pointer-events-none max-h-full max-w-full touch-none select-none"
+          className="pointer-events-none h-full w-full object-cover touch-none select-none"
         />
         {decodeError ? (
           <div

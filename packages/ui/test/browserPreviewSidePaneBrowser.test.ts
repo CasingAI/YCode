@@ -441,7 +441,7 @@ test(
           }
         }
 
-        // 场景三：手机只读预览同样无横幅、共用只读遮罩。
+        // 场景三：手机只读预览同样无横幅、共用只读遮罩，画面充满预览区不留黑边。
         {
           const page = await createPage(context, bundlePath, "phone");
           try {
@@ -450,6 +450,25 @@ test(
             const text = await page.evaluate(() => document.body.innerText);
             assert.equal(text.includes("此画面仅供观看"), false, "手机只读预览不得再有横幅提示");
             await assertOverlayHoverBehavior(page);
+
+            // 画面充满预览区：canvas 按 cover 撑满预览区内容盒（差值即预览区 1px 边框），
+            // 不再按流分辨率等比缩放居中留黑边。
+            const fill = await page.evaluate(() => {
+              const canvas = document.querySelector('[data-testid="phone-use-screen"]');
+              const preview = canvas?.parentElement;
+              if (!(canvas instanceof HTMLElement) || !(preview instanceof HTMLElement)) return null;
+              const canvasBox = canvas.getBoundingClientRect();
+              const previewBox = preview.getBoundingClientRect();
+              return {
+                objectFit: getComputedStyle(canvas).objectFit,
+                widthGap: Math.abs(canvasBox.width - previewBox.width),
+                heightGap: Math.abs(canvasBox.height - previewBox.height),
+              };
+            });
+            assert.ok(fill, "必须能取到手机画面与其预览区");
+            assert.equal(fill.objectFit, "cover", "画面应按 cover 裁剪充满预览区");
+            assert.ok(fill.widthGap <= 2.5, `画面宽应充满预览区（宽度差 ${fill.widthGap}px）`);
+            assert.ok(fill.heightGap <= 2.5, `画面高应充满预览区（高度差 ${fill.heightGap}px）`);
           } finally {
             await page.close();
           }
