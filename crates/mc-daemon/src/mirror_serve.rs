@@ -70,6 +70,9 @@ const CAPTURE_MAX_TIMEOUT_MS: u64 = 15_000;
 /// `input` 手势时长（ms）上限：手势在 control 主循环里同步 sleep，必须封顶，
 /// 否则一个超长 `ms` 会阻塞所有后续命令并拖过租约 TTL。上层（guest/host）同值校验。
 pub const INPUT_MAX_DURATION_MS: u64 = 2_000;
+/// 指针/注入动作广播队列上限（条）：预览指针是瞬时事件，堆积只该丢最旧，
+/// 不能无界占用内存；容量远大于一次手势的事件数（每动作一条）。
+const EVENT_QUEUE_MAX_EVENTS: usize = 64;
 
 /// One access unit stored by the daemon, with the metadata a stream consumer
 /// needs to hand it to a decoder.
@@ -129,6 +132,23 @@ pub struct AuRingBuffer {
     entries: VecDeque<AuFrame>,
     bytes: usize,
     max_bytes: usize,
+    next_seq: u64,
+}
+
+/// One broadcast event (AI pointer move / injected action) framed to watchers
+/// as `kind=4`. Payload is pre-serialized JSON; `seq` lets every watcher keep
+/// its own cursor (the queue is shared, never single-consumer drained).
+#[derive(Debug, Clone)]
+struct StreamEvent {
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+/// Bounded FIFO of pending pointer/input events. Eviction drops the oldest:
+/// events are transient previews, never replayed to fresh connections.
+#[derive(Debug, Default)]
+struct EventQueue {
+    entries: VecDeque<StreamEvent>,
     next_seq: u64,
 }
 
@@ -322,6 +342,8 @@ pub struct StreamShared {
     /// 会话级截图解码流水线（常驻解码器 + 画面缓存）；解码在此串行，
     /// 不与帧环锁叠加，等待/解码期间新帧照常入环。
     capture_pipeline: Mutex<crate::mirror_screenshot::platform::CapturePipeline>,
+    /// AI 指针/注入动作的实时广播（`kind=4` 事件帧）；有界、满丢最旧、不重放。
+    events: Mutex<EventQueue>,
     settle_margin_ms: i64,
 }
 
@@ -350,6 +372,7 @@ impl StreamShared {
             telemetry: Mutex::new(StreamTelemetry::default()),
             keyframe_requested: AtomicBool::new(false),
             capture_pipeline: Mutex::new(crate::mirror_screenshot::platform::CapturePipeline::new()),
+            events: Mutex::new(EventQueue::default()),
             settle_margin_ms: SETTLE_MARGIN_MS,
         }
     }
@@ -395,6 +418,48 @@ impl StreamShared {
             self.settle_margin_ms,
             min_offset,
         ))
+    }
+
+    /// Enqueues one pointer/input broadcast event (dropping the oldest once
+    /// over budget) and wakes the watchers so they forward it promptly. The
+    /// injection path only pays one short lock + notify; the synchronous
+    /// gesture sleeps stay untouched.
+    fn push_event(&self, event: &Value) {
+        let payload = serde_json::to_vec(&event).unwrap_or_default();
+        if payload.is_empty() {
+            return;
+        }
+        {
+            let mut queue = self.events.lock().expect("events mutex");
+            queue.next_seq += 1;
+            let seq = queue.next_seq;
+            queue.entries.push_back(StreamEvent { seq, payload });
+            while queue.entries.len() > EVENT_QUEUE_MAX_EVENTS {
+                queue.entries.pop_front();
+            }
+        }
+        self.cond.notify_all();
+    }
+
+    /// Newest emitted event sequence (`0` when none). Fresh watchers start
+    /// their cursor here: events are transient broadcasts, never replayed.
+    #[must_use]
+    fn newest_event_seq(&self) -> u64 {
+        self.events.lock().expect("events mutex").next_seq
+    }
+
+    /// Clones the events with `seq > after` for one watcher turn. An event
+    /// already evicted by the bound simply stays behind the cursor.
+    #[must_use]
+    fn events_after(&self, after: u64) -> Vec<StreamEvent> {
+        self.events
+            .lock()
+            .expect("events mutex")
+            .entries
+            .iter()
+            .filter(|event| event.seq > after)
+            .cloned()
+            .collect()
     }
 
     /// Records one access unit and wakes every stream consumer.
@@ -485,6 +550,9 @@ impl StreamShared {
             ring.entries.clear();
             ring.bytes = 0;
         }
+        // 会话结束/关闭投屏时旧指针与动作事件已失去意义：清队列（保留 next_seq，
+        // 老 watcher 的游标自然越过，新连接也不会重放到已结束会话的事件）。
+        self.events.lock().expect("events mutex").entries.clear();
         let mut guard = self.meta.lock().expect("meta mutex");
         let generation = guard.1 + 1;
         *guard = (
@@ -779,7 +847,8 @@ impl Drop for StreamServer {
 
 /// Writes one framed message to a watcher:
 /// `[kind][flags][seq u64 LE][len u32 BE][payload]`. Kinds: `1` = AU,
-/// `2` = meta (one JSON object). AU flags bit 0 = keyframe.
+/// `2` = meta (one JSON object), `4` = pointer/input event (one JSON object).
+/// AU flags bit 0 = keyframe.
 fn write_message(
     stream: &mut TcpStream,
     kind: u8,
@@ -826,6 +895,8 @@ fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
         .ok();
     let mut last_meta_gen: Option<u64> = None;
     let mut last_seq = 0_u64;
+    // 指针/动作事件是瞬时广播：新连接从当前最新序号起，只收未来事件，不重放。
+    let mut last_event_seq = shared.newest_event_seq();
     let mut awaiting_keyframe = true;
     let mut last_keyframe_request: Option<Instant> = None;
     loop {
@@ -900,6 +971,14 @@ fn serve_watcher(mut stream: TcpStream, shared: &StreamShared) {
                 return;
             }
             last_seq = frame.seq;
+        }
+        // 指针/注入动作事件跟在视频帧之后写出；每个 watcher 用自己的游标取，
+        // 共享队列不被单一消费者排空。写失败与视频帧一致按对端断开处理。
+        for event in shared.events_after(last_event_seq) {
+            if write_message(&mut stream, 4, 0, event.seq, &event.payload).is_err() {
+                return;
+            }
+            last_event_seq = event.seq;
         }
         // Poll readiness/liveness every 200 ms: a static picture produces no
         // frames, but a disconnected watcher must still end its thread promptly.
@@ -2743,6 +2822,9 @@ fn handle_command(
             if let Err(error) = validate_action_points(&action, display) {
                 return json!({"ok": false, "error": error});
             }
+            // 注入开始前先广播动作事件（滑动/长按的注入在下方同步 sleep 最长
+            // 2 秒，先发事件预览才能即时反馈），再执行真实注入。
+            shared.push_event(&input_event(&action, client, now));
             match dispatch_action(controller, &action) {
                 Ok(()) => {
                     // 「真新帧」屏障基于投屏流 PTS 偏移窗口：在同步完成手势注入
@@ -2835,7 +2917,11 @@ fn handle_command(
                 .expect("control mutex")
                 .set_pointer(client, now, x, y, resolution)
             {
-                Ok(()) => json!({"ok": true, "pointer": {"x": x, "y": y}}),
+                Ok(()) => {
+                    // 指针已入租约：同步广播给预览 watcher（AI 移动虚拟指针）。
+                    shared.push_event(&pointer_event(x, y, client, now));
+                    json!({"ok": true, "pointer": {"x": x, "y": y}})
+                }
                 Err(busy) => busy,
             }
         }
@@ -3380,6 +3466,59 @@ fn validate_action_points(action: &InputAction, resolution: (u32, u32)) -> Resul
     }
 }
 
+/// Builds the pointer-move broadcast event (预览 AI 指针)。坐标是手机显示像素，
+/// 与租约指针同一基准；`client` 标识动作来源（UI 只为 `sandbox-*` 画指针）。
+fn pointer_event(x: u32, y: u32, client: Option<&str>, mono_ms: u64) -> Value {
+    json!({
+        "type": "pointer",
+        "x": x,
+        "y": y,
+        "client": normalize_client(client),
+        "mono_ms": mono_ms,
+    })
+}
+
+/// Builds the injected-action broadcast event（预览 AI 动作反馈）。text/key/nav
+/// 不携带文本内容与键值：预览链路不需要它们，也不能把用户输入内容广播出去。
+fn input_event(action: &InputAction, client: Option<&str>, mono_ms: u64) -> Value {
+    let mut event = json!({
+        "type": "input",
+        "client": normalize_client(client),
+        "mono_ms": mono_ms,
+    });
+    match action {
+        InputAction::Tap { x, y } => {
+            event["kind"] = json!("tap");
+            event["x"] = json!(x);
+            event["y"] = json!(y);
+        }
+        InputAction::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            ms,
+        } => {
+            event["kind"] = json!("swipe");
+            event["x1"] = json!(x1);
+            event["y1"] = json!(y1);
+            event["x2"] = json!(x2);
+            event["y2"] = json!(y2);
+            event["ms"] = json!(ms);
+        }
+        InputAction::LongPress { x, y, ms } => {
+            event["kind"] = json!("long-press");
+            event["x"] = json!(x);
+            event["y"] = json!(y);
+            event["ms"] = json!(ms);
+        }
+        InputAction::Text { .. } => event["kind"] = json!("text"),
+        InputAction::Key { .. } => event["kind"] = json!("key"),
+        InputAction::Nav { .. } => event["kind"] = json!("nav"),
+    }
+    event
+}
+
 /// Translates one high-level action into the raw mirror input commands.
 #[allow(
     clippy::too_many_lines,
@@ -3726,6 +3865,129 @@ mod tests {
         assert_eq!(meta.codec, "");
         assert_eq!(meta.width, 0);
         assert_eq!(meta.height, 0);
+    }
+
+    #[test]
+    fn event_queue_is_fifo_bounded_and_per_watcher_cursor_drained() {
+        let shared = StreamShared::new();
+        // 空队列：新 watcher 的游标从 0 起（next_seq 饱和回退）。
+        assert_eq!(shared.newest_event_seq(), 0);
+        for index in 0..(EVENT_QUEUE_MAX_EVENTS + 6) {
+            shared.push_event(&json!({ "n": index }));
+        }
+        // 有界：满丢最旧，序号单调递增且连续（watcher 靠序号各自取，不丢失）。
+        let events = shared.events_after(0);
+        assert_eq!(events.len(), EVENT_QUEUE_MAX_EVENTS);
+        assert_eq!(events[0].seq, 7);
+        assert_eq!(
+            events[EVENT_QUEUE_MAX_EVENTS - 1].seq as usize,
+            EVENT_QUEUE_MAX_EVENTS + 6
+        );
+        assert_eq!(
+            shared.newest_event_seq(),
+            (EVENT_QUEUE_MAX_EVENTS + 6) as u64
+        );
+        // 每个 watcher 用自己的游标：迟连接的 watcher 从当前最新起只收未来事件。
+        let cursor = shared.newest_event_seq();
+        shared.push_event(&json!({ "n": "late" }));
+        let late = shared.events_after(cursor);
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].seq, cursor + 1);
+    }
+
+    #[test]
+    fn clear_streaming_drops_pending_events_without_replaying_them() {
+        let shared = StreamShared::new();
+        shared.push_event(&json!({ "type": "pointer" }));
+        shared.push_event(&json!({ "type": "input" }));
+        shared.clear_streaming();
+        // 会话结束：旧事件清空；next_seq 保留，老游标自然越过、不会重放。
+        assert!(shared.events_after(0).is_empty());
+        shared.push_event(&json!({ "type": "pointer", "n": 2 }));
+        let events = shared.events_after(2);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 3);
+    }
+
+    #[test]
+    fn input_and_pointer_events_match_broadcast_shape() {
+        let now = 1_234_u64;
+        let tap = input_event(
+            &InputAction::Tap { x: 10, y: 20 },
+            Some("sandbox-abc"),
+            now,
+        );
+        assert_eq!(
+            tap,
+            json!({
+                "type": "input",
+                "kind": "tap",
+                "x": 10,
+                "y": 20,
+                "client": "sandbox-abc",
+                "mono_ms": now,
+            })
+        );
+        let swipe = input_event(
+            &InputAction::Swipe {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+                ms: 250,
+            },
+            None,
+            now,
+        );
+        assert_eq!(
+            swipe,
+            json!({
+                "type": "input",
+                "kind": "swipe",
+                "x1": 1,
+                "y1": 2,
+                "x2": 3,
+                "y2": 4,
+                "ms": 250,
+                "client": "default",
+                "mono_ms": now,
+            })
+        );
+        // text/key/nav 不携带文本内容与键值：预览链路不广播用户输入内容。
+        for (action, kind) in [
+            (InputAction::Text { text: "秘密".to_owned() }, "text"),
+            (InputAction::Key { code: 66 }, "key"),
+            (InputAction::Nav { which: NavKey::Home }, "nav"),
+        ] {
+            let event = input_event(&action, None, now);
+            assert_eq!(event["type"], json!("input"));
+            assert_eq!(event["kind"], json!(kind));
+            // 只有 type/kind/client/mono_ms 四键：无坐标、无内容字段。
+            assert_eq!(event.as_object().expect("object").len(), 4);
+        }
+        let long_press = input_event(
+            &InputAction::LongPress {
+                x: 5,
+                y: 6,
+                ms: 800,
+            },
+            None,
+            now,
+        );
+        assert_eq!(long_press["kind"], json!("long-press"));
+        assert_eq!(long_press["x"], json!(5));
+        assert_eq!(long_press["ms"], json!(800));
+        let pointer = pointer_event(30, 40, Some("sandbox-abc"), now);
+        assert_eq!(
+            pointer,
+            json!({
+                "type": "pointer",
+                "x": 30,
+                "y": 40,
+                "client": "sandbox-abc",
+                "mono_ms": now,
+            })
+        );
     }
 
     #[test]

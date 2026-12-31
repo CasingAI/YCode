@@ -5,11 +5,14 @@
  */
 import type { PhoneConnectStreamInfo, PhoneConnectVideoChunk } from "@zcode/services";
 import {
+  AU_KIND_EVENT,
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
   createServiceLogger,
+  parsePhoneConnectStreamEvent,
   type AuStreamFrame,
+  type PhoneConnectStreamEvent,
 } from "@zcode/services/node";
 import type { PhoneConnectDaemonPorts, PhoneConnectStreamSocket } from "./phoneConnectPorts.js";
 
@@ -26,6 +29,8 @@ export interface PhoneConnectStreamOptions {
   /** meta 帧：null 表示空 meta（手机端断开/会话清空）。flushQueued 由控制器提供。 */
   onMeta(meta: PhoneConnectStreamInfo | null, flushQueued: () => void): void;
   onVideo(chunk: PhoneConnectVideoChunk): void;
+  /** kind=4 事件帧：AI 指针与注入动作的实时广播，解析失败静默忽略。 */
+  onStreamEvent(event: PhoneConnectStreamEvent): void;
   reconnectInitialMs: number;
   reconnectMaxMs: number;
 }
@@ -231,6 +236,12 @@ export function createPhoneConnectStream(
           } else {
             options.onVideo(video);
           }
+          return;
+        }
+        if (frame.kind === AU_KIND_EVENT) {
+          // 事件不参与 meta 闸门与积压队列：瞬时广播，损坏帧忽略。
+          const event = parsePhoneConnectStreamEvent(frame.payload);
+          if (event !== null) options.onStreamEvent(event);
         }
       });
     });

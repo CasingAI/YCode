@@ -328,6 +328,7 @@ export type { MobileRemoteControlStateStore } from "./mobile-remote-control/mobi
 // phone-connect 的 mcl mirror-serve daemon 客户端：Host runtime 复用，测试可直接覆盖。
 export {
   AU_HEADER_SIZE,
+  AU_KIND_EVENT,
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
@@ -336,6 +337,7 @@ export {
   decodeDevicesReply,
   encodeInputCommand,
   listDaemonDevices,
+  parsePhoneConnectStreamEvent,
   readControlEndpoint,
   readStreamPort,
   removeStaleEndpoints,
@@ -352,6 +354,9 @@ export type {
   ControlReply,
   DaemonDiscoveredDevice,
   MirrorServeDaemon,
+  PhoneConnectInputEvent,
+  PhoneConnectPointerEvent,
+  PhoneConnectStreamEvent,
 } from "./phone-connect/daemonClient.js";
 export type { MclCommandResult, MclLoginProcess } from "./phone-connect/mclProcess.js";
 export { createCliProxyService, CLI_PROXY_DEFAULT_PORT } from "./cli-proxy/cliProxyService.js";

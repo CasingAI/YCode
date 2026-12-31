@@ -4,13 +4,10 @@ import type { PhoneConnectDevice } from "@zcode/services";
 import {
   TID_PHONE_CONNECT_DIALOG,
   TID_PHONE_CONNECT_DISCONNECT,
-  TID_PHONE_CONNECT_ERROR,
   TID_PHONE_CONNECT_NAV_BACK,
   TID_PHONE_CONNECT_NAV_HOME,
   TID_PHONE_CONNECT_NAV_RECENTS,
   TID_PHONE_CONNECT_RELEASE,
-  TID_PHONE_CONNECT_RETRY,
-  TID_PHONE_CONNECT_RETRY_DEVICE,
   TID_PHONE_CONNECT_SCREEN,
   TID_PHONE_CONNECT_STATUS,
 } from "@zcode/shared";
@@ -28,9 +25,12 @@ import { useOptionalServices } from "@/hooks/useServices.js";
 import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
+import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
 import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import {
   NavButton,
+  PhoneConnectErrorBanner,
+  PhoneConnectErrorCard,
   errorHeadlineId,
   streamingStatusText,
 } from "@/phone-connect/PhoneConnectPanelParts.js";
@@ -87,6 +87,9 @@ export function PhoneConnectDialog({
   // 新版 daemon 当前无活跃租约，本窗口同样没有控制权。
   const inputLockedByOwner =
     status.controlOwner !== undefined && status.controlOwner !== DESKTOP_HOST_CLIENT;
+  // AI 会话持控制权时画面照常渲染，覆盖层把 AI 的指针/动作反馈画上去；
+  // 其他客户端（非 sandbox）持有时不画。
+  const sandboxOwned = status.controlOwner?.startsWith("sandbox-") ?? false;
 
   const [streamRequested, setStreamRequested] = useState(false);
   const { canvasRef, hasFrame, decodeError } = usePhoneStreamDecoder({
@@ -307,6 +310,15 @@ export function PhoneConnectDialog({
                 onPointerUp={onPointerUp}
                 onPointerCancel={onPointerCancel}
               />
+              {/* AI 的虚拟指针与动作反馈：canvas 矩形即完整画面，坐标按 contain 换算到 canvas。 */}
+              <PhonePointerOverlay
+                service={service}
+                enabled={sandboxOwned}
+                phoneWidth={displayWidth}
+                phoneHeight={displayHeight}
+                mode="contain"
+                targetRef={canvasRef}
+              />
               {status.locked ? (
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/60 text-ui-sm font-medium text-white">
                   {intl.formatMessage({ id: "phoneConnect.status.locked" })}
@@ -390,22 +402,12 @@ export function PhoneConnectDialog({
             </p>
           </div>
         ) : showFullErrorCard ? (
-          <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface px-4 py-5">
-            <div data-testid={TID_PHONE_CONNECT_ERROR} role="alert" className="flex flex-col gap-1">
-              <p className="text-ui-sm font-medium text-destructive">{errorMessage}</p>
-              {status.error ? (
-                <p className="text-ui-xs break-words text-foreground-subtlest">{status.error}</p>
-              ) : null}
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              data-testid={TID_PHONE_CONNECT_RETRY}
-              onClick={() => void connect()}
-            >
-              {intl.formatMessage({ id: "phoneConnect.retry" })}
-            </Button>
-          </div>
+          <PhoneConnectErrorCard
+            headline={errorMessage}
+            detail={status.error}
+            retryLabel={intl.formatMessage({ id: "phoneConnect.retry" })}
+            onRetry={() => void connect()}
+          />
         ) : connecting ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-8 text-center">
             <Loader2 className="size-5 animate-spin text-foreground-subtle" aria-hidden="true" />
@@ -422,28 +424,15 @@ export function PhoneConnectDialog({
         ) : (
           <div className="flex flex-col gap-3">
             {showDevicesErrorBanner ? (
-              <div
-                data-testid={TID_PHONE_CONNECT_ERROR}
-                role="alert"
-                className="flex flex-col gap-2 rounded-xl border border-border bg-surface px-3 py-2.5"
-              >
-                <p className="text-ui-sm font-medium text-destructive">{errorMessage}</p>
-                {status.error ? (
-                  <p className="text-ui-xs break-words text-foreground-subtlest">{status.error}</p>
-                ) : null}
-                {lastDevice ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-testid={TID_PHONE_CONNECT_RETRY_DEVICE}
-                    disabled={view.pending}
-                    onClick={() => requestMirror(`did:${lastDevice.did}`)}
-                  >
-                    {intl.formatMessage({ id: "phoneConnect.retryDevice" })}
-                  </Button>
-                ) : null}
-              </div>
+              <PhoneConnectErrorBanner
+                headline={errorMessage}
+                detail={status.error}
+                retryLabel={
+                  lastDevice ? intl.formatMessage({ id: "phoneConnect.retryDevice" }) : undefined
+                }
+                onRetry={lastDevice ? () => requestMirror(`did:${lastDevice.did}`) : undefined}
+                disabled={view.pending}
+              />
             ) : null}
             <PhoneConnectDeviceList
               devices={devices}

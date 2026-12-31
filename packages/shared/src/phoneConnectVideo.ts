@@ -5,7 +5,9 @@
  * 帧信封：`[kind u8][flags u8][seq u64 LE][len u32 BE][payload]`。
  * - kind 1：视频 AU（flags bit0 = 关键帧）；
  * - kind 2：流信息 JSON `{codec,width,height}`；
- * - kind 3：控制 JSON（仅 WebRTC 视频通道浏览器 → 桌面端方向）。
+ * - kind 3：控制 JSON（仅 WebRTC 视频通道浏览器 → 桌面端方向）；
+ * - kind 4：事件 JSON（仅 daemon → 桌面 Host watcher 方向，AI 指针与注入
+ *   动作的实时广播，瞬时、不重放，见 `PhoneConnectStreamEvent`）。
  *
  * 规则与验收见 docs/specs/phone-connect-video-channel.md。
  */
@@ -18,6 +20,8 @@ export const AU_KIND_VIDEO = 1;
 export const AU_KIND_META = 2;
 /** 视频通道控制 JSON 帧（浏览器 → 桌面端）。 */
 export const AU_KIND_CONTROL = 3;
+/** 指针/注入动作事件 JSON 帧（daemon → 桌面 Host watcher）。 */
+export const AU_KIND_EVENT = 4;
 
 /** 独立 HTTP 视频拉流入口（位于 /api/* 鉴权中间件之后）。 */
 export const PHONE_CONNECT_VIDEO_STREAM_PATH = "/api/phone-connect/stream";
@@ -45,9 +49,7 @@ export interface PhoneConnectVideoMeta {
  * `target` 是浏览器操控画面通道的可选目标标签（subscribe 才有意义）；
  * 手机画面通道不带该字段，解析端对两种形态都兼容。
  */
-export type PhoneConnectVideoControl =
-  | { op: "subscribe"; target?: string }
-  | { op: "unsubscribe" };
+export type PhoneConnectVideoControl = { op: "subscribe"; target?: string } | { op: "unsubscribe" };
 
 /**
  * 远端视频服务把拉流错误交给界面的桥接标识。
@@ -169,6 +171,102 @@ export function parsePhoneConnectVideoControl(
       return { op: "unsubscribe" };
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+/** AI 移动虚拟指针的实时事件（`pointer-move` 成功后发出）。 */
+export interface PhoneConnectPointerEvent {
+  type: "pointer";
+  x: number;
+  y: number;
+  /** daemon 侧调用方标识（UI 只为 `sandbox-*` 会话画指针）。 */
+  client: string;
+  /** daemon 生成事件的单调毫秒时刻。 */
+  monoMs: number;
+}
+
+/** 一次注入动作的实时事件（每条通过校验的 `input` 动作一条，注入开始前发出）。 */
+export interface PhoneConnectInputEvent {
+  type: "input";
+  kind: "tap" | "long-press" | "swipe" | "text" | "key" | "nav";
+  /** tap/long-press 的坐标。 */
+  x?: number;
+  y?: number;
+  /** swipe 的起点与终点。 */
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  /** swipe/long-press 的时长（毫秒）。 */
+  ms?: number;
+  /** daemon 侧调用方标识（UI 只为 `sandbox-*` 会话画指针）。 */
+  client: string;
+  /** daemon 生成事件的单调毫秒时刻。 */
+  monoMs: number;
+}
+
+/**
+ * daemon → 桌面 Host watcher 的指针/注入动作事件（`kind=4` 帧 payload）。
+ *
+ * 坐标全部是手机原始显示分辨率像素（与 AI 截图、触控映射同一基准）。
+ * text/key/nav 动作不携带文本内容与键值——预览链路不广播用户输入内容。
+ */
+export type PhoneConnectStreamEvent = PhoneConnectPointerEvent | PhoneConnectInputEvent;
+
+/** 非负整数坐标校验。 */
+function isPoint(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+const INPUT_EVENT_KINDS: PhoneConnectInputEvent["kind"][] = [
+  "tap",
+  "long-press",
+  "swipe",
+  "text",
+  "key",
+  "nav",
+];
+
+/**
+ * 解析事件帧 payload；JSON 损坏、类型未知或必填字段缺失/非法返回 null。
+ *
+ * 字段名与 daemon JSON 一致（snake_case 的 `mono_ms`），解析时归一为
+ * camelCase 的 `monoMs`；未知字段一律忽略。
+ */
+export function parsePhoneConnectStreamEvent(payload: Uint8Array): PhoneConnectStreamEvent | null {
+  try {
+    const raw = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
+    const client = raw.client;
+    const monoRaw = raw.mono_ms;
+    if (typeof client !== "string" || !isPoint(monoRaw)) return null;
+    const monoMs = monoRaw;
+    if (raw.type === "pointer") {
+      if (!isPoint(raw.x) || !isPoint(raw.y)) return null;
+      return { type: "pointer", x: raw.x, y: raw.y, client, monoMs };
+    }
+    if (raw.type !== "input") return null;
+    const kind = raw.kind;
+    if (
+      typeof kind !== "string" ||
+      !INPUT_EVENT_KINDS.includes(kind as PhoneConnectInputEvent["kind"])
+    ) {
+      return null;
+    }
+    const event: PhoneConnectInputEvent = {
+      type: "input",
+      kind: kind as PhoneConnectInputEvent["kind"],
+      client,
+      monoMs,
+    };
+    for (const key of ["x", "y", "x1", "y1", "x2", "y2", "ms"] as const) {
+      const value = raw[key];
+      if (value === undefined || value === null) continue;
+      if (!isPoint(value)) return null;
+      event[key] = value;
+    }
+    return event;
   } catch {
     return null;
   }

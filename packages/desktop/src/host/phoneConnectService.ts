@@ -15,6 +15,7 @@ import {
   IPhoneConnectService,
   type PhoneConnectErrorCode,
   type PhoneConnectStatus,
+  type PhoneConnectStreamEvent,
   type PhoneConnectVideoChunk,
 } from "@zcode/services";
 import {
@@ -123,6 +124,8 @@ export function createPhoneConnectRuntime(
   let stream!: PhoneConnectStreamController;
   const onDidChangeStatus = new Emitter<PhoneConnectStatus>();
   const onVideo = new Emitter<PhoneConnectVideoChunk>();
+  // daemon watcher 的 kind=4 事件帧：AI 指针与注入动作的实时透传，Host 不缓存。
+  const onPointerEvent = new Emitter<PhoneConnectStreamEvent>();
   // 发布重入防护：Web 压缩状态变化（编码器回传/目标修改）可能在状态事件
   // 分发期间请求重新发布，必须合并到下一轮而不是递归覆盖当前快照。
   let publishing = false;
@@ -273,6 +276,10 @@ export function createPhoneConnectRuntime(
       // WFD 原始 AU 直通本地 PC 预览与渲染进程 Web 编码器订阅；Web 压缩实测
       // 由 submitWebVideoChunk 统计，原始帧不再触发 daemon 状态刷新。
       onVideo.fire(chunk);
+    },
+    onStreamEvent: (event) => {
+      // AI 指针/注入动作事件只透传渲染进程（预览覆盖层），不触发状态刷新。
+      onPointerEvent.fire(event);
     },
     reconnectInitialMs: streamReconnectInitialMs,
     reconnectMaxMs: streamReconnectMaxMs,
@@ -484,6 +491,7 @@ export function createPhoneConnectRuntime(
     startLogin: () => loginController.startLogin(),
     cancelLogin: () => loginController.cancelLogin(),
     onVideo: onVideo.event,
+    onPointerEvent: onPointerEvent.event,
     onDidChangeStatus: onDidChangeStatus.event,
     onWebEncoderControl: webVideo.onWebEncoderControl,
     getWebEncoderControl: async () => webVideo.getControl(),
@@ -520,6 +528,7 @@ export function createPhoneConnectRuntime(
         disposeListeners: () => {
           webVideo.dispose();
           onVideo.dispose();
+          onPointerEvent.dispose();
           onDidChangeStatus.dispose();
           loginController.dispose();
         },

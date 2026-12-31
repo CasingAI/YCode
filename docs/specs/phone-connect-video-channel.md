@@ -21,7 +21,8 @@
 
 - 远端浏览器不再从远控的普通业务通道接收视频帧：Host 对远端 attachment 隐藏手机互联的 `onVideo` 事件订阅；桌面本地 attachment 保持原有 `onVideo`。控制方法、状态快照与 `requestIdr` 仍走原 RPC 通道。
 - HTTP 拉流入口为 `GET /api/phone-connect/stream`，位于既有 `/api/*` 鉴权中间件之后，凭页面 Cookie 访问；不要求 URL 携带主 token，不新增凭据、配置项或开关。
-- 视频帧格式统一为二进制信封：`[kind u8][flags u8][seq u64 LE][len u32 BE][payload]`，长度最多 4 GiB；帧类型 `kind=1` 为视频 AU（`flags bit0` 表示关键帧），`kind=2` 为流信息 JSON（`{codec,width,height}`），`kind=3` 为控制 JSON（仅 WebRTC 视频通道的浏览器到桌面端方向，`{op:"subscribe"}` / `{op:"unsubscribe"}`）。HTTP 拉流响应体只包含 `kind=2` 与 `kind=1`。
+- 视频帧格式统一为二进制信封：`[kind u8][flags u8][seq u64 LE][len u32 BE][payload]`，长度最多 4 GiB；帧类型 `kind=1` 为视频 AU（`flags bit0` 表示关键帧），`kind=2` 为流信息 JSON（`{codec,width,height}`），`kind=3` 为控制 JSON（仅 WebRTC 视频通道的浏览器到桌面端方向，`{op:"subscribe"}` / `{op:"unsubscribe"}`），`kind=4` 为事件 JSON（仅 daemon → 桌面 Host watcher 方向，AI 指针与注入动作广播，见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「指针与叠层」）。HTTP 拉流响应体只包含 `kind=2` 与 `kind=1`。
+- kind=4 事件帧是瞬时广播，不进任何 Web 视频通道：daemon 在注入动作与指针移动时向事件队列写一条 JSON（有界、满丢最旧），watcher 每轮排空后逐条写出；事件不重放（新连接/重连从未来事件开始），会话结束随流状态一并清空。桌面 Host 解析后经手机互联服务的 `onPointerEvent` RPC 事件下发（远端浏览器同走 RPC 事件，不从 HTTP 拉流 / WebRTC 视频数据通道接收），解析失败的帧静默忽略。
 - Web 压缩来源：远端视频会话只消费桌面 Host 持有的 **Web 压缩流**（由桌面渲染进程 WebCodecs 编码后回传 Host 分发），不直接消费手机 WFD 原始 AU。仅在存在远端 Web 视频会话订阅且 WFD 原始流就绪时，Host 通过 `onWebEncoderControl` 通知桌面渲染进程启动 Web 编码（`running:true`，携带目标参数与原始流信息）；订阅归零或原始流停止时通知停止（`running:false`）。编码目标参数归桌面 Host 所有（默认 360×800、码率自动、编码自动、帧率 60；分辨率 `0×0` 表示保持原始分辨率；帧率 1～60），本次观看期间修改目标只重配编码器并重新发流信息/等关键帧，不影响 WFD 原始流、AI 截图与桌面 PC 预览。
 - 每条观看连接（一次 HTTP 请求或一条 WebRTC 视频通道会话）是独立的视频会话：
   - 会话在开始接收（HTTP 请求建立 / WebRTC 收到 `subscribe`）时向桌面手机互联服务登记一条独立订阅，并在结束（HTTP 请求断开/取消、WebRTC 收到 `unsubscribe`、视频通道关闭、WebRTC 连接回收、远控停止、令牌轮换、监听关闭）时释放该订阅；释放幂等。
@@ -90,7 +91,7 @@ sequenceDiagram
 
 ## 接口契约
 
-- 共享包提供视频帧信封常量、编码器与装配器（`AU_HEADER_SIZE=14`、`AU_KIND_VIDEO=1`、`AU_KIND_META=2`、`AU_KIND_CONTROL=3`、`PHONE_CONNECT_VIDEO_STREAM_PATH="/api/phone-connect/stream"`、`PHONE_CONNECT_VIDEO_CHANNEL_LABEL="zcode-phone-video"`），桌面 Host 与浏览器端共用，不手写帧布局；daemon 客户端沿用同一信封常量与装配器。
+- 共享包提供视频帧信封常量、编码器与装配器（`AU_HEADER_SIZE=14`、`AU_KIND_VIDEO=1`、`AU_KIND_META=2`、`AU_KIND_CONTROL=3`、`AU_KIND_EVENT=4`、`PHONE_CONNECT_VIDEO_STREAM_PATH="/api/phone-connect/stream"`、`PHONE_CONNECT_VIDEO_CHANNEL_LABEL="zcode-phone-video"`），桌面 Host 与浏览器端共用，不手写帧布局；daemon 客户端沿用同一信封常量与装配器，并为 kind=4 提供严格校验的事件解析（损坏或字段不完整返回 null）。
 - 桌面端视频会话接受一个字节流接收端（HTTP 响应或 WebRTC 视频数据通道）与手机互联服务，负责流信息帧、关键帧闸门、背压策略、订阅打开/关闭与清理；HTTP 与 WebRTC 共用同一份会话实现。
 - HTTP 响应头固定 `Content-Type: application/octet-stream`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；无可用手机互联服务时返回 404，鉴权失败由既有中间件返回 401。
 - 远控的 `configureApp` 同时注册文件下载路由与手机视频拉流路由；视频路由的活动会话随监听关闭、`stop()`、`resetToken()` 一起结束，重建监听时重新创建会话表。

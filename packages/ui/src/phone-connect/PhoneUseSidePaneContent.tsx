@@ -2,6 +2,7 @@ import { memo } from "react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { usePhoneConnect } from "@/hooks/usePhoneConnect.js";
+import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
 import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import { ReadOnlyScreenOverlay } from "@/phone-connect/ReadOnlyScreenOverlay.js";
 import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
@@ -26,6 +27,9 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
   const view = usePhoneConnect();
   const { status } = view;
   const stream = status.streaming ? status.stream : undefined;
+  // AI 指针可视化：只有 AI 会话持控制权时画（daemon 事件链路自带 client 过滤，
+  // 这里再按归属收一次口，避免归属刷新间隙误画）。
+  const sandboxOwned = status.controlOwner?.startsWith("sandbox-") ?? false;
 
   const { canvasRef, hasFrame, decodeError } = usePhoneStreamDecoder({
     open: visible,
@@ -43,6 +47,14 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
           ref={canvasRef}
           data-testid="phone-use-screen"
           className="pointer-events-none h-full w-full object-cover touch-none select-none"
+        />
+        {/* AI 的虚拟指针与点击/滑动反馈：画面是 object-cover 居中裁剪，坐标按 cover 换算。 */}
+        <PhonePointerOverlay
+          service={service}
+          enabled={sandboxOwned}
+          phoneWidth={status.display?.width ?? stream?.width}
+          phoneHeight={status.display?.height ?? stream?.height}
+          mode="cover"
         />
         {decodeError ? (
           <div

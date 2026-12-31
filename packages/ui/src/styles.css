@@ -2188,3 +2188,30 @@ body {
  * `goalQueryDisplay.ts` 的 inline style 提供（外壳带 `text-foreground`，属性选择器
  * 写的颜色会被继承色盖住）。两个 `data-v4-user-input-*` 属性只留作选择器与验收钩子。
  */
+
+/*
+ * AI 指针覆盖层的点击涟漪（PhonePointerOverlay）：一圈从落点扩散淡出的白环。
+ * 时长由内联的 `--phone-pointer-ripple-ms` 提供（tap 与 long-press 不同），
+ * 类里只放共享的 keyframes 与降级规则，减少逐元素重复。
+ */
+@keyframes phone-pointer-ripple {
+  from {
+    opacity: 0.9;
+    transform: scale(0.35);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+.phone-pointer-ripple {
+  animation: phone-pointer-ripple var(--phone-pointer-ripple-ms, 450ms) ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .phone-pointer-ripple {
+    animation: none;
+  }
+}

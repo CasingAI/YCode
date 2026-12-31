@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   AU_HEADER_SIZE,
   AU_KIND_CONTROL,
+  AU_KIND_EVENT,
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
@@ -12,6 +13,7 @@ import {
   encodePhoneConnectVideoControl,
   encodePhoneConnectVideoFrame,
   encodePhoneConnectVideoMeta,
+  parsePhoneConnectStreamEvent,
   parsePhoneConnectVideoControl,
   parsePhoneConnectVideoMeta,
   type AuStreamFrame,
@@ -30,6 +32,7 @@ test("共享协议常量固定", () => {
   assert.equal(AU_KIND_VIDEO, 1);
   assert.equal(AU_KIND_META, 2);
   assert.equal(AU_KIND_CONTROL, 3);
+  assert.equal(AU_KIND_EVENT, 4);
   assert.equal(PHONE_CONNECT_VIDEO_STREAM_PATH, "/api/phone-connect/stream");
   assert.equal(PHONE_CONNECT_VIDEO_CHANNEL_LABEL, "zcode-phone-video");
 });
@@ -218,4 +221,106 @@ test("控制帧可选 target 字段：浏览器画面通道携带，手机通道
     ]);
     assert.deepEqual(parsePhoneConnectVideoControl(phoneFrames[0].payload), { op });
   }
+});
+
+test("指针事件帧解析：daemon JSON 归一为 monoMs", () => {
+  const encodeRaw = (raw: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(raw));
+  const raw = { type: "pointer", x: 540, y: 1200, client: "sandbox-abc", mono_ms: 12345 };
+  const frames = collectFrames(new AuStreamAssembler(), [
+    encodeAuStreamFrame({ kind: AU_KIND_EVENT, payload: encodeRaw(raw) }),
+  ]);
+  assert.equal(frames[0].kind, AU_KIND_EVENT);
+  assert.deepEqual(parsePhoneConnectStreamEvent(frames[0].payload), {
+    type: "pointer",
+    x: 540,
+    y: 1200,
+    client: "sandbox-abc",
+    monoMs: 12345,
+  });
+  // 必填字段缺失或非法一律拒绝。
+  assert.equal(
+    parsePhoneConnectStreamEvent(encodeRaw({ type: "pointer", x: 540, client: "c", mono_ms: 1 })),
+    null,
+  );
+  assert.equal(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "pointer", x: -1, y: 0, client: "c", mono_ms: 1 }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "pointer", x: 1.5, y: 0, client: "c", mono_ms: 1 }),
+    ),
+    null,
+  );
+});
+
+test("注入动作事件帧解析：坐标可选、text/key/nav 不携带内容", () => {
+  const encodeRaw = (raw: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(raw));
+  assert.deepEqual(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({
+        type: "input",
+        kind: "swipe",
+        x1: 1,
+        y1: 2,
+        x2: 3,
+        y2: 4,
+        ms: 250,
+        client: "sandbox-abc",
+        mono_ms: 9,
+      }),
+    ),
+    {
+      type: "input",
+      kind: "swipe",
+      x1: 1,
+      y1: 2,
+      x2: 3,
+      y2: 4,
+      ms: 250,
+      client: "sandbox-abc",
+      monoMs: 9,
+    },
+  );
+  // tap 带坐标；text 只有 kind（daemon 不广播文本内容）。
+  assert.deepEqual(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "input", kind: "tap", x: 10, y: 20, client: "c", mono_ms: 1 }),
+    ),
+    { type: "input", kind: "tap", x: 10, y: 20, client: "c", monoMs: 1 },
+  );
+  assert.deepEqual(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "input", kind: "text", client: "c", mono_ms: 1 }),
+    ),
+    { type: "input", kind: "text", client: "c", monoMs: 1 },
+  );
+  // 未知 kind、负数坐标与损坏 JSON 拒绝；未知字段忽略。
+  assert.equal(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "input", kind: "pinch", client: "c", mono_ms: 1 }),
+    ),
+    null,
+  );
+  assert.equal(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "input", kind: "tap", x: -5, y: 0, client: "c", mono_ms: 1 }),
+    ),
+    null,
+  );
+  assert.equal(parsePhoneConnectStreamEvent(new TextEncoder().encode("{")), null);
+  assert.deepEqual(
+    parsePhoneConnectStreamEvent(
+      encodeRaw({ type: "input", kind: "key", extra: "ignored", client: "c", mono_ms: 1 }),
+    ),
+    { type: "input", kind: "key", client: "c", monoMs: 1 },
+  );
+  // client/mono_ms 缺失或类型不对一律拒绝。
+  assert.equal(parsePhoneConnectStreamEvent(encodeRaw({ type: "pointer", x: 1, y: 2 })), null);
+  assert.equal(
+    parsePhoneConnectStreamEvent(encodeRaw({ type: "pointer", x: 1, y: 2, client: 3, mono_ms: 1 })),
+    null,
+  );
 });

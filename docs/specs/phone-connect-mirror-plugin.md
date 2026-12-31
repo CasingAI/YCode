@@ -171,6 +171,17 @@ sequenceDiagram
 - `capture {pointer:true}` 在 PNG 编码前把指针画到解码画面上（按投屏协商尺寸定位）：macOS 风格箭头（黑色填充 + 白色描边，大小约屏高 1/12，纯 Rust 多边形扫描线填充，不引入新依赖）。
 - `screenshot` 的 PNG 路径保持不叠指针；`capture` 缺省 `pointer=false`。
 
+### 指针与注入动作的实时广播（预览 AI 指针）
+
+**产品规则（用户要求，2026-12-31）**：AI 操作手机时，用户要能在「正在操作手机」侧边 Tab 与手机互联面板的预览画面上**实时看见 AI 的指针**：指针移动即时跟随，点击/长按处播放点击反馈，滑动沿轨迹移动。截图里画进 PNG 的静态指针保持不变，本节新增的是预览的实时指针。
+
+- 事实源是 daemon：租约 `pointer`（`pointer-move` 写入）与每条注入动作的坐标 daemon 手上就有，广播不需要任何新状态。事件 JSON 两种：
+  - `{"type":"pointer","x":<u32>,"y":<u32>,"client":<id>,"mono_ms":<u64>}` —— `pointer-move` 成功后发出；
+  - `{"type":"input","kind":"tap|long-press|swipe|text|key|nav","x"?,"y"?,"x1"?,"y1"?,"x2"?,"y2"?,"ms"?,"client":<id>,"mono_ms":<u64>}` —— 每条通过校验的 `input` 动作一条，**在注入开始前**发出（滑动/长按注入同步耗时最长 2 秒，先发事件预览才能即时反馈）；tap/long-press 带 `x,y`，swipe 带 `x1,y1,x2,y2,ms`，text/key/nav 不带坐标字段（事件不携带文本内容与键值，避免把用户输入内容广播到预览链路）。
+- 事件经 `StreamShared` 的有界队列（容量 64，满丢最旧）分发给所有 stream watcher，以视频帧同款信封 `kind=4` 写出（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）；写入失败与视频帧一致按断开处理。事件是瞬时广播：不重放（新连接/重连从未来事件开始），投屏会话结束/`mirror-stop` 清流状态时一并清空队列。注入路径只做一次入队 + 唤醒，不加重控制主循环的同步耗时。
+- 桌面 Host watcher 解析 kind=4（严格校验，损坏忽略），经 `IPhoneConnectService.onPointerEvent` RPC 事件下发给渲染进程；远端浏览器经远控 RPC 事件透传同样收到（不走视频压缩通道，也不进 HTTP 拉流/WebRTC 视频数据通道）。
+- UI 覆盖层只在 `controlOwner` 为 `sandbox-<sessionId>`（AI 持控制权）时渲染：指针画成与截图一致的 macOS 风格箭头，`input` 事件同时驱动光标位置与点击反馈（`clickPointer` 编排不先 `pointer-move`，点击事件自身必须移动光标）；swipe 从起点动画到终点（时长取动作 `ms`，夹取 80–300ms）并在起终点播放反馈；坐标以 `status.display`（手机原始显示分辨率）为基准换算到画面 CSS 坐标，桌面/Web 两端同构。桌面用户自己注入（`desktop-host`）不画——用户有真实光标。
+
 ### 设备哈希与最近应用
 
 - `devices` 回复每台设备新增 `hash`：`SHA-256(did 的 UTF-8 字节)` 前 8 字节的小写十六进制（16 个 hex 字符）；`did` 仍保留，客户端可用 `hash` 做稳定匿名标识。
@@ -216,6 +227,7 @@ sequenceDiagram
 8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
 10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status`、唤醒行为与 `lastConnectedMs`；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
+11. 指针与注入广播：`pointer-move` 成功后与每条通过校验的 `input` 动作（注入开始前）各产生一条事件，watcher 以 `kind=4` 帧收到与本节格式一致的 JSON；队列有界（满丢最旧）、不重放、`mirror-stop`/会话结束清空；Host 严格解析后经 `onPointerEvent` 透传，损坏帧静默忽略；UI 只在 `controlOwner` 为 `sandbox-*` 时渲染覆盖层，桌面用户自注入（`desktop-host`）不画；真机上预览能看到 AI 指针移动与点击/滑动反馈（依赖真机项）。
 
 ## YCode 集成（M3）
 
@@ -244,6 +256,7 @@ sequenceDiagram
 | `startLogin()` / `cancelLogin()`                             | 扫码登录：spawn `mcl login --force`（**不带 `--open`**——它用 macOS 的 `open` 命令，Windows 上静默失败），Host 解析 stdout 的 `Login URL: <url>` 行（二维码内容本体）与 `expires in <N>s` 行（过期时长）；扫码成功后 mcl 就地 cert-enroll。**`--force` 硬要求**：mcl 换账号时覆盖账号材料但检测到证书包已存在就跳过重办，不带 `--force` 的重扫会留下旧账号证书、UI 误报「已登录」而 mirror 握手必失败；首次登录（无证书包）`--force` 无行为差异，同账号重扫 = 重办证书（与证书缺失修复语义一致）。cancel 杀进程。同一时刻只允许一个登录流程                                                                                                                                                                                                                                                                        |
 | `onVideo`                                                    | 桌面本地窗口经本地通道消费的 AU 帧事件，payload 是 tuple `[seq, keyframe, Uint8Array]`——**必须用数组**：RPC 序列化对顶层元素逐个编码，Uint8Array 元素走零拷贝 Buffer 标签；对象字段会被 JSON fallback 编成 base64（+33% 体积且多两次编解码）。远端 attachment 隐藏该事件，浏览器端改从独立视频通道取画面（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）                                                                                                                                                          |
 | `onDidChangeStatus`                                          | 状态事件（Event 属性，ProxyChannel `on*` 约定）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `onPointerEvent`                                             | AI 指针/注入动作实时事件（Event 属性）：daemon stream watcher 的 `kind=4` 事件帧透传（`{type:"pointer"\|"input", …}`，见「指针与注入动作的实时广播」）；瞬时广播不重放、不缓存快照，UI 覆盖层据此在预览上画 AI 指针与点击反馈。远端 attachment 不隐藏该事件（浏览器经 RPC 事件透传同样收到，与 `onVideo` 走独立视频通道不同）                                                                                                                                                                             |
 | `onWebEncoderControl`                                        | Host → 桌面渲染进程的 Web 编码控制事件（Event 属性）：`{running, target, source:{codec,width,height}|null, requestKeyframeId}`；仅在存在远端 Web 视频订阅且 WFD 原始流就绪时 `running:true`，订阅归零/原始流停止时 `running:false`；`requestKeyframeId` 递增触发强制关键帧。没有桌面渲染进程挂载编码器时 Web 端无画面，但 AI 截图与 PC 预览不受影响                                                                                                                                                                                                                                                                                                                                                             |
 | `getWebEncoderControl()`                                     | 返回当前 Web 编码控制快照（渲染进程挂载/重连后先取快照再监听事件，避免错过早期控制）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `submitWebVideoMeta(meta)`                                   | 桌面渲染进程向 Host 提交 Web 编码器实际输出流信息 `{codec,width,height}`（`null` 表示编码器停止/清空）；Host 以此更新远端视频会话流信息与 `streamConfig.actual`                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -337,6 +350,7 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
 - **只出现，不展开**：Tab 出现在侧边面板 Tab 条，面板不自动展开；用户点开才显示画面。
 - **只在可见时连接预览**：侧栏展开、当前正选中这个手机预览标签且页面/窗口可见时才订阅画面；收起侧栏、切换标签、切换对话、窗口最小化或页面进入后台时立即释放预览订阅、释放解码并清空旧画面。再次可见才建立新连接，先显示等待画面并等待新关键帧。隐藏期间 AI 与手机的控制连接保持原样，截图/点击/继续操作不受影响。
 - **只观看**：Tab 内容是只读画面（与手动面板复用同一预览流订阅/解码与调试区），不注入输入、不抢控制权；想操作就关 Tab（夺权）或用手机互联面板。画面充满整个预览区：按预览区尺寸自动缩放，保持手机画面比例不变形，预览区放不下的部分居中裁掉，不留上下左右黑边（与手动面板内嵌小窗的完整显示不同，此处用户已确认以充满为准）。
+- **AI 指针可视化**：画面上叠加实时 AI 指针（见「指针与注入动作的实时广播」）：`onPointerEvent` 事件驱动，macOS 风格箭头跟随 AI 指针位置平滑移动，点击/长按播放一次涟漪反馈、滑动沿起终点动画；覆盖层不拦截任何指针事件。手机互联面板在 AI 持控制权期间同样显示该覆盖层（画面照常渲染、输入被锁），桌面用户自己操作时不显示。
 - **关 Tab 即夺权**：关闭 Tab 先调用 `revokeSandboxControl(sessionId)`（host 校验归属后以 `sandbox-<sessionId>` 名义发 `lease-release`，投屏流不断），成功后才删 Tab 壳——对齐 browser Tab「先授权后删壳」的关闭模式。AI 的下一个手机操作立即失败并按 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「用户夺权与 AI 行为规则」先报告再问，不自动重抢。
 - **生命周期由归属变化驱动**（单一事实源是 daemon 的 `control.client`，UI 不存第二份租约事实）：`controlOwner` 从空/其他值变为 `sandbox-<sid>` 且该会话已知 → 建 Tab；从 `sandbox-<sid>` 变出（AI 释放/会话结束/手机断开）→ 自动删 Tab，无需夺权命令。同一归属持续期间用户手动关掉的 Tab 不重建。
 - **Tab 出现的感知链路（host 侧补两条既有缺口）**：① daemon 存在性守望——host 未感知 daemon 时每 3 秒检查端点文件，出现即 ping 转入 running（覆盖 JSVM 自动拉起/用户手工启动的实例）；② 心跳归属发布——daemon 心跳 `status` 回复的 `control.client` 与当前投影不同时走既有 `refreshFromDaemon` 发布（epoch 防串台），不新增轮询路径。Tab 最迟在 AI 拿到控制权后约一个心跳周期（10 秒）出现。

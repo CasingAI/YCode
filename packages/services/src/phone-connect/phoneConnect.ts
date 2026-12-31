@@ -1,5 +1,5 @@
 import type { Event } from "@zcode/rpc";
-import { ServiceChannels } from "@zcode/shared";
+import { ServiceChannels, type PhoneConnectStreamEvent } from "@zcode/shared";
 import { createServiceDescriptor } from "../descriptors.js";
 
 /**
@@ -361,6 +361,15 @@ export interface IPhoneConnectService {
    * PhoneConnectVideoChunk 注释。
    */
   readonly onVideo: Event<PhoneConnectVideoChunk>;
+  /**
+   * AI 指针与注入动作的实时事件（daemon watcher kind=4 帧透传）。
+   *
+   * 事件事实归 daemon，Host 只转发不缓存：瞬时广播、不重放，订阅前的
+   * 事件不会补发。UI 只为 `sandbox-*` 会话画指针（`client` 字段），
+   * 坐标是手机原始显示分辨率像素。远端 attachment 不隐藏该事件，
+   * 手机 Web 端预览同样可见指针。
+   */
+  readonly onPointerEvent: Event<PhoneConnectStreamEvent>;
   /** 状态变更事件（事件属性，ProxyChannel `on*` 约定）。 */
   readonly onDidChangeStatus: Event<PhoneConnectStatus>;
   /**
@@ -403,3 +412,5 @@ export interface IPhoneConnectService {
 export const IPhoneConnectService = createServiceDescriptor<IPhoneConnectService>(
   ServiceChannels.PhoneConnect,
 );
+// 事件 payload 类型来自共享协议：随契约一起对外导出，消费者无需直接依赖 shared。
+export type { PhoneConnectStreamEvent };

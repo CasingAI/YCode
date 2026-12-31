@@ -19,15 +19,31 @@ import { readFile, rm } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import {
   AU_HEADER_SIZE,
+  AU_KIND_EVENT,
   AU_KIND_META,
   AU_KIND_VIDEO,
   AuStreamAssembler,
+  parsePhoneConnectStreamEvent,
   type AuStreamFrame,
+  type PhoneConnectInputEvent,
+  type PhoneConnectPointerEvent,
+  type PhoneConnectStreamEvent,
 } from "@zcode/shared";
 import type { PhoneConnectInputAction } from "./phoneConnect.js";
 
 /** daemon watcher 与共享帧协议沿用同一套常量、类型与装配器。 */
-export { AU_HEADER_SIZE, AU_KIND_META, AU_KIND_VIDEO, AuStreamAssembler, type AuStreamFrame };
+export {
+  AU_HEADER_SIZE,
+  AU_KIND_EVENT,
+  AU_KIND_META,
+  AU_KIND_VIDEO,
+  AuStreamAssembler,
+  parsePhoneConnectStreamEvent,
+  type AuStreamFrame,
+  type PhoneConnectInputEvent,
+  type PhoneConnectPointerEvent,
+  type PhoneConnectStreamEvent,
+};
 
 /** control 命令的一问一答超时：daemon 侧也有对应上限，两边取同一量级。 */
 const CONTROL_TIMEOUT_MS = 15_000;

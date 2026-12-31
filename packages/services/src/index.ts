@@ -160,6 +160,7 @@ export type {
   PhoneConnectStreamActual,
   PhoneConnectStreamConfigStatus,
   PhoneConnectStreamInfo,
+  PhoneConnectStreamEvent,
   PhoneConnectStreamMeasured,
   PhoneConnectStreamTargetConfig,
   PhoneConnectVideoChunk,
