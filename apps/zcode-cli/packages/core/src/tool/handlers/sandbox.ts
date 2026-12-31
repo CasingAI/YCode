@@ -61,9 +61,22 @@ const sandboxHandler: ToolHandler = async (input, context) => {
       backgroundTaskId: started.taskId,
     } satisfies SandboxOutput;
   }
-  // 前台：超时摘的是等待，不是 JS（对齐 Bash auto_on_timeout）。超时后返回后台 ID，
-  // JS 在实例里继续跑，TaskOutput 按 ID 取窗口 console + return。
+  // 前台：到期摘的是等待，不是 JS（对齐 Bash auto_on_timeout）；用户停止则
+  // 按条终止这条求值（对齐 Bash 前台停止杀进程树），工具行以已取消收尾。
   const outcome = await raceSandboxForeground(request, timeoutMs, context.abortSignal);
+  if (outcome.kind === "cancelled") {
+    // 原因与修复依据：该条已被按条终止（后台 ID 随之失效），走取消投影而非
+    // 转后台，模型看到的是取消失败而不是后台 ID。
+    throw createCoreError(CoreErrorType.ToolCancelled, "沙盒求值已被用户终止", {
+      context: {
+        toolCallId: context.toolCallId,
+        toolName: SANDBOX_TOOL_NAME,
+        code: "sandbox_eval_cancelled",
+        backgroundTaskId: outcome.taskId,
+      },
+      recoverable: true,
+    });
+  }
   if (outcome.kind === "backgrounded") {
     return {
       status: "backgrounded",
@@ -103,9 +116,26 @@ const sandboxHandler: ToolHandler = async (input, context) => {
   return output;
 };
 
-// 前台与超时竞速：超时摘的是等待，不是 JS（对齐 Bash auto_on_timeout）。
+// 前台与超时/停止竞速：到期摘的是等待，不是 JS（对齐 Bash auto_on_timeout）——
 // 超时后返回后台 ID，JS 在实例里继续跑，TaskOutput 按 ID 取窗口 console + return。
-// 调用方 abort 同样摘后台（前台 Stop = 摘后台，卡变为已在后台，JS 继续）。
+// 用户停止/turn 级取消则按条终止这条求值（对齐 Bash 前台停止杀进程树）：
+// 中断该条 JS、取消其在飞宿主调用，工具行以已取消收尾；实例与其他后台任务不受影响。
+type SandboxForegroundOutcome =
+  | {
+      kind: "foreground";
+      result: Exclude<import("@zcode/contracts").SandboxEvalResult, { kind: "backgrounded" }>;
+      instanceAlive: boolean;
+      isFirstResultOnNewInstance: boolean;
+    }
+  | { kind: "backgrounded"; taskId: string }
+  | { kind: "cancelled"; taskId: string };
+
+// 区分依据：执行器 deadline 到点会以 CoreError(ToolTimeout) 为 reason 中止本调用
+// 的信号；用户停止走 turn 级信号（无参 abort，默认 AbortError），不带该类型。
+function isDeadlineAbort(abortSignal: AbortSignal): boolean {
+  return (abortSignal.reason as { type?: string } | undefined)?.type === CoreErrorType.ToolTimeout;
+}
+
 async function raceSandboxForeground(
   request: {
     sessionId: import("@zcode/contracts").SessionId;
@@ -115,15 +145,7 @@ async function raceSandboxForeground(
   },
   timeoutMs: number,
   abortSignal: AbortSignal,
-): Promise<
-  | {
-      kind: "foreground";
-      result: Exclude<import("@zcode/contracts").SandboxEvalResult, { kind: "backgrounded" }>;
-      instanceAlive: boolean;
-      isFirstResultOnNewInstance: boolean;
-    }
-  | { kind: "backgrounded"; taskId: string }
-> {
+): Promise<SandboxForegroundOutcome> {
   const table = getSandboxInstanceTable();
   // 先启动一次后台执行承载 ID（后台登记先行，保证超时/取消时 ID 已存在）；
   // 前台等待同一 taskId 的终态：前台跑完即同步返回，后台条目随之结算（不重复跑源码）。
@@ -138,7 +160,11 @@ async function raceSandboxForeground(
     };
   }
   const taskId = started.taskId;
-  if (abortSignal.aborted) return { kind: "backgrounded", taskId };
+  // 启动即已被中止：到期仍转后台；用户停止则按条终止这条刚启动的求值。
+  if (abortSignal.aborted) {
+    if (isDeadlineAbort(abortSignal)) return { kind: "backgrounded", taskId };
+    return settleForegroundAfterStop(request, taskId, abortSignal);
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<"timeout">((resolve) => {
     timer = setTimeout(() => resolve("timeout"), Math.max(1, timeoutMs));
@@ -155,42 +181,84 @@ async function raceSandboxForeground(
       timeout,
       aborted,
     ]);
-    if (winner === "timeout" || winner === "aborted") {
-      // 超时/取消摘等待：JS 继续跑，返回后台 ID（Stop 摘后台同轨道）。
+    if (winner === "timeout") {
+      // 到期摘等待：JS 继续跑，返回后台 ID（对齐 Bash auto_on_timeout）。
       return { kind: "backgrounded", taskId };
+    }
+    if (winner === "aborted") {
+      if (isDeadlineAbort(abortSignal)) return { kind: "backgrounded", taskId };
+      return settleForegroundAfterStop(request, taskId, abortSignal);
     }
     const snapshot = winner.snapshot;
     if (!snapshot || snapshot.status === "running") return { kind: "backgrounded", taskId };
-    // 前台结算：后台快照转回同步结果（含 console 增量窗口与新实例提示）。
-    const window = table.readConsoleWindowForBackground(taskId, {});
-    const isFirst = snapshot.isFirstResultOnNewInstance === true;
-    if (snapshot.error) {
-      return {
-        kind: "foreground",
-        result: { kind: "failed", error: snapshot.error, ...window },
-        instanceAlive: table.hasLiveInstance(request.sessionId),
-        isFirstResultOnNewInstance: isFirst,
-      };
-    }
-    return {
-      kind: "foreground",
-      result: {
-        kind: "completed",
-        ...(snapshot.returnText !== undefined ? { returnText: snapshot.returnText } : {}),
-        ...(snapshot.images !== undefined && snapshot.images.length > 0
-          ? { images: snapshot.images }
-          : {}),
-        ...(snapshot.imagesDropped !== undefined && snapshot.imagesDropped > 0
-          ? { imagesDropped: snapshot.imagesDropped }
-          : {}),
-        ...window,
-      },
-      instanceAlive: table.hasLiveInstance(request.sessionId),
-      isFirstResultOnNewInstance: isFirst,
-    };
+    return foregroundFromSnapshot(taskId, request, snapshot);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/** 用户停止的收束：先按条终止；终止前恰好已结算则交回真实结果，否则报已取消。 */
+async function settleForegroundAfterStop(
+  request: {
+    sessionId: import("@zcode/contracts").SessionId;
+    code: string;
+    timeoutMs: number;
+    resetBeforeRun?: boolean;
+  },
+  taskId: string,
+  abortSignal: AbortSignal,
+): Promise<SandboxForegroundOutcome> {
+  const table = getSandboxInstanceTable();
+  const stopped = await table.stopBackgroundEval(request.sessionId, taskId);
+  if (!stopped) {
+    const snapshot = await table.waitForBackgroundEval(taskId, { signal: abortSignal });
+    if (snapshot && snapshot.status !== "running") {
+      return foregroundFromSnapshot(taskId, request, snapshot);
+    }
+  }
+  return { kind: "cancelled", taskId };
+}
+
+// 前台结算：后台快照转回同步结果（含 console 增量窗口与新实例提示）。
+function foregroundFromSnapshot(
+  taskId: string,
+  request: {
+    sessionId: import("@zcode/contracts").SessionId;
+    code: string;
+    timeoutMs: number;
+    resetBeforeRun?: boolean;
+  },
+  snapshot: NonNullable<
+    Awaited<ReturnType<ReturnType<typeof getSandboxInstanceTable>["waitForBackgroundEval"]>>
+  >,
+): SandboxForegroundOutcome {
+  const table = getSandboxInstanceTable();
+  const window = table.readConsoleWindowForBackground(taskId, {});
+  const isFirst = snapshot.isFirstResultOnNewInstance === true;
+  if (snapshot.error) {
+    return {
+      kind: "foreground",
+      result: { kind: "failed", error: snapshot.error, ...window },
+      instanceAlive: table.hasLiveInstance(request.sessionId),
+      isFirstResultOnNewInstance: isFirst,
+    };
+  }
+  return {
+    kind: "foreground",
+    result: {
+      kind: "completed",
+      ...(snapshot.returnText !== undefined ? { returnText: snapshot.returnText } : {}),
+      ...(snapshot.images !== undefined && snapshot.images.length > 0
+        ? { images: snapshot.images }
+        : {}),
+      ...(snapshot.imagesDropped !== undefined && snapshot.imagesDropped > 0
+        ? { imagesDropped: snapshot.imagesDropped }
+        : {}),
+      ...window,
+    },
+    instanceAlive: table.hasLiveInstance(request.sessionId),
+    isFirstResultOnNewInstance: isFirst,
+  };
 }
 
 // 原因与修复依据：对齐 Compact 的放行位（allowedInPlanMode + session + 免审批 +
@@ -247,12 +315,13 @@ export const sandboxToolEntry: ToolEntry = {
   cancellation: {
     supported: true,
     cleanup: "none",
-    // 原因与修复依据：停止从不打断 JS，前台停止/超时必须摘后台。执行器在无
-    // joinOnCancel 时会抢先判取消/超时，handler 交回的 backgrounded 成不了正式
-    // 结果（无后台 ID、无 residency 挡回收）。joinOnCancel 让取消只通知收束、
-    // 等 handler 交回（同款见 agent.ts / send-message.ts）。
+    // 原因与修复依据：前台到期要转后台、用户停止要按条终止，两者都得由
+    // handler 收束后交回正式结果。执行器在无 joinOnCancel 时会抢先判取消/超时，
+    // handler 交回的 backgrounded 成不了正式结果（无后台 ID、无 residency 挡
+    // 回收）。joinOnCancel 让取消只通知收束、等 handler 交回（同款见 agent.ts /
+    // send-message.ts）。
     joinOnCancel: true,
-    userVisibleMessage: "Sandbox evaluation was cancelled before a result was returned",
+    userVisibleMessage: "Sandbox evaluation was terminated by the user",
   },
   trace: {
     required: true,

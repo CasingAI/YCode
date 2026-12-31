@@ -21,18 +21,22 @@ import { installSandboxSqlite } from "../install-sandbox-sqlite.js";
 import { installSandboxTinyImage } from "../install-sandbox-tiny-image.js";
 import { SandboxLocalStorage, type SandboxLocalStorageSnapshot } from "../local-storage.js";
 import { rewriteSandboxImports } from "../rewrite-sandbox-imports.js";
+import { SANDBOX_CANCEL_SLOT_COUNT } from "../worker-protocol.js";
 import type {
   SandboxLocalStorageOperation,
   SandboxWorkerEvalResultMessage,
   SandboxWorkerIdentity,
 } from "../worker-protocol.js";
 import type { SandboxHostCaller } from "../worker-protocol.js";
+import { currentSandboxEvalOwner, withSandboxEvalOwnership } from "./eval-ownership.js";
 
 interface PendingTimer {
   id: number;
   handle: ReturnType<typeof setTimeout> | null;
   interval: ReturnType<typeof setInterval> | null;
   callback: JSValueHandle;
+  /** 注册该定时器时的 eval 归属；按条终止时清掉它的全部定时器。 */
+  owner: number | undefined;
 }
 
 interface RuntimeEvents {
@@ -71,20 +75,30 @@ export class SandboxWorkerRuntime {
   private nextTimerId = 1;
   private readonly storage: SandboxLocalStorage;
   private imageEmit: SandboxImageEmitController | undefined;
+  /** 已被按条终止的 eval id 集合；中断钩子按当前归属命中它。 */
+  private readonly cancelledEvals = new Set<number>();
+  private readonly cancelFlags: Int32Array | undefined;
+  /** 中断钩子已扫描过的主线程旗标版本（免得每条指令重扫 16 个槽）。 */
+  private scannedCancelVersion = 0;
 
   constructor(
     private readonly identity: SandboxWorkerIdentity,
     readonly host: SandboxHostCaller,
     private readonly events: RuntimeEvents,
     localStorageSnapshot?: SandboxLocalStorageSnapshot,
+    cancelFlags?: SharedArrayBuffer,
   ) {
     this.storage = new SandboxLocalStorage(localStorageSnapshot);
+    this.cancelFlags = cancelFlags ? new Int32Array(cancelFlags) : undefined;
   }
 
   async start(wasm: BufferSource): Promise<void> {
     const vm = await QuickJSFactory.create({
       wasm,
       memoryLimit: SANDBOX_HEAP_LIMIT_BYTES,
+      // 按条终止的中断钩子：约每条字节码指令调用一次，必须快——常态路径只是
+      // 一次版本号原子读；版本变化才重扫旗标槽并合并进已终止集合。
+      interruptHandler: () => this.shouldInterrupt(),
     });
     if (this.disposed) {
       vm.dispose();
@@ -108,6 +122,71 @@ export class SandboxWorkerRuntime {
   }
 
   async eval(
+    requestId: number,
+    code: string,
+    mode: "model" | "user",
+    cwd?: string,
+  ): Promise<SandboxWorkerEvalResultMessage> {
+    // 已终止的求值不再执行（源码可能带手机点击等副作用）；主线程已先行按
+    // 取消结算，这里的迟到结果会被丢弃，但仍要拦住源码跑起来。
+    if (this.cancelledEvals.has(requestId)) {
+      return this.cancelledResultMessage(requestId);
+    }
+    const message = await this.evalInner(requestId, code, mode, cwd);
+    // 中断落地后的报错（InternalError: interrupted 等）统一改写为取消码；
+    // 若取消前源码自己已抛错，以取消为准（该条正在被终止）。
+    if (!message.ok && this.cancelledEvals.has(requestId)) {
+      return { ...message, error: { code: "sandbox_eval_cancelled", message: "沙盒求值已被终止" } };
+    }
+    return message;
+  }
+
+  /** 按条终止：登记取消、拒绝该条在飞宿主调用、清掉该条名下的定时器。 */
+  cancelEval(requestId: number): void {
+    this.cancelledEvals.add(requestId);
+    // 先登记再拒绝：拒绝泵恢复归属后，中断钩子立即命中本条。
+    this.host.rejectForEval?.(requestId);
+    for (const [id, timer] of this.timers) {
+      if (timer.owner !== requestId) continue;
+      if (timer.handle !== null) clearTimeout(timer.handle);
+      if (timer.interval !== null) clearInterval(timer.interval);
+      try {
+        timer.callback.dispose();
+      } catch {
+        // 释放幂等。
+      }
+      this.timers.delete(id);
+    }
+  }
+
+  private shouldInterrupt(): boolean {
+    if (this.cancelFlags) {
+      const version = Atomics.load(this.cancelFlags, 0);
+      if (version !== this.scannedCancelVersion) {
+        for (let slot = 1; slot <= SANDBOX_CANCEL_SLOT_COUNT; slot += 1) {
+          const id = Atomics.load(this.cancelFlags, slot);
+          if (id > 0) this.cancelledEvals.add(id);
+        }
+        this.scannedCancelVersion = version;
+      }
+    }
+    const owner = currentSandboxEvalOwner();
+    return owner !== undefined && this.cancelledEvals.has(owner);
+  }
+
+  private cancelledResultMessage(requestId: number): SandboxWorkerEvalResultMessage {
+    return {
+      ...this.identity,
+      type: "eval-result",
+      requestId,
+      alive: true,
+      ok: false,
+      error: { code: "sandbox_eval_cancelled", message: "沙盒求值已被终止" },
+      ...this.heapBytesPayload(),
+    };
+  }
+
+  private async evalInner(
     requestId: number,
     code: string,
     mode: "model" | "user",
@@ -248,7 +327,8 @@ export class SandboxWorkerRuntime {
     // 绑定窗口只覆盖 evalCode 的同步启动：wrapper 的参数表达式在此刻执行。
     this.imageEmit?.armBind(requestId);
     try {
-      settlement = vm.evalCode(wrapped, "<sandbox>");
+      // evalCode 同步窗口按本条归属执行：紧循环里中断钩子也按本条命中。
+      settlement = withSandboxEvalOwnership(requestId, () => vm.evalCode(wrapped, "<sandbox>"));
     } catch (error) {
       return { kind: "parseError", error, sourceMap };
     } finally {
@@ -257,9 +337,11 @@ export class SandboxWorkerRuntime {
     try {
       // resolvePromise 对 pending promise 只是挂 then，必须靠宿主侧泵
       // executePendingJobs 才会结算；纯 microtask 的顶层 await 先泵一轮。
-      vm.executePendingJobs();
+      // 两处泵都按本条归属执行；resolvePromise 等待期间其他 eval 的
+      // 泵/定时器各自带归属，互不串。
+      withSandboxEvalOwnership(requestId, () => vm.executePendingJobs());
       const outcome = await vm.resolvePromise(settlement);
-      vm.executePendingJobs();
+      withSandboxEvalOwnership(requestId, () => vm.executePendingJobs());
       if ("error" in outcome) {
         const error = normalizeSandboxErrorValue(vm, outcome.error, sourceMap);
         outcome.error.dispose();
@@ -306,6 +388,7 @@ export class SandboxWorkerRuntime {
     }
     // 定时器：Worker 侧泵。到点后把回调 dup 出来的 handle 灌回 VM 执行，
     // 再排空 microtask；实例销毁时清掉宿主定时器，残留回调不再执行。
+    // 注册时快照当前 eval 归属：按条终止时清掉该条名下的定时器。
     {
       using setTimeoutFn = vm.newFunction("setTimeout", (...args) => {
         const callback = args[0]?.dup();
@@ -315,7 +398,8 @@ export class SandboxWorkerRuntime {
           throw new Error("setTimeout 需要一个回调函数");
         }
         const id = this.nextTimerId++;
-        const entry: PendingTimer = { id, handle: null, interval: null, callback };
+        const owner = currentSandboxEvalOwner();
+        const entry: PendingTimer = { id, handle: null, interval: null, callback, owner };
         entry.handle = setTimeout(() => {
           this.timers.delete(id);
           this.fireTimer(entry);
@@ -351,7 +435,8 @@ export class SandboxWorkerRuntime {
           throw new Error("setInterval 需要一个回调函数");
         }
         const id = this.nextTimerId++;
-        const entry: PendingTimer = { id, handle: null, interval: null, callback };
+        const owner = currentSandboxEvalOwner();
+        const entry: PendingTimer = { id, handle: null, interval: null, callback, owner };
         entry.interval = setInterval(() => {
           this.fireTimer(entry, true);
         }, Math.max(0, Number.isFinite(delayMs) ? delayMs : 0));
@@ -447,9 +532,24 @@ export class SandboxWorkerRuntime {
       }
       return;
     }
+    // 该条已被终止：它的定时器不再执行，interval 一并拆除（否则终止后
+    // 还会周期性复活该条的代码）。
+    if (entry.owner !== undefined && this.cancelledEvals.has(entry.owner)) {
+      if (entry.interval !== null) clearInterval(entry.interval);
+      this.timers.delete(entry.id);
+      try {
+        entry.callback.dispose();
+      } catch {
+        // 释放幂等。
+      }
+      return;
+    }
     try {
-      vm.callFunction(entry.callback, vm.global).dispose();
-      vm.executePendingJobs();
+      // 回调与其续体泵按注册时的归属执行，中断检查命中该条才打断。
+      withSandboxEvalOwnership(entry.owner, () => {
+        vm.callFunction(entry.callback, vm.global).dispose();
+        vm.executePendingJobs();
+      });
     } catch (error) {
       // 定时器回调抛错不杀实例：记一行 console error，语义对齐浏览器。
       this.events.console("error", normalizeSandboxError(error).message);

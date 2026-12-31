@@ -77,7 +77,7 @@ display 载荷（一个 kind，contracts/shared 两侧 strict schema 逐字段�
 - 活实例跟会话 runtime 一起死（主线程 terminate Worker；常驻池回收、进程退出同样）。另有硬顶：活实例堆内存（不含 LocalStorage）超过 128MB 则销毁整份实例。堆硬顶由 Worker 侧 `memoryLimit` 与结算后测量共同执行；主线程收到超限投影时也 terminate 作为兜底。
 - 常驻不变量（实现侧写清，产品规则不变）：有未完成的沙盒后台任务时，该会话计入 `hasResidencyBlockingWork`（与 Bash 后台同一口径），常驻池不得按空闲回收；堆空闲、事件循环已空的活实例不钉住会话，可回收（Worker 终止、堆消失、LocalStorage 仍在、下次调用带新实例提示）。
 - 新建实例后的**第一次** `Sandbox` 调用，在工具返回里包一段提示：这是新实例，旧堆内存没了，LocalStorage 还在。提示走工具返回文本（可包 `<system-reminder>`），不必另开通道。只写这一次。
-- **CPU 死循环**：主线程不得等待 Worker 接受任何消息才能重置 / 销毁；`dispose` / `reset` 直接 `worker.terminate()`，这是从死循环中脱身的唯一可靠手段。前台超时只摘等待，不 terminate、不杀 JS。
+- **CPU 死循环**：主线程不得等待 Worker 接受任何消息才能重置 / 销毁；`dispose` / `reset` 直接 `worker.terminate()`，这是整实例脱身的可靠手段（不需要 Worker 配合）。前台超时只摘等待，不 terminate、不杀 JS；用户停止则按条中断前台正在跑的 JS（见「前台超时与停止」），已转后台的死循环仍只能靠重置实例脱身。
 
 ### 常驻 Worker 所有权与跨线程边界（阶段 1 已落地）
 
@@ -194,7 +194,7 @@ sequenceDiagram
 - 重置不等 Worker 接受消息，因此忙 Worker（CPU 死循环）也能立刻重置。
 - LocalStorage 最后有序快照由主线程按变更事件顺序应用；同一会话的落盘共用一条 promise 链，后一次保存挂在前一次之后执行，先产生的快照不会后完成并覆盖新快照。重置时刻之后的旧实例结算不得写入快照、消耗新实例提示位或销毁新实例。
 
-#### 前台超时与后台（不杀 JS）
+#### 前台超时与停止（到期转后台，停止终止该条）
 
 ```mermaid
 sequenceDiagram
@@ -203,14 +203,23 @@ sequenceDiagram
   participant W as 常驻 Worker
   Tool->>Table: startBackgroundEval + wait
   Table->>W: eval
-  Note over Tool: 超时 / 用户停止
+  Note over Tool: 到期（超时）
   Tool-->>Tool: 返回 backgroundTaskId（摘走等待）
   W->>Table: 迟到 result {generation}
   Table->>Table: 结算后台任务，Worker 仍存活
+  Note over Tool: 用户停止 / turn 级取消
+  Tool->>Table: 按条终止该 eval
+  Table->>W: eval-cancel
+  W->>W: 中断该条 JS；取消其在飞宿主调用
+  W->>Table: 该条结算为失败 sandbox_eval_cancelled
+  Table->>Table: 后台任务记为已取消；实例与其他后台任务不动
 ```
 
-- 超时、用户停止、调用方 abort 都只把这次调用摘成后台；不 terminate Worker、不打断 JS、不取消在飞的 fetch。
-- 只有坏 VM、堆超限、重置、会话回收、进程退出才终止 Worker。
+- 到期（默认 120 秒 / 调用方覆盖）只把这次调用摘成后台：不 terminate Worker、不打断 JS、不取消在飞的宿主调用。后台任务继续跑，结果照常结算。
+- **用户点停止（或 turn 级取消）且这条还在前台等待时，立即终止这一条求值**：中断该条 JS、取消该条名下在飞的宿主调用、该条结算为失败（码 `sandbox_eval_cancelled`），后台任务记为已取消。终止按条进行：不 terminate Worker、实例存活、LocalStorage 保留、同实例上其他后台任务与求值不受影响，实例可继续接新调用。
+- 已显式转后台（`run_in_background` 或此前到期摘走）的任务维持现状：没有「停这一条」的入口，整段停法只有重置实例。
+- 只有坏 VM、堆超限、重置、会话回收、进程退出才终止 Worker；用户停止不 terminate Worker。
+- 诚实边界：终止不撤回已派发的宿主动作（如已发出的手机点击照常执行），只保证不再有后续动作；guest 若接住一切错误并立即紧循环，CPU 仍会烧到实例销毁为止——与后台任务现状同界，不为它加额外防护。
 
 ### 常驻 Worker 的发行资产（阶段 1 已落地）
 
@@ -262,11 +271,11 @@ sequenceDiagram
 - 多条同时跑时，console 很难归到某一条。取结果时的 console 窗口 = 该次调用开始 → 本次读取时刻，中间全部 console 都给模型。可选子串过滤：只返回包含该字符的行；不给 filter 就返回这一窗口内全部 console。return 一旦有了就总会带上。
 - 重置或实例已销毁后，用旧 ID 取输出失败（实例不存在）。
 
-### 停止与重置（不打断 JS）
+### 停止与重置
 
-- 停止**从不打断**正在跑的 JS。可靠的整段停法只有销毁实例。
-- 用户点停止时若这条还在前台：把这条**摘成后台**。聊天卡变为已在后台（带 ID），JS 继续跑，状态只去侧边控制台，不再刷这张已摘走的卡。这是现有 Bash「摘到后台」那条轨道，不是「已停止的卡还在刷新」。
-- 后台任务没有「停这一条 JS」。想立刻解脱：重置实例。
+- 前台这条被用户停止时**立即终止该条 JS**（中断执行、取消其在飞宿主调用、结算为已取消）；终止按条进行，不销毁实例，实例继续可用。与 Bash 前台命令被停止即杀进程树同语义，沙盒不再是从前那条「摘到后台继续跑」的特例。
+- 超时到点仍旧摘后台（见「前台超时与停止」），JS 继续跑。
+- 已转后台的任务没有「停这一条 JS」。想立刻解脱：重置实例。
 - 模型可带「先销毁当前实例，再在新实例里执行本次」；LocalStorage 保留。控制台也有「重置实例」。
 - 模型这次还没 return、用户点了重置：这次调用失败。重置会毁掉全部后台任务，之后取输出也取不到。
 - 控制台里用户把实例跑死（死循环等）时，只能销毁实例；这种情况视为罕见。
@@ -366,7 +375,7 @@ sequenceDiagram
 - **局限（可接受）**：定时器 / 残留 Promise 在两次 eval 之间触发时，读到的是上一次 eval 下发的 cwd；同一 eval 内多次调用返回同值。
 - **无 FS 宿主**：eval 消息不带 `cwd`，`process.cwd()` 抛 `SANDBOX_CWD_UNAVAILABLE`（带 `code` 的可接住 Error）；实例仍可用，纯计算不受影响。
 - **冻结**：`Object.isFrozen(process)` 为真；赋值与新增成员无效，`process.env`、`pid`、`argv`、`execPath`、`title`、`version`、`versions`、`exit`、`kill`、`on`、`nextTick`、`memoryUsage` 均为 `undefined`。
-- **排除理由**：`env` 含凭据；`pid` / `argv` / `execPath` 泄露宿主进程细节且对计算无用；`version` / `versions` 会冒充 Node（沙盒是 QuickJS，`process.versions?.node` 为 `undefined` 才是正确检测结果）；`exit` / `kill` / `on` 是行为，会破坏「不打断 JS」与 Worker 生命周期规则。`require("node:process")` 与 `require("os")` 不登记，照常 `SANDBOX_NO_MODULE`。
+- **排除理由**：`env` 含凭据；`pid` / `argv` / `execPath` 泄露宿主进程细节且对计算无用；`version` / `versions` 会冒充 Node（沙盒是 QuickJS，`process.versions?.node` 为 `undefined` 才是正确检测结果）；`exit` / `kill` / `on` 是行为，会破坏沙盒进程模型与 Worker 生命周期规则。`require("node:process")` 与 `require("os")` 不登记，照常 `SANDBOX_NO_MODULE`。
 
 ### 宿主 fetch（浏览器 / 新版 Node 形表面）
 
@@ -446,9 +455,9 @@ sequenceDiagram
               └─ LocalStorage 变更 → 主线程最后有序快照 → 磁盘
 
 用户停止前台 Sandbox
-  → 工具卡摘成「已在后台」（终态）+ 登记后台 ID
-  → JS 继续在 Worker 里跑（不 terminate）
-  → 之后的状态只进控制台 / 按 ID 读取，不再写回那张卡
+  → 按条终止该条求值（不 terminate Worker、实例存活）
+  → 该条 JS 中断、其在飞宿主调用取消，卡显示已取消（sandbox_eval_cancelled）
+  → 同实例其他后台任务与 LocalStorage 不受影响；已转后台的任务仍无单条终止入口
 
 实例死亡（runtime 回收 / 超 128MB / 重置 / 进程退出）
   → 主线程 terminate Worker；堆没了，后台 ID 全部失效
@@ -486,7 +495,7 @@ sequenceDiagram
 6. LocalStorage 再写会超过 5MB → 写入抛错，旧键还在。
 7. 活实例超过 128MB → 实例销毁，下次调用按新实例提示。
 8. 显式后台或自动后台 → 返回 ID；未完成时去取只有窗口 console、没有 return；带 filter 只返回命中行。
-9. 前台还在跑时用户点停止 → 卡变为已在后台，JS 继续，侧边控制台仍有 log；不出现「已停止但卡还在刷新」。
+9. 前台还在跑时用户点停止 → 该条立即终止：卡显示已取消（码 `sandbox_eval_cancelled`），该条 JS 停下、其在飞的宿主调用被取消；实例存活、LocalStorage 保留，同实例其他后台任务不受影响，实例可继续接下一次调用。已显式转后台的任务仍无单条终止入口，只有重置实例。
 10. 重置（模型参数或控制台按钮）→ 在途调用失败，后台 ID 全部取输出失败，LocalStorage 还在。
 11. Ask / Plan 档可以调用 `Sandbox`（第一版）；系统 Prompt Collaboration modes 段写明这两档优先用它做 JS 计算；技能列表出现 `sandbox`，加载后 Index 指向 `references/` 章节且发现列表仍只有一条技能。
 12. 子代理调 `Sandbox` 看不到父会话的全局和 LocalStorage。
@@ -550,6 +559,6 @@ sequenceDiagram
 - 不做句柄、流、监视、递归 `cp`、glob、链接创建、异步 `realpath`、`realpathSync.native`、chmod/chown。
 - 不把 Worker 当第二个执行权威：不向 Worker 暴露 `FileSystemPort` / `HttpClientPort` / `SqliteReadPort` 对象，不允许 Worker 直接 `node:fs`，不允许主线程 `Atomics.wait`。
 - 不把 console 精确归属到某一条并发调用（只用时间窗口 + 可选子串过滤）。
-- 不提供「只停一条 JS、其它继续」；不打断 JS。
+- 后台任务不提供「只停这一条」的终止入口（维持现状；整段停法只有重置实例）。用户停止只终止前台正在等待的那一条（见「停止与重置」）；已派发的宿主动作不撤回；接住一切错误并紧循环的脚本仍可烧 CPU 到实例销毁为止，与后台任务现状同界，不加额外防护。
 - 独立 CLI 不做侧边控制台。
 - 已打开的死亡 tab 不提供一键重建（关掉即可；下次 `Sandbox` 或新实例出现后再进）。

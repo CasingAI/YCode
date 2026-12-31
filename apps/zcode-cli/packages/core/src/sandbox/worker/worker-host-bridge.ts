@@ -12,6 +12,7 @@ import {
   sandboxSyncCapacityForOperation,
   SANDBOX_SYNC_HOST_CALL_TIMEOUT_MS,
 } from "../sync-bridge.js";
+import { currentSandboxEvalOwner } from "./eval-ownership.js";
 import type {
   SandboxHostCallOptions,
   SandboxHostOperation,
@@ -26,6 +27,7 @@ interface PendingHostCall {
   reject: (error: unknown) => void;
   settled: boolean;
   signalId?: number;
+  evalRequestId?: number;
 }
 
 export interface SandboxHostBridgePoster {
@@ -52,12 +54,17 @@ export class SandboxWorkerHostBridge {
       return Promise.reject(new SandboxHostError("sandbox_disposed", "沙盒实例已销毁"));
     }
     const requestId = this.nextRequestId++;
+    // 归属快照：bridge.call 总在 guest 执行（求值窗口或某条续体泵）中同步发起，
+    // 此刻的归属就是发起这条调用的 eval；按条终止靠它取消在飞调用。
+    // 图片通道显式传入的 evalRequestId 优先（emit 闭包自带归属）。
+    const evalRequestId = options.evalRequestId ?? currentSandboxEvalOwner();
     return new Promise<unknown>((resolve, reject) => {
       this.pending.set(requestId, {
         resolve,
         reject,
         settled: false,
         ...(options.signalId !== undefined ? { signalId: options.signalId } : {}),
+        ...(evalRequestId !== undefined ? { evalRequestId } : {}),
       });
       if (options.signalId !== undefined) {
         let requests = this.signalIndex.get(options.signalId);
@@ -74,9 +81,7 @@ export class SandboxWorkerHostBridge {
           requestId,
           op,
           args,
-          ...(options.evalRequestId === undefined
-            ? {}
-            : { evalRequestId: options.evalRequestId }),
+          ...(evalRequestId === undefined ? {} : { evalRequestId }),
         });
       } catch (error) {
         this.reject(requestId, sandboxHostErrorInfo(error));
@@ -164,6 +169,30 @@ export class SandboxWorkerHostBridge {
       this.settle(requestId, () =>
         pending.reject(
           new SandboxHostError("ABORT_ERR", "The operation was aborted", "AbortError"),
+        ),
+      );
+    }
+  }
+
+  /**
+   * 按条终止：拒绝归属该 eval 的全部在飞宿主调用，并逐条通知主线程取消端口
+   * 操作。拒绝的续体在各自结算泵里恢复本条归属，随即被中断钩子打断。
+   */
+  rejectForEval(evalRequestId: number): void {
+    for (const [requestId, pending] of this.pending) {
+      if (pending.settled || pending.evalRequestId !== evalRequestId) continue;
+      try {
+        this.poster.postMessage({
+          ...this.identity,
+          type: "host-abort",
+          requestId,
+        });
+      } catch {
+        // Worker 已销毁：本地结算仍然生效。
+      }
+      this.settle(requestId, () =>
+        pending.reject(
+          new SandboxHostError("sandbox_eval_cancelled", "沙盒求值已被终止", "Error"),
         ),
       );
     }

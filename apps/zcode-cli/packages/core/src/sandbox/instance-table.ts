@@ -309,9 +309,10 @@ export class SandboxInstanceTable implements SandboxPort {
   // -----------------------------------------------
   // 后台执行（阶段4）：显式后台 + 超时自动摘后台共用
   // -----------------------------------------------
-  // 语义对齐 Bash 的「摘走」而不是「杀掉」：启动即返回 ID，JS 在活实例里继续跑；
-  // TaskOutput 按 taskId 读窗口 console + return。停止从不打断 JS（见 stopBackgroundTask
-  // 的 local_sandbox 分支：cancel_not_supported，只能重置实例）。
+  // 超时到点语义对齐 Bash 的「摘走」而不是「杀掉」：启动即返回 ID，JS 在活实例
+  // 里继续跑；TaskOutput 按 taskId 读窗口 console + return。已转后台的任务没有
+  // 单条终止入口（stopBackgroundTask 的 local_sandbox 分支维持 cancel_not_supported，
+  // 想解脱只能重置实例）；用户停止只终止前台还在等待的那一条（stopBackgroundEval）。
 
   /** 启动一次后台 eval，返回 taskId（`sandbox_` 前缀，避免与 `exec_*` 混）。 */
   async startBackgroundEval(
@@ -326,6 +327,17 @@ export class SandboxInstanceTable implements SandboxPort {
     }
     // 后台执行不等待；任务由后台管理器结算，JS 继续运行且不受调用方取消影响。
     return { taskId: this.background.start(request, entry) };
+  }
+
+  /**
+   * 按条终止一条还在跑的后台 eval（用户停止前台求值专用）：中断该条 JS、取消
+   * 其在飞宿主调用、结算为取消并唤醒等待者。实例与同实例其他后台任务不受影响；
+   * 已显式转后台的任务不走这里（维持现状，没有单条终止入口）。
+   */
+  stopBackgroundEval(sessionId: SessionId, taskId: string): boolean {
+    const snapshot = this.background.get(taskId);
+    if (!snapshot || snapshot.sessionId !== sessionId) return false;
+    return this.background.stop(taskId);
   }
 
   /** 后台执行的快照（TaskOutput 投影与 lifecycleProvider 快照源的事实源）。 */

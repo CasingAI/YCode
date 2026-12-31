@@ -810,8 +810,9 @@ export class BackgroundTaskTracker {
 
     if (toolCall.name === "JSVM") {
       // 沙盒后台任务：快照与终态等待都来自实例表（进程单例），不走 executionPort。
-      // 停止从不打断 JS：cancellable 恒 false（TaskStop 走 cancel_not_supported，
-      // 见 stopBackgroundTask 的分派；想解脱只能重置实例）。
+      // 用户停止只终止前台还在等待的那一条（handler 走 stopBackgroundEval）；
+      // 已转后台的任务没有单条终止入口：cancellable 恒 false（TaskStop 走
+      // cancel_not_supported，见 stopBackgroundTask 的分派；想解脱只能重置实例）。
       return {
         getSnapshot: getSandboxBackgroundSnapshot,
         waitForTerminal: waitForSandboxBackgroundTerminal,

@@ -1,13 +1,20 @@
 // ============================================================
-// Sandbox 阶段4测试：后台 ID、TaskOutput 窗口 console、Stop 摘后台、
-// 重置旧 ID 失败、未完成后台挡回收
+// Sandbox 阶段4测试：后台 ID、TaskOutput 窗口 console、用户停止终止前台、
+// 超时摘后台、重置旧 ID 失败、未完成后台挡回收
 // ============================================================
 // 验收场景 8/9/10 的单测版：显式后台拿 ID；未完成只有 console 无 return；
-// filter 只返回命中行；Stop（abort 等待）后 JS 仍跑；重置后旧 ID 失败。
+// filter 只返回命中行；用户停止按条终止前台求值、到期仍摘后台；重置后旧 ID 失败。
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SandboxOutputSchema, type SessionId, type ToolExecutionContext } from "@zcode/contracts";
+import {
+  CoreErrorType,
+  SandboxOutputSchema,
+  isCoreError,
+  type HttpClientPort,
+  type SessionId,
+  type ToolExecutionContext,
+} from "@zcode/contracts";
 import {
   InMemoryRuntimeTaskRegistry,
   hasRunningBackgroundRuntimeTask,
@@ -15,7 +22,7 @@ import {
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import { stopBackgroundTask } from "../src/runtime/methods/background.js";
 import { SandboxBackgroundEvalManager } from "../src/sandbox/background-eval-manager.js";
-import type { SandboxInstance } from "../src/sandbox/instance.js";
+import { SandboxInstance } from "../src/sandbox/instance.js";
 import { getSandboxInstanceTable } from "../src/sandbox/session.js";
 import { executeWithTimeout, ToolDeadline } from "../src/tool/executor/timeout.js";
 import { sandboxToolEntry } from "../src/tool/handlers/sandbox.js";
@@ -61,9 +68,13 @@ test("后台快照保存失败仍唤醒终态 waiter", { timeout: 1_000 }, async
   const entry = {
     instance: {
       consoleRing: { watermark: () => 0 },
-      eval: async () => ({
-        alive: true,
-        result: { kind: "completed", returnText: "ok", consoleLines: [], consoleTruncated: false },
+      // 管理器经 startEval 启动（拿 requestId 供按条终止），桩同步给回终态。
+      startEval: () => ({
+        requestId: 1,
+        done: Promise.resolve({
+          alive: true,
+          result: { kind: "completed", returnText: "ok", consoleLines: [], consoleTruncated: false },
+        }),
       }),
       heapBytes: () => undefined,
     } as unknown as SandboxInstance,
@@ -204,31 +215,66 @@ test("consoleFilter 只返回命中行", async () => {
   }
 });
 
-test("前台 Stop（abort 等待）摘后台：JS 继续跑，console 仍进环", async () => {
+test("前台 Stop：该条求值被按条终止（死循环也停），实例与 LocalStorage 存活", { timeout: 15_000 }, async () => {
   const sessionId = freshSession("sess_sandbox_bg_stop");
   const controller = new AbortController();
   try {
-    // 前台调用 50ms 即 abort：摘的是等待，不是 JS。
+    // 先落一个 LocalStorage 标记：终止后再读，证明按条终止不伤实例状态。
+    const seeded = SandboxOutputSchema.parse(
+      await sandboxToolEntry.handler(
+        {
+          description: "落标记",
+          code: 'localStorage.setItem("stop-marker", "kept"); return "seeded";',
+          timeout: 30_000,
+        },
+        fakeContext(sessionId),
+      ),
+    );
+    assert.equal(seeded.status, "success");
+    // 前台死循环，150ms 后用户停止：终止的是这一条 JS，不再摘后台。
     const pending = sandboxToolEntry.handler(
       {
-        description: "停不下来的任务",
-        code: 'console.log("before-abort"); await new Promise((r) => setTimeout(r, 400)); console.log("after-abort"); return "late";',
+        description: "停得掉的任务",
+        code: 'console.log("before-abort"); while (true) {}',
         timeout: 60_000,
       },
       fakeContext(sessionId, controller.signal),
     );
-    setTimeout(() => controller.abort(), 50);
-    const output = SandboxOutputSchema.parse(await pending);
-    assert.equal(output.status, "backgrounded");
-    const taskId = output.backgroundTaskId as string;
-    // JS 继续：等终态后 after-abort 已进环，return 也结算。
+    setTimeout(() => controller.abort(), 150);
+    let caught: unknown;
+    let threw = false;
+    try {
+      await pending;
+    } catch (error) {
+      threw = true;
+      caught = error;
+    }
+    assert.ok(threw, "用户停止应以取消错误收尾，而非交回 backgrounded");
+    assert.ok(isCoreError(caught));
+    assert.equal(caught.type, CoreErrorType.ToolCancelled);
+    const context = caught.context as { code?: string; backgroundTaskId?: string };
+    assert.equal(context.code, "sandbox_eval_cancelled");
+    const taskId = context.backgroundTaskId as string;
+    assert.ok(taskId?.startsWith("sandbox_"));
+    // 该条结算为取消失败。终止可能落在求值尚未开跑（先停后跑）或已开跑两种
+    // 时序：取消语义不受影响，但「终止前的 console 是否进环」依赖时序，
+    // 确定性覆盖放在实例层用例（见下方「终止前的 console 保留」）。
     const settled = await getSandboxInstanceTable().waitForBackgroundEval(taskId);
-    assert.equal(settled?.status, "completed");
-    assert.equal(settled?.returnText, "late");
-    const window = getSandboxInstanceTable().readConsoleWindowForBackground(taskId, {});
-    const text = window.consoleLines.map((line) => line.text).join("\n");
-    assert.ok(text.includes("before-abort"));
-    assert.ok(text.includes("after-abort"));
+    assert.equal(settled?.status, "failed");
+    assert.equal(settled?.error?.code, "sandbox_eval_cancelled");
+    // 实例存活：LocalStorage 保留，后续求值照常完成。
+    const followUp = SandboxOutputSchema.parse(
+      await sandboxToolEntry.handler(
+        {
+          description: "终止后跟进",
+          code: 'return localStorage.getItem("stop-marker");',
+          timeout: 30_000,
+        },
+        fakeContext(sessionId),
+      ),
+    );
+    assert.equal(followUp.status, "success");
+    assert.equal(followUp.returnText, "kept");
   } finally {
     getSandboxInstanceTable().dispose(sessionId);
   }
@@ -307,12 +353,12 @@ test("未完成沙盒后台挡回收：running 计入，结算后不再挡", asy
   }
 });
 
-test("执行器级停止：executeWithTimeout + abort 仍交回 backgrounded（joinOnCancel）", async () => {
+test("执行器级停止：executeWithTimeout + abort 该条被终止并抛取消（用户停止≠到期）", async () => {
   const sessionId = freshSession("sess_sandbox_bg_exec_stop");
-  const registry = new InMemoryRuntimeTaskRegistry();
-  // 原因与修复依据：无 joinOnCancel 时执行器抢先 reject ToolCancelled，handler 交回的
-  // backgrounded 被丢弃（无后台 ID、无登记、无 residency 挡回收）。本用例走真实
-  // executeWithTimeout，断言 abort 后仍拿到 backgrounded + sandbox_ ID。
+  // 原因与修复依据：用户停止（无类型 reason）与执行器 deadline 到期（ToolTimeout
+  // reason）必须分流——前者按条终止并以取消收尾，后者仍摘后台（下一用例）。
+  // joinOnCancel 语义保留：执行器等 handler 自行落地再收尾，交回的是真实结果——
+  // 这里是取消错误而不是 backgrounded 输出。
   const executionAbortController = new AbortController();
   const deadline = new ToolDeadline(60_000);
   try {
@@ -329,38 +375,30 @@ test("执行器级停止：executeWithTimeout + abort 仍交回 backgrounded（j
       sandboxToolEntry,
     );
     setTimeout(() => executionAbortController.abort(), 50);
-    const output = SandboxOutputSchema.parse(await pending);
-    assert.equal(output.status, "backgrounded");
-    assert.ok(output.backgroundTaskId?.startsWith("sandbox_"));
-    const taskId = output.backgroundTaskId as string;
-    // 该输出即 call-runner 传给 trackBackgroundTask 的形状（status=backgrounded 触发登记）：
-    // 登记 running 后 residency 必须挡回收。
-    registry.register({
-      taskId,
-      agentId: taskId,
-      agentType: "local_sandbox",
-      description: "Sandbox background evaluation",
-      isBackgrounded: true,
-      startedAt: new Date(),
-      status: "running",
-      taskType: "local_sandbox",
-      type: "local_sandbox",
-    });
-    assert.equal(hasRunningBackgroundRuntimeTask(registry), true);
-    // JS 继续：等终态后 return 结算，console 两行都在。
+    let caught: unknown;
+    let threw = false;
+    try {
+      await pending;
+    } catch (error) {
+      threw = true;
+      caught = error;
+    }
+    assert.ok(threw, "用户停止应以取消错误收尾，而非交回 backgrounded");
+    assert.ok(isCoreError(caught));
+    assert.equal(caught.type, CoreErrorType.ToolCancelled);
+    const context = caught.context as { code?: string; backgroundTaskId?: string };
+    assert.equal(context.code, "sandbox_eval_cancelled");
+    // 该条已终止：结算为取消失败。先停后跑的时序下终止前 console 可能为空，
+    // 正向断言由实例层用例覆盖；这里只断言终止后的输出不再出现。
+    const taskId = context.backgroundTaskId as string;
+    assert.ok(taskId?.startsWith("sandbox_"));
     const settled = await getSandboxInstanceTable().waitForBackgroundEval(taskId);
-    assert.equal(settled?.status, "completed");
-    assert.equal(settled?.returnText, "exec-late");
+    assert.equal(settled?.status, "failed");
+    assert.equal(settled?.error?.code, "sandbox_eval_cancelled");
+    assert.equal(settled?.returnText, undefined);
     const window = getSandboxInstanceTable().readConsoleWindowForBackground(taskId, {});
     const text = window.consoleLines.map((line) => line.text).join("\n");
-    assert.ok(text.includes("exec-before-abort"));
-    assert.ok(text.includes("exec-after-abort"));
-    registry.update(taskId, (current) => ({
-      ...current,
-      status: "completed",
-      completedAt: new Date(),
-    }));
-    assert.equal(hasRunningBackgroundRuntimeTask(registry), false);
+    assert.ok(!text.includes("exec-after-abort"));
   } finally {
     deadline.clear();
     getSandboxInstanceTable().dispose(sessionId);
@@ -400,7 +438,91 @@ test("执行器级超时：墙钟 deadline 到期仍交回 backgrounded，而非
   }
 });
 
-test("停止沙盒后台被显式拒绝：不打断 JS，只能重置实例", async () => {
+test("前台终止时在飞宿主调用一并取消：不等返回、实例可继续", { timeout: 15_000 }, async () => {
+  const sessionId = freshSession("sess_sandbox_bg_host_cancel");
+  // 永不返回的 fetch 宿主端口：终止必须绕过它按取消结算，而不是等宿主回来。
+  let fetchDispatched = false;
+  const hangingPort: HttpClientPort = {
+    request: () => {
+      fetchDispatched = true;
+      return new Promise(() => {});
+    },
+  };
+  const instance = await SandboxInstance.create(
+    undefined,
+    undefined,
+    { sessionId, resolve: () => ({ sessionId, httpClientPort: hangingPort }) },
+  );
+  try {
+    const { requestId, done } = instance.startEval(
+      'const r = await fetch("http://127.0.0.1/slow"); return r.status;',
+      "model",
+    );
+    // 等 fetch 已派发为在飞宿主调用再终止，保证覆盖「在飞」分支。
+    const deadline = Date.now() + 2_000;
+    while (!fetchDispatched && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(fetchDispatched, "fetch 宿主调用未派发");
+    instance.cancelEval(requestId);
+    const outcome = await done;
+    assert.equal(outcome.alive, true);
+    assert.equal(outcome.result.kind, "failed");
+    if (outcome.result.kind === "failed") {
+      assert.equal(outcome.result.error.code, "sandbox_eval_cancelled");
+    }
+    // 实例存活：同一实例再跑一次求值照常完成。
+    const followUp = await instance.eval("return 1+1;");
+    assert.equal(followUp.result.kind, "completed");
+    if (followUp.result.kind === "completed") {
+      assert.equal(followUp.result.returnText, "2");
+    }
+  } finally {
+    instance.dispose();
+  }
+});
+
+test("终止前的 console 保留：等访客开跑再停，输出不丢、实例可继续", { timeout: 15_000 }, async () => {
+  const instance = await SandboxInstance.create();
+  try {
+    const { requestId, done } = instance.startEval(
+      'console.log("kept-before-stop"); await new Promise((r) => setTimeout(r, 30_000)); return "late";',
+      "model",
+    );
+    // 轮询主线程 console 镜像，等访客真正开跑再停（消除先停后跑的时序竞态）。
+    const deadline = Date.now() + 5_000;
+    let started = false;
+    while (Date.now() < deadline) {
+      const window = instance.readConsoleWindow({ fromSeq: 0 });
+      if (window.lines.some((line) => line.text.includes("kept-before-stop"))) {
+        started = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(started, "访客 console 未在时限内进环");
+    instance.cancelEval(requestId);
+    const outcome = await done;
+    assert.equal(outcome.alive, true);
+    assert.equal(outcome.result.kind, "failed");
+    if (outcome.result.kind === "failed") {
+      assert.equal(outcome.result.error.code, "sandbox_eval_cancelled");
+    }
+    // 终止前的输出保留在窗口里；被中断的 await 不会再醒来产出 return。
+    const window = instance.readConsoleWindow({ fromSeq: 0 });
+    assert.ok(window.lines.some((line) => line.text.includes("kept-before-stop")));
+    // 实例存活：后续求值照常完成。
+    const followUp = await instance.eval("return 1+1;");
+    assert.equal(followUp.result.kind, "completed");
+    if (followUp.result.kind === "completed") {
+      assert.equal(followUp.result.returnText, "2");
+    }
+  } finally {
+    instance.dispose();
+  }
+});
+
+test("停止沙盒后台被显式拒绝：后台无单条终止入口，只能重置实例", async () => {
   const registry = new InMemoryRuntimeTaskRegistry();
   const taskId = "sandbox_unit_stop_probe";
   registry.register({
@@ -424,8 +546,8 @@ test("停止沙盒后台被显式拒绝：不打断 JS，只能重置实例", as
   const result = await stopBackgroundTask.call(runtime, taskId, {});
   assert.equal(result.ok, false);
   if (result.ok) return;
-  // 原因与修复依据：沙盒后台没有「停这一条 JS」（spec「停止与重置」：停止从不打断
-  // 正在跑的 JS，可靠的整段停法只有销毁实例），显式分支钉死该不变量。
+  // 原因与修复依据：用户停止只终止前台还在等待的那一条；已转后台的任务没有
+  // 「停这一条」的入口（维持现状），可靠的整段停法只有重置实例。显式分支钉死该不变量。
   assert.equal(result.reason, "background_task_cancel_not_supported");
   assert.equal(result.type, "local_sandbox");
 });

@@ -41,6 +41,7 @@ import { resolveSandboxWorkerAssets } from "./worker-assets.js";
 import {
   isSandboxWorkerOutboundMessage,
   matchesSandboxWorkerIdentity,
+  SANDBOX_CANCEL_SLOT_COUNT,
   type SandboxWorkerIdentity,
   type SandboxWorkerInitData,
   type SandboxWorkerInboundMessage,
@@ -127,6 +128,15 @@ export class SandboxInstance {
     number,
     Extract<SandboxWorkerOutboundMessage, { type: "eval-result" }>
   >();
+  /**
+   * 在飞异步宿主调用的 eval 归属（宿主调用 id → eval requestId）；按条终止时
+   * 据此直接中止端口操作，不等 Worker 回程（Worker 忙时消息要排队）。
+   */
+  private readonly hostCallOwners = new Map<number, number>();
+  /** 按条终止旗标（与 Worker 共享）：槽 0 版本号 + 16 个 requestId 槽。 */
+  private readonly cancelFlags: SharedArrayBuffer;
+  private cancelVersion = 0;
+  private cancelSlot = 0;
   private nextRequestId = 1;
   private disposed = false;
   private workerDead = false;
@@ -138,6 +148,7 @@ export class SandboxInstance {
   private constructor(
     worker: SandboxWorkerPort,
     identity: SandboxWorkerIdentity,
+    cancelFlags: SharedArrayBuffer,
     localStorageSnapshot: SandboxLocalStorageSnapshot | undefined,
     fsLookup: SandboxFsHostLookup,
     fetchLookup: SandboxFetchHostLookup,
@@ -146,6 +157,7 @@ export class SandboxInstance {
   ) {
     this.worker = worker;
     this.identity = identity;
+    this.cancelFlags = cancelFlags;
     this.workerId = identity.workerId;
     this.generation = identity.generation;
     this.localStorage = new SandboxLocalStorage(localStorageSnapshot);
@@ -199,15 +211,19 @@ export class SandboxInstance {
       generation: options.generation ?? 1,
       sessionId: String(sessionId),
     };
+    // 每实例独立旗标：主线程与 Worker 共享同一块，测试注入的 workerFactory 也一样。
+    const cancelFlags = new SharedArrayBuffer((1 + SANDBOX_CANCEL_SLOT_COUNT) * 4);
     const init: SandboxWorkerInitData = {
       ...identity,
       wasmPath: assets.wasmPath,
+      cancelFlags,
       ...(localStorageSnapshot === undefined ? {} : { localStorageSnapshot }),
     };
     const worker = (options.workerFactory ?? defaultSandboxWorkerFactory)(assets.workerUrl, init);
     const instance = new SandboxInstance(
       worker,
       identity,
+      cancelFlags,
       localStorageSnapshot,
       fsHost?.resolve ?? noFsLookup,
       fetchHost?.resolve ?? noFetchLookup,
@@ -227,59 +243,38 @@ export class SandboxInstance {
     return this.disposed;
   }
 
-  async eval(code: string): Promise<SandboxInstanceEvalOutcome> {
-    return this.runEval(code, "model");
+  eval(code: string): Promise<SandboxInstanceEvalOutcome> {
+    return this.startEval(code, "model").done;
   }
 
   /**
    * 控制台用户 eval（DevTools 语义）：表达式优先、SyntaxError 才回退语句。
    * 回退发生在 Worker 内（有 VM 与 rewrite），主线程只拿最终 outcome。
    */
-  async evalUser(code: string): Promise<SandboxInstanceEvalOutcome> {
-    return this.runEval(code, "user");
+  evalUser(code: string): Promise<SandboxInstanceEvalOutcome> {
+    return this.startEval(code, "user").done;
   }
 
-  /** 读 console 窗口（后台 TaskOutput 与控制台投影共用，读主线程镜像）。 */
-  readConsoleWindow(input: { filter?: string; fromSeq?: number; limit?: number } = {}): {
-    lines: SandboxConsoleLine[];
-    truncated: boolean;
-  } {
-    return this.consoleRing.window(input);
-  }
-
-  /** 立即销毁：terminate Worker，不等待其响应；在途 eval 按失败结算。 */
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.dispatcher.dispose();
-    this.phoneHost?.dispose();
-    this.imageBuffers.clear();
-    this.imagePending.clear();
-    this.deferredEvalResults.clear();
-    this.settleAllPending({
-      kind: "failed",
-      error: { code: "sandbox_disposed", message: "沙盒实例已销毁" },
-      consoleLines: [],
-      consoleTruncated: false,
-    });
-    try {
-      // 不等待 Worker 响应：CPU 死循环下也能立即完成；terminate 失败视为已退出。
-      void Promise.resolve(this.worker.terminate()).catch(() => undefined);
-    } catch {
-      // 已退出/已终止：幂等。
-    }
-  }
-
-  private async runEval(code: string, mode: "model" | "user"): Promise<SandboxInstanceEvalOutcome> {
+  /**
+   * 启动一次求值并暴露 requestId 与取消入口：后台管理器据此按条终止
+   * （用户停止前台求值），实例与其余求值不受影响。
+   */
+  startEval(
+    code: string,
+    mode: "model" | "user",
+  ): { requestId: number; done: Promise<SandboxInstanceEvalOutcome> } {
     if (this.disposed || this.workerDead) {
       return {
-        alive: false,
-        result: {
-          kind: "failed",
-          error: { code: "sandbox_disposed", message: "沙盒实例已销毁" },
-          consoleLines: [],
-          consoleTruncated: false,
-        },
+        requestId: 0,
+        done: Promise.resolve({
+          alive: false,
+          result: {
+            kind: "failed",
+            error: { code: "sandbox_disposed", message: "沙盒实例已销毁" },
+            consoleLines: [],
+            consoleTruncated: false,
+          },
+        }),
       };
     }
     const requestId = this.nextRequestId++;
@@ -291,7 +286,7 @@ export class SandboxInstance {
     } catch {
       cwd = undefined;
     }
-    return new Promise<SandboxInstanceEvalOutcome>((resolve) => {
+    const done = new Promise<SandboxInstanceEvalOutcome>((resolve) => {
       this.pending.set(requestId, { fromSeq, resolve });
       try {
         this.post({
@@ -308,6 +303,75 @@ export class SandboxInstance {
         resolve(this.failedOutcome(error, fromSeq));
       }
     });
+    return { requestId, done };
+  }
+
+  /**
+   * 按条终止一条求值（用户停止前台求值）：写共享旗标让 Worker 的中断钩子
+   * 打断正在执行的该条 JS（evalCode 同步窗口阻塞线程、消息进不了事件循环，
+   * 跨线程取消只能走共享内存）；发 eval-cancel 做本地清理；直接中止该条在飞
+   * 的宿主调用并按取消结算。实例、LocalStorage 与其他求值不受影响。
+   */
+  cancelEval(requestId: number): void {
+    if (this.disposed || requestId <= 0) return;
+    const pending = this.pending.get(requestId);
+    if (!pending) return;
+    const flags = new Int32Array(this.cancelFlags);
+    // 单写者（每实例只有主线程写）；槽位轮转，requestId 永不复用，旧槽无副作用。
+    this.cancelSlot = (this.cancelSlot % SANDBOX_CANCEL_SLOT_COUNT) + 1;
+    Atomics.store(flags, this.cancelSlot, requestId);
+    this.cancelVersion += 1;
+    Atomics.store(flags, 0, this.cancelVersion);
+    this.post({ ...this.identity, type: "eval-cancel", requestId });
+    for (const [callId, owner] of this.hostCallOwners) {
+      if (owner !== requestId) continue;
+      this.hostCallOwners.delete(callId);
+      this.dispatcher.abort(callId);
+    }
+    this.imageBuffers.delete(requestId);
+    this.imagePending.delete(requestId);
+    this.deferredEvalResults.delete(requestId);
+    this.pending.delete(requestId);
+    pending.resolve({
+      alive: true,
+      result: {
+        kind: "failed",
+        error: { code: "sandbox_eval_cancelled", message: "沙盒求值已被用户终止" },
+        ...this.consoleRing.evalWindow({ fromSeq: pending.fromSeq }),
+      },
+    });
+  }
+
+  /** 读 console 窗口（后台 TaskOutput 与控制台投影共用，读主线程镜像）。 */
+  readConsoleWindow(input: { filter?: string; fromSeq?: number; limit?: number } = {}): {
+    lines: SandboxConsoleLine[];
+    truncated: boolean;
+  } {
+    return this.consoleRing.window(input);
+  }
+
+  /** 立即销毁：terminate Worker，不等待其响应；在途 eval 按失败结算。 */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.dispatcher.dispose();
+    this.hostCallOwners.clear();
+    this.phoneHost?.dispose();
+    this.imageBuffers.clear();
+    this.imagePending.clear();
+    this.deferredEvalResults.clear();
+    this.settleAllPending({
+      kind: "failed",
+      error: { code: "sandbox_disposed", message: "沙盒实例已销毁" },
+      consoleLines: [],
+      consoleTruncated: false,
+    });
+    try {
+      // 不等待 Worker 响应：CPU 死循环下也能立即完成；terminate 失败视为已退出。
+      void Promise.resolve(this.worker.terminate()).catch(() => undefined);
+    } catch {
+      // 已退出/已终止：幂等。
+    }
   }
 
   private attachWorker(): void {
@@ -461,8 +525,13 @@ export class SandboxInstance {
     const sync = message.sync;
     const imageEvalRequestId = message.op === "image.emit" ? message.evalRequestId : undefined;
     if (imageEvalRequestId !== undefined) this.beginImageCall(imageEvalRequestId);
+    // 异步在飞调用记 eval 归属，按条终止时直接中止端口操作；同步调用不走这里。
+    if (sync === undefined && message.evalRequestId !== undefined) {
+      this.hostCallOwners.set(requestId, message.evalRequestId);
+    }
     void this.dispatcher.call(requestId, message.op, message.args, Boolean(sync)).then(
       (outcome) => {
+        this.hostCallOwners.delete(requestId);
         if (imageEvalRequestId !== undefined) {
           this.finishImageCall(imageEvalRequestId, outcome);
         }
@@ -482,6 +551,7 @@ export class SandboxInstance {
         }
       },
       (error: unknown) => {
+        this.hostCallOwners.delete(requestId);
         // dispatcher 内部已归一错误；这里兜底，保证同步请求恰好结算一次。
         const info =
           error instanceof Error

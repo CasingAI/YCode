@@ -8,6 +8,7 @@ import {
   sandboxHostErrorInfo,
   type HostArg,
 } from "./host-args.js";
+import { currentSandboxEvalOwner, withSandboxEvalOwnership } from "./worker/eval-ownership.js";
 
 export type { HostArg } from "./host-args.js";
 
@@ -57,6 +58,9 @@ export function hostAsyncFunction(
   run: (args: HostArg[]) => Promise<JSValueHandle>,
 ): JSValueHandle {
   return vm.newFunction(name, (...args) => {
+    // 归属快照：宿主调用总在 guest 执行中同步发起，此刻归属就是发起这条
+    // 调用的 eval。结算泵按它恢复归属再排空续体，中断检查才能命中目标 eval。
+    const owner = currentSandboxEvalOwner();
     const deferred = vm.newPromise();
     let snapshot: HostArg[];
     try {
@@ -68,27 +72,36 @@ export function hostAsyncFunction(
     void run(snapshot).then(
       (value) => {
         try {
-          deferred.resolve(value);
-          if (!isCachedSingleton(vm, value)) value.dispose();
-          vm.executePendingJobs();
+          withSandboxEvalOwnership(owner, () => {
+            deferred.resolve(value);
+            if (!isCachedSingleton(vm, value)) value.dispose();
+            vm.executePendingJobs();
+          });
         } catch {
           // VM 已销毁：这次结算作废。
         }
       },
       (error) => {
-        rejectDeferred(vm, deferred, error);
+        rejectDeferred(vm, deferred, error, owner);
       },
     );
     return deferred.handle;
   });
 }
 
-function rejectDeferred(vm: QuickJS, deferred: ReturnType<QuickJS["newPromise"]>, error: unknown): void {
+function rejectDeferred(
+  vm: QuickJS,
+  deferred: ReturnType<QuickJS["newPromise"]>,
+  error: unknown,
+  owner: number | undefined = currentSandboxEvalOwner(),
+): void {
   try {
     const guest = toGuestError(vm, error);
-    deferred.reject(guest);
-    guest.dispose();
-    vm.executePendingJobs();
+    withSandboxEvalOwnership(owner, () => {
+      deferred.reject(guest);
+      guest.dispose();
+      vm.executePendingJobs();
+    });
   } catch {
     // VM 已销毁。
   }

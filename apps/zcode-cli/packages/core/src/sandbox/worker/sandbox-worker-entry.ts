@@ -57,6 +57,8 @@ const runtime = new SandboxWorkerRuntime(
     localStorage: (change) => post({ ...identity, type: "local-storage", change }),
   },
   init.localStorageSnapshot,
+  // 按条终止旗标：evalCode 同步窗口阻塞本线程时消息进不来，跨线程取消走这块共享内存。
+  init.cancelFlags,
 );
 
 port.on("message", (message: unknown) => {
@@ -85,6 +87,9 @@ port.on("message", (message: unknown) => {
       return;
     case "host-abort":
       bridge.handleAbort(message.requestId);
+      return;
+    case "eval-cancel":
+      runtime.cancelEval(message.requestId);
       return;
   }
 });

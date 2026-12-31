@@ -22,6 +22,14 @@ interface BackgroundEvalEntry {
   executions: SandboxExecutionRow[];
 }
 
+/** 在飞后台任务的取消句柄：按条终止（用户停止前台求值）用。 */
+interface RunningEvalHandle {
+  sessionId: SessionId;
+  entry: BackgroundEvalEntry;
+  instance: SandboxInstance;
+  requestId: number;
+}
+
 interface BackgroundEvalManagerDeps {
   getEntry(sessionId: SessionId): BackgroundEvalEntry | undefined;
   appendExecution(entry: BackgroundEvalEntry, code: string): void;
@@ -31,6 +39,7 @@ interface BackgroundEvalManagerDeps {
 
 export class SandboxBackgroundEvalManager {
   private readonly tables: SandboxBackgroundTables = createSandboxBackgroundTables();
+  private readonly running = new Map<string, RunningEvalHandle>();
 
   constructor(private readonly deps: BackgroundEvalManagerDeps) {}
 
@@ -41,10 +50,21 @@ export class SandboxBackgroundEvalManager {
       fromSeq: entry.instance.consoleRing.watermark(),
       isFirstResultOnNewInstance: entry.fresh,
     });
-    void entry.instance.eval(request.code).then(
-      (outcome) => this.finish(request.sessionId, taskId, entry, outcome),
-      (error) =>
-        this.finish(request.sessionId, taskId, entry, {
+    const { requestId, done } = entry.instance.startEval(request.code, "model");
+    this.running.set(taskId, {
+      sessionId: request.sessionId,
+      entry,
+      instance: entry.instance,
+      requestId,
+    });
+    void done.then(
+      (outcome) => {
+        this.running.delete(taskId);
+        return this.finish(request.sessionId, taskId, entry, outcome);
+      },
+      (error) => {
+        this.running.delete(taskId);
+        return this.finish(request.sessionId, taskId, entry, {
           alive: true,
           result: {
             kind: "failed",
@@ -55,9 +75,29 @@ export class SandboxBackgroundEvalManager {
             consoleLines: [],
             consoleTruncated: false,
           },
-        }),
+        });
+      },
     );
     return taskId;
+  }
+
+  /**
+   * 按条终止一条在跑的后台求值（用户停止前台求值）：中断该条 JS、取消其在飞
+   * 宿主调用、立即按取消结算并唤醒等待者。实例、LocalStorage 与其他后台任务
+   * 不受影响。返回是否真的终止了一条 running 任务（已结算返回 false）。
+   */
+  stop(taskId: string): boolean {
+    const handle = this.running.get(taskId);
+    if (!handle) return false;
+    this.running.delete(taskId);
+    handle.instance.cancelEval(handle.requestId);
+    settleSandboxBackgroundEval(this.tables, taskId, {
+      kind: "failed",
+      error: { code: "sandbox_eval_cancelled", message: "沙盒求值已被用户终止" },
+    });
+    const settled = this.get(taskId);
+    if (settled) notifySandboxBackgroundWaiters(this.tables, taskId, settled);
+    return true;
   }
 
   get(taskId: string): SandboxBackgroundEvalSnapshot | undefined {
@@ -92,7 +132,9 @@ export class SandboxBackgroundEvalManager {
     entry: BackgroundEvalEntry,
     outcome: { alive: boolean; result: SandboxEvalResult },
   ): Promise<void> {
-    if (!this.get(taskId)) return;
+    // 状态守卫：按条终止已把任务结算为取消，Worker 的迟到结算不得覆盖终态。
+    const current = this.get(taskId);
+    if (!current || current.status !== "running") return;
     const isCurrentEntry = this.deps.getEntry(sessionId) === entry;
     if (!isCurrentEntry) {
       settleSandboxBackgroundEval(this.tables, taskId, {

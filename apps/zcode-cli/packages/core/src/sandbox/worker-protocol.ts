@@ -27,7 +27,16 @@ export interface SandboxWorkerInitData extends SandboxWorkerIdentity {
   wasmPath: string;
   /** 磁盘灌回的最后有序快照；缺席即空世界。 */
   localStorageSnapshot?: Record<string, string>;
+  /**
+   * 按条终止旗标（见 SANDBOX_CANCEL_SLOT_COUNT）：主线程 cancelEval 同步写入，
+   * Worker 的中断钩子直接读取——evalCode 同步窗口阻塞本线程、消息进不了事件
+   * 循环，跨线程取消只能走共享内存。
+   */
+  cancelFlags?: SharedArrayBuffer;
 }
+
+/** 按条终止旗标布局：槽 0 为版本号，槽 1..N 各存一个被终止的 eval requestId。 */
+export const SANDBOX_CANCEL_SLOT_COUNT = 16;
 
 export interface SandboxHostCallOptions {
   /** guest AbortController 的内部 id；abort 时由 Worker 取消对应在飞请求。 */
@@ -50,6 +59,8 @@ export interface SandboxHostCaller {
   callSync(op: SandboxHostOperation, args: HostArg[]): unknown;
   /** guest AbortController.abort()：取消该 signalId 名下所有在飞请求。 */
   abortSignal?(signalId: number): void;
+  /** 按条终止：拒绝归属该 eval 的全部在飞宿主调用，并通知主线程取消端口操作。 */
+  rejectForEval?(evalRequestId: number): void;
 }
 
 export type SandboxHostOperation =
@@ -144,10 +155,17 @@ export interface SandboxHostAbortMessage extends SandboxWorkerIdentity {
   requestId: number;
 }
 
+/** 按条终止一条 eval（用户停止前台求值）；Worker 侧中断该条 JS 并取消其在飞宿主调用。 */
+export interface SandboxEvalCancelMessage extends SandboxWorkerIdentity {
+  type: "eval-cancel";
+  requestId: number;
+}
+
 export type SandboxWorkerInboundMessage =
   | SandboxEvalRequestMessage
   | SandboxHostResultMessage
-  | SandboxHostAbortMessage;
+  | SandboxHostAbortMessage
+  | SandboxEvalCancelMessage;
 
 export interface SandboxWorkerReadyMessage extends SandboxWorkerIdentity {
   type: "ready";
@@ -281,5 +299,6 @@ export function isSandboxWorkerInboundMessage(
   }
   if (message.type === "host-result") return typeof message.requestId === "number";
   if (message.type === "host-abort") return typeof message.requestId === "number";
+  if (message.type === "eval-cancel") return typeof message.requestId === "number";
   return false;
 }
