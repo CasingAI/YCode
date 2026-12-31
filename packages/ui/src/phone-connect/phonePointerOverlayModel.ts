@@ -2,11 +2,12 @@
  * AI 指针覆盖层的纯展示逻辑：坐标换算与时序规划（无 React 依赖，可独立测试）。
  *
  * 坐标锚点是手机原始显示分辨率（`status.display`，兜底流分辨率），与 AI 截图、
- * 触控映射同一基准；换算结果是覆盖层内的 CSS 坐标，只影响绘制，不回流触控链路。
+ * 触控映射同一基准。覆盖层状态只存手机坐标，渲染时按当前画布/容器尺寸换算成
+ * 百分比定位（left/top），画布随窗口或面板变化时位置自动跟随，不冻结像素值。
  * 见 docs/specs/phone-connect-mirror-plugin.md「指针与注入动作的实时广播」。
  */
 
-/** 画面适配模式：cover = object-cover 居中裁剪，contain = 完整画面矩形（当前界面统一使用 contain）。 */
+/** 画面适配模式：cover = object-cover 居中裁剪（侧边栏），contain = 完整画面矩形（对话框 canvas）。 */
 export type PhonePointerFitMode = "cover" | "contain";
 
 /**
@@ -40,6 +41,40 @@ export function mapPhonePointToRect(
   const offsetX = (rect.width - phone.width * scale) / 2;
   const offsetY = (rect.height - phone.height * scale) / 2;
   return { x: offsetX + x * scale, y: offsetY + y * scale };
+}
+
+/** 覆盖层几何：容器矩形与画面参照矩形（框在容器里的相对偏移）。 */
+export interface PhonePointerOverlayGeometry {
+  container: { width: number; height: number };
+  /**
+   * 画面参照矩形。cover 模式传容器自身（offset 为 0）；
+   * contain 模式传画布矩形（offset 为画布相对容器左上角的距离）。
+   */
+  target: { width: number; height: number; offsetX: number; offsetY: number };
+}
+
+/**
+ * 手机显示坐标 → 覆盖层容器内的百分比坐标（left/top，0–100 为容器内，
+ * cover 裁剪区可能略超出而被 overflow-hidden 裁掉）。
+ *
+ * 百分比相对容器，而不是冻结的像素值：画布/容器尺寸变化后同一手机坐标
+ * 仍然落在画面里的同一点上。
+ */
+export function phonePointToOverlayPercent(
+  x: number,
+  y: number,
+  phone: { width: number; height: number },
+  geometry: PhonePointerOverlayGeometry,
+  mode: PhonePointerFitMode,
+): { left: number; top: number } | null {
+  const container = geometry.container;
+  if (container.width <= 0 || container.height <= 0) return null;
+  const point = mapPhonePointToRect(x, y, phone, geometry.target, mode);
+  if (point === null) return null;
+  return {
+    left: ((geometry.target.offsetX + point.x) / container.width) * 100,
+    top: ((geometry.target.offsetY + point.y) / container.height) * 100,
+  };
 }
 
 /**

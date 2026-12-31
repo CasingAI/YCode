@@ -191,7 +191,7 @@ sequenceDiagram
   - `{"type":"input","kind":"tap|long-press|swipe|text|key|nav","x"?,"y"?,"x1"?,"y1"?,"x2"?,"y2"?,"ms"?,"client":<id>,"mono_ms":<u64>}` —— 每条通过校验的 `input` 动作一条，**在注入开始前**发出（滑动/长按注入同步耗时最长 2 秒，先发事件预览才能即时反馈）；tap/long-press 带 `x,y`，swipe 带 `x1,y1,x2,y2,ms`，text/key/nav 不带坐标字段（事件不携带文本内容与键值，避免把用户输入内容广播到预览链路）。
 - 事件经 `StreamShared` 的有界队列（容量 64，满丢最旧）分发给所有 stream watcher，以视频帧同款信封 `kind=4` 写出（见 [`phone-connect-video-channel.md`](./phone-connect-video-channel.md)）；写入失败与视频帧一致按断开处理。事件是瞬时广播：不重放（新连接/重连从未来事件开始），投屏会话结束/`mirror-stop` 清流状态时一并清空队列。注入路径只做一次入队 + 唤醒，不加重控制主循环的同步耗时。
 - 桌面 Host watcher 解析 kind=4（严格校验，损坏忽略），经 `IPhoneConnectService.onPointerEvent` RPC 事件下发给渲染进程；远端浏览器经远控 RPC 事件透传同样收到（不走视频压缩通道，也不进 HTTP 拉流/WebRTC 视频数据通道）。
-- UI 覆盖层只在 `controlOwner` 为 `sandbox-<sessionId>`（AI 持控制权）时渲染：指针画成与截图一致的 macOS 风格箭头，`input` 事件同时驱动光标位置与点击反馈（`clickPointer` 编排不先 `pointer-move`，点击事件自身必须移动光标）；swipe 从起点动画到终点（时长取动作 `ms`，夹取 80–300ms）并在起终点播放反馈；坐标以 `status.display`（手机原始显示分辨率）为基准换算到画面 CSS 坐标，桌面/Web 两端同构。桌面用户自己注入（`desktop-host`）不画——用户有真实光标。
+- UI 覆盖层只在 `controlOwner` 为 `sandbox-<sessionId>`（AI 持控制权）时渲染：指针画成与截图一致的 macOS 风格箭头，`input` 事件同时驱动光标位置与点击反馈（`clickPointer` 编排不先 `pointer-move`，点击事件自身必须移动光标）；swipe 从起点动画到终点（时长取动作 `ms`，夹取 80–300ms）并在起终点播放反馈；坐标以 `status.display`（手机原始显示分辨率）为基准，覆盖层状态只保存手机坐标，渲染时按画布/容器**当前**矩形的尺寸换算成百分比（left/top）定位，并由尺寸监听在窗口或面板拉伸时立即重算——指针始终贴在画面里的同一手机位置，不冻结事件发生时的像素值；侧边栏按 cover（居中裁剪）参照容器、手机互联面板按 contain 参照画布矩形及相对容器偏移；桌面/Web 两端同构。桌面用户自己注入（`desktop-host`）不画——用户有真实光标。
 
 ### 设备哈希与最近应用
 
@@ -239,7 +239,7 @@ sequenceDiagram
 8. 记住设备与重启恢复：mDNS 发现过或显式连接成功过的手机写入记忆（按 did 去重、上限 32、损坏文件忽略坏条目、原子写盘、不存密钥/token）；daemon 重启且手机熄屏不广播 mDNS 时，`devices` 仍返回该手机且 `discovered=false, online=true`，不误报离线，也不发送唤醒数据。显式连接成功记录 `last_connected_ms`，mDNS 发现/元数据变化不改动它，重启后保留；从未连接成功过的手机该字段为 `null`。
 9. 在线状态与显式唤醒：`devices`/`status`/预览轮询和后台探测不唤醒、不改变手机亮灭；探测或显式连接确认配套端口不可达后 `online=false`（`status=offline`），恢复可达自动回到 `online=true`；`mirror-start` 命中实时 mDNS 不唤醒，命中记忆但未广播时发送签名 `WAKE` 成功后再建立投屏；他人持有租约返回 `busy` 且不唤醒；记忆设备不可达返回 `device offline: <target>`，唤醒被拒返回 `wake failed: <原因>`，既未发现也无记忆才返回 `device not found: <target>`。
 10. 端到端同步：桌面设备列表显示「熄屏待机」「已离线」状态且离线行禁用、待机行点击可连接唤醒；沙盒 `devices()` 与技能说明同步 `status`、唤醒行为与 `lastConnectedMs`；配套 APK 的 `WAKE` 握手、签名校验与旧版兼容路径有测试覆盖；列表轮询和后台探测期间真机保持熄屏。
-11. 指针与注入广播：`pointer-move` 成功后与每条通过校验的 `input` 动作（注入开始前）各产生一条事件，watcher 以 `kind=4` 帧收到与本节格式一致的 JSON；队列有界（满丢最旧）、不重放、`mirror-stop`/会话结束清空；Host 严格解析后经 `onPointerEvent` 透传，损坏帧静默忽略；UI 只在 `controlOwner` 为 `sandbox-*` 时渲染覆盖层，桌面用户自注入（`desktop-host`）不画；真机上预览能看到 AI 指针移动与点击/滑动反馈（依赖真机项）。
+11. 指针与注入广播：`pointer-move` 成功后与每条通过校验的 `input` 动作（注入开始前）各产生一条事件，watcher 以 `kind=4` 帧收到与本节格式一致的 JSON；队列有界（满丢最旧）、不重放、`mirror-stop`/会话结束清空；Host 严格解析后经 `onPointerEvent` 透传，损坏帧静默忽略；UI 只在 `controlOwner` 为 `sandbox-*` 时渲染覆盖层，桌面用户自注入（`desktop-host`）不画；覆盖层存储手机坐标、按当前画布/容器尺寸百分比定位，窗口或面板尺寸变化后指针仍落在画面的对应位置（不偏离）；真机上预览能看到 AI 指针移动与点击/滑动反馈（依赖真机项）。
 
 ## YCode 集成（M3）
 
