@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -14,6 +15,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toolbar;
 
 /** 主页与各子页共用的深色样式与基础控件构建工具。 */
 final class Ui {
@@ -42,41 +44,47 @@ final class Ui {
     return bg;
   }
 
-  /** 子页通用骨架：深色背景 ScrollView + 纵向内容容器（含返回栏之前的内边距）。 */
-  static LinearLayout pageContent(Activity activity, String title) {
+  /**
+   * 子页通用骨架：标准 Toolbar（固定顶部、带系统返回箭头与标题）+ 下方深色 ScrollView 内容容器。
+   * 返回箭头调用 activity.finish()，与系统返回键行为一致。
+   */
+  static LinearLayout pageContent(final Activity activity, String title) {
+    LinearLayout frame = new LinearLayout(activity);
+    frame.setOrientation(LinearLayout.VERTICAL);
+    frame.setBackgroundColor(BG);
+
+    Toolbar toolbar = new Toolbar(activity);
+    toolbar.setTitle(title);
+    toolbar.setTitleTextColor(TEXT);
+    toolbar.setBackgroundColor(BG);
+    toolbar.setElevation(0);
+    TypedValue indicator = new TypedValue();
+    if (activity.getTheme().resolveAttribute(android.R.attr.homeAsUpIndicator, indicator, true)
+        && indicator.resourceId != 0) {
+      toolbar.setNavigationIcon(indicator.resourceId);
+    }
+    toolbar.setNavigationOnClickListener(new View.OnClickListener() {
+      @Override public void onClick(View v) { activity.finish(); }
+    });
+    frame.addView(toolbar, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, dp(activity, 56)));
+
+    View divider = new View(activity);
+    divider.setBackgroundColor(CARD_STROKE);
+    frame.addView(divider, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, dp(activity, 1)));
+
     ScrollView scroll = new ScrollView(activity);
     scroll.setBackgroundColor(BG);
     scroll.setFillViewport(true);
     LinearLayout root = new LinearLayout(activity);
     root.setOrientation(LinearLayout.VERTICAL);
-    root.setPadding(dp(activity, 18), dp(activity, 20), dp(activity, 18), dp(activity, 28));
+    root.setPadding(dp(activity, 18), dp(activity, 16), dp(activity, 18), dp(activity, 28));
     scroll.addView(root);
-    activity.setContentView(scroll);
-    root.addView(backBar(activity, title));
+    frame.addView(scroll, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+    activity.setContentView(frame);
     return root;
-  }
-
-  /** 子页顶部返回栏：左侧「‹ 返回」点击结束当前页面，右侧是页面标题。 */
-  static LinearLayout backBar(final Activity activity, String title) {
-    LinearLayout bar = new LinearLayout(activity);
-    bar.setOrientation(LinearLayout.HORIZONTAL);
-    bar.setGravity(Gravity.CENTER_VERTICAL);
-    TextView back = new TextView(activity);
-    back.setText("‹ 返回");
-    back.setTextColor(ACCENT);
-    back.setTextSize(16);
-    back.setPadding(0, dp(activity, 6), dp(activity, 14), dp(activity, 6));
-    back.setOnClickListener(new View.OnClickListener() {
-      @Override public void onClick(View v) { activity.finish(); }
-    });
-    bar.addView(back);
-    TextView heading = new TextView(activity);
-    heading.setText(title);
-    heading.setTextColor(TEXT);
-    heading.setTextSize(20);
-    heading.setTypeface(Typeface.DEFAULT_BOLD);
-    bar.addView(heading);
-    return bar;
   }
 
   static LinearLayout card(Context context) {
