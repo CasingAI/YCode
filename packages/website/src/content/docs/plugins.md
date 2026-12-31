@@ -30,7 +30,7 @@
 
 - 客户端「设置 → 插件管理」提供已安装 / 发现两个页签；市场可以来自 GitHub 仓库、Git URL、本地目录或文件。
 - 官方市场（`zcode-plugins-official`）随应用内置。
-- 启停状态存于用户配置 `~/.zcode/cli/config.json` 的 `plugins` 下；内置插件可以禁用但不可卸载。
+- 启停状态存于用户配置 `~/.ycode/cli/config.json` 的 `plugins` 下；内置插件可以禁用但不可卸载。
 
 CLI 等价操作：
 
@@ -69,5 +69,5 @@ my-plugin/
 
 ## 数据与默认状态
 
-- 安装的插件代码在 `~/.zcode/cli/plugins/cache/`，持久数据在 `data/<plugin-id>/`——MCP 服务器的运行时产物应写数据目录，不要写回插件源码目录。
+- 安装的插件代码在 `~/.ycode/cli/plugins/cache/`，持久数据在 `data/<plugin-id>/`——MCP 服务器的运行时产物应写数据目录，不要写回插件源码目录。
 - 仓库内置的官方插件有各自的默认启停：Document Skills、Skill Creator、Plugin Creator、Image Search、ZCode Guide 默认启用；Browser Use、Computer Use 等重运行时插件默认关闭，需要你显式开启（见[常见问题](/docs/faq)）。

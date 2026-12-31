@@ -12,6 +12,7 @@ import type {
   SkillSyncImportResult,
   SkillSyncRemoteStatusResult,
 } from "@zcode/shared";
+import { SKILL_ROOT_DIRECTORIES } from "@zcode/shared";
 import type { ISkillSyncService } from "./skillSync.js";
 import { createSkillSyncArchive, extractSkillSyncArchive } from "./skillSyncArchive.js";
 import { normalizeSkillSyncRelativePath, resolveSkillSyncPathWithin } from "./skillSyncPath.js";
@@ -36,7 +37,7 @@ export function createSkillSyncService(options?: { maxArchiveBytes?: number }): 
       };
     },
     async listRemoteUserSkillStatuses(params): Promise<SkillSyncRemoteStatusResult> {
-      const root = getUserZcodeSkillRoot();
+      const root = getUserSkillWriteRoot();
       const existingSkillPathByName = await collectUserSkillDirectoryPathByName();
       // skill sync service 会通过 RPC 暴露给 renderer / remote 客户端；
       // directoryName 不能只信 UI 候选，必须在服务端限制为 skills 根内的安全相对路径。
@@ -108,7 +109,7 @@ export function createSkillSyncService(options?: { maxArchiveBytes?: number }): 
       };
     },
     async checkRemoteUserSkillWriteAccess() {
-      return checkRemoteSyncDirectoryWriteAccess(getUserZcodeSkillRoot());
+      return checkRemoteSyncDirectoryWriteAccess(getUserSkillWriteRoot());
     },
     async importSkillsArchive(params): Promise<SkillSyncImportResult> {
       if (params.overwrite) {
@@ -130,39 +131,44 @@ function resolveUserHomeDir(): string {
   return process.env.HOME?.trim() || process.env.USERPROFILE?.trim() || homedir();
 }
 
-function getUserZcodeSkillRoot(): string {
-  // 用户级技能同步源随 YCode 私有根；~/.zcode/skills 归官方 ZCode。
-  return join(resolveUserHomeDir(), ".ycode", "skills");
+function getUserSkillRoots(): string[] {
+  const home = resolveUserHomeDir();
+  // 用户级发现与桌面/CLI 一致：`.ycode` > `.zcode` > `.agents`，旧根只读兼容。
+  return SKILL_ROOT_DIRECTORIES.map((directoryName) => join(home, directoryName, "skills"));
 }
 
-function getUserAgentsSkillRoot(): string {
-  return join(resolveUserHomeDir(), ".agents", "skills");
+function getUserSkillWriteRoot(): string {
+  // 自动写入（同步导入、写权限探测）固定落 YCode 原生根；不写旧兼容目录。
+  return join(resolveUserHomeDir(), SKILL_ROOT_DIRECTORIES[0], "skills");
 }
 
 async function collectUserSkillCandidates(): Promise<SkillSyncCandidate[]> {
   const seenSkillRealpaths = new Set<string>();
-  const userZcodeSkillRoot = getUserZcodeSkillRoot();
-  const rawZcodeCandidates = await collectUserSkillCandidatesInRoot(userZcodeSkillRoot);
-  const zcodeDirectoryNames = await collectCoveredSkillDirectoryNamesInRoot(userZcodeSkillRoot);
-  const zcodeSkillNameKeys = new Set(
-    rawZcodeCandidates.map((candidate) => normalizeSkillNameKey(candidate.name)),
-  );
-  const zcodeCandidates = await dedupeCandidatesByCanonicalSkillPath(
-    rawZcodeCandidates,
-    seenSkillRealpaths,
-  );
-  const agentsCandidates = await dedupeCandidatesByCanonicalSkillPath(
-    (await collectUserSkillCandidatesInRoot(getUserAgentsSkillRoot())).filter(
-      (candidate) =>
-        !zcodeDirectoryNames.has(candidate.directoryName) &&
-        !zcodeSkillNameKeys.has(normalizeSkillNameKey(candidate.name)),
-    ),
-    seenSkillRealpaths,
-  );
+  const coveredDirectoryNames = new Set<string>();
+  const coveredSkillNameKeys = new Set<string>();
+  const candidates: SkillSyncCandidate[] = [];
 
-  return [...zcodeCandidates, ...agentsCandidates].sort((left, right) =>
-    left.directoryName.localeCompare(right.directoryName),
-  );
+  // 高优先级根已出现的目录名/技能名会在低优先级根隐藏，只展示实际生效的那一份。
+  for (const root of getUserSkillRoots()) {
+    const rawCandidates = await collectUserSkillCandidatesInRoot(root);
+    const visibleCandidates = await dedupeCandidatesByCanonicalSkillPath(
+      rawCandidates.filter(
+        (candidate) =>
+          !coveredDirectoryNames.has(candidate.directoryName) &&
+          !coveredSkillNameKeys.has(normalizeSkillNameKey(candidate.name)),
+      ),
+      seenSkillRealpaths,
+    );
+    candidates.push(...visibleCandidates);
+    for (const directoryName of await collectCoveredSkillDirectoryNamesInRoot(root)) {
+      coveredDirectoryNames.add(directoryName);
+    }
+    for (const candidate of rawCandidates) {
+      coveredSkillNameKeys.add(normalizeSkillNameKey(candidate.name));
+    }
+  }
+
+  return candidates.sort((left, right) => left.directoryName.localeCompare(right.directoryName));
 }
 
 async function dedupeCandidatesByCanonicalSkillPath(
@@ -379,11 +385,13 @@ async function collectSkillDirectoryPathByName(root: string): Promise<Map<string
 }
 
 async function collectUserSkillDirectoryPathByName(): Promise<Map<string, string>> {
-  const result = await collectSkillDirectoryPathByName(getUserZcodeSkillRoot());
-  const agentsSkillPathByName = await collectSkillDirectoryPathByName(getUserAgentsSkillRoot());
-  for (const [nameKey, directoryPath] of agentsSkillPathByName) {
-    if (!result.has(nameKey)) {
-      result.set(nameKey, directoryPath);
+  const result = new Map<string, string>();
+  for (const root of getUserSkillRoots()) {
+    const pathByName = await collectSkillDirectoryPathByName(root);
+    for (const [nameKey, directoryPath] of pathByName) {
+      if (!result.has(nameKey)) {
+        result.set(nameKey, directoryPath);
+      }
     }
   }
   return result;
@@ -393,7 +401,7 @@ async function importArchive(
   archive: Uint8Array,
   maxArchiveBytes: number,
 ): Promise<SkillSyncImportResult> {
-  const targetRoot = getUserZcodeSkillRoot();
+  const targetRoot = getUserSkillWriteRoot();
   await mkdir(targetRoot, { recursive: true });
   const tempRoot = join(targetRoot, `.sync-tmp-${randomUUID()}`);
   await mkdir(tempRoot, { recursive: true });
@@ -404,8 +412,8 @@ async function importArchive(
       maxExtractedBytes: maxArchiveBytes,
     });
     const extractedSkillDirectories = await collectExtractedSkillDirectories(tempRoot);
-    // 远端 SkillsService 会同时读取用户级 .zcode/skills 和 .agents/skills。
-    // 同名 skill 已在兼容目录存在时也必须跳过，避免同步后在 .zcode 下生成重复来源。
+    // 用户级技能按 .ycode → .zcode → .agents 发现并同名遮蔽。
+    // 同名 skill 已在任一兼容目录存在时也必须跳过，避免在 .ycode 下生成重复来源。
     const existingSkillPathByName = await collectUserSkillDirectoryPathByName();
     const results: SkillSyncImportResult["results"] = [];
     for (const extracted of extractedSkillDirectories) {

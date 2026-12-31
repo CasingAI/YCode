@@ -6,7 +6,7 @@ MCP（Model Context Protocol）把外部工具与数据源接入 Agent：数据�
 
 MCP 服务器配置在主 JSON 配置里：
 
-- 用户级：`~/.zcode/cli/config.json` → `mcp.servers`（回退 `~/.agents/mcp.json` → 顶层 `mcpServers`）。
+- 用户级：`~/.ycode/cli/config.json` → `mcp.servers`。
 - 工作区级：`<repo>/.zcode/config.json` → `mcp.servers`（回退 `<repo>/.agents/mcp.json`）。
 - 插件也可以携带 MCP 配置（清单的 `mcpServers` 或 `.mcp.json`）。
 - CLI 不会自动发现游离的独立 `mcp.json` 文件——必须通过上述配置或插件声明。

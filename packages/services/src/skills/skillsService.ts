@@ -25,7 +25,7 @@ import type {
   SkillsListResult,
   SkillsCapability,
 } from "@zcode/shared";
-import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
+import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS, SKILL_ROOT_DIRECTORIES } from "@zcode/shared";
 import {
   isInsideOfficialZCodeDataDir,
   officialZCodeDataDirConflictError,
@@ -81,19 +81,26 @@ interface SkillsServiceOptions {
   isDesktopRuntime?: boolean;
 }
 
-/** ZCode Agent 工作区级技能目录。 */
-function getWorkspaceZcodeSkillRoot(workspacePath: string): string {
-  return join(workspacePath, ".zcode", "skills");
+/** 工作区级技能根，按 `.ycode` > `.zcode` > `.agents` 优先级排列。 */
+function getWorkspaceSkillRoots(workspacePath: string): string[] {
+  return SKILL_ROOT_DIRECTORIES.map((directoryName) =>
+    join(workspacePath, directoryName, "skills"),
+  );
 }
 
-/** 兼容目录: workspace 级 `.agents/skills`, 仅在同层 `.zcode/skills` 没读到技能时 fallback。 */
-function getWorkspaceAgentsSkillRoot(workspacePath: string): string {
-  return join(workspacePath, ".agents", "skills");
+/** 用户级技能根，与工作区级对称按 `.ycode` > `.zcode` > `.agents` 排列。 */
+function getUserSkillRoots(): string[] {
+  const home = resolveUserHomeDir();
+  return SKILL_ROOT_DIRECTORIES.map((directoryName) => join(home, directoryName, "skills"));
 }
 
-/** YCode 用户级技能目录（私有根 ~/.ycode/skills）。 */
-function getUserZcodeSkillRoot(): string {
-  return join(resolveUserHomeDir(), ".ycode", "skills");
+/** 复制/导入的通用写入目录固定使用 YCode 原生根 `.ycode/skills`。 */
+function getWorkspaceCommonSkillRoot(workspacePath: string): string {
+  return join(workspacePath, SKILL_ROOT_DIRECTORIES[0], "skills");
+}
+
+function getUserCommonSkillRoot(): string {
+  return join(resolveUserHomeDir(), SKILL_ROOT_DIRECTORIES[0], "skills");
 }
 
 function normalizeSkillNameKey(name: string): string {
@@ -102,8 +109,8 @@ function normalizeSkillNameKey(name: string): string {
 
 /**
  * 从 workspacePath 向上走到 worktree 根（含 .git 标记），把每一层的
- * `.zcode/skills` 与 `.agents/skills` 都收集起来。
- * 对齐 apps/zcode-cli/packages/adapters/src/skills/roots.ts:60-72。
+ * `.ycode/skills`、`.zcode/skills`、`.agents/skills` 都收集起来。
+ * 对齐 apps/zcode-cli/packages/adapters/src/skills/roots.ts。
  * 找不到 .git 时退回 workspacePath 自身。
  */
 async function resolveAncestorWorkspaceRoots(workspacePath: string): Promise<string[]> {
@@ -123,11 +130,9 @@ async function resolveAncestorWorkspaceRoots(workspacePath: string): Promise<str
   }
   const roots: string[] = [];
   for (const dir of baseDirectories) {
-    // Agent runtime 会合并扫描两个 workspace skill 根。UI 之前把 `.agents`
-    // 当成 `.zcode` 的 fallback，导致同层 `.zcode` 只要有一个技能，`/`、`$` 和设置页
-    // 就会整根漏掉 `.agents` 技能，形成“模型可执行但 UI 无法引用”的发现语义分裂。
-    roots.push(getWorkspaceZcodeSkillRoot(dir));
-    roots.push(getWorkspaceAgentsSkillRoot(dir));
+    // Agent runtime 与 UI 共用三根合并扫描；不能把旧目录当成原生目录的 fallback，
+    // 否则同层已有原生技能时整个旧根会被漏掉，造成模型可执行但 UI 无法发现。
+    roots.push(...getWorkspaceSkillRoots(dir));
   }
   return roots;
 }
@@ -852,17 +857,17 @@ async function discoverSkills(params: {
   includeUserSkills: boolean;
   provider: ZCodeProvider;
 }): Promise<DiscoverResult> {
-  const workspaceRoots = dedupeRoots(await resolveAncestorWorkspaceRoots(params.workspacePath));
-  const roots: SkillRootDescriptor[] = workspaceRoots.map((rootPath) => ({
-    scope: "workspace" as const,
-    rootPath,
-  }));
+  // 优先级顺序：用户级三根 → 工作区每层三根（近层优先）→ 插件技能。
+  // 同名技能只激活发现顺序最靠前的一份，见 docs/specs/skill-directory-priority.md。
+  const roots: SkillRootDescriptor[] = [];
   if (params.includeUserSkills) {
-    // 用户级只扫 YCode 私有根；~/.agents/skills 归官方/外部工具，不再作为默认来源。
-    roots.push({
-      scope: "user" as const,
-      rootPath: getUserZcodeSkillRoot(),
-    });
+    for (const rootPath of dedupeRoots(getUserSkillRoots())) {
+      roots.push({ scope: "user" as const, rootPath });
+    }
+  }
+  const workspaceRoots = dedupeRoots(await resolveAncestorWorkspaceRoots(params.workspacePath));
+  for (const rootPath of workspaceRoots) {
+    roots.push({ scope: "workspace" as const, rootPath });
   }
   roots.push(...(await resolvePluginSkillRootDescriptors()));
 
@@ -965,14 +970,9 @@ async function discoverSkills(params: {
     }
   }
 
-  skills.sort((left, right) => {
-    const byName = left.name.localeCompare(right.name);
-    if (byName !== 0) {
-      return byName;
-    }
-    const byScope = left.scope.localeCompare(right.scope);
-    return byScope !== 0 ? byScope : left.path.localeCompare(right.path);
-  });
+  // 只按名称排序并依赖稳定排序保留同名的发现顺序（高优先级在前）；
+  // 不能再按 scope/path 打破同名顺序，否则用户级遮蔽工作区、`.ycode` 遮蔽兼容根会失效。
+  skills.sort((left, right) => left.name.localeCompare(right.name));
 
   return { skills, diagnostics };
 }
@@ -1089,9 +1089,16 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         workspaceIdentity: params.workspaceIdentity,
         provider: params.provider,
       });
-      const activatedSkills = skills.filter(
-        (skill) => skill.enabled && mentionedSkillNames.has(skill.name),
-      );
+      // 同名技能按发现优先级只取首个，避免多份同名内容同时注入上下文。
+      const activatedSkills: SkillSummary[] = [];
+      const activatedNameKeys = new Set<string>();
+      for (const skill of skills) {
+        if (!skill.enabled || !mentionedSkillNames.has(skill.name)) continue;
+        const nameKey = normalizeSkillNameKey(skill.name);
+        if (activatedNameKeys.has(nameKey)) continue;
+        activatedNameKeys.add(nameKey);
+        activatedSkills.push(skill);
+      }
       if (activatedSkills.length === 0) {
         return { prompt: params.prompt, activatedSkillNames: [] };
       }
@@ -1125,11 +1132,11 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         throw new Error(`Skill not found: ${params.skillId}`);
       }
       const sourceDir = dirname(skill.path);
-      // 通用目录根据 skill 原 scope 确定 user 还是 workspace 级
+      // 通用目录根据 skill 原 scope 确定 user 还是 workspace 级，写入统一落 `.ycode`
       const commonRoot =
         skill.scope === "workspace"
-          ? getWorkspaceZcodeSkillRoot(params.workspacePath)
-          : getUserZcodeSkillRoot();
+          ? getWorkspaceCommonSkillRoot(params.workspacePath)
+          : getUserCommonSkillRoot();
       const targetDir = join(commonRoot, basename(sourceDir));
       // 不覆盖已有目录
       if (await exists(targetDir)) {
@@ -1154,8 +1161,8 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
         throw new Error(`Skill not found: ${params.skillId}`);
       }
       const normalizedPath = skill.path.replaceAll("\\", "/").toLowerCase();
-      const userCommonRoot = getUserZcodeSkillRoot().replaceAll("\\", "/").toLowerCase();
-      const workspaceCommonRoot = getWorkspaceZcodeSkillRoot(params.workspacePath)
+      const userCommonRoot = getUserCommonSkillRoot().replaceAll("\\", "/").toLowerCase();
+      const workspaceCommonRoot = getWorkspaceCommonSkillRoot(params.workspacePath)
         .replaceAll("\\", "/")
         .toLowerCase();
       const inUserCommon = normalizedPath.includes(`${userCommonRoot}/`);
@@ -1199,9 +1206,9 @@ export function createSkillsService(options?: SkillsServiceOptions): ISkillsServ
       }
 
       // 安全护栏：删除是 `rm -rf` 目录的破坏性操作，仅允许命中受控技能根。
-      // 收集工作区各层级（沿 worktree 向上）的 .zcode/skills 与 .agents/skills，外加用户级根。
+      // 收集工作区各层级（沿 worktree 向上）与用户级的三根（.ycode/.zcode/.agents）。
       const allowedRootCandidates = await resolveAncestorWorkspaceRoots(params.workspacePath);
-      allowedRootCandidates.push(getUserZcodeSkillRoot());
+      allowedRootCandidates.push(...getUserSkillRoots());
 
       // 用 realpath 后的父目录与 realpath 后的根比较：父目录必须落在（或等于）某个受控根内。
       // 两侧都 realpath，`/tmp`→`/private/tmp` 这类系统软链会在两侧抵消，不会误判越界。

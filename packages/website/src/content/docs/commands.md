@@ -29,7 +29,7 @@ argument-hint: [关注点]
 
 ## 放在哪里
 
-发现顺序与[技能](/docs/skills)一致：显式配置根 → 用户 `~/.zcode/commands/` → 用户 `~/.agents/commands/` → 工作区 `.zcode/commands/`（逐级向上）→ 工作区 `.agents/commands/` → 已启用插件。
+发现顺序：显式配置根 → 用户 `~/.ycode/commands/` → 工作区每一级（从当前目录到仓库根）的 `.zcode/commands/`、`.agents/commands/` → 已启用插件。用户级只读取 `~/.ycode/commands/`；与技能不同，旧 `~/.zcode/commands/`、`~/.agents/commands/` 不作为用户级来源。
 
 ## 重名规则
 

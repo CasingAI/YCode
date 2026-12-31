@@ -41,7 +41,9 @@
   重新登录/重建遥测标识属预期。
 - CLI 存储根默认值改为 `~/.ycode`：CLI 配置、技能、命令、MCP、hooks、插件存储、
   工作流、日志、调试、执行输出、worktree、agent 记忆随存储根落在 `.ycode`；用户级
-  技能/命令根只扫描 `~/.ycode`，不再读取 `~/.zcode` 与 `~/.agents`。
+  命令根只扫描 `~/.ycode`，不再读取 `~/.zcode` 与 `~/.agents`。技能是唯一只读兼容
+  例外：按 `.ycode` > `.zcode` > `.agents` 发现并同名遮蔽，自动写入只落 `.ycode`，
+  见 [skill-directory-priority.md](skill-directory-priority.md)。
 - 任务索引库与默认工作区随数据根私有化，口径见
   [desktop-database-channel-sharing.md](desktop-database-channel-sharing.md)。
 

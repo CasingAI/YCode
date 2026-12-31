@@ -25,8 +25,10 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
 3. **CLI 存储根默认私有。** CLI `storage.dir` 默认从 `~/.zcode` 改为 `~/.ycode`；
    CLI 配置 `config.json`、技能、命令、MCP、hooks、插件存储、工作流、日志、调试、
    执行输出、邮箱、hook 信任、agent 记忆、worktree 全部随存储根落在 `.ycode`。
-   用户级技能/命令根只扫描 `<home>/.ycode/skills|commands`，不再扫描
-   `~/.zcode` 与 `~/.agents`（工作区级 `.zcode`、`.agents` 目录属于项目协议，保持不变）。
+   用户级命令根只扫描 `<home>/.ycode/commands`，不再扫描 `~/.zcode` 与 `~/.agents`。
+   技能发现是唯一只读兼容例外：用户级与工作区级都按 `.ycode` > `.zcode` > `.agents`
+   扫描，同名技能取发现顺序最靠前的一份，自动写入、同步导入与复制只落
+   `.ycode/skills`（详见 [skill-directory-priority.md](skill-directory-priority.md)）。
    全局工作流根固定 `<home>/.ycode/workflows`，保存与按名解析同根；`~/.zcode/workflows`
    不再作为查找候选。
 4. **任务索引库与默认工作区私有。** 任务索引库固定在
@@ -51,7 +53,10 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
 ## 不读取、不迁移官方数据
 
 - 不自动读取、复制、删除真实 `~/.zcode` 下除聊天库外的任何文件；`~/.agents`、
-  `~/.claude` 同样不作为 Y Code 用户级配置的默认来源。用户明确发起的导入功能
+  `~/.claude` 同样不作为 Y Code 用户级配置的默认来源。例外是技能发现：可只读扫描
+  `~/.ycode/skills`、`~/.zcode/skills`、`~/.agents/skills`，按
+  [skill-directory-priority.md](skill-directory-priority.md) 的优先级遮蔽，且不在
+  `.ycode` 以外新增或修改文件。用户明确发起的导入功能
   （Claude 会话导入、外部 agent 设置同步、MCP legacy 导入）保持原有行为。
 - 升级后首次启动可能需要重新登录（凭据）、重新安装扩展（插件）、重建遥测设备标识，
   属预期行为，在发布说明中列明。
@@ -78,9 +83,10 @@ Y Code 与官方 ZCode 安装在同一台机器上时，双方互不读写对方
 
 ## 验收
 
-1. 临时目录模拟双产品：官方侧预置 skills、config.json、凭据、插件、任务索引等
-   可识别数据，Y Code 启动与运行对官方目录的访问仅限聊天库文件；官方文件零修改、
-   内容不被读取进 Y Code 行为（同名不同内容技能只出现 Y Code 私有侧）。
+1. 临时目录模拟双产品：官方侧预置 config.json、凭据、插件、任务索引等可识别数据，
+   Y Code 启动与运行对官方目录的访问仅限聊天库文件与只读技能发现；官方文件零修改。
+   技能方面按 `skill-directory-priority.md` 验收：同名时只激活 `.ycode` 私有侧，
+   无同名时兼容目录技能可被发现，但不得写入兼容目录。
 2. 反向：Y Code 修改设置、安装/卸载扩展、登出、清理缓存后官方目录文件不变。
 3. 官方目录损坏或被清空（聊天库除外）不影响 Y Code 启动与功能；共享聊天库损坏时
    显式报错。

@@ -21,6 +21,7 @@ import type {
   SettingsSyncSourceRootSummary,
   SettingsSyncTaskImportResult,
 } from "@zcode/shared";
+import { SKILL_ROOT_DIRECTORIES } from "@zcode/shared";
 import {
   copyFile,
   cp,
@@ -421,14 +422,15 @@ function resolveUserHomeDir(): string {
   return envHome && envHome.length > 0 ? envHome : homedir();
 }
 
-function getWorkspaceZcodeSkillRoot(workspacePath: string): string {
-  return join(workspacePath, ".zcode", "skills");
+function getWorkspaceSkillTargetRoot(workspacePath: string): string {
+  // 外部技能导入统一写 YCode 原生根；`.zcode`/`.agents` 技能根只读兼容，
+  // 不在此处生成新来源（docs/specs/skill-directory-priority.md）。
+  return join(workspacePath, SKILL_ROOT_DIRECTORIES[0], "skills");
 }
 
-function getUserZcodeSkillRoot(): string {
-  // 用户级同步源随 YCode 私有根；~/.zcode/skills 归官方，不作为默认来源
-  // （docs/specs/ycode-official-data-isolation.md）。
-  return join(resolveUserHomeDir(), ".ycode", "skills");
+function getUserSkillTargetRoot(): string {
+  // 用户级同步目标固定 `~/.ycode/skills`，与技能发现优先级一致。
+  return join(resolveUserHomeDir(), SKILL_ROOT_DIRECTORIES[0], "skills");
 }
 
 function getWorkspaceZcodeCommandRoot(workspacePath: string): string {
@@ -470,9 +472,9 @@ function resolveTargetRootForScope(
   workspacePath: string | undefined,
 ): string | null {
   if (targetScope === "global") {
-    return getUserZcodeSkillRoot();
+    return getUserSkillTargetRoot();
   }
-  return workspacePath ? getWorkspaceZcodeSkillRoot(workspacePath) : null;
+  return workspacePath ? getWorkspaceSkillTargetRoot(workspacePath) : null;
 }
 
 function resolveCandidateTargetRoot(
@@ -481,9 +483,9 @@ function resolveCandidateTargetRoot(
 ): string | null {
   return sourceScope === "workspace"
     ? workspacePath
-      ? getWorkspaceZcodeSkillRoot(workspacePath)
+      ? getWorkspaceSkillTargetRoot(workspacePath)
       : null
-    : getUserZcodeSkillRoot();
+    : getUserSkillTargetRoot();
 }
 
 function resolveCommandTargetRootForScope(

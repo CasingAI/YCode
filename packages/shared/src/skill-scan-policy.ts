@@ -12,6 +12,13 @@
 export const SKILL_FILE_NAME = "SKILL.md";
 
 /**
+ * 用户级与工作区级技能根目录名，按优先级从高到低排列。
+ * `.ycode` 是 YCode 原生写入目标；`.zcode`、`.agents` 只做只读兼容发现，
+ * 同名技能取发现顺序最靠前的一份。详见 docs/specs/skill-directory-priority.md。
+ */
+export const SKILL_ROOT_DIRECTORIES = [".ycode", ".zcode", ".agents"] as const;
+
+/**
  * 递归扫描技能目录时直接跳过的子目录名。
  *
  * 只跳过 `.` 开头目录是不够的：
@@ -43,7 +50,7 @@ export const SKILL_SCAN_EXCLUDED_DIRECTORY_NAMES: ReadonlySet<string> = new Set(
 export const MAX_SKILL_SCAN_DEPTH = 8;
 
 /**
- * 技能目录（含 ~/.zcode/skills 等）下默认不进入以 . 开头的子目录，
+ * 技能目录（含 ~/.ycode/skills 等）下默认不进入以 . 开头的子目录，
  * 避免 .agents/.cursor 等 vendored 副本与软链镜像重复列出；
  * 同时跳过 node_modules 等内容目录。
  */

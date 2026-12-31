@@ -18,7 +18,7 @@ Hooks 让你在会话生命周期的关键节点执行自己的脚本：会话�
 
 ## 配置位置与启用条件
 
-- **配置文件 Hooks**：用户配置 `~/.zcode/cli/config.json` 或工作区 `.zcode/config.json` 的顶层 `hooks` 键，形如 `hooks.events.<Event>`。**默认关闭**，必须设置 `hooks.enabled: true` 才会运行。
+- **配置文件 Hooks**：用户配置 `~/.ycode/cli/config.json` 或工作区 `.zcode/config.json` 的顶层 `hooks` 键，形如 `hooks.events.<Event>`。**默认关闭**，必须设置 `hooks.enabled: true` 才会运行。
 - **插件 Hooks**：插件目录的 `hooks/hooks.json`（或清单的 `hooks` 字段），追加在配置 Hooks 之后；只要有插件贡献 Hook，Hook runner 自动启用。
 - 工作区级配置 Hooks 没有额外的信任门：`enabled: true` 即运行，请只在工作区配置里放你审过的脚本。
 
