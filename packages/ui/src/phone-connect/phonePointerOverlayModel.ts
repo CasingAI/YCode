@@ -6,7 +6,7 @@
  * 见 docs/specs/phone-connect-mirror-plugin.md「指针与注入动作的实时广播」。
  */
 
-/** 画面适配模式：cover = object-cover 居中裁剪（侧边栏容器），contain = 完整画面矩形（对话框 canvas）。 */
+/** 画面适配模式：cover = object-cover 居中裁剪，contain = 完整画面矩形（当前界面统一使用 contain）。 */
 export type PhonePointerFitMode = "cover" | "contain";
 
 /**

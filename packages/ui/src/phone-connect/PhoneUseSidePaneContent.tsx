@@ -41,20 +41,20 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
-      {/* 画面充满预览区：保持手机画面比例缩放，放不下的部分居中裁掉，不留黑边；overflow-hidden 让圆角裁齐满幅画面。 */}
+      {/* 画面完整显示在预览区内：保持手机画面比例等比缩放，不裁切画面，放不满的区域留黑边；overflow-hidden 让圆角裁齐容器。 */}
       <div className="relative min-h-40 flex-1 overflow-hidden rounded-xl border border-border bg-black/80">
         <canvas
           ref={canvasRef}
           data-testid="phone-use-screen"
-          className="pointer-events-none h-full w-full object-cover touch-none select-none"
+          className="pointer-events-none h-full w-full object-contain touch-none select-none"
         />
-        {/* AI 的虚拟指针与点击/滑动反馈：画面是 object-cover 居中裁剪，坐标按 cover 换算。 */}
+        {/* AI 的虚拟指针与点击/滑动反馈：画面按 object-contain 完整居中显示，坐标按 contain 换算。 */}
         <PhonePointerOverlay
           service={service}
           enabled={sandboxOwned}
           phoneWidth={status.display?.width ?? stream?.width}
           phoneHeight={status.display?.height ?? stream?.height}
-          mode="cover"
+          mode="contain"
         />
         {decodeError ? (
           <div
