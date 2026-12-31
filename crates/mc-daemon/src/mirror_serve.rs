@@ -2919,6 +2919,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
     accept_stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&control_path);
     let _ = std::fs::remove_file(&stream_path);
+    let _ = std::fs::remove_file(pid_file_path(&control_path));
     Ok(())
 }
 
@@ -3088,9 +3089,15 @@ fn handle_command(
             }
         }
         MirrorCommand::LeaseRelease => {
-            match control.lock().expect("control mutex").release(client, now) {
+            // 修复自死锁：原先把 `match control.lock()...release()` 作为 match
+            // 临时值，MutexGuard 生命周期覆盖整个 match，Ok 分支再调用
+            // restore_stream_config_if_needed 会重入同一 std::sync::Mutex；
+            // 主循环线程永久持锁，随后所有 status/devices 等命令全部卡死。
+            // 先用 let 绑定让锁在本语句结束即释放，再进入分支做后续恢复。
+            let released = control.lock().expect("control mutex").release(client, now);
+            match released {
                 Ok(()) => {
-                    // 释放即离开租约：码率覆盖随控制权一并失效。
+                    // 锁已释放；恢复码率若需要会重新获取 control 锁。
                     restore_stream_config_if_needed(control, session);
                     json!({"ok": true})
                 }
@@ -3831,6 +3838,18 @@ fn dispatch_action(controller: &MirrorController, action: &InputAction) -> Resul
     }
 }
 
+/// daemon 运行期 PID 文件：确认控制面卡死后，宿主据此校验进程名并终止
+/// 卡死的 mcl 实例再重新拉起。与 control/stream 端点同目录，正常退出时清理。
+fn pid_file_path(control_path: &Path) -> PathBuf {
+    control_path.with_file_name("mirror-serve.pid")
+}
+
+fn write_pid_file(control_path: &Path) -> Result<(), String> {
+    let path = pid_file_path(control_path);
+    std::fs::write(&path, format!("{}\n", std::process::id()))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
 /// Binds the control endpoint and spawns the accept loop. On Windows the
 /// transport is loopback TCP with a token line first; on Unix it is a plain
 /// line protocol over a filesystem socket.
@@ -3871,6 +3890,7 @@ fn bind_control(
     let token = generate_token();
     std::fs::write(path, json!({"port": port, "token": token}).to_string())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    write_pid_file(path)?;
     let (tx, rx) = mpsc::channel();
     let accept_stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&accept_stop);
@@ -3936,6 +3956,7 @@ fn bind_control(
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)
         .map_err(|error| format!("cannot bind {}: {error}", path.display()))?;
+    write_pid_file(path)?;
     let (tx, rx) = mpsc::channel();
     let accept_stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&accept_stop);
@@ -4684,6 +4705,93 @@ mod tests {
         let status = fast.status_reply(Some("ai"), 1_300);
         assert_eq!(status["control"]["client"], "ai");
         assert_eq!(status["released"], Value::Null);
+    }
+
+    #[test]
+    fn lease_release_command_returns_without_deadlocking() {
+        // 回归：LeaseRelease 曾在 match 临时 MutexGuard 覆盖的 arm 内再次
+        // 获取 control 锁恢复码率，导致主循环自死锁、status/devices 全部超时。
+        let shared = Arc::new(StreamShared::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let control = Arc::new(Mutex::new(ControlState::default()));
+        control
+            .lock()
+            .expect("control mutex")
+            .acquire(Some("sandbox-test"), 1_000)
+            .unwrap();
+        let devices = DeviceRegistry::new(dir.path().join("known-devices.json"));
+        let fast = FastControl {
+            status: Arc::new(Mutex::new(None)),
+            state_seq: Arc::new(AtomicU64::new(0)),
+            shared: Arc::clone(&shared),
+            control: Arc::clone(&control),
+            locked: Arc::new(AtomicBool::new(false)),
+            session_alive: Arc::new(AtomicBool::new(false)),
+            devices: Arc::clone(&devices),
+        };
+        let worker_control = Arc::clone(&control);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let session = Arc::new(Mutex::new(None));
+            let locked = Arc::new(AtomicBool::new(false));
+            let stop = AtomicBool::new(false);
+            let phone_ip = Arc::new(Mutex::new(None));
+            let reply = handle_command(
+                MirrorRequest {
+                    client: Some("sandbox-test".to_owned()),
+                    command: MirrorCommand::LeaseRelease,
+                },
+                &fast,
+                &session,
+                None,
+                &shared,
+                &worker_control,
+                &locked,
+                &stop,
+                &|_peer, _client| json!({"ok": false, "error": "unused"}),
+                &devices,
+                &phone_ip,
+            );
+            let _ = tx.send(reply);
+        });
+        let reply = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lease-release 不得自死锁");
+        assert_eq!(reply, json!({"ok": true}));
+        worker.join().expect("worker thread");
+        assert_eq!(
+            control.lock().expect("control mutex").owner_info(monotonic_ms()),
+            None
+        );
+    }
+
+    #[test]
+    fn bind_control_writes_pid_file_for_stuck_daemon_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let control_path = dir.path().join(if cfg!(windows) {
+            "control.json"
+        } else {
+            "control.sock"
+        });
+        let devices = DeviceRegistry::new(dir.path().join("known-devices.json"));
+        let fast = FastControl {
+            status: Arc::new(Mutex::new(None)),
+            state_seq: Arc::new(AtomicU64::new(0)),
+            shared: Arc::new(StreamShared::new()),
+            control: Arc::new(Mutex::new(ControlState::default())),
+            locked: Arc::new(AtomicBool::new(false)),
+            session_alive: Arc::new(AtomicBool::new(false)),
+            devices,
+        };
+        let (rx, accept_stop) = bind_control(&control_path, fast).expect("bind control");
+        let pid_text =
+            std::fs::read_to_string(pid_file_path(&control_path)).expect("pid file exists");
+        assert_eq!(
+            pid_text.trim().parse::<u32>().expect("decimal pid"),
+            std::process::id()
+        );
+        accept_stop.store(true, Ordering::Relaxed);
+        drop(rx);
     }
 
     #[test]

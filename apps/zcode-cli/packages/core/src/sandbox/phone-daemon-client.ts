@@ -6,7 +6,7 @@
 // Unix 连 ~/.config/mcl/mirror-serve/control.sock。一行 JSON 命令进，
 // 一行 JSON 回复出。连接短命，不持有流；daemon 未启动时给明确中文提示。
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -39,12 +39,20 @@ export class PhoneDaemonClientError extends Error {
   readonly code: string;
   /** 区分“端点不存在/连接被拒绝”和服务“已连上但未及时响应”。 */
   readonly reason?: PhoneDaemonFailureReason;
+  /** 卡死强重启已终止旧 daemon，但新 daemon 未就绪：原控制租约必然失效。 */
+  readonly daemonTerminated: boolean;
 
-  constructor(code: string, message: string, reason?: PhoneDaemonFailureReason) {
+  constructor(
+    code: string,
+    message: string,
+    reason?: PhoneDaemonFailureReason,
+    daemonTerminated = false,
+  ) {
     super(message);
     this.name = "PhoneDaemonClientError";
     this.code = code;
     this.reason = reason;
+    this.daemonTerminated = daemonTerminated;
   }
 }
 
@@ -237,12 +245,14 @@ export async function sendPhoneCommand(
 // daemon 自动拉起（ensure）
 // ============================================================
 // 规格见 docs/specs/sandbox-phone-control.md「daemon 自动拉起」：服务未运行
-// 时不甩锅给用户，用随包 mcl 自行拉起。顺序为串行锁内先探测端点：可达即复用，
-// 已连上但 response 超时/异常则报“服务正在运行但暂未响应”，不删端点、不拉起
-// 第二个 daemon、不清现有租约；只有端点不存在或连接被拒绝才 detached spawn，
-// 由新 daemon 在确认旧端点无人监听后替换陈旧文件，随后轮询等待就绪；失败进
-// 30 秒冷却，避免坏二进制被反复拉起成崩溃循环。daemon 一经拉起即脱离本进程
-// 常驻（用户级服务），CLI 不持有句柄、会话结束不停止。
+// 时用随包 mcl 自行拉起；探测到“已连上但未响应”时再短探测一次确认，连续两次
+// 无响应才判定卡死：按 mirror-serve.pid 校验进程名为 mcl 后强制终止旧实例并
+// 重新拉起（返回 restarted），新 daemon 由调用方自动恢复控制权与命令重试；
+// 端点不存在或确认无监听则 detached spawn（返回 spawned），由新 daemon 在确认
+// 旧端点无人监听后替换陈旧文件。仅单次未响应不杀进程，避免误杀慢响应实例；
+// 缺二进制/PID/进程名校验失败/终止失败时保留旧进程与租约并报明确错误且不冷却；
+// spawn 或就绪失败进入 30 秒冷却，避免坏二进制被反复拉起成崩溃循环。daemon
+// 一经拉起即脱离本进程常驻（用户级服务），CLI 不持有句柄、会话结束不停止。
 
 /** 桌面 main → host → agent 逐层下发的随包 mcl 二进制路径环境变量。 */
 export const PHONE_CONNECT_BINARY_ENV = "ZCODE_PHONE_CONNECT_BINARY";
@@ -251,16 +261,21 @@ const ENSURE_READY_TIMEOUT_MS = 10_000;
 const ENSURE_READY_POLL_MS = 200;
 const ENSURE_PING_TIMEOUT_MS = 1_500;
 const ENSURE_FAILURE_COOLDOWN_MS = 30_000;
+const TERMINATE_WAIT_MS = 3_000;
+const TERMINATE_POLL_MS = 100;
+const PID_FILE_NAME = "mirror-serve.pid";
+
+export type EnsurePhoneDaemonResult = "spawned" | "restarted" | "reused";
 
 /** 模块级串行锁与失败冷却：每 CLI 进程一份（规格「状态所有者」表）。 */
-let ensureInFlight: Promise<"spawned" | "reused"> | null = null;
+let ensureInFlight: Promise<EnsurePhoneDaemonResult> | null = null;
 let lastEnsureFailureAt = Number.NEGATIVE_INFINITY;
 
 /**
  * daemon 自动拉起的可注入形态：串行锁与失败冷却由默认实现内部处理，
  * 注入方（测试/装配）只需提供同样语义的无参动作。
  */
-export type PhoneDaemonEnsurer = () => Promise<"spawned" | "reused">;
+export type PhoneDaemonEnsurer = () => Promise<EnsurePhoneDaemonResult>;
 
 export interface EnsurePhoneDaemonOptions {
   env?: NodeJS.ProcessEnv;
@@ -274,6 +289,103 @@ export interface EnsurePhoneDaemonOptions {
   ping?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
   /** 测试注入：拉起 daemon（默认 detached spawn mcl mirror-serve）。 */
   spawnDaemon?: (binaryPath: string) => Promise<void>;
+  /** 测试注入：终止已确认卡死的 daemon 进程（默认校验进程名后强杀并等待退出）。 */
+  terminateDaemon?: (pid: number) => Promise<void>;
+}
+
+/** 读取 daemon 运行期间写入的 PID 文件；缺失/非法返回 null，不凭猜测终止进程。 */
+async function readDaemonPid(env: NodeJS.ProcessEnv): Promise<number | null> {
+  let raw: string;
+  try {
+    raw = await readFile(join(resolvePhoneMirrorServeDir(env), PID_FILE_NAME), "utf8");
+  } catch {
+    return null;
+  }
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const pid = Number(text);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+function runProcess(file: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(String(stdout));
+    });
+  });
+}
+
+/** 只接受 mcl / mcl.exe（含完整路径时取末段），确保不会按伪造 PID 误杀无关进程。 */
+function isDaemonProcessName(value: string): boolean {
+  const trimmed = value.trim().replace(/^"|"$/g, "");
+  const base = trimmed.replace(/^.*[\\/]/, "");
+  return /^mcl(\.exe)?$/i.test(base);
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function isDaemonProcess(pid: number): Promise<boolean> {
+  if (process.platform === "win32") {
+    let output: string;
+    try {
+      output = await runProcess(
+        "tasklist.exe",
+        ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+        3_000,
+      );
+    } catch {
+      return false;
+    }
+    const match = /^"([^"]+)","(\d+)"/m.exec(output.trim());
+    if (!match) return false;
+    return Number(match[2]) === pid && isDaemonProcessName(match[1] ?? "");
+  }
+  try {
+    const comm = await readFile(`/proc/${pid}/comm`, "utf8");
+    return isDaemonProcessName(comm);
+  } catch {
+    // 非 Linux 无 /proc：退回 ps 查询进程名。
+  }
+  try {
+    const output = await runProcess("ps", ["-p", String(pid), "-o", "comm="], 3_000);
+    return isDaemonProcessName(output);
+  } catch {
+    return false;
+  }
+}
+
+async function defaultTerminateDaemon(pid: number): Promise<void> {
+  if (!(await isDaemonProcess(pid))) {
+    throw new Error(`无法确认进程 ${pid} 是手机互联服务进程`);
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+  const deadline = Date.now() + TERMINATE_WAIT_MS;
+  while (isProcessAlive(pid)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`进程 ${pid} 未能在 ${Math.round(TERMINATE_WAIT_MS / 1000)} 秒内退出`);
+    }
+    await delay(TERMINATE_POLL_MS);
+  }
+}
+
+function unresponsiveDaemonError(): PhoneDaemonClientError {
+  return new PhoneDaemonClientError(
+    "PHONE_DAEMON_UNAVAILABLE",
+    "手机互联服务正在运行但没有及时响应，请稍后重试；当前控制权保持不变。",
+    "timeout",
+  );
 }
 
 function probeFromEnsureError(error: unknown): PhoneDaemonProbe {
@@ -318,7 +430,7 @@ function defaultSpawnDaemon(binaryPath: string): Promise<void> {
 
 async function runEnsurePhoneDaemon(
   options: EnsurePhoneDaemonOptions,
-): Promise<"spawned" | "reused"> {
+): Promise<EnsurePhoneDaemonResult> {
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now;
   const readyTimeoutMs = options.readyTimeoutMs ?? ENSURE_READY_TIMEOUT_MS;
@@ -330,57 +442,103 @@ async function runEnsurePhoneDaemon(
           (await options.ping!(targetEnv)) ? "alive" : "unreachable"
       : defaultProbe);
   const spawnDaemon = options.spawnDaemon ?? defaultSpawnDaemon;
+  const terminateDaemon = options.terminateDaemon ?? defaultTerminateDaemon;
+
+  const spawnAndWait = async (
+    binaryPath: string,
+    mode: "spawn" | "restart",
+  ): Promise<void> => {
+    const terminated = mode === "restart";
+    try {
+      try {
+        await spawnDaemon(binaryPath);
+      } catch (cause) {
+        const causeMessage = cause instanceof Error ? cause.message : String(cause);
+        throw new PhoneDaemonClientError(
+          "PHONE_DAEMON_UNAVAILABLE",
+          terminated
+            ? `手机互联服务已卡死并已终止旧进程，但新服务启动失败（${causeMessage}）；请在桌面端手机互联面板手动重连或重启应用。`
+            : `手机互联服务自动启动失败（${causeMessage}）；请在桌面端手机互联面板手动连接后重试。`,
+          undefined,
+          terminated,
+        );
+      }
+      const deadline = now() + readyTimeoutMs;
+      for (;;) {
+        if ((await probe(env)) === "alive") return;
+        const remaining = deadline - now();
+        if (remaining <= 0) {
+          const timeoutText = `${Math.round(readyTimeoutMs / 1000)} 秒内端点未就绪`;
+          throw new PhoneDaemonClientError(
+            "PHONE_DAEMON_UNAVAILABLE",
+            terminated
+              ? `手机互联服务已卡死并已终止旧进程，但新服务启动超时（${timeoutText}）；请在桌面端手机互联面板手动重连或重启应用。`
+              : `手机互联服务自动启动超时（${timeoutText}）；请在桌面端手机互联面板手动连接后重试。`,
+            undefined,
+            terminated,
+          );
+        }
+        await delay(Math.min(readyPollMs, remaining));
+      }
+    } catch (error) {
+      lastEnsureFailureAt = now();
+      throw error;
+    }
+  };
+
   // 锁内先探测：并发调用、桌面面板或用户手工启动的实例直接复用。
   const initial = await probe(env);
   if (initial === "alive") return "reused";
+  let stuck = false;
   if (initial === "unresponsive") {
-    // 端点连得上但没在短时间内答复：旧实例仍可能持有租约与串流，
-    // 不删端点、不 spawn 第二个 daemon、不进入失败冷却。
-    throw new PhoneDaemonClientError(
-      "PHONE_DAEMON_UNAVAILABLE",
-      "手机互联服务正在运行但没有及时响应，请稍后重试；当前控制权保持不变。",
-      "timeout",
-    );
+    // 单次未响应可能只是短暂繁忙：再探测一次确认，避免误杀慢响应实例。
+    const confirmed = await probe(env);
+    if (confirmed === "alive") return "reused";
+    if (confirmed === "unresponsive") stuck = true;
+    // confirmed === "unreachable"：旧实例已退出，按无监听走重新拉起路径。
   }
   const binaryPath = env[PHONE_CONNECT_BINARY_ENV]?.trim();
+  if (stuck) {
+    // 缺随包二进制时不尝试重启挂死进程，保持“暂未响应，当前控制权保持不变”提示。
+    if (!binaryPath) throw unresponsiveDaemonError();
+    const pid = await readDaemonPid(env);
+    if (pid === null) {
+      // 没有可信 PID 时绝不猜测目标进程；不杀、不 spawn、不进入冷却、不清租约。
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        "手机互联服务正在运行但没有及时响应，且无法确定服务进程，不能自动重启；请稍后重试，或在桌面端手机互联面板手动重连。",
+        "timeout",
+      );
+    }
+    try {
+      await terminateDaemon(pid);
+    } catch (cause) {
+      const causeMessage = cause instanceof Error ? cause.message : String(cause);
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        `手机互联服务正在运行但没有及时响应，自动重启失败（${causeMessage}）；请在桌面端手机互联面板手动重连或重启应用。`,
+        "timeout",
+      );
+    }
+    // 旧进程已确认退出：不预删端点，新 daemon 自行确认无监听后替换陈旧文件。
+    await spawnAndWait(binaryPath, "restart");
+    return "restarted";
+  }
   if (!binaryPath) {
     // 没有随包二进制（如未装桌面端的独立 CLI）：保持旧提示，不盲目 spawn。
     throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", DAEMON_UNAVAILABLE_MESSAGE);
   }
-  try {
-    try {
-      await spawnDaemon(binaryPath);
-    } catch (cause) {
-      throw new PhoneDaemonClientError(
-        "PHONE_DAEMON_UNAVAILABLE",
-        `手机互联服务自动启动失败（${cause instanceof Error ? cause.message : String(cause)}）；请在桌面端手机互联面板手动连接后重试。`,
-      );
-    }
-    const deadline = now() + readyTimeoutMs;
-    for (;;) {
-      if ((await probe(env)) === "alive") return "spawned";
-      const remaining = deadline - now();
-      if (remaining <= 0) {
-        throw new PhoneDaemonClientError(
-          "PHONE_DAEMON_UNAVAILABLE",
-          `手机互联服务自动启动超时（${Math.round(readyTimeoutMs / 1000)} 秒内端点未就绪）；请在桌面端手机互联面板手动连接后重试。`,
-        );
-      }
-      await delay(Math.min(readyPollMs, remaining));
-    }
-  } catch (error) {
-    lastEnsureFailureAt = now();
-    throw error;
-  }
+  await spawnAndWait(binaryPath, "spawn");
+  return "spawned";
 }
 
 /**
- * 确保 daemon 可达：可达即复用（`"reused"`），否则拉起并等待就绪（`"spawned"`）。
- * 返回 `"spawned"` 时旧控制租约必然失效，调用方应清本地租约状态。
+ * 确保 daemon 可达：可达即复用（`"reused"`）；确认卡死时强重启并返回 `"restarted"`
+ * （旧租约由宿主自动恢复）；端点不可达时拉起并返回 `"spawned"`（旧租约必然失效）。
  */
 export async function ensurePhoneDaemonRunning(
   options: EnsurePhoneDaemonOptions = {},
-): Promise<"spawned" | "reused"> {
+): Promise<EnsurePhoneDaemonResult> {
   const now = options.now ?? Date.now;
   const cooldownMs = options.cooldownMs ?? ENSURE_FAILURE_COOLDOWN_MS;
   if (now() - lastEnsureFailureAt < cooldownMs) {

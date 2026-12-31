@@ -382,6 +382,12 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
       owner = undefined;
       pointer = undefined;
     },
+    /** 模拟 daemon 进程被强重启：新进程不保留旧租约、指针与停止记录。 */
+    restart() {
+      owner = undefined;
+      pointer = undefined;
+      released = null;
+    },
     get released() {
       return released ? { ...released } : null;
     },
@@ -1654,7 +1660,69 @@ test("ensurePhoneDaemonRunning：不可达时不预删端点并拉起，并发�
   }
 });
 
-test("ensurePhoneDaemonRunning：服务已连上但未响应时不删端点、不拉起、不进冷却", async () => {
+test("ensurePhoneDaemonRunning：单次未响应后再探测可达时复用，不杀不拉起", async () => {
+  resetPhoneDaemonEnsureState();
+  try {
+    let probes = 0;
+    let spawnCount = 0;
+    let terminateCount = 0;
+    const options: EnsurePhoneDaemonOptions = {
+      env: { ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl" },
+      probe: async () => {
+        probes += 1;
+        return probes === 1 ? "unresponsive" : "alive";
+      },
+      spawnDaemon: async () => {
+        spawnCount += 1;
+      },
+      terminateDaemon: async () => {
+        terminateCount += 1;
+      },
+      readyTimeoutMs: 100,
+      readyPollMs: 10,
+    };
+    assert.equal(await ensurePhoneDaemonRunning(options), "reused");
+    assert.equal(probes, 2);
+    assert.equal(spawnCount, 0);
+    assert.equal(terminateCount, 0);
+  } finally {
+    resetPhoneDaemonEnsureState();
+  }
+});
+
+test("ensurePhoneDaemonRunning：二次探测确认旧实例已退出时按无监听拉起", async () => {
+  resetPhoneDaemonEnsureState();
+  try {
+    const sequence: Array<"unresponsive" | "unreachable" | "alive"> = [
+      "unresponsive",
+      "unreachable",
+      "alive",
+    ];
+    let probes = 0;
+    let spawnCount = 0;
+    let terminateCount = 0;
+    const options: EnsurePhoneDaemonOptions = {
+      env: { ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl" },
+      probe: async () => sequence[Math.min(probes++, sequence.length - 1)] ?? "alive",
+      spawnDaemon: async () => {
+        spawnCount += 1;
+      },
+      terminateDaemon: async () => {
+        terminateCount += 1;
+      },
+      readyTimeoutMs: 100,
+      readyPollMs: 10,
+    };
+    assert.equal(await ensurePhoneDaemonRunning(options), "spawned");
+    assert.equal(probes, 3);
+    assert.equal(spawnCount, 1);
+    assert.equal(terminateCount, 0);
+  } finally {
+    resetPhoneDaemonEnsureState();
+  }
+});
+
+test("ensurePhoneDaemonRunning：两次未响应且缺 PID 或二进制时不杀、不拉起、不进冷却", async () => {
   resetPhoneDaemonEnsureState();
   const root = await mkdtemp(join(tmpdir(), "ycode-phone-unresponsive-"));
   try {
@@ -1670,6 +1738,7 @@ test("ensurePhoneDaemonRunning：服务已连上但未响应时不删端点、�
     await writeFile(join(mirrorDir, "stream.json"), "live");
 
     let spawnCount = 0;
+    let terminateCount = 0;
     let probes = 0;
     let mode: "unresponsive" | "alive" = "unresponsive";
     const options: EnsurePhoneDaemonOptions = {
@@ -1681,6 +1750,9 @@ test("ensurePhoneDaemonRunning：服务已连上但未响应时不删端点、�
       spawnDaemon: async () => {
         spawnCount += 1;
       },
+      terminateDaemon: async () => {
+        terminateCount += 1;
+      },
       readyTimeoutMs: 100,
       readyPollMs: 10,
       cooldownMs: 30_000,
@@ -1691,23 +1763,215 @@ test("ensurePhoneDaemonRunning：服务已连上但未响应时不删端点、�
       assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
       assert.equal(error.reason, "timeout");
       assert.match(error.message, /正在运行但没有及时响应/);
+      assert.match(error.message, /无法确定服务进程/);
       return true;
     });
+    assert.equal(probes, 2);
     assert.equal(spawnCount, 0);
-    // 不删除仍在运行实例的端点文件，电流租约保持不受影响。
+    assert.equal(terminateCount, 0);
+    // 不删除仍在运行实例的端点文件，旧租约保持不受影响。
     assert.equal(await readFile(join(mirrorDir, controlName), "utf8"), "live");
     assert.equal(await readFile(join(mirrorDir, "stream.json"), "utf8"), "live");
 
     // 未进入失败冷却：立刻再次调用仍会先探测。
-    await assert.rejects(ensurePhoneDaemonRunning(options), /正在运行但没有及时响应/);
-    assert.equal(probes, 2);
+    await assert.rejects(ensurePhoneDaemonRunning(options), /无法确定服务进程/);
+    assert.equal(probes, 4);
     assert.equal(spawnCount, 0);
+    assert.equal(terminateCount, 0);
+
+    // 缺随包二进制时即使两次未响应也不杀进程，保持原“暂未响应”提示。
+    await assert.rejects(
+      ensurePhoneDaemonRunning({ ...options, env: { APPDATA: root, HOME: root } }),
+      (error: unknown) => {
+        assert.ok(error instanceof PhoneDaemonClientError);
+        assert.equal(error.reason, "timeout");
+        assert.match(error.message, /正在运行但没有及时响应/);
+        assert.match(error.message, /当前控制权保持不变/);
+        return true;
+      },
+    );
+    assert.equal(probes, 6);
+    assert.equal(spawnCount, 0);
+    assert.equal(terminateCount, 0);
 
     // 恢复响应后直接复用，不追加拉起。
     mode = "alive";
     assert.equal(await ensurePhoneDaemonRunning(options), "reused");
-    assert.equal(probes, 3);
+    assert.equal(probes, 7);
     assert.equal(spawnCount, 0);
+  } finally {
+    resetPhoneDaemonEnsureState();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensurePhoneDaemonRunning：连续两次未响应时校验 PID 强重启并等待新实例就绪", async () => {
+  resetPhoneDaemonEnsureState();
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-restart-"));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      APPDATA: root,
+      HOME: root,
+      ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl",
+    };
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    const controlName = process.platform === "win32" ? "control.json" : "control.sock";
+    await writeFile(join(mirrorDir, controlName), "live");
+    await writeFile(join(mirrorDir, "stream.json"), "live");
+    await writeFile(join(mirrorDir, "mirror-serve.pid"), "4321\n");
+
+    let probes = 0;
+    let spawnCount = 0;
+    const terminated: number[] = [];
+    let alive = false;
+    const options: EnsurePhoneDaemonOptions = {
+      env,
+      probe: async () => {
+        probes += 1;
+        return alive ? "alive" : "unresponsive";
+      },
+      terminateDaemon: async (pid) => {
+        terminated.push(pid);
+        // 终止时端点由旧进程残留，CLI 不得预先删除。
+        assert.equal(await readFile(join(mirrorDir, controlName), "utf8"), "live");
+        assert.equal(await readFile(join(mirrorDir, "stream.json"), "utf8"), "live");
+      },
+      spawnDaemon: async (binaryPath) => {
+        assert.equal(binaryPath, "/bin/mcl");
+        spawnCount += 1;
+        alive = true;
+      },
+      readyTimeoutMs: 100,
+      readyPollMs: 10,
+    };
+
+    assert.equal(await ensurePhoneDaemonRunning(options), "restarted");
+    assert.deepEqual(terminated, [4321]);
+    assert.equal(spawnCount, 1);
+    // 两次探测确认卡死 + 拉起后一次就绪探测。
+    assert.equal(probes, 3);
+    assert.equal(await readFile(join(mirrorDir, controlName), "utf8"), "live");
+  } finally {
+    resetPhoneDaemonEnsureState();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensurePhoneDaemonRunning：PID 校验失败或终止失败不进冷却，也不拉起", async () => {
+  resetPhoneDaemonEnsureState();
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-terminate-fail-"));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      APPDATA: root,
+      HOME: root,
+      ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl",
+    };
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    await writeFile(join(mirrorDir, "mirror-serve.pid"), "4321\n");
+
+    let spawnCount = 0;
+    let failTerminate = true;
+    let alive = false;
+    const options: EnsurePhoneDaemonOptions = {
+      env,
+      probe: async () => (alive ? "alive" : "unresponsive"),
+      terminateDaemon: async () => {
+        if (failTerminate) throw new Error("无法确认进程 4321 是手机互联服务进程");
+      },
+      spawnDaemon: async () => {
+        spawnCount += 1;
+        alive = true;
+      },
+      readyTimeoutMs: 50,
+      readyPollMs: 10,
+      cooldownMs: 30_000,
+    };
+    await assert.rejects(ensurePhoneDaemonRunning(options), (error: unknown) => {
+      assert.ok(error instanceof PhoneDaemonClientError);
+      assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.equal(error.reason, "timeout");
+      assert.match(error.message, /自动重启失败/);
+      assert.match(error.message, /无法确认进程/);
+      return true;
+    });
+    assert.equal(spawnCount, 0);
+
+    // 未进入冷却：再次调用会重新探测/终止并完成强重启，而不是直接报“刚刚失败”。
+    failTerminate = false;
+    assert.equal(await ensurePhoneDaemonRunning(options), "restarted");
+    assert.equal(spawnCount, 1);
+  } finally {
+    resetPhoneDaemonEnsureState();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ensurePhoneDaemonRunning：强重启后新实例失败进入冷却并标记旧进程已终止", async () => {
+  resetPhoneDaemonEnsureState();
+  const root = await mkdtemp(join(tmpdir(), "ycode-phone-restart-fail-"));
+  try {
+    const env: NodeJS.ProcessEnv = {
+      APPDATA: root,
+      HOME: root,
+      ZCODE_PHONE_CONNECT_BINARY: "/bin/mcl",
+    };
+    const mirrorDir = join(root, "mcl", "mirror-serve");
+    await mkdir(mirrorDir, { recursive: true });
+    await writeFile(join(mirrorDir, "mirror-serve.pid"), "4321\n");
+
+    let nowMs = 1_000;
+    let spawnCount = 0;
+    let probes = 0;
+    let spawnThrows = true;
+    const options: EnsurePhoneDaemonOptions = {
+      env,
+      now: () => nowMs,
+      probe: async () => {
+        probes += 1;
+        // 推进假时钟，让就绪轮询的等待超时能够在有限步数内触发。
+        nowMs += 50;
+        return "unresponsive";
+      },
+      terminateDaemon: async () => undefined,
+      spawnDaemon: async () => {
+        spawnCount += 1;
+        if (spawnThrows) throw new Error("boom");
+      },
+      readyTimeoutMs: 40,
+      readyPollMs: 10,
+      cooldownMs: 30_000,
+    };
+
+    await assert.rejects(ensurePhoneDaemonRunning(options), (error: unknown) => {
+      assert.ok(error instanceof PhoneDaemonClientError);
+      assert.equal(error.code, "PHONE_DAEMON_UNAVAILABLE");
+      assert.equal(error.daemonTerminated, true);
+      assert.match(error.message, /已终止旧进程/);
+      assert.match(error.message, /新服务启动失败/);
+      assert.match(error.message, /boom/);
+      return true;
+    });
+    assert.equal(spawnCount, 1);
+    assert.equal(probes, 2);
+
+    // 进入冷却期：不再探测、不再 spawn。
+    await assert.rejects(ensurePhoneDaemonRunning(options), /刚刚失败/);
+    assert.equal(spawnCount, 1);
+    assert.equal(probes, 2);
+
+    // 冷却后新进程启动成功但未在时限内就绪：同样标记旧进程已终止。
+    nowMs += 31_000;
+    spawnThrows = false;
+    await assert.rejects(ensurePhoneDaemonRunning(options), (error: unknown) => {
+      assert.ok(error instanceof PhoneDaemonClientError);
+      assert.equal(error.daemonTerminated, true);
+      assert.match(error.message, /已终止旧进程/);
+      assert.match(error.message, /新服务启动超时/);
+      return true;
+    });
+    assert.equal(spawnCount, 2);
   } finally {
     resetPhoneDaemonEnsureState();
     await rm(root, { recursive: true, force: true });
@@ -1889,6 +2153,159 @@ test("SandboxPhoneHost：ensure 报服务正在运行但未响应时保留租约
     assert.ok(shot.image);
   } finally {
     clientHost.dispose();
+  }
+});
+
+test("SandboxPhoneHost：卡死强重启后自动恢复同一手机控制权并保持原 token 重试", async () => {
+  const daemon = createFakePhoneDaemon();
+  let failing = false;
+  let ensureCalls = 0;
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    if (failing) {
+      throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+    }
+    return daemon.sendCommand(command);
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_restart_recover"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      daemon.restart();
+      failing = false;
+      return "restarted";
+    },
+  });
+  try {
+    const acquired = await host.open("0123456789abcdef");
+    const client = daemon.owner;
+    assert.ok(client?.startsWith("sandbox-"));
+    const moved = await host.action(acquired.token, "movePointer", [12, 34]);
+    const position = moved.position;
+    assert.equal(typeof position, "string");
+    const beforeRestart = daemon.commands.length;
+
+    failing = true;
+    const shot = await host.action(acquired.token, "screenshot", []);
+    assert.ok(shot.image);
+    assert.equal(ensureCalls, 1);
+    // 同一 client 重新取得同一手机控制权。
+    assert.equal(daemon.owner, client);
+    // 重连顺序：devices → mirror-start，再重试原命令。
+    const afterRestart = daemon.commands.slice(beforeRestart);
+    assert.deepEqual(
+      afterRestart.slice(0, 2).map((item) => item.command),
+      ["devices", "mirror-start"],
+    );
+    const mirrorStart = afterRestart.find((item) => item.command === "mirror-start");
+    assert.equal(mirrorStart?.peer, "did:ab12cd34");
+    assert.equal(mirrorStart?.client, client);
+    // 旧指针句柄随重启清空失效。
+    await assert.rejects(
+      host.action(acquired.token, "clickPointer", [position]),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, "PHONE_INVALID_HANDLE");
+        return true;
+      },
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：强重启后重新获取控制权失败按 PHONE_MIRROR_DROPPED 收口且可重新获取", async () => {
+  const daemon = createFakePhoneDaemon();
+  let failing = false;
+  let hideDevice = false;
+  let ensureCalls = 0;
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    if (failing) {
+      throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+    }
+    if (hideDevice && command.command === "devices") {
+      return { ok: true, devices: [] };
+    }
+    return daemon.sendCommand(command);
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_restart_recover_fail"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      daemon.restart();
+      failing = false;
+      hideDevice = true;
+      return "restarted";
+    },
+  });
+  try {
+    const acquired = await host.open("0123456789abcdef");
+    failing = true;
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      assert.match((error as Error).message, /已自动重启/);
+      return true;
+    });
+    assert.equal(ensureCalls, 1);
+    // 本地租约已清：旧 token 后续直接按 PHONE_MIRROR_DROPPED 收口且不再触达 daemon。
+    const commandCount = daemon.commands.length;
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      return true;
+    });
+    assert.equal(daemon.commands.length, commandCount);
+    // 设备重新可见后可重新获取控制权继续操作。
+    hideDevice = false;
+    const again = await host.open("0123456789abcdef");
+    const shot = await host.action(again.token, "screenshot", []);
+    assert.ok(shot.image);
+  } finally {
+    host.dispose();
+  }
+});
+
+test("SandboxPhoneHost：强重启旧进程已终止但新服务未就绪时按 PHONE_MIRROR_DROPPED 清租约", async () => {
+  const daemon = createFakePhoneDaemon();
+  let failing = false;
+  let ensureCalls = 0;
+  const sendCommand = async (command: Record<string, unknown>): Promise<PhoneControlReply> => {
+    if (failing) {
+      throw new PhoneDaemonClientError("PHONE_DAEMON_UNAVAILABLE", "手机互联服务未运行");
+    }
+    return daemon.sendCommand(command);
+  };
+  const host = createSandboxPhoneHost({
+    sessionId: freshSession("sess_phone_restart_terminated"),
+    sendCommand,
+    ensureDaemon: async () => {
+      ensureCalls += 1;
+      daemon.restart();
+      throw new PhoneDaemonClientError(
+        "PHONE_DAEMON_UNAVAILABLE",
+        "手机互联服务已卡死并已终止旧进程，但新服务启动失败（boom）",
+        undefined,
+        true,
+      );
+    },
+  });
+  try {
+    const acquired = await host.open("0123456789abcdef");
+    failing = true;
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      assert.match((error as Error).message, /新服务未能就绪/);
+      assert.match((error as Error).message, /新服务启动失败/);
+      return true;
+    });
+    assert.equal(ensureCalls, 1);
+    // 本地租约已清空：旧 token 后续直接按 PHONE_MIRROR_DROPPED 收口，不再触发拉起。
+    await assert.rejects(host.action(acquired.token, "screenshot", []), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "PHONE_MIRROR_DROPPED");
+      return true;
+    });
+    assert.equal(ensureCalls, 1);
+  } finally {
+    host.dispose();
   }
 });
 

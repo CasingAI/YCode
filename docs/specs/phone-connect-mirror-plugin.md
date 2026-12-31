@@ -67,6 +67,7 @@ mcl mirror-serve（crates/ daemon）
   ├─ WFD 会话：始终按手机原始显示分辨率协商与编码，不设尺寸提示
   ├─ control 端点：Windows loopback TCP + token（端点文件
   │     %APPDATA%\mcl\mirror-serve\control.json / stream.json）；一行 JSON 命令一行 JSON 回复
+  │     mirror-serve.pid 记录当前 daemon PID（control 绑定成功后写入，正常退出删除），供确认卡死后校验进程名并强重启
   └─ screenshot / capture：投屏流当前 GOP 按原始分辨率解码为 PNG（叠指针可选）；
        display = 原始显示分辨率，是 AI 坐标唯一基准
 
@@ -154,7 +155,7 @@ sequenceDiagram
 - `input` / `capture` / `pointer-move` / `start-app` / `recent-apps` / `request-idr` / `get-stream-config` / `update-stream-config` 必须由未过期且匹配的 owner 发起：无租约、已过期或 `client` 不匹配都回复 `{ok:false, error:"busy", owner}`。
 - `status` 回复不包含 `stream_config`（daemon 没有串流参数状态）；桌面服务层对外 `PhoneConnectStatus.streamConfig` 由 Host 合成，`source` 恒为 `"web"`（见「服务契约」）。
 - 修改 Web 压缩目标（`applyStreamConfig` / `resetStreamConfig`）是桌面 Host 的服务方法，不是 daemon 命令、不做 owner 校验：桌面调试面板可在 AI 持有控制权时调整 Web 端压缩参数；只重配 Web 编码器，不重连手机 WFD 会话、不改变租约、不改变 AI 坐标或原始画面。
-- `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
+- `mirror-stop` 与 `lease-release` 释放租约并清除指针；`lease-release` 仅 owner（或无租约时）可调用，不匹配同样 `busy`；原有租约释放后恢复默认码率不得阻塞控制面，`lease-release` 与任意控制命令都不得在持有控制状态锁时再次获取同一锁（AI 侧卡死强重启与失败口径见 [`sandbox-phone-control.md`](./sandbox-phone-control.md)「daemon 自动拉起」）。`mirror-stop` / `shutdown`、`status` / `devices` / `screenshot` 不做 owner 校验（owner 调用时顺带刷新 `last_seen`）。
 - 会话结束（`Stopped` 回调）、`mirror-stop`、`mirror-start` 均无条件清除租约、指针、流 meta 与 GOP ring（含偏移窗口）：上一会话的帧不会泄漏到新会话或新 watcher。
 - `status` 回复新增 `control`（`null` 或 `{client,last_seen_ms}`）与 `locked`（最近一次 `TrustStatus` 投影的锁屏布尔值，会在会话重启时重置为 false）。Host 投影 `controlOwner` 区分三种状态：缺省 = 旧版 daemon 未返回字段（UI 兼容不做 owner 限制）；`null` = 新版 daemon 当前无活跃租约（本窗口没有控制权）；字符串 = 当前 owner。
 - 流 watcher（`stream.json` 端口）不受租约影响；租约只约束控制面命令。
@@ -289,7 +290,7 @@ UI hook(usePhoneConnect) ── RPC ──▶ IPhoneConnectService (Host runtime
 ```
 
 - Host 不轮询 daemon 会话状态：命令回复带最新事实（status/input 后跟随查询）；daemon 意外退出由 spawn 的 child exit 事件回调感知并落 `error`。唯一的周期请求是 10 秒租约心跳 `status`：回复的 `control.client` 与当前投影不同时走既有 `refreshFromDaemon` 发布（这是「AI 操作手机侧边 Tab」的感知来源；JSVM 拉起的 daemon 无 spawn 句柄，只能靠心跳感知归属变化）。heartbeat 本身仍不发状态事件，事件一律由 refresh 的 epoch 机制发出，避免双路径。
-- daemon 存在性守望：daemon 未由本 Host spawn（JSVM 自动拉起或用户手工启动）时，Host 每 3 秒检查端点文件；出现即 ping，可达则转入 running 并按计数补连 stream watcher——这与面板 `ensureDaemon()` 复用外部实例是同一条规则，只是把触发从「打开面板」扩展为「常驻守望」。
+- daemon 存在性守望：daemon 未由本 Host spawn（JSVM 自动拉起/卡死强重启或用户手工启动）时，Host 每 3 秒检查端点文件；出现即 ping，可达则转入 running 并按计数补连 stream watcher——这与面板 `ensureDaemon()` 复用外部实例是同一条规则，只是把触发从「打开面板」扩展为「常驻守望」。JSVM 侧确认控制面卡死时会校验 `mirror-serve.pid` 进程名后强杀 `mcl` 并拉起新实例；原实例被终止后由本守望链路发现新端点。
 - watcher socket 与 daemon 时序解耦（订阅意愿归可见预览，连接建立归 Host）：`openStream(id)` 登记订阅并尝试连接，失败保留订阅；`refreshFromDaemon` 仅在 daemon 健康且仍有订阅时补连；socket 意外断开（`streamSocket === socket` 判定）清空引用，但只有订阅数 >0 才按退避自动重连。订阅归零立即断开 socket 并取消所有补连定时器；`openStreamSocket` 在 `await` 之后重检订阅计数与连接代次，快速释放不会残留 socket；旧 socket 的 data 回调按 `streamSocket === socket` 丢弃。每条 Web/桌面连接持有自己的订阅集合，连接异常关闭时由 Host 一次性释放，避免页面崩溃后继续转发流量。
 - 首帧顺序屏障：watcher 每个新连接关闭视频闸门并丢弃任何非关键帧，直到收到与当前 meta 匹配的关键帧；收到 meta 帧后 Host 先同步 publish 含 stream meta 的 `running` 状态（值未变复用 stream 引用），再打开闸门仅在下一帧是关键帧时放行并进入正常转发，否则保持等待。空 meta 清空队列并投影 `streaming:false`。保证 UI 在收到任何 AU 前已拿到 codec/分辨率；重开预览或重连后也不会把旧 GOP 残帧或旧参数画面配着新 meta 发出去。
 - daemon watcher 关键帧与 meta 一致性：每次新连接/重连从关键帧开始；当前 ring 没有可用关键帧时主动请求新 IDR 并等待，绝不向 watcher 发送缺少关键帧的 delta；meta（分辨率/编码）变化时作废旧 GOP 与旧转发进度，等待新参数下的新关键帧再恢复；watcher 断开（含静帧期间对端关闭）必须在下一次发送前及时感知并结束转发，不能在无订阅者或页面已断开时堆积。
@@ -421,4 +422,4 @@ AI 会话经 JSVM 持有手机控制权（`controlOwner = sandbox-<sessionId>`�
 
 - 不修改既有远控（mobile-remote-control）链路的任何语义；phone-connect 只是其上的一个消费者。
 - 不为手机另起 Agent、Local Host 或远程会话（复用仓库既有 attachment 规则）。
-- daemon 属于外部进程：YCode 只管理自己 spawn 的实例（桌面面板与 JSVM 自动拉起各自 spawn 的实例各自负责生命周期，JSVM 拉起的 daemon 对桌面端按「外部实例」同语义复用），不接管用户手工启动的 `mcl mirror-serve`。
+- daemon 属于外部进程：YCode 只管理自己 spawn 的实例（桌面面板与 JSVM 自动拉起/卡死强重启各自 spawn 的实例各自负责生命周期，JSVM 拉起的 daemon 对桌面端按「外部实例」同语义复用），不接管用户手工启动的 `mcl mirror-serve`；JSVM 仅在确认控制面连续无响应且 PID 文件校验进程名为 `mcl` 时终止挂死实例，不读取或改写桌面状态。

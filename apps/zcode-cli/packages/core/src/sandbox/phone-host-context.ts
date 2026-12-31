@@ -9,8 +9,16 @@
 import { randomBytes } from "node:crypto";
 import type { SessionId } from "@zcode/contracts";
 import { SandboxHostError, sandboxHostErrorInfo } from "./host-args.js";
-import type { PhoneControlReply, PhoneDaemonEnsurer } from "./phone-daemon-client.js";
-import { ensurePhoneDaemonRunning, sendPhoneCommand } from "./phone-daemon-client.js";
+import type {
+  EnsurePhoneDaemonResult,
+  PhoneControlReply,
+  PhoneDaemonEnsurer,
+} from "./phone-daemon-client.js";
+import {
+  PhoneDaemonClientError,
+  ensurePhoneDaemonRunning,
+  sendPhoneCommand,
+} from "./phone-daemon-client.js";
 import { startPhoneInstallServer } from "./phone-install-server.js";
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -22,6 +30,8 @@ const PHONE_INPUT_MAX_DURATION_MS = 2_000;
 // WFD 流码率上限可调范围（与 daemon 侧 STREAM_MAX_BITRATE_BPS_RANGE 同口径）。
 const STREAM_MAX_BITRATE_MIN_BPS = 1_000_000;
 const STREAM_MAX_BITRATE_MAX_BPS = 8_000_000;
+// 卡死强重启后本地租约失效的分类文本：与手机侧投屏断开同属可自动重取口径。
+const DAEMON_RESTART_LEASE_DETAIL = "手机互联服务卡死后已自动重启，原控制权已失效";
 
 const KEY_CODES: Record<string, number> = {
   enter: 66,
@@ -187,6 +197,10 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
   // 再操作 daemon，避免两个 mirror-start/lease-release 交错释放新租约。
   let openAttempt = 0;
   let openTail: Promise<void> = Promise.resolve();
+  // 租约代际：任何清空/重建租约都递增它，旧心跳回调据此放弃过期回复，
+  // 避免卡死强重启恢复期间旧 status 回复误清刚恢复的租约。
+  let leaseGeneration = 0;
+  let leaseRecovery: Promise<void> | null = null;
 
   function hostError(code: string, message: string): SandboxHostError {
     return new SandboxHostError(code, message);
@@ -198,8 +212,8 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     }
   }
 
-  /** 守护路径（心跳/释放/销毁）：错误归一但不触发 daemon 自动拉起。 */
-  async function sendHousekeeping(command: Record<string, unknown>): Promise<PhoneControlReply> {
+  /** 直接调用 daemon 控制面：错误归一但不触发自动拉起/重启。 */
+  async function sendRawCommand(command: Record<string, unknown>): Promise<PhoneControlReply> {
     try {
       return await sendRaw({ ...command, client });
     } catch (error) {
@@ -212,23 +226,104 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     }
   }
 
-  /** guest 动作路径：服务未运行时先自动拉起，再把原命令重试一次（规格「daemon 自动拉起」）。 */
+  function daemonRestartDroppedError(reason: string): SandboxHostError {
+    return hostError(
+      "PHONE_MIRROR_DROPPED",
+      `手机互联服务卡死后已自动重启，但${reason}；原控制权已失效。这不是用户操作导致的：请重新获取控制权（重新运行 new Phone(设备哈希)）后继续任务，无需向用户确认；若反复失败，再向用户说明。`,
+    );
+  }
+
+  /**
+   * 确认卡死强重启后的整套恢复：清旧句柄/分辨率，用同一 client 重新获取
+   * 同一手机的控制权，成功后保持原 guest token 并重启心跳；失败按
+   * PHONE_MIRROR_DROPPED 收口（可重新 new Phone）。
+   */
+  function recoverLeaseAfterDaemonRestart(): Promise<void> {
+    if (leaseRecovery) return leaseRecovery;
+    const active = lease;
+    if (!active) return Promise.resolve();
+    const run = (async (): Promise<void> => {
+      // 先作废旧心跳回调并清掉旧指针句柄/分辨率；旧 token 仍由 active 保留。
+      leaseGeneration += 1;
+      clearHeartbeat();
+      handles.clear();
+      lastResolution = undefined;
+      const fail = (reason: string): never => {
+        if (disposed || lease !== active) throw attemptInvalidatedError();
+        clearLocalLease(DAEMON_RESTART_LEASE_DETAIL);
+        throw daemonRestartDroppedError(reason);
+      };
+      try {
+        const devicesReply = await sendRawCommand({ command: "devices" });
+        if (disposed || lease !== active) throw attemptInvalidatedError();
+        if (!devicesReply.ok) {
+          return fail(`查询设备列表失败（${describeReplyFailure(devicesReply)}）`);
+        }
+        const device = parseDevicesReply(devicesReply).find((item) => item.hash === active.hash);
+        if (!device) return fail("找不到原来的手机");
+        if (device.status === "offline") return fail("原来的手机已离线");
+        const reply = await sendRawCommand({
+          command: "mirror-start",
+          peer: `did:${device.did}`,
+        });
+        if (disposed || lease !== active) {
+          if (reply.ok) {
+            clearLocalLease();
+            try {
+              await sendRawCommand({ command: "lease-release" });
+            } catch {
+              // 释放失败由 daemon 的 TTL 收口。
+            }
+          }
+          throw attemptInvalidatedError();
+        }
+        if (!reply.ok) {
+          if (reply.error === "busy") {
+            const owner = asRecord(reply.owner);
+            const ownerClient = typeof owner?.client === "string" ? owner.client : undefined;
+            if (ownerClient && ownerClient !== client) {
+              clearLocalLease(DAEMON_RESTART_LEASE_DETAIL);
+              throw hostError(
+                "PHONE_BUSY",
+                `手机正被其他客户端控制（${busyOwnerLabel(reply)}），请先在桌面端手机互联面板释放控制权或稍后再试。`,
+              );
+            }
+            return fail("重新获取控制权时被占用");
+          }
+          return fail(`重新获取控制权失败（${describeReplyFailure(reply)}）`);
+        }
+        // 恢复成功：沿用原 guest token，重启心跳并清除上一次的租约丢失分类。
+        leaseGeneration += 1;
+        lease = { token: active.token, hash: active.hash, name: device.name };
+        leaseLostMirrorDetail = undefined;
+        startHeartbeat();
+      } catch (error) {
+        if (
+          error instanceof SandboxHostError &&
+          (error.code === "PHONE_MIRROR_DROPPED" ||
+            error.code === "PHONE_BUSY" ||
+            error.code === "PHONE_HOST_DISPOSED")
+        ) {
+          throw error;
+        }
+        if (disposed || lease !== active) throw attemptInvalidatedError();
+        clearLocalLease(DAEMON_RESTART_LEASE_DETAIL);
+        const info = sandboxHostErrorInfo(error);
+        throw daemonRestartDroppedError(`重新获取控制权失败（${info.message}）`);
+      }
+    })();
+    leaseRecovery = run.finally(() => {
+      leaseRecovery = null;
+    });
+    return leaseRecovery;
+  }
+
+  /** guest 动作路径：服务未运行时先自动拉起/重启，再把原命令重试一次（规格「daemon 自动拉起」）。 */
   async function send(
     command: Record<string, unknown>,
     sendOptions: { allowLeaseReset?: boolean } = {},
   ): Promise<PhoneControlReply> {
-    const attempt = async (): Promise<PhoneControlReply> => {
-      try {
-        return await sendRaw({ ...command, client });
-      } catch (error) {
-        if (error instanceof SandboxHostError) throw error;
-        const info = sandboxHostErrorInfo(error);
-        if (info.code === "PHONE_DAEMON_UNAVAILABLE" || info.code === "PHONE_DAEMON_PROTOCOL") {
-          throw new SandboxHostError(info.code, info.message, info.name);
-        }
-        throw hostError("PHONE_DAEMON_UNAVAILABLE", `手机互联通信失败：${info.message}`);
-      }
-    };
+    const attempt = (): Promise<PhoneControlReply> => sendRawCommand(command);
     try {
       return await attempt();
     } catch (error) {
@@ -236,13 +331,36 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
       if (!(error instanceof SandboxHostError) || error.code !== "PHONE_DAEMON_UNAVAILABLE") {
         throw error;
       }
-      let ensured: "spawned" | "reused";
+      let ensured: EnsurePhoneDaemonResult;
       try {
         ensured = await ensureDaemon();
       } catch (ensureError) {
+        if (
+          ensureError instanceof PhoneDaemonClientError &&
+          ensureError.daemonTerminated &&
+          lease !== undefined
+        ) {
+          // 旧 daemon 已被强重启流程终止但新实例未就绪：旧租约已随进程消失，
+          // 清本地状态并按投屏断开口径报告，允许模型重新 new Phone 获取控制权。
+          clearLocalLease(DAEMON_RESTART_LEASE_DETAIL);
+          const info = sandboxHostErrorInfo(ensureError);
+          throw daemonRestartDroppedError(`新服务未能就绪（${info.message}）`);
+        }
         const info = sandboxHostErrorInfo(ensureError);
         throw new SandboxHostError("PHONE_DAEMON_UNAVAILABLE", info.message, info.name);
       }
+      if (ensured === "restarted") {
+        // 卡死强重启属于故障自愈，不属于用户夺权：持有租约时自动恢复同一手机
+        // 的控制权并重试原命令；无租约（如 devices 查询）直接重试。
+        if (lease !== undefined) {
+          await recoverLeaseAfterDaemonRestart();
+        } else if (leaseRecovery) {
+          await leaseRecovery;
+        }
+        return await attempt();
+      }
+      // 其他并发动作正在执行重启恢复时等待其完成，避免抢在恢复前触达新 daemon。
+      if (leaseRecovery) await leaseRecovery;
       if (ensured === "spawned" && lease !== undefined) {
         // daemon 被重新拉起：旧租约在新 daemon 里必然不存在，按控制权被释放
         // 收口（规格：夺权后不自动重抢，由模型先向用户说明并确认）。
@@ -291,6 +409,14 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     );
   }
 
+  function describeReplyFailure(reply: PhoneControlReply): string {
+    return typeof reply.error === "string"
+      ? reply.error
+      : typeof reply.message === "string"
+        ? reply.message
+        : "unknown error";
+  }
+
   function replyError(reply: PhoneControlReply, command: string): SandboxHostError {
     if (reply.error === "busy") {
       const owner = asRecord(reply.owner);
@@ -310,12 +436,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
         "手机控制权已失效（可能已过期或被释放，也可能是用户夺回了控制权）。不要自动重新获取控制权；请先向用户说明并经确认后再继续操作手机。",
       );
     }
-    const detail =
-      typeof reply.error === "string"
-        ? reply.error
-        : typeof reply.message === "string"
-          ? reply.message
-          : "unknown error";
+    const detail = describeReplyFailure(reply);
     if (command === "mirror-start" && /device not found/i.test(detail)) {
       return deviceNotFoundError();
     }
@@ -372,6 +493,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
   }
 
   function clearLocalLease(mirrorLostDetail?: string): void {
+    leaseGeneration += 1;
     lease = undefined;
     leaseLostMirrorDetail = mirrorLostDetail;
     clearHeartbeat();
@@ -381,11 +503,13 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
 
   function startHeartbeat(): void {
     clearHeartbeat();
+    const generation = leaseGeneration;
     heartbeat = setInterval(() => {
-      if (disposed || !lease) return;
-      void sendHousekeeping({ command: "status" })
+      if (disposed || !lease || generation !== leaseGeneration) return;
+      void sendRawCommand({ command: "status" })
         .then((reply) => {
-          if (!reply.ok || disposed || !lease) return;
+          // 代际不匹配说明期间发生了清空/恢复：旧 status 回复不得再动新租约。
+          if (!reply.ok || disposed || !lease || generation !== leaseGeneration) return;
           // 旧 daemon 没有 control 字段，不据此清租约；新 daemon 的 control
           // 为 null 或 owner 已换人才表示本会话租约已失效（Stopped/过期/被释放）。
           if (reply.control === undefined) return;
@@ -435,9 +559,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     }
   }
 
-  async function queryDevices(): Promise<DeviceInfo[]> {
-    const reply = await send({ command: "devices" });
-    if (!reply.ok) throw replyError(reply, "devices");
+  function parseDevicesReply(reply: PhoneControlReply): DeviceInfo[] {
     const raw = Array.isArray(reply.devices) ? reply.devices : [];
     const devices: DeviceInfo[] = [];
     for (const item of raw) {
@@ -472,12 +594,18 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     return devices;
   }
 
+  async function queryDevices(): Promise<DeviceInfo[]> {
+    const reply = await send({ command: "devices" });
+    if (!reply.ok) throw replyError(reply, "devices");
+    return parseDevicesReply(reply);
+  }
+
   async function releaseLeaseBestEffort(): Promise<void> {
     const hadLease = lease !== undefined;
     clearLocalLease();
     if (!hadLease) return;
     try {
-      await sendHousekeeping({ command: "lease-release" });
+      await sendRawCommand({ command: "lease-release" });
     } catch {
       // 旧租约释放失败由 daemon 的 TTL 收口，不阻断新租约获取。
     }
@@ -660,6 +788,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
       throw replyError(reply, "mirror-start");
     }
     const token = randomBytes(POINTER_TOKEN_HEX_BYTES).toString("hex");
+    leaseGeneration += 1;
     lease = { token, hash: device.hash, name: device.name };
     // 新租约建立：清除上一次的投屏断开分类，恢复默认的 PHONE_NO_LEASE 口径。
     leaseLostMirrorDetail = undefined;
@@ -1275,7 +1404,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     const hadLease = lease !== undefined;
     clearLocalLease();
     if (hadLease) {
-      void sendHousekeeping({ command: "lease-release" }).catch(() => undefined);
+      void sendRawCommand({ command: "lease-release" }).catch(() => undefined);
     }
   }
 

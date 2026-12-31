@@ -133,8 +133,8 @@ export async function removeStaleEndpoints(env?: NodeJS.ProcessEnv): Promise<voi
   const dir = resolveMirrorServeDir(env);
   const names =
     process.platform === "win32"
-      ? ["control.json", "stream.json"]
-      : ["control.sock", "stream.json"];
+      ? ["control.json", "stream.json", "mirror-serve.pid"]
+      : ["control.sock", "stream.json", "mirror-serve.pid"];
   await Promise.all(
     names.map(async (name) => {
       try {
