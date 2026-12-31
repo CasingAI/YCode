@@ -46,7 +46,9 @@ import { WebConnectionInfoDialog } from "@/WebConnectionInfoDialog.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useShortcutCommandLabel } from "@/shortcuts/useShortcutBindings.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
+import { useTabStore } from "@/store/TabStoreProvider.js";
 import { normalizeInterfaceMode } from "@/lib/interfaceMode.js";
+import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import type { Theme } from "@/useTheme.js";
 import { WorkspaceSidebarFooterUsageSummaryContent } from "@/WorkspaceSidebarFooterUsageSummary.js";
 import {
@@ -87,6 +89,7 @@ export function WorkspaceShellChromeMenu({
   const resetZoomShortcutLabel = useShortcutCommandLabel("resetZoom");
   const remote = useMobileRemoteControl();
   const phoneConnect = usePhoneConnect();
+  const openSettingsTab = useTabStore((state) => state.openSettingsTab);
   const connection = useServiceConnection();
   const connectionInfo = connection.connectionInfo;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -349,6 +352,13 @@ export function WorkspaceShellChromeMenu({
           open={phoneConnectDialogOpen}
           onOpenChange={setPhoneConnectDialogOpen}
           view={phoneConnect}
+          // 登录/切换账号在设置页账号管理卡（spec「小米账号管理」）：
+          // 关面板并带意图直达设置分区。
+          onOpenSettings={() => {
+            setPendingSettingsSection("phoneConnect");
+            openSettingsTab();
+            setPhoneConnectDialogOpen(false);
+          }}
         />
       ) : null}
     </div>

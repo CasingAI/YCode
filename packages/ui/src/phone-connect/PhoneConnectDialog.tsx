@@ -61,10 +61,13 @@ export function PhoneConnectDialog({
   open,
   onOpenChange,
   view,
+  onOpenSettings,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   view: PhoneConnectView;
+  /** 引导页「去设置」：登录/切换账号在设置页账号管理卡完成，跳转由调用方决定。 */
+  onOpenSettings: () => void;
 }) {
   const { intl } = useZCodeIntl();
   const service = useOptionalServices()?.phoneConnectService;
@@ -411,7 +414,11 @@ export function PhoneConnectDialog({
             </p>
           </div>
         ) : phase === "guide" ? (
-          <PhoneConnectGuide view={view} onConnect={() => void connect()} />
+          <PhoneConnectGuide
+            view={view}
+            onConnect={() => void connect()}
+            onOpenSettings={onOpenSettings}
+          />
         ) : (
           <div className="flex flex-col gap-3">
             {showDevicesErrorBanner ? (

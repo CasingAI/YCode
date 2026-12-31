@@ -345,7 +345,7 @@ export {
   sendControlCommand,
   spawnMirrorServeDaemon,
 } from "./phone-connect/daemonClient.js";
-export { runMclCommand, spawnLoginProcess } from "./phone-connect/mclProcess.js";
+export { MCL_LOGIN_ARGS, runMclCommand, spawnLoginProcess } from "./phone-connect/mclProcess.js";
 export type {
   AuStreamFrame,
   ControlEndpoint,

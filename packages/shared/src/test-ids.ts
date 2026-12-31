@@ -876,6 +876,7 @@ export const TID_PHONE_CONNECT_CONNECT = "phone-connect-connect";
 export const TID_PHONE_CONNECT_RETRY = "phone-connect-retry";
 export const TID_PHONE_CONNECT_ACCOUNT_LOGIN = "phone-connect-account-login";
 export const TID_PHONE_CONNECT_ACCOUNT_CANCEL_LOGIN = "phone-connect-account-cancel-login";
+export const TID_PHONE_CONNECT_ACCOUNT_GO_SETTINGS = "phone-connect-account-go-settings";
 export const TID_PHONE_CONNECT_DEVICE_LIST = "phone-connect-device-list";
 export const TID_PHONE_CONNECT_DEVICE_ITEM = "phone-connect-device-item";
 export const TID_PHONE_CONNECT_NAV_GUIDE = "phone-connect-nav-guide";

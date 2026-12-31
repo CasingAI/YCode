@@ -86,18 +86,32 @@ function makeLoginLineSplitter(dispatch: (line: string) => void) {
 }
 
 /**
- * spawn `mcl login`。
+ * `mcl login` 的固定参数。
+ *
+ * **`--force` 是硬要求**：mcl 换账号扫码时会覆盖账号材料，但检测到证书包已
+ * 存在就跳过重办——不带 `--force` 的重扫会留下旧账号的设备证书，UI 误报
+ * 「已登录」而 mirror 握手必失败。首次登录（无证书包）`--force` 无行为差异；
+ * 同账号重扫 = 重办证书，与证书缺失修复语义一致。
  *
  * **不带 `--open`**：mcl 的 `--open` 调 macOS 的 `open` 命令，Windows 上静默
- * 失败；登录链接由 Host 从 stdout 的 `Login URL:` 行解析后交给 UI 在面板内
- * 自绘二维码。登录是长流程（等手机扫码 + 就地 cert-enroll），进程生命周期
- * 归调用方管理。
+ * 失败；登录链接由 Host 从 stdout 的 `Login URL:` 行解析后交给 UI 在设置页
+ * 账号管理卡内自绘二维码。
+ */
+export const MCL_LOGIN_ARGS = ["login", "--force"] as const;
+
+/**
+ * spawn `mcl login`。登录是长流程（等手机扫码 + 就地 cert-enroll），进程
+ * 生命周期归调用方管理。
  */
 export function spawnLoginProcess(binaryPath: string): MclLoginProcess {
-  const child: ChildProcessByStdio<null, Readable, Readable> = spawn(binaryPath, ["login"], {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
+  const child: ChildProcessByStdio<null, Readable, Readable> = spawn(
+    binaryPath,
+    [...MCL_LOGIN_ARGS],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    },
+  );
   const lineListeners = new Set<(line: string) => void>();
   const exitListeners = new Set<(code: number | null) => void>();
   const dispatch = makeLoginLineSplitter((line) => {
