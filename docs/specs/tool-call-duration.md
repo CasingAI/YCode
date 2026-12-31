@@ -60,6 +60,9 @@
 - `packages/ui/src/ToolCallBlocks/renderers/execute.tsx`
   - 用 `useLiveDurationSeconds` 取秒数，按 `isRunning` 选文案；秒数为 `undefined` 时不传 `durationLabel`。
   - 行上有 `backgroundKind` 时改传「后台」/「转后台」的 `durationLabel`（复用 `DurationLabel`，样式与耗时一致），office 模式同样不显示。
+- `packages/ui/src/ToolCallBlocks/renderers/sandbox.tsx`
+  - 沙盒卡与终端行共用同一套推导、文案与 `DurationLabel`；秒数为 `undefined` 时不传 `durationLabel`。
+  - display `status: backgrounded` 的行不显示耗时：那个数字只是移交前的前台段，不是这次执行的用时，且折叠行摘要已换成「已在后台」（与终端行「后台移交不显耗时」同一口径）。
 - `packages/ui/src/v4/toolCallBackgroundKind.ts`（新增）
   - `toolCallBackgroundKind({ backgrounded, input })`：`backgrounded` 非真返回 `undefined`；否则按 `input.run_in_background === true` 返回 `"requested" | "auto"`。纯逻辑，供单测。
 - `packages/ui/src/components/ai-elements/reasoning.tsx`
@@ -104,11 +107,12 @@
 11. 带 `run_in_background: true` 的 Bash（哪怕跑三分钟）：摘要行尾是灰色「· 后台」，不出现任何秒数；重开会话后措辞不变。
 12. 不带 `run_in_background`、`timeout` 小于实际耗时的 Bash：前台阶段显示「持续了 N 秒」，移交那一刻行尾换成灰色「· 转后台」，且输出预览不再刷新。
 13. 带显式 `timeout` 的前台 Bash（含 `timeout` 大于实际耗时的快速命令）：全程显示「持续了 N 秒」，**任何时刻都不出现倒计时文案**；闭合后是「耗时 N 秒」。
+14. 沙盒行与终端行同规则：运行中「持续了 N 秒」，结束后定格「耗时 N 秒」；没有时间数据的历史行不显示；转后台（display `status: backgrounded`）后不显示秒数，摘要已是「已在后台」。
 
 ## 负面边界
 
 - 折叠头汇总（`终端 1 次（共 12 秒）`）不在本 spec 范围。多次调用求和还是取最长是独立的产品决定。
-- 只接终端一种工具。`ToolLayout` 的插槽通用，read / edit / todo 等 renderer 本次不传值。
+- renderer 按需接入：终端行与沙盒卡传值；read / edit / todo 等 renderer 仍不传，`ToolLayout` 的插槽保持通用。
 - 分享只读视图不接：`ConversationShareReadonlyTimeline` 走自己的渲染分支。
 - Office mode 不动。
 - 不做历史数据回填，不为缺时间的老行猜数字。

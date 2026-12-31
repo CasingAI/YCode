@@ -1,13 +1,19 @@
 import { Box } from "lucide-react";
 import { useMemo } from "react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useLiveDurationSeconds } from "@/hooks/useLiveDurationSeconds.js";
 import { readToolResultDisplay } from "@/ToolCallBlocks/toolResultDisplay.js";
 import {
   readSandboxOutputProjection,
   stripSystemReminderBlocks,
 } from "@/ToolCallBlocks/toolTextProjection.js";
+import { DurationLabel } from "@/ToolCallBlocks/ToolSummarySegments.js";
 import { ToolSnapshotFieldNotice } from "@/ToolCallBlocks/ToolSnapshotFieldNotice.js";
 import { ToolLayout } from "@/ToolCallBlocks/ToolLayout.js";
+import {
+  formatCompactDurationLabel,
+  formatDurationLabel,
+} from "@/v4/conversationDurationDisplay.js";
 import type { ToolCallBlockRenderContext } from "@/ToolCallBlocks/shared.js";
 import type { ToolCallSandboxDisplay } from "@zcode/shared/zcode-protocol-v4";
 
@@ -48,7 +54,9 @@ export function readSandboxDescriptionFromInput(input: unknown): string | undefi
 }
 
 /** 从 toolCall.input 读内联源码或文件路径（展开态只读展示，不进折叠行）。 */
-export function readSandboxSourceFromInput(input: unknown): { code?: string; filePath?: string } | undefined {
+export function readSandboxSourceFromInput(
+  input: unknown,
+): { code?: string; filePath?: string } | undefined {
   if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
   const record = input as Record<string, unknown>;
   const code =
@@ -58,7 +66,10 @@ export function readSandboxSourceFromInput(input: unknown): { code?: string; fil
       ? record.filePath.trim()
       : undefined;
   if (code === undefined && filePath === undefined) return undefined;
-  return { ...(code !== undefined ? { code } : {}), ...(filePath !== undefined ? { filePath } : {}) };
+  return {
+    ...(code !== undefined ? { code } : {}),
+    ...(filePath !== undefined ? { filePath } : {}),
+  };
 }
 
 export function sandboxSummaryText(
@@ -137,7 +148,7 @@ function SandboxSourceProjection({ code, filePath }: { code?: string; filePath?:
 
 /** Sandbox：折叠行 = 一句话说明（后台态为“已在后台+ID”）；展开 = 源码 + 输出文本投影。 */
 export function SandboxToolCallBlock(context: ToolCallBlockRenderContext) {
-  const { intl } = useZCodeIntl();
+  const { intl, locale } = useZCodeIntl();
   const { toolCall } = context.toolCallNode;
   const display = readToolResultDisplay(toolCall.raw);
   const sandboxDisplay = display?.kind === "sandbox" ? display : undefined;
@@ -168,6 +179,28 @@ export function SandboxToolCallBlock(context: ToolCallBlockRenderContext) {
         : context.errorText,
     [context.errorText, toolCall.status],
   );
+  // 耗时与终端行同一套推导与两态措辞（docs/specs/tool-call-duration.md），口径是纯执行时间。
+  // 后台态不显示：那个数字只是移交前的前台段，折叠行摘要已换成「已在后台」。
+  const isBackgrounded = sandboxDisplay?.status === "backgrounded";
+  const durationSeconds = useLiveDurationSeconds({
+    running: context.isRunning && !isBackgrounded,
+    startedAt: toolCall.startedAt,
+    durationMs: toolCall.durationMs,
+  });
+  const durationLabel = isBackgrounded
+    ? undefined
+    : formatDurationLabel(intl, {
+        seconds: durationSeconds,
+        running: context.isRunning,
+        locale,
+      });
+  const compactDurationLabel = isBackgrounded
+    ? undefined
+    : formatCompactDurationLabel(intl, {
+        seconds: durationSeconds,
+        running: context.isRunning,
+        locale,
+      });
 
   return (
     <>
@@ -183,6 +216,11 @@ export function SandboxToolCallBlock(context: ToolCallBlockRenderContext) {
         primaryText={primaryText}
         statusLabel={toolCall.status === "failed" ? context.statusLabel : undefined}
         statusTooltip={toolCall.status === "failed" ? failureTooltip : undefined}
+        durationLabel={
+          durationLabel === undefined ? undefined : (
+            <DurationLabel label={durationLabel} compactLabel={compactDurationLabel} />
+          )
+        }
         showFailureStatus={toolCall.status === "failed"}
         isRunning={context.isRunning}
         title={toolCall.title}

@@ -38,6 +38,9 @@ function buildContext(overrides: {
   forceOpen?: boolean;
   status?: "completed" | "failed" | "in_progress";
   errorText?: string;
+  startedAt?: number;
+  durationMs?: number;
+  isRunning?: boolean;
 }): ToolCallBlockRenderContext {
   return {
     toolCallNode: {
@@ -50,6 +53,8 @@ function buildContext(overrides: {
         output: overrides.output,
         raw: overrides.raw,
         status: overrides.status ?? "completed",
+        ...(overrides.startedAt !== undefined ? { startedAt: overrides.startedAt } : {}),
+        ...(overrides.durationMs !== undefined ? { durationMs: overrides.durationMs } : {}),
       },
     },
     workspacePath: "/workspace",
@@ -65,7 +70,7 @@ function buildContext(overrides: {
     },
     viewerSource: null,
     rawFileSummaries: [],
-    isRunning: false,
+    isRunning: overrides.isRunning ?? false,
     statusLabel: "已完成",
     errorText: overrides.errorText,
     childToolList: null,
@@ -84,6 +89,9 @@ function renderCard(
     forceOpen?: boolean;
     status?: "completed" | "failed" | "in_progress";
     errorText?: string;
+    startedAt?: number;
+    durationMs?: number;
+    isRunning?: boolean;
   },
 ): string {
   return renderToStaticMarkup(
@@ -200,6 +208,50 @@ test("后台 Sandbox 卡：折叠行是已在后台+ID", () => {
   });
   assert.match(markup, /已在后台/);
   assert.match(markup, /sandbox_xyz/);
+});
+
+test("折叠行尾部与终端行同规则显示耗时", () => {
+  // 已闭合：读 durationMs 定格「耗时 N 秒」，不出现 0 秒。
+  const doneMarkup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "算一下斐波那契", code: "return 1+1;" },
+    output: "<return>\n2\n</return>",
+    raw: { display: { kind: "sandbox", status: "success" } },
+    startedAt: 1_000,
+    durationMs: 4_000,
+  });
+  assert.match(doneMarkup, /耗时 4 秒/);
+
+  // 运行中：从 startedAt 现算「持续了 N 秒」。
+  const runningMarkup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "拉通知栏", code: "await sleep(9000);" },
+    status: "in_progress",
+    isRunning: true,
+    startedAt: Date.now() - 3_400,
+  });
+  assert.match(runningMarkup, /持续了 4 秒/);
+
+  // 没有时间数据的行（被拒、旧快照）不显示耗时文字，不是显示 0 秒。
+  const noTimingMarkup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "算一下", code: "return 1+1;" },
+    output: "<return>\n2\n</return>",
+  });
+  assert.equal(/耗时|持续了/.test(noTimingMarkup), false);
+});
+
+test("后台态不显示耗时，摘要已是已在后台", () => {
+  const markup = renderCard(SandboxToolCallBlock, {
+    toolName: "Sandbox",
+    input: { description: "慢任务", code: "await sleep(9999);" },
+    output: "仍在跑",
+    raw: { display: { kind: "sandbox", status: "backgrounded", backgroundTaskId: "sandbox_bg" } },
+    startedAt: 1_000,
+    durationMs: 4_000,
+  });
+  assert.equal(/耗时|持续了/.test(markup), false);
+  assert.match(markup, /已在后台/);
 });
 
 test("沙盒新旧工具身份均不进 shell family", () => {
