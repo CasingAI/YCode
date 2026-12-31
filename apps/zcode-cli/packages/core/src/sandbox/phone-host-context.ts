@@ -11,6 +11,7 @@ import type { SessionId } from "@zcode/contracts";
 import { SandboxHostError, sandboxHostErrorInfo } from "./host-args.js";
 import type { PhoneControlReply, PhoneDaemonEnsurer } from "./phone-daemon-client.js";
 import { ensurePhoneDaemonRunning, sendPhoneCommand } from "./phone-daemon-client.js";
+import { startPhoneInstallServer } from "./phone-install-server.js";
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_POINTER_TTL_MS = 60_000;
@@ -99,6 +100,7 @@ export interface SandboxPhoneHost {
   stop(token?: string): Promise<void>;
   listNotifications(options?: unknown): Promise<SandboxPhoneNotificationsResult>;
   clearNotifications(options: unknown): Promise<SandboxPhoneClearNotificationsResult>;
+  installServer(): Promise<{ url: string }>;
   dispose(): void;
 }
 
@@ -112,6 +114,8 @@ export interface CreateSandboxPhoneHostOptions {
   sendCommand?: PhoneDaemonCommandSender;
   /** 测试注入：替换 daemon 自动拉起（默认 ensurePhoneDaemonRunning）。 */
   ensureDaemon?: PhoneDaemonEnsurer;
+  /** 测试注入：替换局域网安装服务启动（默认 startPhoneInstallServer）。 */
+  installServer?: () => Promise<{ url: string }>;
   now?: () => number;
   heartbeatIntervalMs?: number;
   pointerTtlMs?: number;
@@ -160,6 +164,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     options.sendCommand ?? ((command) => sendPhoneCommand(command));
   const ensureDaemon: PhoneDaemonEnsurer =
     options.ensureDaemon ?? (() => ensurePhoneDaemonRunning());
+  const startInstallServer = options.installServer ?? (() => startPhoneInstallServer());
   const now = options.now ?? Date.now;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const pointerTtlMs = options.pointerTtlMs ?? DEFAULT_POINTER_TTL_MS;
@@ -1091,6 +1096,21 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     return readNotificationClearReply(reply);
   }
 
+  async function installServer(): Promise<{ url: string }> {
+    ensureUsable();
+    try {
+      const result = await startInstallServer();
+      if (!result || typeof result.url !== "string" || result.url.length === 0) {
+        throw new Error("安装服务未返回有效访问地址。");
+      }
+      return { url: result.url };
+    } catch (error) {
+      if (error instanceof SandboxHostError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw hostError("PHONE_INSTALL_SERVER_FAILED", `启动局域网安装服务失败：${message}`);
+    }
+  }
+
   async function screenshot(token: unknown): Promise<Record<string, unknown>> {
     ensureUsable();
     requireLease(token);
@@ -1174,6 +1194,7 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     stop: async (token?: string) => stop(token),
     listNotifications: async (options?: unknown) => listNotifications(options),
     clearNotifications: async (options: unknown) => clearNotifications(options),
+    installServer,
     dispose,
   };
 }

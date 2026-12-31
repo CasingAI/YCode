@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ycode.phonekeeper" android:versionCode="12" android:versionName="12.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ycode.phonekeeper" android:versionCode="13" android:versionName="13.0">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33"/>
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -18,6 +18,12 @@
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="ycode-phonekeeper" android:host="pair"/>
       </intent-filter>
     </activity>
     <activity android:name=".PermissionsActivity" android:exported="false"/>

@@ -2576,3 +2576,99 @@ test("JSVM guest：Phone.listNotifications/clearNotifications 静态方法、参
     host.dispose();
   }
 });
+
+test("SandboxPhoneHost：installServer 不依赖租约与 stop 后可调用，失败映射 PHONE_INSTALL_SERVER_FAILED", async () => {
+  const sessionId = freshSession("sess_phone_install_host");
+  const daemon = createFakePhoneDaemon();
+  let fail = false;
+  let calls = 0;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+    installServer: async () => {
+      calls += 1;
+      if (fail) throw new Error("未找到配套软件安装包");
+      return { url: "http://192.168.1.10:4321/phonekeeper/" };
+    },
+  });
+  try {
+    assert.deepEqual(await host.installServer(), {
+      url: "http://192.168.1.10:4321/phonekeeper/",
+    });
+    const phone = await host.open("0123456789abcdef");
+    await host.stop(phone.token);
+    const commandsBefore = daemon.commands.length;
+    assert.deepEqual(await host.installServer(), {
+      url: "http://192.168.1.10:4321/phonekeeper/",
+    });
+    assert.equal(daemon.commands.length, commandsBefore);
+    assert.equal(calls, 2);
+
+    fail = true;
+    await assert.rejects(host.installServer(), (error: unknown) => {
+      const record = error as { code?: string; message?: string };
+      assert.equal(record.code, "PHONE_INSTALL_SERVER_FAILED");
+      assert.match(record.message ?? "", /未找到配套软件安装包/);
+      return true;
+    });
+  } finally {
+    host.dispose();
+  }
+  await assert.rejects(host.installServer(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, "PHONE_HOST_DISPOSED");
+    return true;
+  });
+});
+
+test("JSVM guest：Phone.installServer 静态方法、stop 后可用与失败错误码", async () => {
+  const sessionId = freshSession("sess_phone_install_guest");
+  const daemon = createFakePhoneDaemon();
+  let fail = false;
+  const host = createSandboxPhoneHost({
+    sessionId,
+    sendCommand: daemon.sendCommand,
+    installServer: async () => {
+      if (fail) throw new Error("未找到配套软件安装包");
+      return { url: "http://192.168.1.10:4321/phonekeeper/" };
+    },
+  });
+  const instance = await SandboxInstance.create(undefined, undefined, undefined, undefined, {
+    sessionId,
+    phoneHost: host,
+  });
+  try {
+    const success = await instance.eval(`
+      const before = await Phone.installServer();
+      const phone = await new Phone("0123456789abcdef");
+      await phone.stop();
+      const after = await Phone.installServer();
+      return JSON.stringify({ before, after });
+    `);
+    assert.equal(success.result.kind, "completed");
+    if (success.result.kind !== "completed") return;
+    const payload = JSON.parse(success.result.returnText ?? "{}") as {
+      before?: unknown;
+      after?: unknown;
+    };
+    assert.deepEqual(payload.before, { url: "http://192.168.1.10:4321/phonekeeper/" });
+    assert.deepEqual(payload.after, { url: "http://192.168.1.10:4321/phonekeeper/" });
+
+    fail = true;
+    const failure = await instance.eval(`
+      try {
+        await Phone.installServer();
+        return "resolved";
+      } catch (error) {
+        return error.name + ":" + error.code + ":" + error.message;
+      }
+    `);
+    assert.equal(failure.result.kind, "completed");
+    if (failure.result.kind !== "completed") return;
+    const text = failure.result.returnText ?? "";
+    assert.match(text, /PHONE_INSTALL_SERVER_FAILED/);
+    assert.match(text, /未找到配套软件安装包/);
+  } finally {
+    instance.dispose();
+    host.dispose();
+  }
+});

@@ -3,6 +3,7 @@ package com.ycode.phonekeeper;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -11,6 +12,7 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.util.Locale;
 import org.json.JSONObject;
 
@@ -124,17 +126,28 @@ public class MainActivity extends Activity {
     refresh();
   }
 
-  /** 首次安装时由桌面端经 ADB 传入 64 位十六进制配对密钥；只在格式合法时保存。 */
+  /**
+   * 配对密钥来源：首次安装时桌面端经 ADB 传入的 intent extra，或局域网安装页
+   * 的深链 ycode-phonekeeper://pair?key=<64位hex>。只在格式合法时保存。
+   */
   private void handlePairIntent(Intent intent) {
     if (intent == null) return;
     String key = intent.getStringExtra(CompanionServer.PAIR_KEY);
+    Uri data = intent.getData();
+    if (key == null && data != null) {
+      key = data.getQueryParameter("key");
+    }
     if (key == null) return;
     key = key.trim().toLowerCase(Locale.US);
     if (!key.matches("[0-9a-f]{64}")) return;
-    getSharedPreferences(CompanionServer.PAIR_PREF, MODE_PRIVATE)
+    boolean saved = getSharedPreferences(CompanionServer.PAIR_PREF, MODE_PRIVATE)
         .edit()
         .putString(CompanionServer.PAIR_KEY, key)
         .commit();
+    if (saved) {
+      startKeepAlive();
+      Toast.makeText(this, "已与电脑配对", Toast.LENGTH_SHORT).show();
+    }
   }
 
   private void startKeepAlive() {

@@ -80,7 +80,8 @@ export type SandboxHostOperation =
   | "phone.action"
   | "phone.stop"
   | "phone.listNotifications"
-  | "phone.clearNotifications";
+  | "phone.clearNotifications"
+  | "phone.installServer";
 
 /** 同步桥信号：Worker 侧等待，主线程写完后 notify。 */
 export interface SandboxSyncHostCallSignal {

@@ -26,6 +26,22 @@ The phone-connect daemon starts automatically: when it is not running, the host 
 - If `devices()` succeeds but the list is empty, the daemon is up but has no discovered or remembered phone yet: wait a few seconds and call `devices()` again. If it is still empty, ask the user to check the preconditions in step 1 (including opening「YCode 互联」on the phone and enabling every permission), or to open the desktop Phone Connect panel to log in to the Xiaomi account.
 - Calling `devices()` never wakes the phone. A remembered phone stays listed as `standby` while the screen is off and after the daemon restarts; only an explicit `new Phone(hash)` connection asks the companion app to wake it.
 
+## Installing the companion app on a new phone
+
+A brand-new phone does not need the companion app to be connected first: mDNS discovery, mirroring, input injection, and (on Windows) mirror-stream screenshots work without it. Only the raw native-resolution channel, `startApp`, `recentApps`, settings, notifications, and wake-up require the paired companion app. `Phone.installServer()` starts a local LAN HTTP server (all routes under `/phonekeeper/`) and returns `{ url }`; it needs no control lease and never exposes the pairing key to you. Use the phone's mirror + input injection to install the app yourself:
+
+1. Connect as usual (`devices()` → `await new Phone(hash)`). Confirm you can see the phone screen with `screenshot()` / `movePointer()`.
+2. Call `const { url } = await Phone.installServer();` and keep `url` (for example `http://192.168.1.20:53412/phonekeeper/`).
+3. On the phone, open a browser. Without the companion app `startApp` is unavailable, so use `nav("home")` and locate the browser icon (or the search bar) visually from the screenshot; tap it, then tap the address bar.
+4. `typeText(url)` and press `enter`. Verify the page titled「YCode 互联」loads.
+5. Tap the download button (「下载安装包」). When the browser warns about the APK or unknown apps, confirm download; in the system installer allow installing from this source if prompted, then tap install (「安装」). If a Play Protect / security warning appears, choose to continue installing.
+6. After installation, return to the browser page (or switch back with `nav("recents")`) and tap the pairing button (「完成配对」). It opens `ycode-phonekeeper://pair?key=…` in「YCode 互联」and saves the pairing key automatically. Do not print, copy, or read the `key` query parameter; you only need the `url`. If the app shows paired, continue.
+7. In「YCode 互联」open the「权限」page and enable every item the page lists, tapping「去开启」and confirming in the system/MIUI screen, then returning: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. When the app requests screen recording / MediaProjection on first capture, allow it. The page shows「权限已齐全」when done.
+8. If a mostly black screen with the faint hint「现在处在屏保模式」appears, tap anywhere to exit it and continue.
+9. Call `await phone.stop()` then `await new Phone(hash)` (or keep using the same session after the companion connects) and verify `screenshot()` / `getSettings()` work through the companion app.
+
+Common blockers: the browser may start with a welcome/consent page (dismiss it); the first download may require tapping a system confirmation; the installer may need the unknown-source switch enabled in system settings; after install use the system「完成」or return to the browser manually; if the pairing button opens nothing, open「YCode 互联」from the launcher and check the「配对」page. The install server stays up for the process lifetime, so the same `url` can be reused if the download is interrupted.
+
 ## Basic flow
 
 `devices()` and `Phone` are available in the `JSVM` live instance; no import or bootstrap snippet is needed. State kept on globals persists across `JSVM` calls in the same live instance.
@@ -64,6 +80,7 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await Phone.listNotifications(filters?)` | Static: list current phone notifications with optional `package` / `appName` / `content` filters |
 | `await Phone.clearNotifications(options)` | Static: clear a notification (`scope: "key"`), one app's notifications (`scope: "app"`), or all clearable ones (`scope: "all"`) |
+| `await Phone.installServer()` | Static: start or reuse the LAN install server and return `{ url }` (the install page address for the phone browser) |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
 
 ### Companion settings and AI takeover

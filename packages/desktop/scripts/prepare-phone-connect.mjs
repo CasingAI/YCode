@@ -59,6 +59,29 @@ async function writeFileAtomically(filePath, content) {
 const target = getTargetPlatform();
 const targetKey = target.key;
 
+// 配套软件安装包与 mcl 同目录分发：局域网安装服务按 ZCODE_PHONEKEEPER_APK
+// 或该目录读取；APK 未构建时只提示不阻断 mcl 内置。
+async function syncPhonekeeperApk(outDir) {
+  const apkSource = join(workspaceRoot, "apps", "phonekeeper", "dist", "phonekeeper.apk");
+  if (!existsSync(apkSource)) {
+    console.warn(
+      `[prepare:phone-connect] 未找到配套安装包（${apkSource}），跳过内置；` +
+        "需要时执行 bash apps/phonekeeper/build.sh 后重跑本脚本。",
+    );
+    return;
+  }
+  await mkdir(outDir, { recursive: true });
+  const apkTarget = join(outDir, "phonekeeper.apk");
+  const tempApk = `${apkTarget}.tmp-${process.pid}`;
+  try {
+    await copyFile(apkSource, tempApk);
+    await rename(tempApk, apkTarget);
+  } finally {
+    await rm(tempApk, { force: true });
+  }
+  console.log(`[prepare:phone-connect] 已内置配套安装包：${apkTarget}`);
+}
+
 async function main() {
   if (!existsSync(join(cratesDir, "Cargo.toml"))) {
     throw new Error(`仓库内 Rust workspace 缺失（无 ${cratesDir}/Cargo.toml）`);
@@ -69,6 +92,7 @@ async function main() {
         "安装 rustup（https://rustup.rs）后重跑 pnpm prepare:phone-connect；" +
         "运行时可用 ZCODE_PHONE_CONNECT_BINARY 显式路径兜底。",
     );
+    await syncPhonekeeperApk(phoneConnectBundledDir(targetKey));
     return;
   }
   console.log(`[prepare:phone-connect] 目标平台 key=${targetKey}，workspace=${cratesDir}`);
@@ -84,6 +108,8 @@ async function main() {
   const outDir = phoneConnectBundledDir(targetKey);
   const outBinary = join(outDir, phoneConnectBinaryFileName(targetKey));
   const commit = runCaptured("git", ["rev-parse", "--short", "HEAD"], workspaceRoot) ?? "unknown";
+
+  await syncPhonekeeperApk(outDir);
 
   // 源码与产物已一致时不碰现有二进制：Windows 上正在运行的 daemon 会锁定 mcl.exe，
   // 无意义的替换只会让自检误报失败。仅刷新诊断标记（VERSION）。

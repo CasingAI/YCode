@@ -52,6 +52,26 @@ const cleared = await Phone.clearNotifications({ scope: "key", key: notification
 | --- | --- | --- |
 | `Phone.listNotifications(filters?)` | `{ notifications, total }` | List current phone notifications; `filters` may be omitted/`null` or a plain object with `package` (exact), `appName` (app display name, exact ignoring case), `content` (substring ignoring case over title or text); all provided filters must match |
 | `Phone.clearNotifications(options)` | `{ cleared, skipped }` | Clear notifications; `options` is a plain object with `scope`: `"key"` + `key` (no `package`), `"app"` + `package` (no `key`), or `"all"` (no `key`/`package`) |
+| `Phone.installServer()` | `{ url }` | Start or reuse the LAN install server and return the install page address for the phone browser; needs no lease and never reveals the pairing key |
+
+## Installing the companion app on a new phone
+
+A new phone can be connected before「YCode 互联」is installed: discovery, mirroring, input injection and (on Windows) mirror-stream screenshots work without it. Only raw native-resolution captures, `startApp`, `recentApps`, settings, notifications and wake-up need the paired companion app. Install it yourself with the phone's mirror + input injection:
+
+```js
+const { url } = await Phone.installServer(); // e.g. http://192.168.1.20:53412/phonekeeper/
+```
+
+1. Connect normally (`devices()` → `await new Phone(hash)`) and confirm `screenshot()` shows the phone screen.
+2. On the phone open a browser. `startApp` is unavailable before pairing, so use `nav("home")` and tap the browser icon or search bar visually, then tap the address bar.
+3. `typeText(url)` + `pressKey("enter")` and confirm the「YCode 互联」install page opens.
+4. Tap the download button（「下载安装包」）, confirm the download, allow unknown-source installation if asked, and install the APK.
+5. Return to the browser page (or switch back with `nav("recents")`) and tap「完成配对」. It opens `ycode-phonekeeper://pair?key=…` in「YCode 互联」and writes the pairing key. Never print, copy, or inspect the `key` parameter; you only need `url`.
+6. In「YCode 互联」open the「权限」page and enable all listed items: 通知权限、通知使用权、悬浮窗 / 后台亮屏、电池优化白名单、小米自启动、后台弹出界面、锁屏显示、修改系统设置. Allow screen recording / MediaProjection when prompted. The page shows「权限已齐全」when done.
+7. If a mostly black screen with the faint hint「现在处在屏保模式」appears, tap anywhere to exit it.
+8. Verify `screenshot()` / `getSettings()` now work through the companion app and continue the task.
+
+Common blockers: browser welcome/consent page (dismiss), download confirmation dialog, unknown-source authorization, installer「完成」button, pairing button not opening the app (open「YCode 互联」manually and check「配对」), and the 15-second idle screensaver (tap to exit). The same `url` stays valid for the process lifetime.
 
 - Each notification: `{ package, app_name, key, id, title, text, sub_text, big_text, post_time, when, clearable }`. `post_time` is the system arrival time in ms and `when` is the app-declared display time in ms. At most the newest 100 notifications are returned, newest first, with text fields truncated to 500 characters. `total` is the count before filtering.
 - `skipped` lists notifications the system does not allow clearing as `{ key, package, reason: "ongoing" }`; `cleared` counts cancellations initiated. Clearing is asynchronous: re-list to verify.

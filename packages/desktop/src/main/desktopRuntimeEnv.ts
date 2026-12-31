@@ -423,6 +423,46 @@ export function resolveBundledPhoneConnectBinaryPath(): string | undefined {
 }
 
 /**
+ * 内置手机配套软件安装包路径（局域网安装服务用）。
+ *
+ * 打包态走 resources/tools/phone-connect；开发态走仓库内
+ * bundled-tools/<key>/phone-connect（prepare:phone-connect 从
+ * apps/phonekeeper/dist 拷入）。不存在返回 undefined，由沙盒宿主
+ * 回退开发产物或报明确错误。
+ */
+export function resolveBundledPhonekeeperApkPath(): string | undefined {
+  const candidates = [
+    isElectronAppPackaged()
+      ? join(process.resourcesPath, "tools", "phone-connect", "phonekeeper.apk")
+      : null,
+    join(
+      import.meta.dirname,
+      "../../bundled-tools",
+      resolvePlatformKeyForPackagedApp(),
+      "phone-connect",
+      "phonekeeper.apk",
+    ),
+    join(
+      process.cwd(),
+      "packages",
+      "desktop",
+      "bundled-tools",
+      resolvePlatformKeyForPackagedApp(),
+      "phone-connect",
+      "phonekeeper.apk",
+    ),
+    join(
+      process.cwd(),
+      "bundled-tools",
+      resolvePlatformKeyForPackagedApp(),
+      "phone-connect",
+      "phonekeeper.apk",
+    ),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
+/**
  * CLI Proxy 内置二进制目录（依据：docs/specs/plugin-cli-proxy-binary.md「内置分发」）。
  * 打包态走 resources/tools/cli-proxy；开发态走仓库内
  * bundled-tools/<key>/cli-proxy（prepare:cli-proxy 生成）。不存在返回 undefined，
@@ -514,6 +554,14 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
     hostProcessLocalEnv,
     resolveBundledPhoneConnectBinaryPath(),
   );
+  // 手机配套软件安装包：显式 ZCODE_PHONEKEEPER_APK 优先，其次随包内置。
+  const explicitPhonekeeperApk =
+    process.env.ZCODE_PHONEKEEPER_APK?.trim() ||
+    hostProcessLocalEnv.ZCODE_PHONEKEEPER_APK?.trim();
+  const resolvedPhonekeeperApkPath =
+    explicitPhonekeeperApk && existsSync(explicitPhonekeeperApk)
+      ? explicitPhonekeeperApk
+      : resolveBundledPhonekeeperApkPath();
   const resolvedGlmBinaryPath = resolveHostProcessBinaryEnv(
     "GLM_BINARY_PATH",
     hostProcessLocalEnv,
@@ -610,6 +658,9 @@ export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>)
       : {}),
     ...(resolvedPhoneConnectBinaryPath
       ? { ZCODE_PHONE_CONNECT_BINARY: resolvedPhoneConnectBinaryPath }
+      : {}),
+    ...(resolvedPhonekeeperApkPath
+      ? { ZCODE_PHONEKEEPER_APK: resolvedPhonekeeperApkPath }
       : {}),
     ...(bundledMobileWebRoot ? { ZCODE_MOBILE_WEB_ROOT: bundledMobileWebRoot } : {}),
   };

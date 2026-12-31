@@ -524,6 +524,54 @@ impl StreamShared {
         (ring.gop_frames(), meta)
     }
 
+    /// 无配套软件时的截图回退：等待投屏流产出可解码 GOP（带屏障时等待
+    /// 达到屏障的帧），返回 GOP 帧、目标帧 PTS 与是否达到屏障。
+    /// 只从头部为关键帧的 GOP 取帧；等待超时返回当前可解码 GOP 且 fresh=false。
+    pub fn wait_gop_capture(
+        &self,
+        barrier_90k: Option<u64>,
+        timeout_ms: u64,
+    ) -> Result<(Vec<AuFrame>, Option<u64>, bool), String> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ring = self.ring.lock().expect("ring mutex");
+        loop {
+            if ring.oldest_frame_is_keyframe() && !ring.is_empty() {
+                if let Some(barrier) = barrier_90k {
+                    if let Some(index) = ring
+                        .entries
+                        .iter()
+                        .rposition(|frame| frame.pts_90khz.is_some_and(|pts| pts >= barrier))
+                    {
+                        let target_pts = ring.entries[index].pts_90khz;
+                        let frames = ring.entries.iter().take(index + 1).cloned().collect();
+                        return Ok((frames, target_pts, true));
+                    }
+                } else {
+                    let target_pts = ring.entries.back().and_then(|frame| frame.pts_90khz);
+                    return Ok((ring.entries.iter().cloned().collect(), target_pts, true));
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                if ring.is_empty() {
+                    return Err("no video buffered yet (is the mirror session streaming?)".to_owned());
+                }
+                if !ring.oldest_frame_is_keyframe() {
+                    return Err(
+                        "no decodable GOP buffered yet (waiting for the next IDR)".to_owned(),
+                    );
+                }
+                let target_pts = ring.entries.back().and_then(|frame| frame.pts_90khz);
+                return Ok((ring.entries.iter().cloned().collect(), target_pts, false));
+            }
+            let (guard, _) = self
+                .cond
+                .wait_timeout(ring, deadline.saturating_duration_since(now))
+                .expect("ring condvar");
+            ring = guard;
+        }
+    }
+
     /// Newest handed-out frame sequence number.
     #[must_use]
     pub fn newest_seq(&self) -> u64 {
@@ -2256,7 +2304,7 @@ impl FastControl {
         let (meta, frames, bytes) = self.shared.stats();
         let running = self.session_alive.load(Ordering::SeqCst);
         self.raw.request_probe();
-        let display = self.raw.display_size();
+        let display = effective_display_size(&self.raw, &self.shared, &self.stream_config);
         let owner = self
             .control
             .lock()
@@ -3239,6 +3287,7 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
         let config_state = Arc::clone(&start_config);
         let suppress_state = Arc::clone(&start_suppress);
         let raw_state = Arc::clone(&start_raw);
+        let stream_size_state = Arc::clone(&start_stream_size);
         let alive_slot = Arc::clone(&start_alive);
         let stopped_phone_ip = Arc::clone(&start_phone_ip);
         // 默认预览由配套软件低分辨率采集；启动瞬间先挡住系统投屏帧，
@@ -3276,6 +3325,15 @@ pub fn run(options: &MirrorServeOptions, stop: &AtomicBool) -> Result<(), String
                         cfg.wfd_meta = Some(meta.clone());
                         let suppressed = suppress_state.load(Ordering::SeqCst)
                             || cfg.companion.is_some();
+                        // 无原始通道时输入坐标以系统投屏协商尺寸为基准；
+                        // 已配对时原始通道探测到的原生显示尺寸会覆盖这里。
+                        if raw_state.display_size() == (0, 0) {
+                            crate::native_mirror::store_stream_size(
+                                stream_size_state.as_ref(),
+                                *width,
+                                *height,
+                            );
+                        }
                         if !suppressed {
                             state_shared.set_streaming(*width, *height, codec);
                             cfg.actual = Some(StreamActual::from_wfd(&meta));
@@ -3525,7 +3583,7 @@ fn handle_command(
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
-            let display = raw.display_size();
+            let display = effective_display_size(raw, shared, stream_config);
             if let Err(error) = validate_action_points(&action, display) {
                 return json!({"ok": false, "error": error});
             }
@@ -3533,10 +3591,13 @@ fn handle_command(
                 Ok(()) => {
                     // 新鲜画面屏障直接使用手机单调时钟：原始画面时间戳来自同一时钟，
                     // 不再受视频编码流是否出帧、PTS 偏移或 GOP 缓冲影响。
+                    // 无配套软件时回退到投屏流帧的 PTS 偏移窗口生成屏障。
                     let mut reply = json!({"ok": true});
                     if let Ok(phone_us) = raw.phone_now_us() {
                         reply["fresh_barrier_90k"] =
                             json!(phone_fresh_barrier_90k(phone_us));
+                    } else if let Some(barrier) = shared.fresh_barrier_90k(monotonic_ms()) {
+                        reply["fresh_barrier_90k"] = json!(barrier);
                     }
                     reply
                 }
@@ -3562,18 +3623,35 @@ fn handle_command(
                     Err(error) => json!({"ok": false, "error": error}),
                 }
             } else {
-                let frame = match raw.capture(0, 3_000) {
-                    Ok(frame) => frame,
-                    Err(error) => return json!({"ok": false, "error": error}),
+                let raw_result = raw.capture(0, 3_000);
+                let png_and_size = match raw_result {
+                    Ok(frame) => crate::mirror_screenshot::encode_rgba_png(
+                        &frame.rgba,
+                        frame.width,
+                        frame.height,
+                    )
+                    .map(|png| (png, frame.width, frame.height)),
+                    Err(error) => {
+                        // 无配套软件时原始通道不可用，回退到最近可解码的投屏 GOP。
+                        if raw.display_size() != (0, 0) {
+                            return json!({"ok": false, "error": error});
+                        }
+                        match wfd_capture_png(shared, control, None, 3_000, false) {
+                            Ok(capture) => Ok((capture.png, capture.width, capture.height)),
+                            Err(fallback) => Err(format!(
+                                "{error}（投屏流截图回退失败：{fallback}）"
+                            )),
+                        }
+                    }
                 };
-                match crate::mirror_screenshot::encode_rgba_png(&frame.rgba, frame.width, frame.height) {
-                    Ok(png) => match std::fs::write(&out, png) {
+                match png_and_size {
+                    Ok((png, width, height)) => match std::fs::write(&out, png) {
                         Ok(()) => json!({
                             "ok": true,
                             "format": "png",
                             "out": out.to_string_lossy(),
-                            "width": frame.width,
-                            "height": frame.height,
+                            "width": width,
+                            "height": height,
                         }),
                         Err(error) => json!({
                             "ok": false,
@@ -3596,14 +3674,14 @@ fn handle_command(
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
-            capture_reply(raw, control, barrier_90k, timeout_ms, pointer)
+            capture_reply(raw, shared, control, barrier_90k, timeout_ms, pointer)
         }
         MirrorCommand::PointerMove { x, y } => {
             if let Err(busy) = control.lock().expect("control mutex").check_owner(client, now) {
                 return busy;
             }
             raw.request_probe();
-            let resolution = raw.display_size();
+            let resolution = effective_display_size(raw, shared, stream_config);
             if resolution.0 == 0 || resolution.1 == 0 {
                 return json!({
                     "ok": false,
@@ -4015,10 +4093,87 @@ fn barrier_90k_to_us(barrier_90k: u64) -> u64 {
     u64::try_from(us).unwrap_or(u64::MAX)
 }
 
+/// 原始通道不可用（无配套软件）时按当前投屏流 GOP 解码一帧 PNG。
+struct WfdCapture {
+    png: Vec<u8>,
+    width: u32,
+    height: u32,
+    pts_90k: Option<u64>,
+    fresh: bool,
+}
+
+fn wfd_capture_png(
+    shared: &StreamShared,
+    control: &Mutex<ControlState>,
+    barrier_90k: Option<u64>,
+    timeout_ms: u64,
+    pointer: bool,
+) -> Result<WfdCapture, String> {
+    let (frames, target_pts, fresh) = shared.wait_gop_capture(barrier_90k, timeout_ms)?;
+    let (meta, _, _) = shared.stats();
+    if meta.width == 0 || meta.height == 0 {
+        return Err("mirror stream resolution is not negotiated yet".to_owned());
+    }
+    let is_h264 = meta.codec.eq_ignore_ascii_case("h264")
+        || frames.last().is_some_and(|frame| frame.is_h264);
+    let pointer_position = if pointer {
+        control
+            .lock()
+            .expect("control mutex")
+            .capture_pointer(monotonic_ms(), (meta.width, meta.height))
+    } else {
+        None
+    };
+    let (png, width, height) = crate::mirror_screenshot::platform::decode_gop_to_png_bytes(
+        &frames,
+        is_h264,
+        meta.width,
+        meta.height,
+        pointer_position,
+    )?;
+    let pts_90k = target_pts.or_else(|| frames.last().and_then(|frame| frame.pts_90khz));
+    Ok(WfdCapture {
+        png,
+        width,
+        height,
+        pts_90k,
+        fresh,
+    })
+}
+
+/// 原始显示分辨率优先；无配套软件时回退到系统投屏协商出的手机显示尺寸。
+fn effective_display_size(
+    raw: &RawCapture,
+    shared: &StreamShared,
+    config: &Mutex<StreamConfigRuntime>,
+) -> (u32, u32) {
+    let raw_size = raw.display_size();
+    if raw_size.0 > 0 && raw_size.1 > 0 {
+        return raw_size;
+    }
+    let wfd = config
+        .lock()
+        .expect("config mutex")
+        .wfd_meta
+        .as_ref()
+        .map(|meta| (meta.width, meta.height))
+        .filter(|&(width, height)| width > 0 && height > 0);
+    if let Some(size) = wfd {
+        return size;
+    }
+    let (meta, _, _) = shared.stats();
+    if meta.width > 0 && meta.height > 0 {
+        return (meta.width, meta.height);
+    }
+    (0, 0)
+}
+
 /// 直接从手机原始画面通道取一帧（可选叠指针），返回 PNG 内联 base64。
-/// 不读取视频编码流、编码缓冲或关键帧状态。
+/// 不读取视频编码流、编码缓冲或关键帧状态；原始通道不可用（无配套软件）
+/// 时回退到当前投屏流 GOP 解码。
 fn capture_reply(
     raw: &RawCapture,
+    shared: &StreamShared,
     control: &Mutex<ControlState>,
     barrier_90k: Option<u64>,
     timeout_ms: u64,
@@ -4026,35 +4181,56 @@ fn capture_reply(
 ) -> Value {
     let timeout_ms = timeout_ms.clamp(50, CAPTURE_MAX_TIMEOUT_MS);
     let barrier_us = barrier_90k.map_or(0, barrier_90k_to_us);
-    let mut frame = match raw.capture(barrier_us, timeout_ms) {
-        Ok(frame) => frame,
-        Err(error) => return json!({"ok": false, "error": error}),
-    };
-    let pointer_position = if pointer {
-        control
-            .lock()
-            .expect("control mutex")
-            .capture_pointer(monotonic_ms(), (frame.width, frame.height))
-    } else {
-        None
-    };
-    let png = match crate::mirror_screenshot::encode_rgba_png_with_pointer(
-        &mut frame.rgba,
-        frame.width,
-        frame.height,
-        pointer_position,
-    ) {
-        Ok(png) => png,
-        Err(error) => return json!({"ok": false, "error": error}),
-    };
-    json!({
-        "ok": true,
-        "png_b64": base64::engine::general_purpose::STANDARD.encode(png),
-        "width": frame.width,
-        "height": frame.height,
-        "pts_90k": frame.ts_us.saturating_mul(9) / 100,
-        "fresh": frame.fresh,
-    })
+    match raw.capture(barrier_us, timeout_ms) {
+        Ok(mut frame) => {
+            let pointer_position = if pointer {
+                control
+                    .lock()
+                    .expect("control mutex")
+                    .capture_pointer(monotonic_ms(), (frame.width, frame.height))
+            } else {
+                None
+            };
+            let png = match crate::mirror_screenshot::encode_rgba_png_with_pointer(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                pointer_position,
+            ) {
+                Ok(png) => png,
+                Err(error) => return json!({"ok": false, "error": error}),
+            };
+            json!({
+                "ok": true,
+                "png_b64": base64::engine::general_purpose::STANDARD.encode(png),
+                "width": frame.width,
+                "height": frame.height,
+                "pts_90k": frame.ts_us.saturating_mul(9) / 100,
+                "fresh": frame.fresh,
+            })
+        }
+        Err(error) => {
+            // 只有原始显示尺寸未知（未配对/无配套软件）才回退投屏流；
+            // 已配对但单次原始捕获失败时保持原有明确错误，避免混入预览流。
+            if raw.display_size() != (0, 0) {
+                return json!({"ok": false, "error": error});
+            }
+            match wfd_capture_png(shared, control, barrier_90k, timeout_ms, pointer) {
+                Ok(capture) => json!({
+                    "ok": true,
+                    "png_b64": base64::engine::general_purpose::STANDARD.encode(capture.png),
+                    "width": capture.width,
+                    "height": capture.height,
+                    "pts_90k": capture.pts_90k,
+                    "fresh": capture.fresh,
+                }),
+                Err(fallback) => json!({
+                    "ok": false,
+                    "error": format!("{error}（投屏流截图回退失败：{fallback}）"),
+                }),
+            }
+        }
+    }
 }
 
 /// Validates touch coordinates against the known stream resolution. Negative
@@ -4920,6 +5096,53 @@ mod tests {
         assert_eq!(capture.target_pts, Some(400 * 90));
         assert_eq!(capture.frames.len(), 1);
         assert!(capture.frames[0].keyframe);
+    }
+
+    #[test]
+    fn wfd_capture_waits_for_pts_barrier_and_reports_timeout() {
+        let shared = StreamShared::new();
+        assert!(shared.wait_gop_capture(None, 5).is_err());
+
+        shared.set_streaming(1080, 2400, "h264");
+        shared.push_video(&au_with_pts(true, 4, Some(100 * 90)));
+        shared.push_video(&au_with_pts(false, 4, Some(200 * 90)));
+        shared.push_video(&au_with_pts(false, 4, Some(300 * 90)));
+
+        let (frames, target_pts, fresh) = shared.wait_gop_capture(Some(250 * 90), 100).unwrap();
+        assert!(fresh);
+        assert_eq!(target_pts, Some(300 * 90));
+        assert_eq!(frames.len(), 3);
+
+        let (frames, target_pts, fresh) = shared.wait_gop_capture(None, 100).unwrap();
+        assert!(fresh);
+        assert_eq!(target_pts, Some(300 * 90));
+        assert_eq!(frames.len(), 3);
+
+        let (frames, target_pts, fresh) = shared.wait_gop_capture(Some(999 * 90), 20).unwrap();
+        assert!(!fresh);
+        assert_eq!(target_pts, Some(300 * 90));
+        assert_eq!(frames.len(), 3);
+    }
+
+    #[test]
+    fn effective_display_size_falls_back_to_wfd_and_shared_meta() {
+        let raw = RawCapture::new();
+        let shared = StreamShared::new();
+        let mut cfg = StreamConfigRuntime::default();
+        let config = Mutex::new(cfg);
+        assert_eq!(effective_display_size(&raw, &shared, &config), (0, 0));
+
+        shared.set_streaming(720, 1600, "h264");
+        assert_eq!(effective_display_size(&raw, &shared, &config), (720, 1600));
+
+        cfg = StreamConfigRuntime::default();
+        cfg.wfd_meta = Some(StreamMeta {
+            width: 1080,
+            height: 2400,
+            codec: "h264".to_owned(),
+        });
+        *config.lock().unwrap() = cfg;
+        assert_eq!(effective_display_size(&raw, &shared, &config), (1080, 2400));
     }
 
     #[test]

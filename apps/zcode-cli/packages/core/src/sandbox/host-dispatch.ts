@@ -145,6 +145,8 @@ export class SandboxHostDispatcher {
         return runPhoneListNotifications(this.lookups.phone, args);
       case "phone.clearNotifications":
         return runPhoneClearNotifications(this.lookups.phone, args);
+      case "phone.installServer":
+        return runPhoneInstallServer(this.lookups.phone);
       default:
         return runFsOperation(this.lookups.fs, op, args, signal, sync);
     }
@@ -231,6 +233,13 @@ async function runPhoneClearNotifications(
 ): Promise<unknown> {
   const host = requirePhoneHost(lookup);
   return host.clearNotifications(parsePhoneJsonArg(args[0], "通知清除选项"));
+}
+
+async function runPhoneInstallServer(
+  lookup: (() => SandboxPhoneHost | undefined) | undefined,
+): Promise<unknown> {
+  const host = requirePhoneHost(lookup);
+  return host.installServer();
 }
 
 // 图片通道：guest 已做形态与上限校验；这里复验并用 ImageProcessorPort 规范化

@@ -98,6 +98,12 @@ export function installSandboxPhone(vm: QuickJS, host: SandboxHostCaller): void 
   );
   vm.setProp(vm.global, "__sandboxPhoneClearNotifications", clearNotificationsFn);
 
+  using installServerFn = hostAsyncFunction(vm, "__sandboxPhoneInstallServer", async () => {
+    const result = await host.call("phone.installServer", []);
+    return vm.newString(JSON.stringify(result));
+  });
+  vm.setProp(vm.global, "__sandboxPhoneInstallServer", installServerFn);
+
   vm.evalCode(PHONE_GUEST_BOOTSTRAP).dispose();
 }
 
@@ -551,6 +557,17 @@ const PHONE_GUEST_BOOTSTRAP = `
     var normalized = normalizeClearOptions(options);
     return __sandboxPhoneClearNotifications(JSON.stringify(normalized)).then(function (raw) {
       return readClearNotificationsReply(JSON.parse(raw));
+    });
+  };
+  Phone.installServer = function () {
+    return __sandboxPhoneInstallServer().then(function (raw) {
+      var result = JSON.parse(raw);
+      if (!result || typeof result.url !== "string" || result.url.length === 0) {
+        var error = new Error("phone host returned invalid install server address");
+        error.code = "PHONE_INSTALL_SERVER_FAILED";
+        throw error;
+      }
+      return { url: result.url };
     });
   };
   globalThis.devices = devices;
