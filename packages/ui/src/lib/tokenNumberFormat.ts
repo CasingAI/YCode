@@ -32,6 +32,45 @@ export function formatCompactTokenNumberWithMetricUnits(
   return formatCompactTokenNumber("en-US", value, options);
 }
 
+/**
+ * 固定 K/M 两档单位：千位以下原样，千位起用 K，百万起用 M；不产生万/亿/B 等其他单位。
+ * 用于输入框下方会话 Token 消耗展示，口径见 docs/specs/composer-session-token-usage.md。
+ */
+export function formatCompactTokenNumberWithKMUnits(
+  value: number,
+  options: { maximumFractionDigits?: number } = {},
+): string {
+  if (!Number.isFinite(value)) {
+    return "";
+  }
+
+  const maximumFractionDigits = options.maximumFractionDigits ?? 1;
+  const absValue = Math.abs(value);
+  if (absValue < 1_000) {
+    return new Intl.NumberFormat("en-US", {
+      maximumFractionDigits: 0,
+      useGrouping: false,
+    }).format(Math.round(value));
+  }
+
+  const useMillion = absValue >= 1_000_000;
+  let scale = useMillion ? 1_000_000 : 1_000;
+  let unit = useMillion ? "M" : "K";
+  let scaled = value / scale;
+  // 999,999 这类接近百万的数值按一位小数会进位成 1000K，改用 M 表达为 1M。
+  if (!useMillion && Math.abs(Number(scaled.toFixed(maximumFractionDigits))) >= 1_000) {
+    scale = 1_000_000;
+    unit = "M";
+    scaled = value / scale;
+  }
+  const formatted = new Intl.NumberFormat("en-US", {
+    maximumFractionDigits,
+    minimumFractionDigits: 0,
+    useGrouping: false,
+  }).format(scaled);
+  return `${formatted}${unit}`;
+}
+
 export function formatModelContextWindowLabel(contextWindow: number, _locale = "en-US"): string {
   // 模型列表的容量 badge 是技术规格，不应随中文 locale 变成“万/亿”。
   return formatCompactTokenNumberWithMetricUnits(contextWindow);

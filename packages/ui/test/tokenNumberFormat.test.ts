@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatCompactTokenNumber,
+  formatCompactTokenNumberWithKMUnits,
   formatCompactTokenNumberWithMetricUnits,
   formatContextUsageBreakdownLabel,
   formatContextUsageSummary,
@@ -97,6 +98,22 @@ test("formatCompactTokenNumberWithMetricUnits：千位以下原样，千位起 K
 
 test("formatModelContextWindowLabel：模型 badge 与浮层容量口径一致", () => {
   assert.equal(formatModelContextWindowLabel(200000), "200K");
+});
+
+test("formatCompactTokenNumberWithKMUnits：千位以下原样，千位起 K，百万起 M，不出现其他单位", () => {
+  assert.equal(formatCompactTokenNumberWithKMUnits(0), "0");
+  assert.equal(formatCompactTokenNumberWithKMUnits(999), "999");
+  assert.equal(formatCompactTokenNumberWithKMUnits(1_000), "1K");
+  assert.equal(formatCompactTokenNumberWithKMUnits(1_500), "1.5K");
+  assert.equal(formatCompactTokenNumberWithKMUnits(150_000), "150K");
+  assert.equal(formatCompactTokenNumberWithKMUnits(999_949), "999.9K");
+  assert.equal(formatCompactTokenNumberWithKMUnits(999_999), "1M");
+  assert.equal(formatCompactTokenNumberWithKMUnits(1_000_000), "1M");
+  assert.equal(formatCompactTokenNumberWithKMUnits(1_200_000), "1.2M");
+  assert.equal(formatCompactTokenNumberWithKMUnits(2_000_000_000), "2000M");
+  for (const value of [999, 1_500, 150_000, 1_200_000, 2_000_000_000]) {
+    assert.doesNotMatch(formatCompactTokenNumberWithKMUnits(value), /万|亿|B/);
+  }
 });
 
 test("反向守卫：消耗量类展示仍跟随 locale（中文保留万/亿）", () => {

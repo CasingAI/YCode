@@ -26,6 +26,7 @@
   - 设置页用量统计（`packages/ui/src/settings/usage-stats/usageStatsUiParts.tsx`）。
   - Start Plan 明细的 grant units（`packages/ui/src/settings/model-provider-section/StartPlanCard.tsx`）。
   - 判定依据：这类数字是累计消耗量，中文读者按「万/亿」阅读更自然，且 `StartPlanCard.tsx` 已就此做过明确选择。
+  - **例外**：输入框下方会话 Token 消耗（输入/输出）统一使用固定 K/M 两档单位，不随语言切换，不使用万/亿/B；具体规则见 `docs/specs/composer-session-token-usage.md`。
 - 千位以下一律原样输出（`999` 不写成 `0.99K` / `1K`）。
 - 百分比、完整数字（触发器 aria-label 的 `68,432 / 200,000`）不属于本口径，保持不变。
 
@@ -34,6 +35,7 @@
 - `packages/ui/src/lib/tokenNumberFormat.ts`
   - `formatCompactTokenNumber(locale, value, options?)`：跟随 locale 的通用紧凑写法（消耗量类继续使用）。
   - `formatCompactTokenNumberWithMetricUnits(value, options?)`：固定 K/M/B 口径，内部委托 `formatCompactTokenNumber("en-US", …)`。
+  - `formatCompactTokenNumberWithKMUnits(value, options?)`：固定 K/M 两档口径，千位以下原样，千位起 K，百万起 M，不产生 B 或其他单位。
   - `formatModelContextWindowLabel(contextWindow, _locale?)`：委托 `formatCompactTokenNumberWithMetricUnits`（导出签名不变）。
   - `formatContextUsageSummary({ locale, percent, size, used })`：由 `packages/ui/src/chat-input-toolbar/contextUsage.tsx` 移入，used / size 走 K/M 口径，百分比仍用 locale 百分比格式。移出 `.tsx` 是为了让「用户实际看到的字符串」可被单测断言。
   - `formatContextUsageBreakdownLabel({ locale, percent, tokens })`：来源折算值走固定 K/M 口径，百分比仍用 locale 百分比格式；`tokens` 缺失时只返回百分比。千位以下的 `tokens` 强制 `maximumFractionDigits: 0`，即使传入浮点数也只输出整数；千位及以上保留 1 位（`5.1K` 这类缩放值需要）。

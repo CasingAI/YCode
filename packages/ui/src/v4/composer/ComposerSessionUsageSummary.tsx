@@ -1,6 +1,6 @@
 import type { SessionUsageState } from "@zcode/shared/zcode-protocol-v4";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { formatCompactTokenNumber } from "@/lib/tokenNumberFormat.js";
+import { formatCompactTokenNumberWithKMUnits } from "@/lib/tokenNumberFormat.js";
 
 export interface ComposerSessionUsageSummaryValue {
   inputTokens: number;
@@ -37,8 +37,8 @@ export function ComposerSessionUsageSummary({ usage }: { usage: SessionUsageStat
   const { intl, locale } = useZCodeIntl();
   const summary = resolveComposerSessionUsageSummary(usage);
   if (!summary) return null;
-  const input = formatCompactTokenNumber(locale, summary.inputTokens);
-  const output = formatCompactTokenNumber(locale, summary.outputTokens);
+  const input = formatCompactTokenNumberWithKMUnits(summary.inputTokens);
+  const output = formatCompactTokenNumberWithKMUnits(summary.outputTokens);
   const rate =
     summary.cacheHitRate === null
       ? "--"

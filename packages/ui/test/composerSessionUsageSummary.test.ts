@@ -119,7 +119,7 @@ test("中文界面：输入、输出与平均缓存率三个数值，居中可�
   const markup = renderUsage(
     makeUsage({ inputTokens: 150_000, outputTokens: 50_000, hitRate: 0.456 }),
   );
-  assert.match(markup, /输入 15万 · 输出 5万 · 平均缓存率 45\.6%/);
+  assert.match(markup, /输入 150K · 输出 50K · 平均缓存率 45\.6%/);
   assert.match(markup, /data-testid="v4-composer-session-usage"/);
   assert.match(markup, /data-composer-session-usage-slot/);
   assert.match(markup, /absolute/);
@@ -140,22 +140,32 @@ test("中文界面：输入、输出与平均缓存率三个数值，居中可�
   assert.match(markup, /tabular-nums/);
   assert.match(markup, /truncate/);
   assert.match(markup, /whitespace-nowrap/);
-  assert.match(markup, /title="输入 15万 · 输出 5万 · 平均缓存率 45\.6%"/);
+  assert.match(markup, /title="输入 150K · 输出 50K · 平均缓存率 45\.6%"/);
+  assert.doesNotMatch(markup, /万|亿|[0-9]B\b/);
 });
 
-test("英文界面：K/M/B 单位且 0% 缓存率照常显示", () => {
+test("英文界面：只使用 K/M 单位且 0% 缓存率照常显示", () => {
   const markup = renderUsage(
     makeUsage({ inputTokens: 1_200_000, outputTokens: 500_000, hitRate: 0 }),
     "en-US",
   );
   assert.match(markup, /Input 1\.2M · Output 500K · Avg cache hit rate 0%/);
+  assert.doesNotMatch(markup, /[0-9]B\b|[万亿]/);
+});
+
+test("中文界面：特别大的数值也只用 M，不出现万/亿/B 等其他单位", () => {
+  const markup = renderUsage(
+    makeUsage({ inputTokens: 2_000_000_000, outputTokens: 1_500, hitRate: 0.5 }),
+  );
+  assert.match(markup, />输入 2000M · 输出 1\.5K · 平均缓存率 50%</);
+  assert.doesNotMatch(markup, /万|亿|[0-9]B\b/);
 });
 
 test("缓存率缺失时展示占位，单项为 0 时显示 0，输入输出均为 0 时不渲染", () => {
   const withoutCache = renderUsage(
     makeUsage({ inputTokens: 2_400, outputTokens: 600, hitRate: null }),
   );
-  assert.match(withoutCache, />输入 2400 · 输出 600 · 平均缓存率 --</);
+  assert.match(withoutCache, />输入 2\.4K · 输出 600 · 平均缓存率 --</);
 
   const zeroInput = renderUsage(makeUsage({ inputTokens: 0, outputTokens: 600, hitRate: 0.5 }));
   assert.match(zeroInput, />输入 0 · 输出 600 · 平均缓存率 50%</);
