@@ -163,6 +163,9 @@ function createFakePhoneDaemon(options: FakePhoneDaemonOptions = {}) {
     "aiTakeover.screenBrightnessPercent": 0,
     "aiTakeover.silenceAllSounds": true,
     "aiTakeover.soundVolumePercent": 0,
+    "screensaver.enabled": true,
+    "screensaver.brightnessPercent": 6,
+    "screensaver.showHint": true,
   };
 
   const busyReply = (client: string | undefined): PhoneControlReply | undefined => {
@@ -1740,6 +1743,9 @@ test("SandboxPhoneHost：getSettings/updateSettings 读取与部分更新完整�
     "aiTakeover.screenBrightnessPercent": 0,
     "aiTakeover.silenceAllSounds": true,
     "aiTakeover.soundVolumePercent": 0,
+    "screensaver.enabled": true,
+    "screensaver.brightnessPercent": 6,
+    "screensaver.showHint": true,
   };
   try {
     const { token } = await host.open("0123456789abcdef");
@@ -1755,6 +1761,8 @@ test("SandboxPhoneHost：getSettings/updateSettings 读取与部分更新完整�
     const patch = {
       "aiTakeover.dimScreen": false,
       "aiTakeover.screenBrightnessPercent": 25,
+      "screensaver.enabled": false,
+      "screensaver.showHint": false,
     };
     const updated = await host.action(token, "updateSettings", [patch]);
     assert.deepEqual(updated, {
@@ -1763,6 +1771,9 @@ test("SandboxPhoneHost：getSettings/updateSettings 读取与部分更新完整�
         "aiTakeover.screenBrightnessPercent": 25,
         "aiTakeover.silenceAllSounds": true,
         "aiTakeover.soundVolumePercent": 0,
+        "screensaver.enabled": false,
+        "screensaver.brightnessPercent": 6,
+        "screensaver.showHint": false,
       },
     });
     const updateCommand = daemon.commands.find((command) => command.command === "update-settings");
@@ -1927,6 +1938,9 @@ test("SandboxPhoneHost：设置错误按约定映射参数错误或命令失败�
           "aiTakeover.screenBrightnessPercent": 101,
           "aiTakeover.silenceAllSounds": true,
           "aiTakeover.soundVolumePercent": 0,
+          "screensaver.enabled": true,
+          "screensaver.brightnessPercent": 6,
+          "screensaver.showHint": true,
         },
       },
       {
@@ -1936,6 +1950,21 @@ test("SandboxPhoneHost：设置错误按约定映射参数错误或命令失败�
           "aiTakeover.screenBrightnessPercent": 0,
           "aiTakeover.silenceAllSounds": true,
           "aiTakeover.soundVolumePercent": 0,
+          "screensaver.enabled": true,
+          "screensaver.brightnessPercent": 6,
+          "screensaver.showHint": true,
+        },
+      },
+      {
+        ok: true,
+        settings: {
+          "aiTakeover.dimScreen": true,
+          "aiTakeover.screenBrightnessPercent": 0,
+          "aiTakeover.silenceAllSounds": true,
+          "aiTakeover.soundVolumePercent": 0,
+          "screensaver.enabled": true,
+          "screensaver.brightnessPercent": 101,
+          "screensaver.showHint": true,
         },
       },
       { ok: true },
@@ -2011,6 +2040,9 @@ test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状�
         "aiTakeover.screenBrightnessPercent": 0,
         "aiTakeover.silenceAllSounds": true,
         "aiTakeover.soundVolumePercent": 0,
+        "screensaver.enabled": true,
+        "screensaver.brightnessPercent": 6,
+        "screensaver.showHint": true,
       };
       const expected = {
         ...defaults,
@@ -2051,6 +2083,9 @@ test("JSVM guest：Phone.getSettings/updateSettings 校验参数与返回形状�
       "aiTakeover.screenBrightnessPercent": 25,
       "aiTakeover.silenceAllSounds": true,
       "aiTakeover.soundVolumePercent": 0,
+      "screensaver.enabled": true,
+      "screensaver.brightnessPercent": 6,
+      "screensaver.showHint": true,
     });
     assert.equal(daemon.owner, undefined);
   } finally {

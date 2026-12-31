@@ -224,9 +224,17 @@ public class KeepAwakeService extends Service {
     showScreensaver();
   }
 
+  /** 屏保总开关（screensaver.enabled）；关闭后闲置不再拉起屏保，按系统默认规则息屏。 */
+  private boolean screensaverEnabled() {
+    PhoneSettings store = settingsStore;
+    if (store == null) return true;
+    return store.read().optBoolean(PhoneSettings.KEY_SCREENSAVER_ENABLED, true);
+  }
+
   private void showScreensaver() {
     if (ScreensaverActivity.hasInstance()) return;
     if (!isPlugged() || isDeviceLocked()) return;
+    if (!screensaverEnabled()) return;
     long now = SystemClock.uptimeMillis();
     if (now - lastScreensaverRequestAt < 3000) return;
     lastScreensaverRequestAt = now;

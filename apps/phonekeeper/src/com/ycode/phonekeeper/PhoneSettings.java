@@ -20,7 +20,7 @@ import org.json.JSONTokener;
 /**
  * 手机端设置文件唯一读写入口。
  *
- * 四项固定配置以扁平键名保存在应用私有目录的 JSON 文件中；写入先写临时文件再原子替换。
+ * 七项固定配置以扁平键名保存在应用私有目录的 JSON 文件中；写入先写临时文件再原子替换。
  * 读取时缺失、损坏、未知键或缺项/类型/范围非法都回退到完整默认配置；外部提交的部分修改
  * 只有全部键与值合法时才整体落盘并返回合并后的完整配置。
  */
@@ -30,12 +30,18 @@ final class PhoneSettings {
   static final String KEY_BRIGHTNESS_PERCENT = "aiTakeover.screenBrightnessPercent";
   static final String KEY_SILENCE_SOUNDS = "aiTakeover.silenceAllSounds";
   static final String KEY_SOUND_VOLUME_PERCENT = "aiTakeover.soundVolumePercent";
+  static final String KEY_SCREENSAVER_ENABLED = "screensaver.enabled";
+  static final String KEY_SCREENSAVER_BRIGHTNESS_PERCENT = "screensaver.brightnessPercent";
+  static final String KEY_SCREENSAVER_SHOW_HINT = "screensaver.showHint";
 
   private static final String[] KEYS = {
       KEY_DIM_SCREEN,
       KEY_BRIGHTNESS_PERCENT,
       KEY_SILENCE_SOUNDS,
-      KEY_SOUND_VOLUME_PERCENT
+      KEY_SOUND_VOLUME_PERCENT,
+      KEY_SCREENSAVER_ENABLED,
+      KEY_SCREENSAVER_BRIGHTNESS_PERCENT,
+      KEY_SCREENSAVER_SHOW_HINT
   };
   // 同一进程内 Activity 与 Service 各持一个实例，使用共享锁避免互相覆盖写入。
   private static final Object FILE_LOCK = new Object();
@@ -59,6 +65,9 @@ final class PhoneSettings {
       obj.put(KEY_BRIGHTNESS_PERCENT, 0);
       obj.put(KEY_SILENCE_SOUNDS, true);
       obj.put(KEY_SOUND_VOLUME_PERCENT, 0);
+      obj.put(KEY_SCREENSAVER_ENABLED, true);
+      obj.put(KEY_SCREENSAVER_BRIGHTNESS_PERCENT, 6);
+      obj.put(KEY_SCREENSAVER_SHOW_HINT, true);
     } catch (JSONException e) {
       throw new IllegalStateException(e);
     }
@@ -123,14 +132,6 @@ final class PhoneSettings {
     return update(patch);
   }
 
-  JSONObject resetDefaults() throws SettingsException {
-    synchronized (FILE_LOCK) {
-      JSONObject defaults = defaults();
-      writeLocked(defaults);
-      return defaults;
-    }
-  }
-
   private static void validateLocked(JSONObject obj, boolean requireAll) throws SettingsException {
     List<String> errors = new ArrayList<>();
     Set<String> allowed = new LinkedHashSet<>(Arrays.asList(KEYS));
@@ -170,7 +171,8 @@ final class PhoneSettings {
   }
 
   private static boolean isBooleanKey(String key) {
-    return KEY_DIM_SCREEN.equals(key) || KEY_SILENCE_SOUNDS.equals(key);
+    return KEY_DIM_SCREEN.equals(key) || KEY_SILENCE_SOUNDS.equals(key)
+        || KEY_SCREENSAVER_ENABLED.equals(key) || KEY_SCREENSAVER_SHOW_HINT.equals(key);
   }
 
   private static JSONObject copyFull(JSONObject source) {

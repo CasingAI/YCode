@@ -50,11 +50,11 @@
   - 记住的设备确认连不上（`status` 为 offline 或 daemon 回复 `device offline`）→ 拒绝，错误提示手机已离线（`PHONE_DEVICE_OFFLINE`），不要自动重试唤醒；
   - 目标为 standby → daemon 在 `mirror-start` 时显式唤醒手机并建立投屏；唤醒被配套软件拒绝时拒绝并提示唤醒失败（`PHONE_WAKE_FAILED`），不自动反复重试；
   - 手机正被其他客户端持有未过期的控制权 → 拒绝，错误提示已被其他客户端控制、需先在桌面手机互联面板释放控制权。占用方为其他 AI 会话（`client` 形如 `sandbox-<sessionId>`）时，错误文案把占用方写成会话引用链接 `[<sessionId>](ycode://session/open?sessionId=<sessionId>)`（按 [`assistant-session-citation.md`](./assistant-session-citation.md) 契约），模型转述时原样保留该 Markdown 链接即可让用户点开对应会话；其他占用方（如 `desktop-host`）仍原样显示 client 标识。`mirror-start` 的 busy 与动作/通知清除的 busy 同一口径；
+  - 成功获取控制权后才可调用实例方法。
 - 静态方法（挂在 `Phone` 构造器上，不需要 `new Phone`，不需要控制权租约，也不唤醒手机；`stop()` 后仍可调用）：
   - `Phone.listNotifications(filters?)` → `{ notifications: Array<{ package, app_name, key, id, title, text, sub_text, big_text, post_time, when, clearable }>, total: number }`。`filters` 可省略或为对象，键只能是 `package`（包名精确匹配）、`appName`（应用显示名忽略大小写精确匹配）、`content`（忽略大小写匹配标题或正文），给出多键时同时满足；`total` 是筛选前手机通知总数。结果按到达时间从新到旧最多 100 条，每条文本字段截断到 500 字符。
   - `Phone.clearNotifications(options)` → `{ cleared: number, skipped: Array<{ key, package, reason }> }`。`options.scope` 必填：`"key"` 需同时给 `key`（来自列表）且不能给 `package`；`"app"` 需给 `package`（合法包名）且不能给 `key`；`"all"` 两者都不能给。指定 `key` 已不在当前通知中时报 `PHONE_NOTIF_NOT_FOUND`；不可清除的通知（如进行中/前台常驻）只记入 `skipped`（`reason: "ongoing"`），不计入 `cleared`。存在投屏会话时必须由当前控制权持有者发起（否则 `PHONE_BUSY` / `PHONE_NO_LEASE`）；没有投屏会话时不校验租约。
   - 错误映射：`notif_no_listener` → `PHONE_NOTIF_NO_LISTENER`（未开启「通知使用权」）、`notif_unsupported` → `PHONE_NOTIF_UNSUPPORTED`（配套软件版本过旧）、`offline` → `PHONE_DEVICE_OFFLINE`、`not_found` → `PHONE_NOTIF_NOT_FOUND`、`busy` → `PHONE_BUSY` / `PHONE_NO_LEASE`、`notif_denied`/`notif_failed` → `PHONE_COMMAND_FAILED`；非法参数在 guest 与宿主两侧均以 `PHONE_INVALID_ARGUMENT` 拒绝且不发 daemon 请求。
-  - 成功获取控制权后才可调用实例方法。
 - 实例方法（全部返回 Promise）：
   - `movePointer(x, y)` → `{ image, position }`。`position` 是不透明字符串句柄（32 位小写 hex），不暴露坐标；`image` 是带指针叠层的当前画面。
   - `clickPointer(position)` → `{ image, fresh }`。
@@ -66,8 +66,8 @@
   - `startApp(pkg)` → `{ image, fresh }`；包名必须是非空字符串。
   - `recentApps()` → `Array<{ name: string; package: string }>`。
   - `screenshot()` → `{ image, fresh }`；无屏障直接经原始画面通道取当前帧。
-  - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number }`；读取手机配套软件设置文件的完整配置，不缓存。
-  - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
+  - `getSettings()` → `{ "aiTakeover.dimScreen": boolean, "aiTakeover.screenBrightnessPercent": number, "aiTakeover.silenceAllSounds": boolean, "aiTakeover.soundVolumePercent": number, "screensaver.enabled": boolean, "screensaver.brightnessPercent": number, "screensaver.showHint": boolean }`；读取手机配套软件设置文件的完整配置，不缓存。
+  - `updateSettings(patch)` → 完整设置对象；`patch` 必须是非 null、非数组的普通对象，只提交给出的键，手机校验键/类型/范围（只允许四个 `aiTakeover.*` 键与三个 `screensaver.*` 键，开关为布尔，百分比为 0～100 整数），失败按 `PHONE_INVALID_ARGUMENT` 返回手机给出的中文原因且不修改设置；设置含义与 AI 接管自动降亮度/静音、屏保行为见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
   - `stop()` → `Promise<void>`；幂等，只释放控制权，不断开手机投屏流。
 - `image` 是 `TinyImage` 实例（PNG 字节构造，见 [`sandbox-tiny-image.md`](./sandbox-tiny-image.md)）：只读 `width` / `height` / `mimeType` / `byteLength` / `bytes`，可直接作为 `emitImage(image)` 入参，也可调用 `await image.ocr()` / `crop` / `resize`；`width` / `height` 与所有处理坐标均为手机原生显示分辨率（原始画面通道），不是预览编码流分辨率。
 - `fresh` 语义：`true` 表示该帧确实达到请求屏障，或对无屏障请求表示采集管线经自检确认处于实时状态（当前画面就是手机最新画面，不要求静屏期间有新帧）；`false` 表示带屏障等待手机新帧超时，返回的是未达到屏障的最新原始帧。采集管线冻结且重建后仍无新帧时不得返回 `fresh: true` 的旧帧：带屏障请求按超时返回 `fresh: false`，无屏障请求返回明确错误（画面采集未恢复），由模型/宿主重试或向用户报告。原始画面不再走视频编解码降级路径，不出现 `"degraded"`。
@@ -164,7 +164,7 @@ sequenceDiagram
 | `client` 字符串、租约 token、心跳定时器、指针句柄表（TTL/分辨率绑定）、动作编排 | 主线程 `SandboxPhoneHost`（每会话一份） |
 | daemon 拉起的串行锁、失败冷却时间戳 | `phone-daemon-client` 模块级（每 CLI 进程一份） |
 | VM 内 `Phone` 对象、`devices` 函数、图像 base64→字节解码与入参校验 | 常驻 Worker 的 guest 运行时 |
-| 手机设置 JSON（四键配置）、AI 接管原始亮度/音量快照与恢复状态 | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存） |
+| 手机设置 JSON（七键配置）、AI 接管原始亮度/音量快照与恢复状态 | 手机配套软件「YCode 互联」（唯一所有者；daemon 与沙盒不缓存） |
 | 当前通知快照与清除结果 | 手机配套软件通知监听（持有；每次请求实时读取系统通知，daemon 与沙盒不缓存） |
 | 图片交付到模型 | 现有 `emitImage` 通道（按 eval 归属收集） |
 
@@ -188,7 +188,7 @@ sequenceDiagram
 12. **拉起失败冷却**：spawn 失败或端点等待超时时抛出带原因的错误并进入 30 秒冷却；冷却期内的后续命令直接报错且不再 spawn（测试注入 `now` 验证时间推进后恢复尝试）。端点能连上但状态超时/格式异常时只报“服务暂未响应”，不 spawn、不预删端点、不清本地租约，后续命令仍可重试。
 12a. **控制面不阻塞**：`capture` 等待原始画面/传输/编码期间，daemon 的 `status` 与 `devices` 仍能快速回复；AI 心跳与状态探测不会把忙碌误判为服务消失。
 13. **用户夺权**：host 以 `sandbox-<sessionId>` 名义发 `lease-release` 后，AI 的下一个手机操作立即失败（`PHONE_NO_LEASE`，文案含"不要自动重新获取"），本地租约/句柄/心跳清空，投屏流与会话不中断；技能文档要求模型先报告并经确认再继续。
-13a. **设置读写**：`phone.getSettings()` 返回手机完整四项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
+13a. **设置读写**：`phone.getSettings()` 返回手机完整七项配置；`phone.updateSettings(patch)` 只提交给出的键并返回完整配置；guest/宿主拒绝非对象、数组等非法 `patch`（`PHONE_INVALID_ARGUMENT`）；手机返回 `settings_invalid` 时映射为 `PHONE_INVALID_ARGUMENT` 并保留中文原因；旧版配套软件或不可达映射为 `PHONE_COMMAND_FAILED`；`stop()`、实例销毁、被夺权后调用失败且不发出 daemon 请求；宿主与沙盒不缓存设置（连续调用会再次向 daemon 请求）。AI 接管通知、设置文件校验与恢复时序见 [`phone-connect-ai-takeover.md`](./phone-connect-ai-takeover.md)。
 13b. **通知读写**：未打开手机、没有租约时 `Phone.listNotifications()` 与筛选参数（`package`/`appName`/`content` 组合）返回 `{notifications, total}` 且 `total` 为筛选前条数；`appName` 转发为 daemon 的 `app_name`；`Phone.clearNotifications` 三种 `scope` 分别发出 `CLEAR`/`CLEARAPP`/`CLEARALL` 对应命令并返回 `{cleared, skipped}`；guest 与宿主拒绝未知键、非对象、空值、非法包名、key/package 错配与超长 key（`PHONE_INVALID_ARGUMENT`）且不发请求；`notif_no_listener`/`notif_unsupported`/`offline`/`not_found`/`busy` 按映射返回错误码；无会话列表与清除在 `stop()` 后仍可用，有会话清除被他人租约占时返回 `PHONE_BUSY`/`PHONE_NO_LEASE`；不唤醒手机。
 14. **静态检查**：`pnpm typecheck`、`pnpm lint`、相关测试与 `pnpm architecture:check --changed` 通过。
 

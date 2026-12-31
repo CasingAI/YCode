@@ -20,6 +20,10 @@
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <activity android:name=".PermissionsActivity" android:exported="false"/>
+    <activity android:name=".AiTakeoverActivity" android:exported="false"/>
+    <activity android:name=".ScreensaverSettingsActivity" android:exported="false"/>
+    <activity android:name=".PairingActivity" android:exported="false"/>
     <activity android:name=".ScreensaverActivity" android:exported="false" android:launchMode="singleInstance" android:excludeFromRecents="true" android:screenOrientation="portrait" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>
     <service android:name=".KeepAwakeService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
     <service android:name=".NotifListenerService" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

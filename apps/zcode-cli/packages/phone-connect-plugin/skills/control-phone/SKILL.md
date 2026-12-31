@@ -60,15 +60,15 @@ Call `await phone.stop()` when finished. Without it, control is released when th
 | `await phone.startApp("com.example.app")` | Launch an app on the phone display; returns `{ image, fresh }` |
 | `await phone.recentApps()` | List recent apps as `{ name, package }` |
 | `await phone.screenshot()` | Capture the current frame; returns `{ image, fresh }` |
+| `await phone.getSettings()` | Read the seven companion settings from the phone as a JSON object |
+| `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await Phone.listNotifications(filters?)` | Static: list current phone notifications with optional `package` / `appName` / `content` filters |
 | `await Phone.clearNotifications(options)` | Static: clear a notification (`scope: "key"`), one app's notifications (`scope: "app"`), or all clearable ones (`scope: "all"`) |
-| `await phone.getSettings()` | Read the four companion settings from the phone as a JSON object |
-| `await phone.updateSettings(patch)` | Submit a partial settings object and return the full merged settings |
 | `await phone.stop()` | Release control (idempotent; does not stop the mirror stream) |
 
 ### Companion settings and AI takeover
 
-The phone companion app「YCode 互联」stores one JSON settings object in its private files. Read it with `await phone.getSettings()` and change it with `await phone.updateSettings(patch)`. Only these four flat keys exist and unknown keys are rejected:
+The phone companion app「YCode 互联」stores one JSON settings object in its private files. Read it with `await phone.getSettings()` and change it with `await phone.updateSettings(patch)`. Only these seven flat keys exist and unknown keys are rejected:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -76,10 +76,14 @@ The phone companion app「YCode 互联」stores one JSON settings object in its 
 | `aiTakeover.screenBrightnessPercent` | integer 0–100 | `0` | Target brightness percentage (0 = minimum) |
 | `aiTakeover.silenceAllSounds` | boolean | `true` | Silence all sounds (including alarms) while AI controls the phone |
 | `aiTakeover.soundVolumePercent` | integer 0–100 | `0` | Target volume percentage for all audio streams (0 = silent) |
+| `screensaver.enabled` | boolean | `true` | Enable the plug-in low-brightness screensaver after idle screen timeout; when `false`, the phone uses the system default screen-off |
+| `screensaver.brightnessPercent` | integer 0–100 | `6` | Screensaver screen brightness percentage |
+| `screensaver.showHint` | boolean | `true` | Show a faint grey "现在处在屏保模式" hint that jumps to a random position every 5 seconds (off = pure black) |
 
-- `updateSettings(patch)` accepts a plain JSON object (not an array/null) with any subset of the keys and returns the full four-key object. Invalid keys, wrong types, non-integer or out-of-range percentages fail with `PHONE_INVALID_ARGUMENT` and change nothing; read the error text and correct the patch instead of guessing.
+- `updateSettings(patch)` accepts a plain JSON object (not an array/null) with any subset of the keys and returns the full seven-key object. Invalid keys, wrong types, non-integer or out-of-range percentages fail with `PHONE_INVALID_ARGUMENT` and change nothing; read the error text and correct the patch instead of guessing.
+- The screensaver appears only when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it. When taking a screenshot during the screensaver you will see a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`.
 - While you hold the control lease and the mirror session is alive, the companion automatically lowers brightness (requires the phone's "modify system settings" permission, otherwise brightness is skipped) and silences all controllable audio streams; it restores the original values when AI control ends, times out, or the session stops. This does not affect screenshots, raw captures, or future internal audio capture.
-- The user can change the same settings with graphical controls in the phone app; the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
+- The user can change these settings with graphical controls in the phone app (the screensaver page also has an immediate preview button); the phone is the only owner and there is no cache. Read settings again if you need the current values after the user might have changed them.
 - Read or update settings only when it serves the user's request (for example changing how AI takeover behaves); do not change them silently as a side effect of unrelated phone work.
 
 ### Notifications

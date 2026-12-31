@@ -172,10 +172,19 @@ const PHONE_GUEST_BOOTSTRAP = `
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw malformed();
     var settings = raw.settings;
     if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw malformed();
-    var boolKeys = ["aiTakeover.dimScreen", "aiTakeover.silenceAllSounds"];
-    var percentKeys = ["aiTakeover.screenBrightnessPercent", "aiTakeover.soundVolumePercent"];
+    var boolKeys = [
+      "aiTakeover.dimScreen",
+      "aiTakeover.silenceAllSounds",
+      "screensaver.enabled",
+      "screensaver.showHint",
+    ];
+    var percentKeys = [
+      "aiTakeover.screenBrightnessPercent",
+      "aiTakeover.soundVolumePercent",
+      "screensaver.brightnessPercent",
+    ];
     var keys = Object.keys(settings);
-    if (keys.length !== 4) throw malformed();
+    if (keys.length !== 7) throw malformed();
     for (var i = 0; i < boolKeys.length; i++) {
       var boolKey = boolKeys[i];
       if (!Object.prototype.hasOwnProperty.call(settings, boolKey) || typeof settings[boolKey] !== "boolean") {

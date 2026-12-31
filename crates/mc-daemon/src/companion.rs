@@ -768,6 +768,9 @@ mod tests {
             "aiTakeover.screenBrightnessPercent": 0,
             "aiTakeover.silenceAllSounds": true,
             "aiTakeover.soundVolumePercent": 0,
+            "screensaver.enabled": true,
+            "screensaver.brightnessPercent": 6,
+            "screensaver.showHint": true,
         });
         let reply = format!("SETTINGS {}", settings_hex(&settings));
         let expected_key = key.clone();
@@ -796,6 +799,9 @@ mod tests {
             "aiTakeover.screenBrightnessPercent": 0,
             "aiTakeover.silenceAllSounds": true,
             "aiTakeover.soundVolumePercent": 0,
+            "screensaver.enabled": true,
+            "screensaver.brightnessPercent": 6,
+            "screensaver.showHint": true,
         });
         let payload_hex = hex_encode(patch.to_string().as_bytes());
         let reply = format!("SETTINGS {}", settings_hex(&merged));

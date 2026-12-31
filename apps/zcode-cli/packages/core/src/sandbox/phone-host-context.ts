@@ -805,10 +805,16 @@ export function createSandboxPhoneHost(options: CreateSandboxPhoneHostOptions): 
     const settings = asRecord(value);
     if (!settings) throw hostError("PHONE_COMMAND_FAILED", malformedMessage);
     const keys = Object.keys(settings);
-    const boolKeys = ["aiTakeover.dimScreen", "aiTakeover.silenceAllSounds"] as const;
+    const boolKeys = [
+      "aiTakeover.dimScreen",
+      "aiTakeover.silenceAllSounds",
+      "screensaver.enabled",
+      "screensaver.showHint",
+    ] as const;
     const percentKeys = [
       "aiTakeover.screenBrightnessPercent",
       "aiTakeover.soundVolumePercent",
+      "screensaver.brightnessPercent",
     ] as const;
     const expected = [...boolKeys, ...percentKeys];
     if (

@@ -32,8 +32,8 @@ All methods return a Promise. Results of actions have `{ image, fresh }`.
 | `startApp(pkg)` | `{ image, fresh }` | Launch a non-empty package name |
 | `recentApps()` | `Array<{ name, package }>` | List recent apps |
 | `screenshot()` | `{ image, fresh }` | Capture the current frame without waiting for an input barrier |
-| `getSettings()` | settings object | Read the companion's four JSON settings from the phone |
-| `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged four-key settings |
+| `getSettings()` | settings object | Read the companion's seven JSON settings from the phone |
+| `updateSettings(patch)` | full settings object | Submit a partial settings patch and return the merged seven-key settings |
 | `stop()` | `Promise<void>` | Release control; idempotent, and does not stop the mirror stream |
 
 ## Static notification methods
@@ -60,7 +60,7 @@ const cleared = await Phone.clearNotifications({ scope: "key", key: notification
 
 ### Companion settings and AI takeover
 
-The companion app「YCode 互联」owns a JSON settings file on the phone. `await phone.getSettings()` returns all four keys; `await phone.updateSettings(patch)` accepts a plain JSON object (not an array or null) containing any subset of the keys and returns the full merged object. The allowed keys, types, and defaults are:
+The companion app「YCode 互联」owns a JSON settings file on the phone. `await phone.getSettings()` returns all seven keys; `await phone.updateSettings(patch)` accepts a plain JSON object (not an array or null) containing any subset of the keys and returns the full merged object. The allowed keys, types, and defaults are:
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -68,8 +68,11 @@ The companion app「YCode 互联」owns a JSON settings file on the phone. `awai
 | `aiTakeover.screenBrightnessPercent` | integer 0–100 | `0` | Target brightness percentage (0 = minimum) |
 | `aiTakeover.silenceAllSounds` | boolean | `true` | Silence all sounds including alarms during AI control |
 | `aiTakeover.soundVolumePercent` | integer 0–100 | `0` | Target volume percentage for all audio streams (0 = silent) |
+| `screensaver.enabled` | boolean | `true` | Enable the plug-in low-brightness screensaver after idle screen timeout; `false` uses the system default screen-off |
+| `screensaver.brightnessPercent` | integer 0–100 | `6` | Screensaver brightness percentage |
+| `screensaver.showHint` | boolean | `true` | Show a faint grey "现在处在屏保模式" hint that moves to a random position every 5 seconds (`false` = pure black) |
 
-Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. Screenshots, raw captures, and future internal audio capture are unaffected. The user can edit the same settings with graphical controls in the phone app; neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
+Unknown keys, wrong types, non-integer or out-of-range percentages are rejected with `PHONE_INVALID_ARGUMENT` (the message includes the phone's Chinese reason) and nothing is written. Read the error and submit a corrected patch. While the AI session holds the control lease and the mirror session is alive, the phone automatically applies these effects (brightness requires the phone's "modify system settings" permission; without it brightness is skipped while silencing still applies) and restores the original brightness and stream volumes after control ends or times out. Screenshots, raw captures, and future internal audio capture are unaffected. The screensaver only appears when the phone is plugged in, untouched for the system screen timeout, and unlocked; a tap anywhere exits it, and during the screensaver a screenshot shows a mostly black frame with the faint moving hint text unless `screensaver.showHint` is `false`. The user can edit the same settings with graphical controls in the phone app (the screensaver page includes an immediate preview button); neither the daemon nor the sandbox caches settings. Read or change settings only when the user asks for it or it is needed for the task.
 
 ### Images
 
