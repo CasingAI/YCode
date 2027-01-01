@@ -18,6 +18,7 @@ import type {
   PhoneConnectWebEncoderControl,
 } from "@zcode/services";
 import { useOptionalServices } from "@/hooks/useServices.js";
+import { usePlatform } from "@/hooks/usePlatform.js";
 import { logger } from "@/logger.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
 
@@ -113,6 +114,7 @@ function targetKey(control: PhoneConnectWebEncoderControl): string {
  */
 export function usePhoneWebEncoder(options: { enabled: boolean }): void {
   const service = useOptionalServices()?.phoneConnectService;
+  const platform = usePlatform();
   const enabled = options.enabled;
 
   useEffect(() => {
@@ -143,6 +145,13 @@ export function usePhoneWebEncoder(options: { enabled: boolean }): void {
     let lastKeyframeRequestAt = 0;
     let scaler: OffscreenCanvas | HTMLCanvasElement | null = null;
     let scalerContext: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+    let backgroundActivityActive = false;
+    // 远端浏览器观看压缩期间临时关闭桌面主窗口后台节流；订阅归零或卸载即恢复。
+    const setBackgroundActivity = (active: boolean): void => {
+      if (backgroundActivityActive === active) return;
+      backgroundActivityActive = active;
+      platform.setPhoneWebEncoderActive?.(active);
+    };
 
     const submitMeta = (meta: PhoneConnectStreamInfo | null): void => {
       if (disposed) return;
@@ -320,6 +329,7 @@ export function usePhoneWebEncoder(options: { enabled: boolean }): void {
     const handleControl = (control: PhoneConnectWebEncoderControl): void => {
       if (disposed) return;
       activeControl = control;
+      setBackgroundActivity(control.running);
       const keyframeChanged = control.requestKeyframeId !== lastRequestKeyframeId;
       lastRequestKeyframeId = control.requestKeyframeId;
       if (keyframeChanged) failedKey = null;
@@ -388,6 +398,7 @@ export function usePhoneWebEncoder(options: { enabled: boolean }): void {
       closeEncoder();
       disposeRaw();
       activeControl = null;
+      setBackgroundActivity(false);
     };
-  }, [enabled, service]);
+  }, [enabled, service, platform]);
 }

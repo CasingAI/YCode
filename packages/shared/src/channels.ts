@@ -243,6 +243,8 @@ export const PlatformChannels = {
   SyncAppSettings: "zcode:sync-app-settings",
   /** Renderer → Main：快捷键设置页录制态开关；true = main 暂时摘除可配置菜单 accelerator */
   SetShortcutRecordingActive: "zcode:set-shortcut-recording-active",
+  /** Renderer → Main：远端浏览器观看压缩编码是否活跃；true = 临时关闭主窗口后台节流 */
+  SetPhoneWebEncoderActive: "zcode:set-phone-web-encoder-active",
   /** Main → Renderer：聚焦到指定 workspace 路径的 tab */
   FocusTab: "zcode:focus-tab",
   /** Main → Renderer：菜单触发新建 tab */
@@ -798,6 +800,10 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.SyncAppSettings]: {
     request: Partial<AppSettings>;
+    response: void;
+  };
+  [PlatformChannels.SetPhoneWebEncoderActive]: {
+    request: boolean;
     response: void;
   };
   [PlatformChannels.GetResourceUsageSnapshot]: {

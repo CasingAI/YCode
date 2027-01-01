@@ -207,3 +207,41 @@ test("spec 记录了新布局与错误展示规则", () => {
   assert.match(specSource, /切换 Provider 后旧错误自动隐藏/);
   assert.match(specSource, /独立的「取消」按钮/);
 });
+
+test("浏览器观看画面设置只在手机远控弹窗运行态出现，电脑本地预览不显示", () => {
+  assert.match(
+    dialogSource,
+    /import \{ PhoneStreamDebugPanel \} from "@\/phone-connect\/PhoneStreamDebugPanel\.js"/,
+    "手机远控弹窗必须接入浏览器观看画面设置",
+  );
+  const runningBranch = dialogSource.match(/\{running \? \(([\s\S]*?)\) : \(/)?.[1] ?? "";
+  assert.match(
+    runningBranch,
+    /\{phoneConnect\?\.available \? <PhoneStreamDebugPanel view=\{phoneConnect\} \/> : null\}/,
+    "只在远控运行且手机互联可用时显示设置区",
+  );
+  const connectDialogSource = readFileSync(
+    new URL("../src/phone-connect/PhoneConnectDialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const sidePaneSource = readFileSync(
+    new URL("../src/phone-connect/PhoneUseSidePaneContent.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(
+    connectDialogSource,
+    /PhoneStreamDebugPanel/,
+    "电脑端手动投屏面板不再显示浏览器观看压缩设置",
+  );
+  assert.doesNotMatch(
+    sidePaneSource,
+    /PhoneStreamDebugPanel/,
+    "AI 侧边只读预览不再显示浏览器观看压缩设置",
+  );
+  assert.equal(zhCN["phoneStreamDebug.title"], "浏览器观看画面设置");
+  assert.match(zhCN["phoneStreamDebug.hint"] ?? "", /不影响 AI 截图与电脑端预览/);
+  assert.match(
+    enUS["phoneStreamDebug.hint"] ?? "",
+    /AI screenshots and desktop preview are unaffected/,
+  );
+});

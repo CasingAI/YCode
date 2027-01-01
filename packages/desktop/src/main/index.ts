@@ -212,6 +212,7 @@ import {
 } from "./resourceManagerWindow.js";
 import { createDesktopHelpConfigReader } from "./desktopHelpConfig.js";
 import { registerPlatformIpcHandlers } from "./desktopMainIpcPlatform.js";
+import { DesktopPhoneWebEncoderActivity } from "./desktopPhoneWebEncoderActivity.js";
 import {
   loadCliMcpFromUserDirectory,
   migrateLegacyCommonMcp,
@@ -1475,6 +1476,19 @@ async function handleZCodeEndpointChanged() {
 
 /** 快捷键设置页录制态（renderer 经 SetShortcutRecordingActive 同步）；true 时菜单摘除可配置 accelerator。 */
 let shortcutRecordingActive = false;
+/** 远端浏览器观看压缩编码活跃时临时关闭发起窗口的后台节流；订阅归零/关窗/崩溃后恢复。 */
+const phoneWebEncoderActivity = new DesktopPhoneWebEncoderActivity();
+
+function setPhoneWebEncoderActive(active: boolean, ownerWebContentsId: number | null = null) {
+  if (ownerWebContentsId === null) return;
+  const contents = webContents.fromId(ownerWebContentsId);
+  if (!contents) {
+    phoneWebEncoderActivity.release(ownerWebContentsId);
+    return;
+  }
+  phoneWebEncoderActivity.setActive(contents, active);
+}
+
 /** 发起录制的 webContents id；窗口关闭/崩溃时 renderer 不会发复位 IPC，main 侧据此收口。 */
 let shortcutRecordingOwnerWebContentsId: number | null = null;
 
@@ -2220,6 +2234,7 @@ app.whenReady().then(async () => {
     }),
     syncAppSettings: syncImmediateAppSettings,
     setShortcutRecordingActive,
+    setPhoneWebEncoderActive,
     deviceMid,
   });
 
@@ -2390,11 +2405,18 @@ app.on("browser-window-created", (_, win) => {
     // 录制中关窗/崩溃时 renderer 不会发复位 IPC，这里按发起 webContents 复位录制态，
     // 防止菜单 accelerator 被永久摘除。
     resetShortcutRecordingForWebContents(windowWebContentsId);
+    phoneWebEncoderActivity.release(windowWebContentsId);
   });
   // 渲染进程崩溃但窗口存活时 closed 不会触发，崩溃路径同样按 owner 复位
   // （owner 不匹配时天然幂等）。
   win.webContents.on("render-process-gone", () => {
     resetShortcutRecordingForWebContents(windowWebContentsId);
+    phoneWebEncoderActivity.release(windowWebContentsId);
+  });
+  // 刷新/主帧导航后旧 renderer 的编码器已销毁，由新页面按 Host 控制状态重新申请；
+  // 先释放旧租约，避免远端订阅已结束时后台节流永久停留在关闭状态。
+  win.webContents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) phoneWebEncoderActivity.release(windowWebContentsId);
   });
 });
 app.on("window-all-closed", () => {

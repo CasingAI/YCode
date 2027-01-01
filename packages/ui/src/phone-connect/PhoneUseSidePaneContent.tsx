@@ -3,7 +3,6 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { usePhoneConnect } from "@/hooks/usePhoneConnect.js";
 import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
-import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import { ReadOnlyScreenOverlay } from "@/phone-connect/ReadOnlyScreenOverlay.js";
 import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
 
@@ -71,7 +70,6 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
         ) : null}
         <ReadOnlyScreenOverlay label={intl.formatMessage({ id: "phoneConnect.readOnlyView" })} />
       </div>
-      <PhoneStreamDebugPanel view={view} />
     </div>
   );
 });

@@ -397,6 +397,9 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 快捷键设置页录制态开关：main 暂时摘除可配置菜单 accelerator，防止录制按键触发原命令 */
   setShortcutRecordingActive: (active: boolean) =>
     ipcRenderer.send(PlatformChannels.SetShortcutRecordingActive, active),
+  /** Web 压缩编码活跃态：编码期间临时关闭主窗口后台节流，停止后恢复 */
+  setPhoneWebEncoderActive: (active: boolean) =>
+    ipcRenderer.send(PlatformChannels.SetPhoneWebEncoderActive, active),
   /** 上报当前窗口的菜单上下文投影，main 据此切换应用菜单条目的显隐与可用态 */
   syncMenuContext: (context: DesktopMenuContext) =>
     ipcRenderer.send(PlatformChannels.SyncMenuContext, context),

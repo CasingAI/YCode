@@ -7494,9 +7494,9 @@ const enUS: Record<string, string> = {
   "browserPreviewStreamDebug.error.heightRange": "Max height must be between 240 and 2560",
   "browserPreviewStreamDebug.error.applyFailed": "Apply failed; previous settings kept",
   "browserPreviewStreamDebug.error.resetFailed": "Reset failed",
-  "phoneStreamDebug.title": "Stream settings",
+  "phoneStreamDebug.title": "Browser viewing stream settings",
   "phoneStreamDebug.hint":
-    "Settings only live in the running desktop service and only compress the stream watched in a browser; AI screenshots and desktop preview are unaffected. Default 360×800, 6 fps.",
+    "These settings only adjust the compressed stream watched in a remote browser; AI screenshots and desktop preview are unaffected. Settings only live in the running desktop service; defaults are 360×800 and 6 fps.",
   "phoneStreamDebug.resolution": "Resolution",
   "phoneStreamDebug.resolutionOriginal": "Original resolution",
   "phoneStreamDebug.resolutionCustom": "Custom",

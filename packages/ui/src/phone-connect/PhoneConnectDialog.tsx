@@ -26,7 +26,6 @@ import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
 import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
-import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import {
   NavButton,
   PhoneConnectErrorBanner,
@@ -392,7 +391,6 @@ export function PhoneConnectDialog({
                 {intl.formatMessage({ id: "phoneConnect.disconnect" })}
               </Button>
             </div>
-            <PhoneStreamDebugPanel view={view} />
           </>
         ) : awaitingStream ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-8 text-center">

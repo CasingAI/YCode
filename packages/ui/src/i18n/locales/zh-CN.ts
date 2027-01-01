@@ -7133,9 +7133,9 @@ const zhCN: Record<string, string> = {
   "browserPreviewStreamDebug.error.heightRange": "最大高需在 240–2560 之间",
   "browserPreviewStreamDebug.error.applyFailed": "应用失败，已保持原参数",
   "browserPreviewStreamDebug.error.resetFailed": "恢复默认失败",
-  "phoneStreamDebug.title": "画面参数调试",
+  "phoneStreamDebug.title": "浏览器观看画面设置",
   "phoneStreamDebug.hint":
-    "参数只保存在运行中的桌面服务里，仅在 Web 端观看时压缩画面，不影响 AI 截图与电脑端预览；默认 360×800、帧率 6。",
+    "这里只调整远端浏览器观看时的压缩画面，不影响 AI 截图与电脑端预览；参数只保存在运行中的桌面服务里，默认 360×800、帧率 6。",
   "phoneStreamDebug.resolution": "分辨率",
   "phoneStreamDebug.resolutionOriginal": "保持原始分辨率",
   "phoneStreamDebug.resolutionCustom": "自定义",

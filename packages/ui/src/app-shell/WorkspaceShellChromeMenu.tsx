@@ -336,6 +336,7 @@ export function WorkspaceShellChromeMenu({
           open={remoteDialogOpen}
           onOpenChange={setRemoteDialogOpen}
           view={remote}
+          phoneConnect={phoneConnect.available ? phoneConnect : undefined}
           onStart={() => {
             // 把桌面当前 workspace 交给 Host，写入 /api/server-info，
             // 让手机打开就落在同一个工作区。

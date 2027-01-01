@@ -98,6 +98,8 @@ export function registerPlatformIpcHandlers(options: {
   syncAppSettings: (patch: unknown) => void;
   /** 快捷键设置页录制态开关：true 时 main 重建菜单摘除可配置 accelerator */
   setShortcutRecordingActive?: (active: boolean, ownerWebContentsId?: number | null) => void;
+  /** Web 压缩编码活跃态：true 时 main 临时关闭发起窗口的后台节流 */
+  setPhoneWebEncoderActive?: (active: boolean, ownerWebContentsId?: number | null) => void;
   /** 桌面端设备标识符（基于 userData 路径的 SHA-256） */
   deviceMid: string;
   /** CDP-on-guest pivot：renderer `<webview>` 上报 guest webContentsId → main attach。 */
@@ -298,6 +300,14 @@ export function registerPlatformIpcHandlers(options: {
       return;
     }
     options.setShortcutRecordingActive?.(payload, event.sender.id);
+  });
+
+  ipcMain.on(PlatformChannels.SetPhoneWebEncoderActive, (event, payload: unknown) => {
+    if (typeof payload !== "boolean") {
+      options.logger.warn("[phone-connect] invalid web-encoder-active payload:", payload);
+      return;
+    }
+    options.setPhoneWebEncoderActive?.(payload, event.sender.id);
   });
 
   ipcMain.on(PlatformChannels.SyncMenuContext, (event, payload: unknown) => {

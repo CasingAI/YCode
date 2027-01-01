@@ -778,6 +778,13 @@ export interface IPlatformService {
   /** 快捷键设置页录制态开关；桌面端 main 据此暂时摘除可配置菜单 accelerator，Web 可忽略 */
   setShortcutRecordingActive?(active: boolean): void;
 
+  /**
+   * 手机远控有远端浏览器观看压缩画面时，桌面渲染进程持有 Web 编码器；
+   * 桌面端 main 据此在编码期间临时关闭主窗口后台节流，编码停止后恢复。
+   * 仅桌面端实现，Web 与手机端可忽略。
+   */
+  setPhoneWebEncoderActive?(active: boolean): void;
+
   /** 注册 main 进程要求聚焦某个 workspace tab 的回调，返回 disposer */
   onFocusTab(handler: (path: string) => void): () => void;
 

@@ -29,9 +29,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import type { MobileRemoteControlView } from "@/hooks/useMobileRemoteControl.js";
+import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import { AccessCard, OtherAddressList } from "@/mobile-remote-control/AccessCard.js";
 import { PublicTunnelSection } from "@/mobile-remote-control/PublicTunnelSection.js";
+import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
 import {
   TID_MOBILE_REMOTE_COPY_URL,
   TID_MOBILE_REMOTE_DIALOG,
@@ -64,11 +66,14 @@ export function MobileRemoteControlDialog({
   open,
   onOpenChange,
   view,
+  phoneConnect,
   onStart,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   view: MobileRemoteControlView;
+  /** 手机互联服务视图：提供时在运行态展示浏览器观看画面设置。 */
+  phoneConnect?: PhoneConnectView;
   onStart: () => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -213,6 +218,7 @@ export function MobileRemoteControlDialog({
               {activeTab === "public" ? (
                 <PublicTunnelSection view={view} onOpenSettings={handleOpenRemoteSettings} />
               ) : null}
+              {phoneConnect?.available ? <PhoneStreamDebugPanel view={phoneConnect} /> : null}
             </>
           ) : (
             <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-surface px-6 py-8 text-center">
