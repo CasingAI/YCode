@@ -263,7 +263,10 @@ async function createPage(
   }, mode);
   await page.addScriptTag({ path: bundlePath });
   await page.waitForSelector(OVERLAY_TARGET_SELECTOR, { state: "attached" });
-  await page.getByRole("button", { name: "画面参数调试" }).waitFor({ state: "attached" });
+  // 画面参数调试只在浏览器预览侧栏提供；手机只读预览按规格不显示压缩设置面板。
+  if (mode === "browser") {
+    await page.getByRole("button", { name: "画面参数调试" }).waitFor({ state: "attached" });
+  }
   // 真实组件依赖 Tailwind 的布局与尺寸：收集已渲染类名后用项目同款 Tailwind 编译注入。
   const classNames = await page.evaluate(() => {
     const names = new Set<string>(["bg-black/60", "pointer-events-auto", "pointer-events-none"]);
