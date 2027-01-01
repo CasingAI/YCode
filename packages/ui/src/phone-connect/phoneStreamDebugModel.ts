@@ -9,13 +9,13 @@ export interface PhoneStreamDebugDraft {
   fps: string;
 }
 
-/** 默认 Web 压缩目标（与桌面 Host 一致）：360×800、码率自动、编码自动、帧率 60；宽高 0 表示保持原始分辨率。 */
+/** 默认 Web 压缩目标（与桌面 Host 一致）：360×800、码率自动、编码自动、帧率 6；宽高 0 表示保持原始分辨率。 */
 export const DEFAULT_STREAM_TARGET: PhoneConnectStreamTargetConfig = {
   width: 360,
   height: 800,
   bitrateKbps: 0,
   codec: "auto",
-  fps: 60,
+  fps: 6,
 };
 
 export interface StreamResolutionPreset {

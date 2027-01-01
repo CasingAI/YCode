@@ -13,7 +13,7 @@
 
 > **用户明确要求（2026-12-31）**：AI 与桌面 PC 看到的画面必须是手机原始分辨率、不压缩；**Web 端是唯一允许压缩的地方**，分辨率/码率/帧率/编码等串流参数只作用于 Web 端视频通道，绝不影响 AI 与桌面 PC 预览。来源会话 `sess_a3034237-f63d-4319-8104-bed76faf7c50`（2026-12-29）与 `sess_88eb8374-e1a5-4a86-8cb2-e4587daf7220`（2026-12-31，第 132、136 条消息）；要改本条须先与用户单独确认。详见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「用户已确认的画面分辨率与压缩决策」。
 
-手机与 daemon 之间仍是 WFD 原始编码流（固定由手机按当前原始显示分辨率编码，不改手机编码与关键帧策略、不引入媒体权限或媒体轨道）；Web 视频通道传输的是桌面渲染进程按 Web 目标参数再编码的压缩流（默认 360×800、码率自动、编码自动、帧率 60，帧率范围 1～60）。
+手机与 daemon 之间仍是 WFD 原始编码流（固定由手机按当前原始显示分辨率编码，不改手机编码与关键帧策略、不引入媒体权限或媒体轨道）；Web 视频通道传输的是桌面渲染进程按 Web 目标参数再编码的压缩流（默认 360×800、码率自动、编码自动、帧率 6，帧率范围 1～60）。
 
 > **2026-12-31 更新**：WFD 源流自身的**码率上限**现为 daemon 会话参数——默认 4 Mbps、AI 可调 1～8 Mbps、重连生效、租约离开沙盒 client 恢复默认（见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「用户已确认的流码率与传输决策」）。分辨率与关键帧策略语义不变，WFD 流始终原始分辨率；Web 压缩目标依旧独立，仅作用于 Web 编码器。
 
@@ -25,7 +25,7 @@
 - HTTP 拉流入口为 `GET /api/phone-connect/stream`，位于既有 `/api/*` 鉴权中间件之后，凭页面 Cookie 访问；不要求 URL 携带主 token，不新增凭据、配置项或开关。
 - 视频帧格式统一为二进制信封：`[kind u8][flags u8][seq u64 LE][len u32 BE][payload]`，长度最多 4 GiB；帧类型 `kind=1` 为视频 AU（`flags bit0` 表示关键帧），`kind=2` 为流信息 JSON（`{codec,width,height}`），`kind=3` 为控制 JSON（仅 WebRTC 视频通道的浏览器到桌面端方向，`{op:"subscribe"}` / `{op:"unsubscribe"}`），`kind=4` 为事件 JSON（仅 daemon → 桌面 Host watcher 方向，AI 指针与注入动作广播，见 [`phone-connect-mirror-plugin.md`](./phone-connect-mirror-plugin.md)「指针与叠层」）。HTTP 拉流响应体只包含 `kind=2` 与 `kind=1`。
 - kind=4 事件帧是瞬时广播，不进任何 Web 视频通道：daemon 在注入动作与指针移动时向事件队列写一条 JSON（有界、满丢最旧），watcher 每轮排空后逐条写出；事件不重放（新连接/重连从未来事件开始），会话结束随流状态一并清空。桌面 Host 解析后经手机互联服务的 `onPointerEvent` RPC 事件下发（远端浏览器同走 RPC 事件，不从 HTTP 拉流 / WebRTC 视频数据通道接收），解析失败的帧静默忽略。
-- Web 压缩来源：远端视频会话只消费桌面 Host 持有的 **Web 压缩流**（由桌面渲染进程 WebCodecs 编码后回传 Host 分发），不直接消费手机 WFD 原始 AU。仅在存在远端 Web 视频会话订阅且 WFD 原始流就绪时，Host 通过 `onWebEncoderControl` 通知桌面渲染进程启动 Web 编码（`running:true`，携带目标参数与原始流信息）；订阅归零或原始流停止时通知停止（`running:false`）。编码目标参数归桌面 Host 所有（默认 360×800、码率自动、编码自动、帧率 60；分辨率 `0×0` 表示保持原始分辨率；帧率 1～60），本次观看期间修改目标只重配编码器并重新发流信息/等关键帧，不影响 WFD 原始流、AI 截图与桌面 PC 预览。
+- Web 压缩来源：远端视频会话只消费桌面 Host 持有的 **Web 压缩流**（由桌面渲染进程 WebCodecs 编码后回传 Host 分发），不直接消费手机 WFD 原始 AU。仅在存在远端 Web 视频会话订阅且 WFD 原始流就绪时，Host 通过 `onWebEncoderControl` 通知桌面渲染进程启动 Web 编码（`running:true`，携带目标参数与原始流信息）；订阅归零或原始流停止时通知停止（`running:false`）。编码目标参数归桌面 Host 所有（默认 360×800、码率自动、编码自动、帧率 6；分辨率 `0×0` 表示保持原始分辨率；帧率 1～60），本次观看期间修改目标只重配编码器并重新发流信息/等关键帧，不影响 WFD 原始流、AI 截图与桌面 PC 预览。
 - 每条观看连接（一次 HTTP 请求或一条 WebRTC 视频通道会话）是独立的视频会话：
   - 会话在开始接收（HTTP 请求建立 / WebRTC 收到 `subscribe`）时向桌面手机互联服务登记一条独立订阅，并在结束（HTTP 请求断开/取消、WebRTC 收到 `unsubscribe`、视频通道关闭、WebRTC 连接回收、远控停止、令牌轮换、监听关闭）时释放该订阅；释放幂等。
   - 多个观看会话共享同一路 Web 压缩流：桌面 Host 按 Web 视频订阅计数管理与桌面渲染进程的编码控制，最后一个订阅释放后通知编码器停止并释放原始 watcher 订阅（桌面本地面板或 AI 的原始流订阅不受影响）。
@@ -110,7 +110,7 @@ sequenceDiagram
 2. 桌面视频会话：无流信息不发画面；流信息后只从关键帧开始；参数变化重新发流信息并等待新关键帧；中途加入丢弃旧 GOP 残帧并请求关键帧；背压时丢帧、等待回落并请求关键帧，不部分发送；关闭/释放幂等且只释放自己的订阅。
 3. HTTP 拉流：无 Cookie 401；有 Cookie 返回流式响应，帧顺序满足流信息在关键帧之前；请求取消/连接断开后订阅立即释放；远控停止、令牌轮换、监听关闭会结束活动响应并释放全部订阅；无服务返回 404；多观看会话共享 watcher，最后一个释放才断开手机流。
 4. WebRTC 双通道：桌面端接受 `zcode-rpc` 与 `zcode-phone-video` 各一条，拒绝重复、未知 label、非可靠有序通道；视频通道关闭或出错不影响 `zcode-rpc` 与 RPC 服务；视频通道收到 `subscribe` 才打开手机订阅，`unsubscribe`/通道关闭/peer 关闭释放；真实 Node peer 完成双通道 offer-answer、大帧分片重组与双向控制帧。
-5. 远端 attachment：RPC 上订阅手机互联 `onVideo` 不再收到任何视频帧；桌面本地 attachment 仍能收到原始 WFD 帧；`openStream`/`closeStream` 订阅隔离与断连释放保持通过；Web 视频会话收到的是 Host 的 Web 压缩流（默认目标 360×800、帧率 1～60、码率与编码可配），桌面 PC 预览与 AI 截图/坐标始终为 WFD 原始分辨率。
+5. 远端 attachment：RPC 上订阅手机互联 `onVideo` 不再收到任何视频帧；桌面本地 attachment 仍能收到原始 WFD 帧；`openStream`/`closeStream` 订阅隔离与断连释放保持通过；Web 视频会话收到的是 Host 的 Web 压缩流（默认目标 360×800、帧率 6，帧率范围 1～60，码率与编码可配），桌面 PC 预览与 AI 截图/坐标始终为 WFD 原始分辨率。
 6. 浏览器端选择与回退：无 WebRTC 时走 HTTP 拉流；视频通道可用时优先视频通道；通道打开/关闭时自动切换并重新从关键帧开始；HTTP 断流自动重连，401/404 停止重连；关闭预览/页面隐藏/连接换代立即中断并清理；解码器在流信息晚于首个关键帧时仍能解码。
 7. 远端流信息以流内 meta 为准：状态广播 `stream` 为手机原始 HEVC、流内 meta 为 Web 压缩 H.264/VP8 时，Web 端手机互联面板（弹窗与「正在操作手机」只读预览）与浏览器预览均按流内 meta 配置解码器，不出现关键帧/编码校验错误；流内 meta 变化同步生效（新关键帧不会被按旧编码解码）；状态广播 `stream` 变化不重置已按流内 meta 配置的解码器；本地桌面无流信息桥时仍按状态广播配置。
 8. 非安全上下文（局域网普通 HTTP）也会尝试 WebRTC；缺少 `randomUUID` 时用安全随机数生成合法临时标识；浏览器不支持 WebRTC 时只保留原 WebSocket 与 HTTP 视频拉流。

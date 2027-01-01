@@ -18,14 +18,14 @@ test("草稿与目标参数互转：默认 360×800 Web 压缩目标，自定义
     height: "800",
     bitrateKbps: "",
     codec: "auto",
-    fps: "60",
+    fps: "6",
   });
   assert.deepEqual(DEFAULT_STREAM_TARGET, {
     width: 360,
     height: 800,
     bitrateKbps: 0,
     codec: "auto",
-    fps: 60,
+    fps: 6,
   });
   assert.equal(presetIdForResolution(0, 0), "follow");
   assert.equal(presetIdForResolution(1080, 2400), "1080x2400");

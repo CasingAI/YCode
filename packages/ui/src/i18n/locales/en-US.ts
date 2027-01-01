@@ -7496,7 +7496,7 @@ const enUS: Record<string, string> = {
   "browserPreviewStreamDebug.error.resetFailed": "Reset failed",
   "phoneStreamDebug.title": "Stream settings",
   "phoneStreamDebug.hint":
-    "Settings only live in the running desktop service and only compress the stream watched in a browser; AI screenshots and desktop preview are unaffected. Default 360×800.",
+    "Settings only live in the running desktop service and only compress the stream watched in a browser; AI screenshots and desktop preview are unaffected. Default 360×800, 6 fps.",
   "phoneStreamDebug.resolution": "Resolution",
   "phoneStreamDebug.resolutionOriginal": "Original resolution",
   "phoneStreamDebug.resolutionCustom": "Custom",

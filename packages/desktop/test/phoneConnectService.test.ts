@@ -2146,7 +2146,7 @@ describe("画面参数调试与 Web 压缩流", () => {
     height: 800,
     bitrateKbps: 0,
     codec: "auto",
-    fps: 60,
+    fps: 6,
   } as const;
 
   function createStreamingRuntime() {

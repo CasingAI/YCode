@@ -18,13 +18,13 @@ import type {
 } from "@zcode/services";
 import type { PhoneConnectVideoService, VideoStreamStatus } from "./phoneConnectVideoSession.js";
 
-/** 默认 Web 压缩目标：360×800、码率自动、编码自动、帧率 60。 */
+/** 默认 Web 压缩目标：360×800、码率自动、编码自动、帧率 6。 */
 export const DEFAULT_WEB_STREAM_TARGET: PhoneConnectStreamTargetConfig = {
   width: 360,
   height: 800,
   bitrateKbps: 0,
   codec: "auto",
-  fps: 60,
+  fps: 6,
 };
 
 /** 实测窗口：最近约 3 秒的编码 chunks。 */

@@ -45,7 +45,7 @@ export interface PhoneConnectDisplayInfo {
  * Web 端压缩流的目标画面参数；只保存在运行中的桌面 Host 内存里，不写配置文件。
  *
  * 只作用于远端 Web 视频通道（桌面渲染进程 Web 编码器），不影响 WFD 原始
- * 画面、AI 截图与桌面 PC 预览。默认 360×800、码率自动、编码自动、帧率 60。
+ * 画面、AI 截图与桌面 PC 预览。默认 360×800、码率自动、编码自动、帧率 6。
  */
 export interface PhoneConnectStreamTargetConfig {
   /** 目标宽度（像素）；`0` 表示保持 WFD 原始分辨率（宽高需同时为 0）。 */
@@ -303,7 +303,7 @@ export interface IPhoneConnectService {
    * 桌面 PC 原始预览。
    */
   applyStreamConfig(config: PhoneConnectStreamTargetConfig): Promise<PhoneConnectStatus>;
-  /** 恢复默认 Web 压缩目标（360×800、码率自动、编码自动、帧率 60）。 */
+  /** 恢复默认 Web 压缩目标（360×800、码率自动、编码自动、帧率 6）。 */
   resetStreamConfig(): Promise<PhoneConnectStatus>;
   /**
    * 停止 daemon。只对自己 spawn 的实例生效；复用的外部实例拒绝，
