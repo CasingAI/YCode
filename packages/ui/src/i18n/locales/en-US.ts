@@ -7509,7 +7509,8 @@ const enUS: Record<string, string> = {
   "phoneStreamDebug.targetLabel": "Target",
   "phoneStreamDebug.actualLabel": "Effective",
   "phoneStreamDebug.measuredLabel": "Measured",
-  "phoneStreamDebug.targetOriginal": "Original resolution · {codec} · {fps} fps · bitrate {bitrate}",
+  "phoneStreamDebug.targetOriginal":
+    "Original resolution · {codec} · {fps} fps · bitrate {bitrate}",
   "phoneStreamDebug.targetValue": "{width}×{height} · {codec} · {fps} fps · bitrate {bitrate}",
   "phoneStreamDebug.actualValue": "{width}×{height} · {codec}",
   "phoneStreamDebug.measuredValue": "{fps} fps · {bitrate} kbps",
@@ -7528,7 +7529,7 @@ const enUS: Record<string, string> = {
   "phoneStreamDebug.error.pixels": "Resolution cannot exceed 4 million pixels",
   "phoneStreamDebug.error.bitrateRange":
     "Bitrate must be between 200 and 20000 kbps (leave empty for auto)",
-  "phoneStreamDebug.error.codec": "Codec must be Auto, H.264 or HEVC",
+  "phoneStreamDebug.error.codec": "Codec must be Auto, AV1, HEVC or H.264",
   "phoneStreamDebug.error.fpsRange": "Frame rate must be between 1 and 60",
   "phoneStreamDebug.error.applyFailed": "Failed to apply stream settings",
   "phoneStreamDebug.error.resetFailed": "Failed to restore default stream settings",

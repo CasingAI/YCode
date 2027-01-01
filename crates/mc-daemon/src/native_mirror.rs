@@ -571,6 +571,12 @@ fn run_mirror_with_audio(
 
     let initial_session_id = fresh_session_id();
 
+    // Ask the phone to wake its display before opening the mirror screen; a
+    // sleeping phone rejects OpenMirrorScreen instead of prompting.
+    let wake = ProtoValueChanged::wake_up(0);
+    send_control(&mut channel, MSG_VALUE_CHANGED, &wake)?;
+    println!("-> mirror wake request sent (screen=0, {} bytes)", wake.len());
+
     // Match LiveScreen: send minimal OPEN_MIRROR_SCREEN and query cross-device unlock status.
     let open_action = ProtoScreenAction {
         session_id: initial_session_id,
@@ -704,6 +710,9 @@ fn run_mirror_with_audio(
                 }
                 active_session_id = fresh_session_id();
             }
+            let wake = ProtoValueChanged::wake_up(0);
+            let _ = send_control(&mut channel, MSG_VALUE_CHANGED, &wake);
+            println!("-> mirror wake request resent (attempt {reopen_attempts})");
             let reopen_action = ProtoScreenAction {
                 session_id: active_session_id,
                 screen_id: 0,
@@ -1148,6 +1157,13 @@ fn run_mirror_with_audio(
                         );
                     }
                 },
+                wire::MSG_MIRROR_SETTING_STATUS => {
+                    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+                    println!(
+                        "<- mirror setting status (69) raw={hex} text={:?}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
                 other => {
                     println!(
                         "<- mirror control message type={other} ({} bytes)",

@@ -5,7 +5,7 @@ export interface PhoneStreamDebugDraft {
   width: string;
   height: string;
   bitrateKbps: string;
-  codec: "auto" | "h264" | "hevc";
+  codec: "auto" | "av1" | "hevc" | "h264";
   fps: string;
 }
 
@@ -34,6 +34,22 @@ export const STREAM_RESOLUTION_PRESETS: readonly StreamResolutionPreset[] = [
 ];
 
 export const CUSTOM_RESOLUTION_PRESET_ID = "custom";
+
+/** Web 压缩流显式编码（不含 `auto`）。 */
+export type PhoneWebStreamCodec = Exclude<PhoneStreamDebugDraft["codec"], "auto">;
+
+/** 自动编码的尝试顺序：优先高压缩效率的 AV1、HEVC，H.264 兜底；不使用 VP8。 */
+export const AUTO_WEB_STREAM_CODEC_PRIORITY: readonly PhoneWebStreamCodec[] = [
+  "av1",
+  "hevc",
+  "h264",
+];
+
+export function streamCodecCandidates(
+  codec: PhoneStreamDebugDraft["codec"],
+): readonly PhoneWebStreamCodec[] {
+  return codec === "auto" ? AUTO_WEB_STREAM_CODEC_PRIORITY : [codec];
+}
 
 export function draftFromTarget(target: PhoneConnectStreamTargetConfig): PhoneStreamDebugDraft {
   return {
@@ -117,7 +133,12 @@ export function parseStreamDraft(draft: PhoneStreamDebugDraft): ParsedStreamDraf
   if (bitrate !== 0 && (bitrate < 200 || bitrate > 20_000)) {
     return { config: null, errorId: "phoneStreamDebug.error.bitrateRange" };
   }
-  if (draft.codec !== "auto" && draft.codec !== "h264" && draft.codec !== "hevc") {
+  if (
+    draft.codec !== "auto" &&
+    draft.codec !== "av1" &&
+    draft.codec !== "hevc" &&
+    draft.codec !== "h264"
+  ) {
     return { config: null, errorId: "phoneStreamDebug.error.codec" };
   }
   if (fps < 1 || fps > 60) {

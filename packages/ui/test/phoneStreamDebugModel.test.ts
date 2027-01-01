@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  AUTO_WEB_STREAM_CODEC_PRIORITY,
   CUSTOM_RESOLUTION_PRESET_ID,
   DEFAULT_STREAM_TARGET,
   draftFromTarget,
@@ -9,6 +11,7 @@ import {
   parseStreamDraft,
   presetIdForResolution,
   sameStreamTarget,
+  streamCodecCandidates,
 } from "../src/phone-connect/phoneStreamDebugModel.js";
 
 test("草稿与目标参数互转：默认 360×800 Web 压缩目标，自定义分辨率识别为自定义档", () => {
@@ -106,4 +109,32 @@ test("校验错误与桌面 Host 规则一致并给出明确错误 key", () => {
   assert.equal(zero.config?.bitrateKbps, 0);
   assert.equal(formatMeasured(30.04), "30");
   assert.equal(formatMeasured(1141.84), "1141.8");
+});
+
+test("Web 压缩编码支持 AV1，自动按 AV1、HEVC、H.264 顺序选择且不使用 VP8", () => {
+  const base = draftFromTarget(DEFAULT_STREAM_TARGET);
+  assert.deepEqual(AUTO_WEB_STREAM_CODEC_PRIORITY, ["av1", "hevc", "h264"]);
+  assert.deepEqual(streamCodecCandidates("auto"), ["av1", "hevc", "h264"]);
+  assert.deepEqual(streamCodecCandidates("av1"), ["av1"]);
+  assert.deepEqual(streamCodecCandidates("hevc"), ["hevc"]);
+  assert.deepEqual(streamCodecCandidates("h264"), ["h264"]);
+  const av1 = parseStreamDraft({ ...base, codec: "av1" });
+  assert.deepEqual(av1.config, {
+    width: 360,
+    height: 800,
+    bitrateKbps: 0,
+    codec: "av1",
+    fps: 6,
+  });
+  assert.equal(
+    parseStreamDraft({ ...base, codec: "vp8" as never }).errorId,
+    "phoneStreamDebug.error.codec",
+  );
+  const encoderSource = readFileSync(
+    new URL("../src/phone-connect/usePhoneWebEncoder.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(encoderSource, /streamCodecCandidates\(target\.codec\)/);
+  assert.match(encoderSource, /av01\.0\.12M\.08/);
+  assert.doesNotMatch(encoderSource, /vp8/i, "Web 压缩编码器不得再使用 VP8");
 });

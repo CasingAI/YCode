@@ -1,7 +1,7 @@
 /**
  * 手机投屏与浏览器画面预览共用的 AU 流解码器。
  *
- * 手机流是 daemon 转发的 H.264/HEVC Annex-B（无 B 帧），每帧交给
+ * 手机原始流是 daemon 转发的 H.264/HEVC Annex-B（无 B 帧），Web 压缩流还支持 AV1；每帧交给
  * `VideoDecoder`（`format:"annexb"`，参数集随流内 SPS/PPS in-band），解码出的
  * `VideoFrame` 直接画到调用方给的 canvas 上。
  *
@@ -26,8 +26,7 @@ export function phoneStreamCodecString(codec: string): string | null {
   // decoder 只用这个字符串做能力探测与初始化。
   if (codec === "h264") return "avc1.640034";
   if (codec === "hevc") return "hev1.1.6.L150.B0";
-  // Web 压缩流在 H.264 编码不可用时由渲染进程回退 VP8；浏览器预览只解它。
-  if (codec === "vp8") return "vp8";
+  if (codec === "av1") return "av01.0.12M.08";
   return null;
 }
 
@@ -157,7 +156,7 @@ export class PhoneScreenDecoder {
           },
         });
         this.decoder = decoder;
-        // H.264/HEVC 是 Annex-B（参数集在流内，不传 description）；VP8 无此格式字段。
+        // H.264/HEVC 是 Annex-B（参数集在流内，不传 description）；AV1 不使用 Annex-B。
         const annexb = codecString.startsWith("avc") || codecString.startsWith("hev");
         decoder.configure(
           (annexb

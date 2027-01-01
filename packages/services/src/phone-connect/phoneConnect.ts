@@ -54,8 +54,8 @@ export interface PhoneConnectStreamTargetConfig {
   height: number;
   /** 目标码率（kbps），`0` 表示自动。 */
   bitrateKbps: number;
-  /** 目标编码：`auto`（优先 H.264，不支持时回退 VP8）、`h264` 或 `hevc`。 */
-  codec: "auto" | "h264" | "hevc";
+  /** 目标编码：`auto`（按 AV1、HEVC、H.264 顺序选择可用编码）、`av1`、`hevc` 或 `h264`。 */
+  codec: "auto" | "av1" | "hevc" | "h264";
   /** 目标帧率（1～60，最低 1 帧）。 */
   fps: number;
 }

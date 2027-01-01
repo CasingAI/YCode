@@ -21,6 +21,10 @@ import { useOptionalServices } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { logger } from "@/logger.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
+import {
+  streamCodecCandidates,
+  type PhoneWebStreamCodec,
+} from "@/phone-connect/phoneStreamDebugModel.js";
 
 /** 原始 WFD 流订阅标识（与桌面本地 PC 预览的订阅隔离）。 */
 const WEB_ENCODER_SUBSCRIPTION_ID = "web-encoder";
@@ -33,7 +37,7 @@ type ParsedEncoderConfig = VideoEncoderConfig & {
 };
 
 interface EncoderChoice {
-  outputCodec: "h264" | "hevc" | "vp8";
+  outputCodec: PhoneWebStreamCodec;
   config: ParsedEncoderConfig;
 }
 
@@ -63,12 +67,16 @@ async function pickEncoderConfig(
   const hevc: ParsedEncoderConfig[] = [
     { ...base, codec: "hev1.1.6.L150.B0", hevc: { format: "annexb" } },
   ];
-  const vp8: ParsedEncoderConfig[] = [{ ...base, codec: "vp8" }];
+  // AV1 使用 Main profile、level 5.1（覆盖最大允许分辨率）、8 bit。
+  const av1: ParsedEncoderConfig[] = [{ ...base, codec: "av01.0.12M.08" }];
+  const configsByCodec: Record<PhoneWebStreamCodec, ParsedEncoderConfig[]> = {
+    av1,
+    hevc,
+    h264,
+  };
 
-  let candidates: ParsedEncoderConfig[];
-  if (target.codec === "h264") candidates = h264;
-  else if (target.codec === "hevc") candidates = hevc;
-  else candidates = [...h264, ...vp8];
+  // 自动编码按 AV1 → HEVC → H.264 顺序尝试；不再回退到兼容性更差的旧编码兜底。
+  const candidates = streamCodecCandidates(target.codec).flatMap((codec) => configsByCodec[codec]);
 
   for (const config of candidates) {
     try {
@@ -78,13 +86,14 @@ async function pickEncoderConfig(
         ? "h264"
         : config.codec.startsWith("hev") || config.codec.startsWith("hvc")
           ? "hevc"
-          : "vp8";
+          : "av1";
       return { outputCodec, config };
     } catch {
       // 当前配置字符串/参数不被环境接受：继续尝试下一个候选。
     }
   }
-  if (target.codec === "auto") throw new Error("当前环境不支持 H.264 或 VP8 编码");
+  if (target.codec === "auto") throw new Error("当前环境不支持 AV1、HEVC 或 H.264 编码");
+  if (target.codec === "av1") throw new Error("当前环境不支持 AV1 编码");
   if (target.codec === "hevc") throw new Error("当前环境不支持 HEVC 编码");
   throw new Error("当前环境不支持 H.264 编码");
 }

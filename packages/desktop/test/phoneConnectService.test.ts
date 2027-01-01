@@ -2200,8 +2200,12 @@ describe("画面参数调试与 Web 压缩流", () => {
     };
     assert.equal(validateWebStreamTarget(valid), null);
     assert.equal(validateWebStreamTarget({ ...valid, width: 0, height: 0, fps: 1 }), null);
+    assert.equal(validateWebStreamTarget({ ...valid, codec: "av1" as const }), null);
     assert.match(validateWebStreamTarget({ ...valid, width: 12.5 }) ?? "", /整数/);
-    assert.match(validateWebStreamTarget({ ...valid, height: 800, width: 0 }) ?? "", /保持原始分辨率/);
+    assert.match(
+      validateWebStreamTarget({ ...valid, height: 800, width: 0 }) ?? "",
+      /保持原始分辨率/,
+    );
     assert.match(validateWebStreamTarget({ ...valid, width: 239 }) ?? "", /240 到 2400/);
     assert.match(validateWebStreamTarget({ ...valid, height: 3201 }) ?? "", /240 到 3200/);
     assert.match(validateWebStreamTarget({ ...valid, width: 841 }) ?? "", /偶数/);
@@ -2210,7 +2214,7 @@ describe("画面参数调试与 Web 压缩流", () => {
     assert.match(validateWebStreamTarget({ ...valid, bitrateKbps: 20001 }) ?? "", /200 到 20000/);
     assert.match(
       validateWebStreamTarget({ ...valid, codec: "vp8" as never }) ?? "",
-      /H\.264 或 HEVC/,
+      /AV1.*HEVC.*H\.264/,
     );
     assert.match(validateWebStreamTarget({ ...valid, fps: 0 }) ?? "", /1 到 60/);
     assert.match(validateWebStreamTarget({ ...valid, fps: 61 }) ?? "", /1 到 60/);
@@ -2366,7 +2370,10 @@ describe("画面参数调试与 Web 压缩流", () => {
       assert.ok(measured !== null, "两帧后必须产出实测值");
       assert.ok(measured.fps > 0 && measured.bitrateKbps > 0);
       assert.equal(
-        await waitUntilFor(() => runtime.service.getStatus(), (s) => s.streamConfig?.measured != null),
+        await waitUntilFor(
+          () => runtime.service.getStatus(),
+          (s) => s.streamConfig?.measured != null,
+        ),
         true,
         "实测值需按节流发布到状态",
       );
@@ -2456,9 +2463,7 @@ describe("画面参数调试与 Web 压缩流", () => {
     const remote = scopePhoneConnectServiceForAttachment(base, { hideVideo: true });
     const remoteReceived: PhoneConnectWebEncoderControl[] = [];
     const before = controlListeners.length;
-    const remoteSub = remote.service.onWebEncoderControl((control) =>
-      remoteReceived.push(control),
-    );
+    const remoteSub = remote.service.onWebEncoderControl((control) => remoteReceived.push(control));
     assert.equal(controlListeners.length, before, "远端不得注册到真实编码控制事件");
     assert.deepEqual(await remote.service.getWebEncoderControl(), {
       running: false,

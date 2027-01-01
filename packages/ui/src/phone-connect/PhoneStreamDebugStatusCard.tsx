@@ -18,6 +18,7 @@ export function PhoneStreamDebugStatusCard({
     if (normalized === "auto") return intl.formatMessage({ id: "phoneStreamDebug.codec.auto" });
     if (normalized === "h264") return "H.264";
     if (normalized === "hevc") return "HEVC";
+    if (normalized === "av1") return "AV1";
     return codec;
   };
   const targetBitrate =

@@ -58,8 +58,8 @@ export function validateWebStreamTarget(target: PhoneConnectStreamTargetConfig):
   if (bitrateKbps !== 0 && (bitrateKbps < 200 || bitrateKbps > 20_000)) {
     return "码率需在 200 到 20000 kbps 之间（自动请留空）";
   }
-  if (codec !== "auto" && codec !== "h264" && codec !== "hevc") {
-    return "编码格式只支持自动、H.264 或 HEVC";
+  if (codec !== "auto" && codec !== "av1" && codec !== "hevc" && codec !== "h264") {
+    return "编码格式只支持自动、AV1、HEVC 或 H.264";
   }
   if (fps < 1 || fps > 60) return "帧率需在 1 到 60 之间";
   return null;
@@ -86,6 +86,7 @@ function normalizeCodec(codec: string): string {
   const normalized = codec.trim().toLowerCase();
   if (normalized.startsWith("avc")) return "h264";
   if (normalized.startsWith("hvc") || normalized.startsWith("hev")) return "hevc";
+  if (normalized.startsWith("av01") || normalized.startsWith("av1")) return "av1";
   return normalized;
 }
 

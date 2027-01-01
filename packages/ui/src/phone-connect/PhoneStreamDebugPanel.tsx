@@ -298,8 +298,9 @@ export function PhoneStreamDebugPanel({ view }: { view: PhoneConnectView }) {
                 <SelectItem value="auto">
                   {intl.formatMessage({ id: "phoneStreamDebug.codec.auto" })}
                 </SelectItem>
-                <SelectItem value="h264">H.264</SelectItem>
+                <SelectItem value="av1">AV1</SelectItem>
                 <SelectItem value="hevc">HEVC</SelectItem>
+                <SelectItem value="h264">H.264</SelectItem>
               </SelectContent>
             </Select>
           </div>

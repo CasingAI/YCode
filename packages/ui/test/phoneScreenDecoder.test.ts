@@ -126,6 +126,27 @@ test("流信息晚于关键帧到达时先保留最近关键帧，配置就绪�
   }
 });
 
+test("AV1 压缩流按 AV1 编码配置解码器，不使用 Annex-B 格式", () => {
+  const restore = installFakeWebCodecs();
+  try {
+    const errors: string[] = [];
+    const decoder = new PhoneScreenDecoder({
+      onFrame: () => undefined,
+      onError: (message) => errors.push(message),
+    });
+    decoder.onStreamMeta("av1", 360, 800);
+    decoder.decode(1, true, new Uint8Array([1, 2, 3]));
+    assert.equal(errors.length, 0);
+    assert.equal(FakeVideoDecoder.instances.length, 1);
+    assert.deepEqual(FakeVideoDecoder.instances[0]?.configs, [
+      { codec: "av01.0.12M.08" } as VideoDecoderConfig,
+    ]);
+    decoder.dispose();
+  } finally {
+    restore();
+  }
+});
+
 test("不支持的编码清空首帧缓冲，之后支持的编码需要等待新关键帧", () => {
   const restore = installFakeWebCodecs();
   try {

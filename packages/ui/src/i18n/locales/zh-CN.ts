@@ -7164,7 +7164,7 @@ const zhCN: Record<string, string> = {
   "phoneStreamDebug.error.even": "宽度和高度必须为偶数",
   "phoneStreamDebug.error.pixels": "分辨率像素总数不能超过 400 万",
   "phoneStreamDebug.error.bitrateRange": "码率需在 200 到 20000 kbps 之间（自动请留空）",
-  "phoneStreamDebug.error.codec": "编码格式只支持自动、H.264 或 HEVC",
+  "phoneStreamDebug.error.codec": "编码格式只支持自动、AV1、HEVC 或 H.264",
   "phoneStreamDebug.error.fpsRange": "帧率需在 1 到 60 之间",
   "phoneStreamDebug.error.applyFailed": "应用画面参数失败",
   "phoneStreamDebug.error.resetFailed": "恢复默认画面参数失败",
