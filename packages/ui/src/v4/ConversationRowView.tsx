@@ -154,6 +154,7 @@ import {
   createAssistantSectionReadingRowKey,
   markAssistantSectionRowPresented,
 } from "@/store/assistantSectionReadingStore.js";
+import { AssistantReadAloudAction } from "@/v4/AssistantReadAloudAction.js";
 import { AssistantSectionReading } from "@/v4/AssistantSectionReading.js";
 import {
   findMountedTimelineRowElement,
@@ -2408,6 +2409,7 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
         label={copyLabel}
         tooltip={resolveTooltip(copyLabel)}
       />
+      <AssistantReadAloudAction rowId={rowId} text={text} />
       {onFork && entityId ? (
         <MessageAction
           aria-label={forkLabel}
