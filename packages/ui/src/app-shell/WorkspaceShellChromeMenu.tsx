@@ -336,7 +336,6 @@ export function WorkspaceShellChromeMenu({
           open={remoteDialogOpen}
           onOpenChange={setRemoteDialogOpen}
           view={remote}
-          phoneConnect={phoneConnect.available ? phoneConnect : undefined}
           onStart={() => {
             // 把桌面当前 workspace 交给 Host，写入 /api/server-info，
             // 让手机打开就落在同一个工作区。
@@ -353,6 +352,7 @@ export function WorkspaceShellChromeMenu({
           open={phoneConnectDialogOpen}
           onOpenChange={setPhoneConnectDialogOpen}
           view={phoneConnect}
+          showStreamSettings={!isDesktop}
           // 登录/切换账号在设置页账号管理卡（spec「小米账号管理」）：
           // 关面板并带意图直达设置分区。
           onOpenSettings={() => {

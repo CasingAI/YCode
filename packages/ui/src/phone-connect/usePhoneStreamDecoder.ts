@@ -9,6 +9,7 @@ import {
 } from "@zcode/shared";
 import { useDocumentVisible } from "@/hooks/useDocumentVisible.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
+import { previewFrameDelayMs } from "@/phone-connect/phonePreviewFrameThrottle.js";
 
 /**
  * 每次预览激活分配独立订阅标识：隐藏后关闭旧订阅、重新可见时再开新订阅，
@@ -55,12 +56,18 @@ export function usePhoneStreamDecoder(options: {
   codec?: string;
   width?: number;
   height?: number;
+  /**
+   * 本地原始 WFD 预览的画布刷新上限（fps）。只在没有远端流信息桥时生效：
+   * 解码仍逐帧进行，画布按最新帧限频绘制；远端 Web 压缩流按自身帧率配置显示，
+   * 不受此上限影响。
+   */
+  localMaxFps?: number;
 }): {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   hasFrame: boolean;
   decodeError: string | null;
 } {
-  const { open, service, errorBridgeSymbol, codec, width, height } = options;
+  const { open, service, errorBridgeSymbol, codec, width, height, localMaxFps } = options;
   const pageVisible = useDocumentVisible();
   const active = open && pageVisible;
   const [decodeError, setDecodeError] = useState<string | null>(null);
@@ -71,6 +78,10 @@ export function usePhoneStreamDecoder(options: {
   const streamMetaRef = useRef<{ codec: string; width: number; height: number } | null>(null);
   /** 最近一次应用给解码器的流信息 key；两路来源共用，重复 meta 不重建解码器。 */
   const appliedMetaKeyRef = useRef("");
+  /** 本地预览限频绘制：未到刷新时刻时只保留最新一帧，最多每 1/6 秒画一次。 */
+  const drawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingFrameRef = useRef<VideoFrame | null>(null);
+  const lastDrawAtRef = useRef(0);
 
   // 供创建解码器时同步应用当前 meta：重开面板时 meta 原语值未变，meta effect 不会重跑。
   streamMetaRef.current = codec && width && height ? { codec, width, height } : null;
@@ -79,6 +90,16 @@ export function usePhoneStreamDecoder(options: {
     if (hasFrameRef.current) return;
     hasFrameRef.current = true;
     setHasFrame(true);
+  }, []);
+
+  const clearPendingDraw = useCallback(() => {
+    if (drawTimerRef.current !== null) {
+      clearTimeout(drawTimerRef.current);
+      drawTimerRef.current = null;
+    }
+    const pending = pendingFrameRef.current;
+    pendingFrameRef.current = null;
+    pending?.close();
   }, []);
 
   const clearCanvas = useCallback(() => {
@@ -90,33 +111,38 @@ export function usePhoneStreamDecoder(options: {
   }, []);
 
   /** 流信息生效：解码器 reconfigure + 画布尺寸对齐编码分辨率。值相同幂等跳过。 */
-  const applyStreamMeta = useCallback((meta: PhoneConnectVideoMeta) => {
-    const decoder = decoderRef.current;
-    if (!decoder) return;
-    const key = `${meta.codec}:${meta.width}x${meta.height}`;
-    if (key === appliedMetaKeyRef.current) return;
-    appliedMetaKeyRef.current = key;
-    decoder.onStreamMeta(meta.codec, meta.width, meta.height);
-    const canvas = canvasRef.current;
-    if (canvas) {
-      let resized = false;
-      if (canvas.width !== meta.width) {
-        canvas.width = meta.width;
-        resized = true;
+  const applyStreamMeta = useCallback(
+    (meta: PhoneConnectVideoMeta) => {
+      const decoder = decoderRef.current;
+      if (!decoder) return;
+      const key = `${meta.codec}:${meta.width}x${meta.height}`;
+      if (key === appliedMetaKeyRef.current) return;
+      appliedMetaKeyRef.current = key;
+      clearPendingDraw();
+      lastDrawAtRef.current = 0;
+      decoder.onStreamMeta(meta.codec, meta.width, meta.height);
+      const canvas = canvasRef.current;
+      if (canvas) {
+        let resized = false;
+        if (canvas.width !== meta.width) {
+          canvas.width = meta.width;
+          resized = true;
+        }
+        if (canvas.height !== meta.height) {
+          canvas.height = meta.height;
+          resized = true;
+        }
+        if (!resized) {
+          // 编码变化但分辨率不变时也要丢弃旧画面位图，等新关键帧再显示。
+          canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+        }
       }
-      if (canvas.height !== meta.height) {
-        canvas.height = meta.height;
-        resized = true;
-      }
-      if (!resized) {
-        // 编码变化但分辨率不变时也要丢弃旧画面位图，等新关键帧再显示。
-        canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-    setDecodeError(null);
-    hasFrameRef.current = false;
-    setHasFrame(false);
-  }, []);
+      setDecodeError(null);
+      hasFrameRef.current = false;
+      setHasFrame(false);
+    },
+    [clearPendingDraw],
+  );
 
   // 可见才消费流：openStream 订阅驱动 Host watcher 连接；隐藏时立即释放。
   // 必须先于 meta effect：创建解码器时应用当前 meta，否则重开面板后
@@ -134,17 +160,64 @@ export function usePhoneStreamDecoder(options: {
     setDecodeError(null);
     hasFrameRef.current = false;
     setHasFrame(false);
+    lastDrawAtRef.current = 0;
+    const metaBridge = resolvePhoneStreamMetaBridge(service);
+    const drawNow = (frame: VideoFrame | ImageBitmap) => {
+      if (disposed) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const context = canvas.getContext("2d");
+      if (context) {
+        context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      }
+      markHasFrame();
+    };
+    const paintFrame = (frame: VideoFrame | ImageBitmap) => {
+      if (disposed) return;
+      // 远端 Web 压缩流与浏览器预览不套用桌面本地原始流的 6fps 显示上限。
+      if (!localMaxFps || metaBridge) {
+        drawNow(frame);
+        return;
+      }
+      const delay = previewFrameDelayMs(performance.now(), lastDrawAtRef.current, localMaxFps);
+      if (delay <= 0) {
+        clearPendingDraw();
+        drawNow(frame);
+        lastDrawAtRef.current = performance.now();
+        return;
+      }
+      const cloneable = frame as VideoFrame;
+      if (typeof cloneable.clone !== "function") {
+        // 位图等不可克隆帧不进入延迟队列，直接绘制，避免丢帧或泄漏。
+        drawNow(frame);
+        lastDrawAtRef.current = performance.now();
+        return;
+      }
+      const latest = cloneable.clone();
+      const previous = pendingFrameRef.current;
+      pendingFrameRef.current = latest;
+      previous?.close();
+      if (drawTimerRef.current === null) {
+        drawTimerRef.current = setTimeout(
+          () => {
+            drawTimerRef.current = null;
+            if (disposed) {
+              clearPendingDraw();
+              return;
+            }
+            const pending = pendingFrameRef.current;
+            pendingFrameRef.current = null;
+            if (!pending) return;
+            drawNow(pending);
+            pending.close();
+            lastDrawAtRef.current = performance.now();
+          },
+          Math.max(1, Math.ceil(delay)),
+        );
+      }
+    };
     const decoder = new PhoneScreenDecoder({
-      onFrame: (frame) => {
-        if (disposed) return;
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        const context = canvas.getContext("2d");
-        if (context) {
-          context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        }
-        markHasFrame();
-      },
+      onFrame: paintFrame,
       onError: (message) => {
         if (disposed) return;
         setDecodeError(message);
@@ -155,7 +228,6 @@ export function usePhoneStreamDecoder(options: {
     });
     decoderRef.current = decoder;
     appliedMetaKeyRef.current = "";
-    const metaBridge = resolvePhoneStreamMetaBridge(service);
     // 本地桌面没有流信息桥：解码器配置来自状态广播的 stream（与本地原始 AU 一致）。
     const currentMeta = streamMetaRef.current;
     if (currentMeta && !metaBridge) {
@@ -183,6 +255,8 @@ export function usePhoneStreamDecoder(options: {
     });
     return () => {
       disposed = true;
+      clearPendingDraw();
+      lastDrawAtRef.current = 0;
       errorSubscription?.dispose();
       metaSubscription?.dispose();
       subscription.dispose();
@@ -192,7 +266,16 @@ export function usePhoneStreamDecoder(options: {
       clearCanvas();
       void view.closeStream(subscriptionId).catch(() => undefined);
     };
-  }, [active, service, errorBridgeSymbol, markHasFrame, clearCanvas, applyStreamMeta]);
+  }, [
+    active,
+    service,
+    errorBridgeSymbol,
+    localMaxFps,
+    markHasFrame,
+    clearCanvas,
+    applyStreamMeta,
+    clearPendingDraw,
+  ]);
 
   // 隐藏期间（active 变 false）也要确保旧画布位图被清掉。
   useEffect(() => {

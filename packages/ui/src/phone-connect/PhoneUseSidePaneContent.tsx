@@ -5,6 +5,7 @@ import { usePhoneConnect } from "@/hooks/usePhoneConnect.js";
 import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
 import { ReadOnlyScreenOverlay } from "@/phone-connect/ReadOnlyScreenOverlay.js";
 import { usePhoneStreamDecoder } from "@/phone-connect/usePhoneStreamDecoder.js";
+import { LOCAL_PHONE_PREVIEW_FPS } from "@/phone-connect/phonePreviewFrameThrottle.js";
 
 /**
  * 「正在操作手机」侧边 Tab 的内容（只观看）。
@@ -36,6 +37,8 @@ export const PhoneUseSidePaneContent = memo(function PhoneUseSidePaneContent({
     codec: stream?.codec,
     width: stream?.width,
     height: stream?.height,
+    // 桌面 AI 只读侧边预览与本地手机面板一致：原始流解码后最多 6fps 刷新画布。
+    localMaxFps: LOCAL_PHONE_PREVIEW_FPS,
   });
 
   return (

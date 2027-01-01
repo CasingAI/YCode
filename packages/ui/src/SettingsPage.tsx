@@ -2067,7 +2067,7 @@ export function SettingsPage({
               ) : activeSection === "phoneConnect" ? (
                 // "Computer Use" 一级分组下的「小米手机控制」条目；页面头部大标题
                 // 已由 SettingsPage 按 titleId 渲染，组件只渲染内容卡片。
-                <PhoneConnectSettingsGroup />
+                <PhoneConnectSettingsGroup isDesktop={Boolean(isDesktop)} />
               ) : activeSection === "experimental" ? (
                 <ExperimentalFeaturesSection
                   useIndependentDatabase={sharedSettings?.useIndependentDatabase === true}

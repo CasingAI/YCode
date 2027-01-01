@@ -26,6 +26,8 @@ import type { PhoneConnectView } from "@/hooks/usePhoneConnect.js";
 import { PhoneConnectDeviceList } from "@/phone-connect/PhoneConnectDeviceList.js";
 import { PhoneConnectGuide } from "@/phone-connect/PhoneConnectGuide.js";
 import { PhonePointerOverlay } from "@/phone-connect/PhonePointerOverlay.js";
+import { PhoneStreamDebugPanel } from "@/phone-connect/PhoneStreamDebugPanel.js";
+import { LOCAL_PHONE_PREVIEW_FPS } from "@/phone-connect/phonePreviewFrameThrottle.js";
 import {
   NavButton,
   PhoneConnectErrorBanner,
@@ -61,12 +63,15 @@ export function PhoneConnectDialog({
   onOpenChange,
   view,
   onOpenSettings,
+  showStreamSettings = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   view: PhoneConnectView;
   /** 引导页「去设置」：登录/切换账号在设置页账号管理卡完成，跳转由调用方决定。 */
   onOpenSettings: () => void;
+  /** 仅 Web 端远端观看时显示「浏览器观看画面设置」；桌面客户端不显示。 */
+  showStreamSettings?: boolean;
 }) {
   const { intl } = useZCodeIntl();
   const service = useOptionalServices()?.phoneConnectService;
@@ -99,6 +104,8 @@ export function PhoneConnectDialog({
     codec: streamCodec,
     width: streamWidth,
     height: streamHeight,
+    // 桌面本地原始流按 6fps 上限刷新画布；Web 远端压缩流有流信息桥，按 Web 配置帧率显示。
+    localMaxFps: LOCAL_PHONE_PREVIEW_FPS,
   });
   const { onPointerDown, onPointerUp, onPointerCancel } = usePhoneCanvasInput({
     canvasRef,
@@ -391,6 +398,7 @@ export function PhoneConnectDialog({
                 {intl.formatMessage({ id: "phoneConnect.disconnect" })}
               </Button>
             </div>
+            {showStreamSettings ? <PhoneStreamDebugPanel view={view} /> : null}
           </>
         ) : awaitingStream ? (
           <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-surface px-6 py-8 text-center">

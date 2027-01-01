@@ -208,18 +208,7 @@ test("spec 记录了新布局与错误展示规则", () => {
   assert.match(specSource, /独立的「取消」按钮/);
 });
 
-test("浏览器观看画面设置只在手机远控弹窗运行态出现，电脑本地预览不显示", () => {
-  assert.match(
-    dialogSource,
-    /import \{ PhoneStreamDebugPanel \} from "@\/phone-connect\/PhoneStreamDebugPanel\.js"/,
-    "手机远控弹窗必须接入浏览器观看画面设置",
-  );
-  const runningBranch = dialogSource.match(/\{running \? \(([\s\S]*?)\) : \(/)?.[1] ?? "";
-  assert.match(
-    runningBranch,
-    /\{phoneConnect\?\.available \? <PhoneStreamDebugPanel view=\{phoneConnect\} \/> : null\}/,
-    "只在远控运行且手机互联可用时显示设置区",
-  );
+test("浏览器观看画面设置只在 Web 端手机预览界面出现，桌面客户端各入口都不显示", () => {
   const connectDialogSource = readFileSync(
     new URL("../src/phone-connect/PhoneConnectDialog.tsx", import.meta.url),
     "utf8",
@@ -228,15 +217,52 @@ test("浏览器观看画面设置只在手机远控弹窗运行态出现，电�
     new URL("../src/phone-connect/PhoneUseSidePaneContent.tsx", import.meta.url),
     "utf8",
   );
+  const chromeMenuSource = readFileSync(
+    new URL("../src/app-shell/WorkspaceShellChromeMenu.tsx", import.meta.url),
+    "utf8",
+  );
+  const settingsGroupSource = readFileSync(
+    new URL("../src/settings/PhoneConnectSettingsGroup.tsx", import.meta.url),
+    "utf8",
+  );
+  const settingsPageSource = readFileSync(
+    new URL("../src/SettingsPage.tsx", import.meta.url),
+    "utf8",
+  );
   assert.doesNotMatch(
-    connectDialogSource,
+    dialogSource,
     /PhoneStreamDebugPanel/,
-    "电脑端手动投屏面板不再显示浏览器观看压缩设置",
+    "桌面「手机远控」弹窗不得显示浏览器观看压缩设置",
   );
   assert.doesNotMatch(
     sidePaneSource,
     /PhoneStreamDebugPanel/,
-    "AI 侧边只读预览不再显示浏览器观看压缩设置",
+    "AI 侧边只读预览不得显示浏览器观看压缩设置",
+  );
+  assert.match(
+    connectDialogSource,
+    /import \{ PhoneStreamDebugPanel \} from "@\/phone-connect\/PhoneStreamDebugPanel\.js"/,
+    "手机互联面板接入浏览器观看画面设置",
+  );
+  assert.match(
+    connectDialogSource,
+    /\{showStreamSettings \? <PhoneStreamDebugPanel view=\{view\} \/> : null\}/,
+    "只有 Web 端调用方显式开启时才在投屏画面下方显示设置区",
+  );
+  assert.match(
+    chromeMenuSource,
+    /<PhoneConnectDialog[\s\S]*?showStreamSettings=\{!isDesktop\}/,
+    "chrome 菜单的手机面板只在非桌面端开启设置区",
+  );
+  assert.match(
+    settingsGroupSource,
+    /<PhoneConnectDialog[\s\S]*?showStreamSettings=\{!isDesktop\}/,
+    "设置页的手机面板只在非桌面端开启设置区",
+  );
+  assert.match(
+    settingsPageSource,
+    /<PhoneConnectSettingsGroup isDesktop=\{Boolean\(isDesktop\)\} \/>/,
+    "设置页把客户端桌面标志传给手机互联分组，Web 端才能显示设置区",
   );
   assert.equal(zhCN["phoneStreamDebug.title"], "浏览器观看画面设置");
   assert.match(zhCN["phoneStreamDebug.hint"] ?? "", /不影响 AI 截图与电脑端预览/);

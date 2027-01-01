@@ -18,7 +18,7 @@ import { SettingsBadge, SettingsGroupCard, SettingsRow } from "@/settings/Settin
  * 这个服务，分区本身也不出现）。页面头部大标题由 SettingsPage 按
  * titleId 渲染，这里只渲染内容卡片。Dialog 状态自管；投屏会话状态归窗口 Host。
  */
-export function PhoneConnectSettingsGroup() {
+export function PhoneConnectSettingsGroup({ isDesktop = false }: { isDesktop?: boolean }) {
   const { intl } = useZCodeIntl();
   const view = usePhoneConnect();
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -81,6 +81,7 @@ export function PhoneConnectSettingsGroup() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         view={view}
+        showStreamSettings={!isDesktop}
         // 设置页已是账号管理所在分区，「去设置」只需关面板回到本分区。
         onOpenSettings={() => setDialogOpen(false)}
       />
