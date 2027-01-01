@@ -17,9 +17,11 @@ import {
   BROWSER_PREVIEW_ERROR_BRIDGE,
   BROWSER_PREVIEW_STREAM_PATH,
   PHONE_CONNECT_VIDEO_ERROR_BRIDGE,
+  PHONE_CONNECT_VIDEO_META_BRIDGE,
   PHONE_CONNECT_VIDEO_STREAM_PATH,
   encodePhoneConnectVideoControl,
   type PhoneConnectVideoErrorBridge,
+  type PhoneConnectVideoMetaBridge,
 } from "@zcode/shared";
 import { PhoneConnectVideoHttpSource } from "./phoneConnectVideoHttpSource.js";
 import {
@@ -82,11 +84,12 @@ class PhoneConnectVideoManager<
   readonly service: TService;
   private readonly videoEmitter = new Emitter<PhoneConnectVideoChunk>();
   private readonly videoEvent: Event<PhoneConnectVideoChunk> = this.videoEmitter.event;
-  /** 流内 meta 帧投影；浏览器预览界面据此配置解码与画布尺寸（手机走状态广播）。 */
+  /** 流内 meta 帧投影；远端手机互联与浏览器预览据此配置解码与画布尺寸。 */
   private readonly metaEmitter = new Emitter<PhoneConnectVideoStreamMeta>();
   private readonly metaEvent: Event<PhoneConnectVideoStreamMeta> = this.metaEmitter.event;
   private readonly errorEmitter = new Emitter<string>();
   private readonly errorBridge: PhoneConnectVideoErrorBridge;
+  private readonly metaBridge: PhoneConnectVideoMetaBridge;
   private readonly errorBridgeSymbol: symbol;
   private readonly encodeSubscribe: (target: string | null) => Uint8Array;
   private readonly streamLabel: string;
@@ -137,6 +140,9 @@ class PhoneConnectVideoManager<
     this.errorBridge = {
       subscribe: (listener) => this.errorEmitter.event(listener),
     };
+    this.metaBridge = {
+      subscribe: (listener) => this.metaEmitter.event(listener),
+    };
     this.service = this.wrapService(base);
     this.providerSubscription = this.provider?.onChange(() => this.reconcile()) ?? null;
     this.attachVisibility();
@@ -181,6 +187,7 @@ class PhoneConnectVideoManager<
     return new Proxy(base, {
       get: (target, propKey) => {
         if (propKey === this.errorBridgeSymbol) return this.errorBridge;
+        if (propKey === PHONE_CONNECT_VIDEO_META_BRIDGE) return this.metaBridge;
         if (typeof propKey === "string") {
           const override = overrides[propKey];
           if (override !== undefined) return override;

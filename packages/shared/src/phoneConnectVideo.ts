@@ -64,6 +64,19 @@ export interface PhoneConnectVideoErrorBridge {
   subscribe(listener: (message: string) => void): { dispose(): void };
 }
 
+/**
+ * 远端视频服务把流内流信息交给界面的桥接标识。
+ *
+ * 与错误桥同因挂在 Symbol 上：服务代理会把任意普通字符串属性当成 RPC 成员，
+ * 桌面本地 attachment 没有这条桥，读 Symbol 才能可靠区分。
+ */
+export const PHONE_CONNECT_VIDEO_META_BRIDGE = Symbol.for("ycode.phoneConnectVideoMetaBridge");
+
+/** 浏览器端视频通道的流内流信息订阅（远端 Web 压缩流自己的编码/分辨率）。 */
+export interface PhoneConnectVideoMetaBridge {
+  subscribe(listener: (meta: PhoneConnectVideoMeta) => void): { dispose(): void };
+}
+
 const MAX_UINT32 = 0xffff_ffff;
 
 /**

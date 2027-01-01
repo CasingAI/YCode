@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { IBrowserPreviewService, IPhoneConnectService } from "@zcode/services";
 import {
-  BROWSER_PREVIEW_ERROR_BRIDGE,
   PHONE_CONNECT_VIDEO_ERROR_BRIDGE,
+  PHONE_CONNECT_VIDEO_META_BRIDGE,
   type PhoneConnectVideoErrorBridge,
+  type PhoneConnectVideoMeta,
+  type PhoneConnectVideoMetaBridge,
 } from "@zcode/shared";
 import { useDocumentVisible } from "@/hooks/useDocumentVisible.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
@@ -23,6 +25,20 @@ interface StreamViewService {
   closeStream(subscriptionId?: string): Promise<void>;
   requestIdr?(): Promise<void>;
   onVideo(listener: (chunk: [number, boolean, Uint8Array]) => void): { dispose(): void };
+}
+
+/**
+ * 读取远端视频通道投影的流信息桥。
+ *
+ * 挂在 Symbol 上（与错误桥同理）：本地桌面 attachment 走 RPC 代理，读普通属性
+ * 会被当成方法调用，只有 Symbol 才能可靠区分「有流内流信息桥」与「本地服务」。
+ */
+export function resolvePhoneStreamMetaBridge(service: unknown): PhoneConnectVideoMetaBridge | null {
+  if (!service) return null;
+  const bridge = (service as Partial<Record<symbol, PhoneConnectVideoMetaBridge>>)[
+    PHONE_CONNECT_VIDEO_META_BRIDGE
+  ];
+  return bridge && typeof bridge.subscribe === "function" ? bridge : null;
 }
 
 /**
@@ -53,6 +69,8 @@ export function usePhoneStreamDecoder(options: {
   const decoderRef = useRef<PhoneScreenDecoder | null>(null);
   const hasFrameRef = useRef(false);
   const streamMetaRef = useRef<{ codec: string; width: number; height: number } | null>(null);
+  /** 最近一次应用给解码器的流信息 key；两路来源共用，重复 meta 不重建解码器。 */
+  const appliedMetaKeyRef = useRef("");
 
   // 供创建解码器时同步应用当前 meta：重开面板时 meta 原语值未变，meta effect 不会重跑。
   streamMetaRef.current = codec && width && height ? { codec, width, height } : null;
@@ -69,6 +87,35 @@ export function usePhoneStreamDecoder(options: {
     // 尺寸归零直接丢弃位图，隐藏前的画面不会在重新可见时残留。
     canvas.width = 0;
     canvas.height = 0;
+  }, []);
+
+  /** 流信息生效：解码器 reconfigure + 画布尺寸对齐编码分辨率。值相同幂等跳过。 */
+  const applyStreamMeta = useCallback((meta: PhoneConnectVideoMeta) => {
+    const decoder = decoderRef.current;
+    if (!decoder) return;
+    const key = `${meta.codec}:${meta.width}x${meta.height}`;
+    if (key === appliedMetaKeyRef.current) return;
+    appliedMetaKeyRef.current = key;
+    decoder.onStreamMeta(meta.codec, meta.width, meta.height);
+    const canvas = canvasRef.current;
+    if (canvas) {
+      let resized = false;
+      if (canvas.width !== meta.width) {
+        canvas.width = meta.width;
+        resized = true;
+      }
+      if (canvas.height !== meta.height) {
+        canvas.height = meta.height;
+        resized = true;
+      }
+      if (!resized) {
+        // 编码变化但分辨率不变时也要丢弃旧画面位图，等新关键帧再显示。
+        canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+    setDecodeError(null);
+    hasFrameRef.current = false;
+    setHasFrame(false);
   }, []);
 
   // 可见才消费流：openStream 订阅驱动 Host watcher 连接；隐藏时立即释放。
@@ -107,15 +154,19 @@ export function usePhoneStreamDecoder(options: {
       },
     });
     decoderRef.current = decoder;
+    appliedMetaKeyRef.current = "";
+    const metaBridge = resolvePhoneStreamMetaBridge(service);
+    // 本地桌面没有流信息桥：解码器配置来自状态广播的 stream（与本地原始 AU 一致）。
     const currentMeta = streamMetaRef.current;
-    if (currentMeta) {
-      const canvas = canvasRef.current;
-      decoder.onStreamMeta(currentMeta.codec, currentMeta.width, currentMeta.height);
-      if (canvas) {
-        if (canvas.width !== currentMeta.width) canvas.width = currentMeta.width;
-        if (canvas.height !== currentMeta.height) canvas.height = currentMeta.height;
-      }
+    if (currentMeta && !metaBridge) {
+      applyStreamMeta(currentMeta);
     }
+    // 远端视频通道：流信息以连接自己收到的流内 meta 帧为准，同步喂给解码器，
+    // 保证 meta 帧之后紧跟的关键帧按新配置解码，不被 React 状态更新延迟拖后。
+    const metaSubscription = metaBridge?.subscribe((meta) => {
+      if (disposed) return;
+      applyStreamMeta(meta);
+    });
     const subscription = view.onVideo(([seq, keyframe, data]) => {
       if (disposed) return;
       decoder.decode(seq, keyframe, data);
@@ -133,51 +184,39 @@ export function usePhoneStreamDecoder(options: {
     return () => {
       disposed = true;
       errorSubscription?.dispose();
+      metaSubscription?.dispose();
       subscription.dispose();
       decoder.dispose();
       if (decoderRef.current === decoder) decoderRef.current = null;
+      appliedMetaKeyRef.current = "";
       clearCanvas();
       void view.closeStream(subscriptionId).catch(() => undefined);
     };
-  }, [active, service, errorBridgeSymbol, markHasFrame, clearCanvas]);
+  }, [active, service, errorBridgeSymbol, markHasFrame, clearCanvas, applyStreamMeta]);
 
   // 隐藏期间（active 变 false）也要确保旧画布位图被清掉。
   useEffect(() => {
     if (!active) clearCanvas();
   }, [active, clearCanvas]);
 
-  // meta 变化 → 解码器 reconfigure + canvas 尺寸对齐流分辨率。
+  // 本地桌面：状态广播 stream 变化 → 解码器 reconfigure + canvas 尺寸对齐流分辨率。
   // 依赖只用 codec/width/height 原语：status 经 RPC 每次都是新对象，按 stream
   // 引用做依赖会让每次状态刷新都重跑 effect；而不加判断地重写 canvas.width
   // （即便值相同）会清空画布位图，表现为画面闪黑。
   useEffect(() => {
     const decoder = decoderRef.current;
-    if (!codec || !width || !height || !decoder) {
+    if (!decoder) return;
+    // 远端视频通道的流信息由流内 meta 帧驱动；状态广播里的 stream 是手机原始
+    // WFD 流信息，与 Web 压缩流可能编码/分辨率不同，不得用来配置远端解码器。
+    if (resolvePhoneStreamMetaBridge(service)) return;
+    if (!codec || !width || !height) {
+      appliedMetaKeyRef.current = "";
       hasFrameRef.current = false;
       setHasFrame(false);
       return;
     }
-    decoder.onStreamMeta(codec, width, height);
-    const canvas = canvasRef.current;
-    if (canvas) {
-      let resized = false;
-      if (canvas.width !== width) {
-        canvas.width = width;
-        resized = true;
-      }
-      if (canvas.height !== height) {
-        canvas.height = height;
-        resized = true;
-      }
-      if (!resized) {
-        // 编码变化但分辨率不变时也要丢弃旧画面位图，等新关键帧再显示。
-        canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-      }
-    }
-    setDecodeError(null);
-    hasFrameRef.current = false;
-    setHasFrame(false);
-  }, [codec, width, height]);
+    applyStreamMeta({ codec, width, height });
+  }, [codec, width, height, service, applyStreamMeta]);
 
   return { canvasRef, hasFrame, decodeError };
 }

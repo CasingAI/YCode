@@ -53,7 +53,6 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
     | undefined;
   const [tabs, setTabs] = useState<readonly BrowserPreviewTabInfo[]>([]);
   const [lastOperatedTabId, setLastOperatedTabId] = useState<string | null>(null);
-  const [meta, setMeta] = useState<{ codec: string; width: number; height: number } | null>(null);
   /** 用户固定观看的标签；null = 跟随 AI 正在操作的标签。 */
   const [pinnedTabId, setPinnedTabId] = useState<string | null>(null);
 
@@ -75,13 +74,9 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
         // 服务暂不可达：保持空列表，后续状态事件会补上。
       },
     );
-    const metaSubscription = service.onStreamMeta((streamMeta) => {
-      if (mounted) setMeta(streamMeta);
-    });
     return () => {
       mounted = false;
       statusSubscription.dispose();
-      metaSubscription.dispose();
     };
   }, [service]);
 
@@ -115,9 +110,6 @@ export const BrowserPreviewSidePaneContent = memo(function BrowserPreviewSidePan
     open: visible,
     service,
     errorBridgeSymbol: BROWSER_PREVIEW_ERROR_BRIDGE,
-    codec: meta?.codec,
-    width: meta?.width,
-    height: meta?.height,
   });
 
   if (!service) return null;

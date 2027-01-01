@@ -48,17 +48,82 @@ let status = {
 const statusListeners = new Set();
 const metaListeners = new Set();
 let captureConfig = { ...DEFAULTS };
-const calls = { setVideoTarget: [], openStream: [], closeStream: [], apply: [], reset: 0 };
+const calls = {
+  setVideoTarget: [],
+  openStream: [],
+  closeStream: [],
+  apply: [],
+  reset: 0,
+  phoneOpenStream: [],
+};
+
+const decoderLog = { configs: [], chunks: [], instanceCount: 0 };
+class FakeVideoDecoder {
+  state = "unconfigured";
+  constructor(init) {
+    this.init = init;
+    decoderLog.instanceCount += 1;
+  }
+  configure(config) {
+    this.state = "configured";
+    decoderLog.configs.push(config);
+  }
+  decode(chunk) {
+    decoderLog.chunks.push(chunk.type);
+  }
+  close() {
+    this.state = "closed";
+  }
+}
+class FakeEncodedVideoChunk {
+  constructor(init) {
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+    this.data = init.data;
+  }
+}
+Object.defineProperty(globalThis, "VideoDecoder", {
+  configurable: true,
+  writable: true,
+  value: FakeVideoDecoder,
+});
+Object.defineProperty(globalThis, "EncodedVideoChunk", {
+  configurable: true,
+  writable: true,
+  value: FakeEncodedVideoChunk,
+});
+
+const mode = window.__MODE__ ?? "browser";
+const isPhoneMode = mode === "phone" || mode === "phone-remote" || mode === "phone-local";
+const phoneRemote = mode === "phone-remote";
+let phoneStatus = phoneRemote
+  ? { state: "running", streaming: true, stream: { codec: "hevc", width: 1440, height: 3200 } }
+  : { state: "stopped", streaming: false };
+const phoneStatusListeners = new Set();
+const phoneVideoListeners = new Set();
+const phoneMetaListeners = new Set();
+const META_BRIDGE = Symbol.for("ycode.phoneConnectVideoMetaBridge");
 
 const mock = {
   calls,
   failMessage: null,
+  decoderLog,
   pushStatus(next) {
     status = next;
     for (const listener of [...statusListeners]) listener(next);
   },
   pushMeta(meta) {
     for (const listener of [...metaListeners]) listener(meta);
+  },
+  pushPhoneStatus(next) {
+    phoneStatus = next;
+    for (const listener of [...phoneStatusListeners]) listener(next);
+  },
+  pushPhoneVideo(chunk) {
+    for (const listener of [...phoneVideoListeners]) listener(chunk);
+  },
+  pushPhoneMeta(meta) {
+    for (const listener of [...phoneMetaListeners]) listener(meta);
   },
   setCaptureConfig(next) {
     captureConfig = { ...next };
@@ -101,23 +166,40 @@ const browserPreviewService = {
 };
 
 const phoneConnectService = {
-  getStatus: async () => ({ state: "stopped", streaming: false }),
-  onDidChangeStatus: () => ({ dispose() {} }),
+  getStatus: async () => phoneStatus,
+  onDidChangeStatus(listener) {
+    phoneStatusListeners.add(listener);
+    return { dispose: () => phoneStatusListeners.delete(listener) };
+  },
   onDidChangeLogin: () => ({ dispose() {} }),
-  onVideo: () => ({ dispose() {} }),
-  openStream: async () => {},
+  onPointerEvent: () => ({ dispose() {} }),
+  onVideo(listener) {
+    phoneVideoListeners.add(listener);
+    return { dispose: () => phoneVideoListeners.delete(listener) };
+  },
+  openStream: async (subscriptionId) => {
+    calls.phoneOpenStream.push(subscriptionId ?? null);
+  },
   closeStream: async () => {},
   requestIdr: async () => {},
 };
+// 远端视频通道投影：流信息桥挂在 Symbol 上；本地桌面服务没有这条桥。
+if (phoneRemote) {
+  phoneConnectService[META_BRIDGE] = {
+    subscribe(listener) {
+      phoneMetaListeners.add(listener);
+      return { dispose: () => phoneMetaListeners.delete(listener) };
+    },
+  };
+}
 
 const services = { browserPreviewService, phoneConnectService };
-const mode = window.__MODE__ ?? "browser";
 
 function Fixture() {
   return (
     <ServiceProvider services={services}>
       <ZCodeIntlProvider initialLocale="zh-CN">
-        {mode === "phone" ? <PhoneUseSidePaneContent visible /> : <BrowserPreviewSidePaneContent visible />}
+        {isPhoneMode ? <PhoneUseSidePaneContent visible /> : <BrowserPreviewSidePaneContent visible />}
       </ZCodeIntlProvider>
     </ServiceProvider>
   );
@@ -169,7 +251,7 @@ async function buildFixtureBundle(directory: string): Promise<string> {
 async function createPage(
   context: BrowserContext,
   bundlePath: string,
-  mode: "browser" | "phone",
+  mode: "browser" | "phone" | "phone-remote" | "phone-local",
 ): Promise<Page> {
   const page = await context.newPage();
   await page.setViewportSize({ width: 720, height: 900 });
@@ -206,6 +288,13 @@ interface MockCalls {
   closeStream: Array<string | null>;
   apply: Array<{ fps: number; quality: number; maxWidth: number; maxHeight: number }>;
   reset: number;
+  phoneOpenStream: Array<string | null>;
+}
+
+interface DecoderLog {
+  configs: Array<{ codec: string; format?: string }>;
+  chunks: string[];
+  instanceCount: number;
 }
 
 async function readCalls(page: Page): Promise<MockCalls> {
@@ -235,6 +324,33 @@ async function waitForCalls(
   }
 }
 
+async function readDecoderLog(page: Page): Promise<DecoderLog> {
+  return page.evaluate(
+    () =>
+      (
+        window as Window & {
+          __mock?: { decoderLog: DecoderLog };
+        }
+      ).__mock?.decoderLog as DecoderLog,
+  );
+}
+
+async function waitForDecoderLog(
+  page: Page,
+  predicate: (log: DecoderLog) => boolean,
+  message: string,
+): Promise<DecoderLog> {
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    const log = await readDecoderLog(page);
+    if (predicate(log)) return log;
+    if (Date.now() > deadline) {
+      assert.fail(`${message}（当前解码记录：${JSON.stringify(log)}）`);
+    }
+    await page.waitForTimeout(20);
+  }
+}
+
 async function assertBannersRemoved(page: Page): Promise<void> {
   const text = await page.evaluate(() => document.body.innerText);
   for (const banner of REMOVED_BANNER_TEXTS) {
@@ -251,7 +367,9 @@ async function assertOverlayHoverBehavior(page: Page): Promise<void> {
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.getByText(READ_ONLY_LABEL, { exact: true }).waitFor({ timeout: 2000 });
   await page.mouse.move(2, 2);
-  await page.getByText(READ_ONLY_LABEL, { exact: true }).waitFor({ state: "detached", timeout: 2000 });
+  await page
+    .getByText(READ_ONLY_LABEL, { exact: true })
+    .waitFor({ state: "detached", timeout: 2000 });
 }
 
 test(
@@ -284,7 +402,10 @@ test(
 
             // 默认跟随最近被 AI 操作的 tab-1：只读地址栏显示它的网址与标题。
             const initialText = await page.evaluate(() => document.body.innerText);
-            assert.ok(initialText.includes("https://a.example/docs"), "地址栏应显示当前观看标签的网址");
+            assert.ok(
+              initialText.includes("https://a.example/docs"),
+              "地址栏应显示当前观看标签的网址",
+            );
             assert.ok(
               (initialText.match(/文档/g) ?? []).length >= 2,
               "地址栏应同时显示当前观看标签的标题（与标签列表并存）",
@@ -293,7 +414,11 @@ test(
 
             // 点其他标签固定观看：地址栏切换，跟随服务端目标同步变化。
             await page.getByRole("button", { name: /控制台/ }).click();
-            await waitForCalls(page, (calls) => calls.setVideoTarget.at(-1) === "tab-2", "固定观看应切换目标");
+            await waitForCalls(
+              page,
+              (calls) => calls.setVideoTarget.at(-1) === "tab-2",
+              "固定观看应切换目标",
+            );
             await page.waitForFunction(
               () => document.body.innerText.includes("https://b.example/console"),
               undefined,
@@ -313,7 +438,11 @@ test(
 
             // 点跟随 AI：地址栏回默认标签。
             await page.getByRole("button", { name: "跟随 AI" }).click();
-            await waitForCalls(page, (calls) => calls.setVideoTarget.at(-1) === null, "跟随 AI 应清空目标");
+            await waitForCalls(
+              page,
+              (calls) => calls.setVideoTarget.at(-1) === null,
+              "跟随 AI 应清空目标",
+            );
             await page.waitForFunction(
               () => document.body.innerText.includes("https://a.example/docs"),
               undefined,
@@ -323,7 +452,11 @@ test(
             // 再次钉住 tab-2，然后桌面把它关掉（状态广播不再包含 tab-2）：
             // 自动回跟随并改订默认标签，死标签不再留在列表里。
             await page.getByRole("button", { name: /控制台/ }).click();
-            await waitForCalls(page, (calls) => calls.setVideoTarget.at(-1) === "tab-2", "应钉住 tab-2");
+            await waitForCalls(
+              page,
+              (calls) => calls.setVideoTarget.at(-1) === "tab-2",
+              "应钉住 tab-2",
+            );
             const callsBeforeClose = (await readCalls(page)).setVideoTarget.length;
             await page.evaluate(() => {
               const mock = (
@@ -387,10 +520,20 @@ test(
             // 改帧率应用：服务收到完整参数，状态区如实回显新值。
             await fpsInput.fill("10");
             await page.locator(DEBUG_APPLY_SELECTOR).click();
-            let calls = await waitForCalls(page, (calls) => calls.apply.length === 1, "应用应调用服务");
-            assert.deepEqual(calls.apply[0], { fps: 10, quality: 60, maxWidth: 1280, maxHeight: 1280 });
+            let calls = await waitForCalls(
+              page,
+              (calls) => calls.apply.length === 1,
+              "应用应调用服务",
+            );
+            assert.deepEqual(calls.apply[0], {
+              fps: 10,
+              quality: 60,
+              maxWidth: 1280,
+              maxHeight: 1280,
+            });
             await page.waitForFunction(
-              () => document.body.innerText.includes("当前参数：帧率 10 · 画质 60 · 最大 1280×1280"),
+              () =>
+                document.body.innerText.includes("当前参数：帧率 10 · 画质 60 · 最大 1280×1280"),
               undefined,
               { timeout: 2000 },
             );
@@ -399,16 +542,18 @@ test(
             await fpsInput.fill("99");
             await page.locator(DEBUG_APPLY_SELECTOR).click();
             await page.locator(DEBUG_ERROR_SELECTOR).waitFor({ timeout: 2000 });
-            assert.equal(await page.locator(DEBUG_ERROR_SELECTOR).innerText(), "帧率需在 1–30 之间");
+            assert.equal(
+              await page.locator(DEBUG_ERROR_SELECTOR).innerText(),
+              "帧率需在 1–30 之间",
+            );
             calls = await readCalls(page);
             assert.equal(calls.apply.length, 1, "越界参数不得提交给服务");
             assert.ok((await body()).includes("当前参数：帧率 10 · 画质 60 · 最大 1280×1280"));
 
             // 服务拒绝：显示具体原因，已生效参数保持原值。
             await page.evaluate(() => {
-              (
-                window as Window & { __mock?: { failMessage: string | null } }
-              ).__mock!.failMessage = "桌面拒绝了这次调整";
+              (window as Window & { __mock?: { failMessage: string | null } }).__mock!.failMessage =
+                "桌面拒绝了这次调整";
             });
             await fpsInput.fill("15");
             await page.locator(DEBUG_APPLY_SELECTOR).click();
@@ -417,16 +562,18 @@ test(
               undefined,
               { timeout: 2000 },
             );
-            assert.equal(await page.locator(DEBUG_ERROR_SELECTOR).innerText(), "桌面拒绝了这次调整");
+            assert.equal(
+              await page.locator(DEBUG_ERROR_SELECTOR).innerText(),
+              "桌面拒绝了这次调整",
+            );
             calls = await readCalls(page);
             assert.equal(calls.apply.length, 2);
             assert.ok((await body()).includes("当前参数：帧率 10 · 画质 60 · 最大 1280×1280"));
 
             // 恢复默认：服务被调用，表单与状态区回到默认值。
             await page.evaluate(() => {
-              (
-                window as Window & { __mock?: { failMessage: string | null } }
-              ).__mock!.failMessage = null;
+              (window as Window & { __mock?: { failMessage: string | null } }).__mock!.failMessage =
+                null;
             });
             await page.locator(DEBUG_RESET_SELECTOR).click();
             calls = await waitForCalls(page, (calls) => calls.reset === 1, "恢复默认应调用服务");
@@ -456,7 +603,8 @@ test(
             const fill = await page.evaluate(() => {
               const canvas = document.querySelector('[data-testid="phone-use-screen"]');
               const preview = canvas?.parentElement;
-              if (!(canvas instanceof HTMLElement) || !(preview instanceof HTMLElement)) return null;
+              if (!(canvas instanceof HTMLElement) || !(preview instanceof HTMLElement))
+                return null;
               const canvasBox = canvas.getBoundingClientRect();
               const previewBox = preview.getBoundingClientRect();
               return {
@@ -469,6 +617,127 @@ test(
             assert.equal(fill.objectFit, "contain", "画面应完整显示，不得裁切");
             assert.ok(fill.widthGap <= 2.5, `画面宽应充满预览区（宽度差 ${fill.widthGap}px）`);
             assert.ok(fill.heightGap <= 2.5, `画面高应充满预览区（高度差 ${fill.heightGap}px）`);
+          } finally {
+            await page.close();
+          }
+        }
+
+        // 场景四：远端手机互联预览以流内 meta 为唯一配置来源，忽略状态广播里的手机原始流信息。
+        {
+          const page = await createPage(context, bundlePath, "phone-remote");
+          try {
+            await page.locator('[data-testid="phone-use-screen"]').waitFor({ timeout: 2000 });
+            await waitForCalls(
+              page,
+              (calls) => calls.phoneOpenStream.length > 0,
+              "远端手机预览应打开视频流",
+            );
+            // 远端实际收到的是 Web 压缩流（h264 360×800），而状态广播里仍是手机原始流（hevc 1440×3200）。
+            await page.evaluate(() => {
+              const mock = (
+                window as Window & {
+                  __mock: {
+                    pushPhoneMeta(meta: { codec: string; width: number; height: number }): void;
+                    pushPhoneVideo(chunk: [number, boolean, Uint8Array]): void;
+                  };
+                }
+              ).__mock;
+              mock.pushPhoneMeta({ codec: "h264", width: 360, height: 800 });
+              mock.pushPhoneVideo([1, true, new Uint8Array([1, 2, 3])]);
+            });
+            let log = await waitForDecoderLog(
+              page,
+              (log) => log.chunks.length === 1,
+              "流内 meta 后的关键帧应进入解码器",
+            );
+            assert.equal(log.instanceCount, 1, "应只创建一个解码器实例");
+            assert.equal(log.configs.length, 1, "应只配置一次解码器");
+            assert.equal(log.configs[0]?.codec, "avc1.640034", "应按流内 meta 的 h264 配置");
+            assert.deepEqual(log.chunks, ["key"]);
+            assert.equal(
+              await page.locator('[role="alert"]').count(),
+              0,
+              "正确按流内 meta 配置后不得出现解码错误提示",
+            );
+            const size = await page.evaluate(() => {
+              const canvas = document.querySelector('[data-testid="phone-use-screen"]');
+              if (!(canvas instanceof HTMLCanvasElement)) return null;
+              return { width: canvas.width, height: canvas.height };
+            });
+            assert.deepEqual(size, { width: 360, height: 800 }, "画布尺寸应对齐压缩流分辨率");
+
+            // 状态广播随后变成另一组原始流参数：不得触发远端解码器重建或画布改尺寸。
+            await page.evaluate(() => {
+              const mock = (
+                window as Window & {
+                  __mock: {
+                    pushPhoneStatus(status: unknown): void;
+                    pushPhoneVideo(chunk: [number, boolean, Uint8Array]): void;
+                  };
+                }
+              ).__mock;
+              mock.pushPhoneStatus({
+                state: "running",
+                streaming: true,
+                stream: { codec: "hevc", width: 720, height: 1600 },
+              });
+              mock.pushPhoneVideo([2, false, new Uint8Array([4])]);
+            });
+            log = await waitForDecoderLog(
+              page,
+              (log) => log.chunks.length === 2,
+              "后续帧应继续送入同一解码器",
+            );
+            assert.equal(log.instanceCount, 1, "状态广播变化不得重建解码器");
+            assert.equal(log.configs.length, 1, "状态广播变化不得重新配置解码器");
+            assert.deepEqual(log.chunks, ["key", "delta"]);
+            assert.equal(await page.locator('[role="alert"]').count(), 0, "不得出现解码错误提示");
+            const sizeAfter = await page.evaluate(() => {
+              const canvas = document.querySelector('[data-testid="phone-use-screen"]');
+              if (!(canvas instanceof HTMLCanvasElement)) return null;
+              return { width: canvas.width, height: canvas.height };
+            });
+            assert.deepEqual(sizeAfter, { width: 360, height: 800 }, "画布尺寸不得随状态广播变化");
+          } finally {
+            await page.close();
+          }
+        }
+
+        // 场景五：本地桌面没有流内 meta 桥，仍由状态广播的 stream 配置解码器。
+        {
+          const page = await createPage(context, bundlePath, "phone-local");
+          try {
+            await page.locator('[data-testid="phone-use-screen"]').waitFor({ timeout: 2000 });
+            await waitForCalls(
+              page,
+              (calls) => calls.phoneOpenStream.length > 0,
+              "本地手机预览应打开视频流",
+            );
+            await page.evaluate(() => {
+              const mock = (
+                window as Window & {
+                  __mock: {
+                    pushPhoneStatus(status: unknown): void;
+                    pushPhoneVideo(chunk: unknown): void;
+                  };
+                }
+              ).__mock;
+              mock.pushPhoneStatus({
+                state: "running",
+                streaming: true,
+                stream: { codec: "h264", width: 360, height: 800 },
+              });
+              mock.pushPhoneVideo([1, true, new Uint8Array([1, 2, 3])]);
+            });
+            const log = await waitForDecoderLog(
+              page,
+              (log) => log.chunks.length === 1,
+              "本地桌面应按状态广播配置解码器并解码关键帧",
+            );
+            assert.equal(log.configs.length, 1);
+            assert.equal(log.configs[0]?.codec, "avc1.640034");
+            assert.deepEqual(log.chunks, ["key"]);
+            assert.equal(await page.locator('[role="alert"]').count(), 0);
           } finally {
             await page.close();
           }

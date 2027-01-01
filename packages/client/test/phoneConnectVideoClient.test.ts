@@ -8,12 +8,14 @@ import {
   BROWSER_PREVIEW_ERROR_BRIDGE,
   BROWSER_PREVIEW_STREAM_PATH,
   PHONE_CONNECT_VIDEO_ERROR_BRIDGE,
+  PHONE_CONNECT_VIDEO_META_BRIDGE,
   PHONE_CONNECT_VIDEO_STREAM_PATH,
   encodePhoneConnectVideoFrame,
   encodePhoneConnectVideoMeta,
   parsePhoneConnectVideoControl,
   type PhoneConnectVideoControl,
   type PhoneConnectVideoErrorBridge,
+  type PhoneConnectVideoMetaBridge,
 } from "@zcode/shared";
 import {
   createPhoneConnectVideoClient,
@@ -171,10 +173,16 @@ function createClient(options: Partial<PhoneConnectVideoClientOptions> = {}): {
     client.service as unknown as Record<symbol, PhoneConnectVideoErrorBridge | undefined>
   )[PHONE_CONNECT_VIDEO_ERROR_BRIDGE];
   bridge?.subscribe((message) => errors.push(message));
+  const metas: Array<{ codec: string; width: number; height: number }> = [];
+  const metaBridge = (
+    client.service as unknown as Record<symbol, PhoneConnectVideoMetaBridge | undefined>
+  )[PHONE_CONNECT_VIDEO_META_BRIDGE];
+  metaBridge?.subscribe((meta) => metas.push(meta));
   return {
     client,
     chunks,
     errors,
+    metas,
     baseOpenCalls: fake.openCalls,
     baseCloseCalls: fake.closeCalls,
   };
@@ -190,7 +198,7 @@ describe("浏览器手机互联视频通道", () => {
       streams.push(stream);
       return stream.response;
     };
-    const { client, chunks, baseOpenCalls, baseCloseCalls } = createClient({
+    const { client, chunks, metas, baseOpenCalls, baseCloseCalls } = createClient({
       fetch: fetchVideo,
     });
 
@@ -225,6 +233,8 @@ describe("浏览器手机互联视频通道", () => {
       );
       assert.deepEqual(Array.from(chunks[0]?.[2] ?? []), [1, 2, 3]);
       assert.deepEqual(Array.from(chunks[1]?.[2] ?? []), [4]);
+      // 流信息桥（Symbol）与 onVideo 同源，界面解码器按它配置。
+      assert.deepEqual(metas, [{ codec: "h264", width: 360, height: 800 }]);
 
       await client.service.closeStream("s1");
       assert.equal(records[0]?.signal?.aborted, true);
@@ -450,7 +460,13 @@ function createBrowserClient(options: Partial<PhoneConnectVideoClientOptions> = 
   const view = client.service as unknown as BrowserPreviewView;
   const metas: Array<{ codec: string; width: number; height: number }> = [];
   view.onStreamMeta((meta) => metas.push(meta));
-  return { client, view, chunks, metas };
+  const bridgeMetas: Array<{ codec: string; width: number; height: number }> = [];
+  const metaBridge = (
+    client.service as unknown as Record<symbol, PhoneConnectVideoMetaBridge | undefined>
+  )[PHONE_CONNECT_VIDEO_META_BRIDGE];
+  metaBridge?.subscribe((meta) => bridgeMetas.push(meta));
+  assert.ok(metaBridge, "浏览器画面投影也必须暴露流信息桥");
+  return { client, view, chunks, metas: bridgeMetas };
 }
 
 describe("浏览器画面预览通道", () => {
