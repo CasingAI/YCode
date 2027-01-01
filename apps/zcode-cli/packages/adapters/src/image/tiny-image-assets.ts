@@ -1,19 +1,21 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import models from "@gutenye/ocr-models/node";
+import { fileURLToPath } from "node:url";
 
-export const TINY_IMAGE_MODEL_DETECTION_PATH = "embedded://ocr/detection.onnx";
-export const TINY_IMAGE_MODEL_RECOGNITION_PATH = "embedded://ocr/recognition.onnx";
-export const TINY_IMAGE_MODEL_DICTIONARY_PATH = "embedded://ocr/dictionary.txt";
+export type TinyImageOcrModelTier = "tiny" | "small";
 
-export interface TinyImageWorkerAssets {
+export interface TinyImageOcrModelAssets {
   detectionPath: string;
   recognitionPath: string;
   dictionaryPath: string;
   detectionBytes: Uint8Array;
   recognitionBytes: Uint8Array;
   dictionaryText: string;
+}
+
+export interface TinyImageWorkerAssets {
+  ocrModels: Record<TinyImageOcrModelTier, TinyImageOcrModelAssets>;
   ortGlueText: string;
   ortWasmBytes: Uint8Array;
   webpDecodeWasm: Uint8Array;
@@ -21,21 +23,29 @@ export interface TinyImageWorkerAssets {
   webpEncodeSimdWasm: Uint8Array;
 }
 
-/** 源码/未打包运行：直接从已安装依赖读取资产；打包构建会用虚拟资产模块替换本文件。 */
+/** 源码/未打包运行：从仓库内置的 PP-OCRv6 资产读取；打包构建会用虚拟资产模块替换本文件。 */
 export async function loadTinyImageWorkerAssets(): Promise<TinyImageWorkerAssets> {
   const require = createRequire(import.meta.url);
   const ortEntry = require.resolve("onnxruntime-web/wasm");
   const ortDist = dirname(ortEntry);
   const webpRoot = dirname(require.resolve("@jsquash/webp/package.json"));
-  const ortGlueText = readFileSync(join(ortDist, "ort-wasm-simd-threaded.mjs"), "utf8");
+  const assetDir = fileURLToPath(new URL("../../assets/ppocrv6/", import.meta.url));
+  const readModel = (
+    tier: TinyImageOcrModelTier,
+  ): TinyImageOcrModelAssets => {
+    const prefix = `embedded://ocr/${tier}/`;
+    return {
+      detectionPath: `${prefix}detection.onnx`,
+      recognitionPath: `${prefix}recognition.onnx`,
+      dictionaryPath: `${prefix}dictionary.txt`,
+      detectionBytes: new Uint8Array(readFileSync(join(assetDir, `${tier}_det.onnx`))),
+      recognitionBytes: new Uint8Array(readFileSync(join(assetDir, `${tier}_rec.onnx`))),
+      dictionaryText: readFileSync(join(assetDir, `${tier}_dict.txt`), "utf8"),
+    };
+  };
   return {
-    detectionPath: models.detectionPath,
-    recognitionPath: models.recognitionPath,
-    dictionaryPath: models.dictionaryPath,
-    detectionBytes: new Uint8Array(readFileSync(models.detectionPath)),
-    recognitionBytes: new Uint8Array(readFileSync(models.recognitionPath)),
-    dictionaryText: readFileSync(models.dictionaryPath, "utf8"),
-    ortGlueText,
+    ocrModels: { tiny: readModel("tiny"), small: readModel("small") },
+    ortGlueText: readFileSync(join(ortDist, "ort-wasm-simd-threaded.mjs"), "utf8"),
     ortWasmBytes: new Uint8Array(readFileSync(join(ortDist, "ort-wasm-simd-threaded.wasm"))),
     webpDecodeWasm: new Uint8Array(readFileSync(join(webpRoot, "codec/dec/webp_dec.wasm"))),
     webpEncodeWasm: new Uint8Array(readFileSync(join(webpRoot, "codec/enc/webp_enc.wasm"))),

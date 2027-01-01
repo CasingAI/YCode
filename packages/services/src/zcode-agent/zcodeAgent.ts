@@ -1,5 +1,6 @@
 import type {
   BackgroundBashOutputResult,
+  OcrModelTier,
   SessionBackgroundWorkCleanupOutcome,
   SessionDebugSnapshot,
   V4SessionBackgroundWorksResult,
@@ -630,6 +631,8 @@ export interface ZCodeAgentAppRuntimePreferences {
    */
   webSearchEnabled?: boolean;
   webSearchProviderOrder?: readonly string[];
+  /** 离线 OCR 模型档位（docs/specs/sandbox-tiny-image.md）；缺省 small。 */
+  ocrModelTier?: OcrModelTier;
 }
 
 export interface ZCodeAgentLocalRuntimeChildProcesses {

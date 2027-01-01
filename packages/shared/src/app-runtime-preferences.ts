@@ -14,6 +14,7 @@ export const appRuntimePreferencesChangedBroadcastPayloadSchema = z
     // order 走 optional：undefined 表示用户从未整理过排序，由消费方按固定优先级派生。
     webSearchEnabled: z.boolean().default(true),
     webSearchProviderOrder: z.array(z.string()).optional(),
+    ocrModelTier: z.enum(["tiny", "small"]).default("small"),
   })
   .strict();
 

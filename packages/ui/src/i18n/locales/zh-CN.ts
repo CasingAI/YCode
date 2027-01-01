@@ -2362,6 +2362,11 @@ const zhCN: Record<string, string> = {
   "settings.modelIoFullRetention": "完整保留模型 I/O",
   "settings.modelIoFullRetentionDescription":
     "保留完整的模型请求和响应，不自动压缩、限制大小或删除旧记录。",
+  "settings.ocrModelTier": "离线文字识别档位",
+  "settings.ocrModelTierDescription":
+    "用于截图和图片的本地文字识别，默认 Small。Tiny 更快，Small 更准确；切换后从下一次识别开始生效。",
+  "settings.ocrModelTier.tiny": "Tiny（更快）",
+  "settings.ocrModelTier.small": "Small（更准确）",
   "settings.experimental.title": "实验特性",
   "settings.independentDatabase": "使用独立数据库",
   "settings.independentDatabaseDescription":

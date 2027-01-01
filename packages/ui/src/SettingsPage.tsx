@@ -8,6 +8,7 @@ import type {
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
   Locale,
+  OcrModelTier,
   UsageEntitlementSnapshot,
   ZCodeInteractionBehavior,
 } from "@zcode/shared";
@@ -333,7 +334,8 @@ export function SettingsPage({
   // phoneConnectService 决定 "Computer Use" 分组显隐，必须先于分区配置的 useMemo 取到。
   const services = useServices();
   const { settingsSectionGroups, settingsSections } = useMemo(
-    () => createSettingsPageConfig({ phoneConnectAvailable: Boolean(services.phoneConnectService) }),
+    () =>
+      createSettingsPageConfig({ phoneConnectAvailable: Boolean(services.phoneConnectService) }),
     [services.phoneConnectService],
   );
   const isLinuxDesktop = Boolean(isDesktop && !isMacDesktop && !isWindowsDesktop);
@@ -851,6 +853,7 @@ export function SettingsPage({
   const askUserQuestionAutoResolutionEnabled =
     sharedSettings?.askUserQuestionAutoResolutionEnabled !== false;
   const modelIoFullRetentionEnabled = sharedSettings?.modelIoFullRetentionEnabled === true;
+  const ocrModelTier: OcrModelTier = sharedSettings?.ocrModelTier === "tiny" ? "tiny" : "small";
   const dynamicWorkflowEnabled = sharedSettings?.dynamicWorkflowEnabled === true;
   const automationEnabled = sharedSettings?.automationEnabled === true;
   // 网络搜索缺省开启（docs/specs/web-search-provider-capability.md）；关闭只影响工具暴露。
@@ -1110,6 +1113,18 @@ export function SettingsPage({
           resultSource: "shared_settings",
           stateAfter: enabled ? "enabled" : "disabled",
         },
+      });
+    },
+    [updateSharedSettings],
+  );
+  const handleOcrModelTierChange = useCallback(
+    async (tier: OcrModelTier) => {
+      await runSettingsActionAsync({
+        featureId: "settings.ocr",
+        action: "change_ocr_model_tier",
+        trigger: "select",
+        operation: () => updateSharedSettings({ ocrModelTier: tier }),
+        completed: { resultSource: "shared_settings", valueAfter: tier },
       });
     },
     [updateSharedSettings],
@@ -1760,6 +1775,7 @@ export function SettingsPage({
                   zcodeInteractionBehavior={zcodeInteractionBehavior}
                   askUserQuestionAutoResolutionEnabled={askUserQuestionAutoResolutionEnabled}
                   modelIoFullRetentionEnabled={modelIoFullRetentionEnabled}
+                  ocrModelTier={ocrModelTier}
                   onDataBaseDirChange={handleDataBaseDirChange}
                   onSelectDataBaseDir={selectDirectory}
                   onTerminalInheritSystemProfileChange={handleTerminalInheritSystemProfileChange}
@@ -1769,6 +1785,7 @@ export function SettingsPage({
                     handleNativeSearchEnhancementsEnabledChange
                   }
                   onModelIoFullRetentionEnabledChange={handleModelIoFullRetentionEnabledChange}
+                  onOcrModelTierChange={handleOcrModelTierChange}
                   onTaskAutoArchiveEnabledChange={handleTaskAutoArchiveEnabledChange}
                   onTaskAutoArchiveOlderThanDaysChange={handleTaskAutoArchiveOlderThanDaysChange}
                   onTaskAutoArchiveSkipGroupedChange={handleTaskAutoArchiveSkipGroupedChange}

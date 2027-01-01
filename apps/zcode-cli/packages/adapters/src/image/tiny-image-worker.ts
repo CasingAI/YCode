@@ -2,17 +2,16 @@
 // 主线程与 QuickJS 沙盒不加载模型，也不接触像素数组。
 // 资产由 loadTinyImageWorkerAssets 提供：源码模式读依赖文件，生产打包为内嵌字节。
 
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { parentPort } from "node:worker_threads";
 import cv from "@techstark/opencv-js";
-import BaseOcr, { FileUtilsBase, ImageRawBase, registerBackend } from "@gutenye/ocr-common";
-import { splitIntoLineImages } from "@gutenye/ocr-common/splitIntoLineImages";
-import * as ort from "onnxruntime-web/wasm";
 import { Jimp, JimpMime, ResizeStrategy } from "jimp";
 import { SandboxTinyImagePortError, type SandboxTinyImageOcrLine } from "@zcode/contracts";
-import { loadTinyImageWorkerAssets, type TinyImageWorkerAssets } from "./tiny-image-assets.js";
+import {
+  loadTinyImageWorkerAssets,
+  type TinyImageOcrModelTier,
+  type TinyImageWorkerAssets,
+} from "./tiny-image-assets.js";
+import { ensureTinyOcrEngine, type TinyOcrLine } from "./tiny-image-ocr.js";
 import {
   TINY_IMAGE_MAX_ICONS,
   TINY_IMAGE_MAX_OCR_LINES,
@@ -26,12 +25,7 @@ import {
 
 type JimpImage = Awaited<ReturnType<typeof Jimp.read>>;
 
-const GLUE_REQUIRE_NEEDLE =
-  'const {createRequire:a}=await import("module");var require=a(import.meta.url),n=require("worker_threads");';
-const GLUE_WASM_URL_NEEDLE = '(new URL("ort-wasm-simd-threaded.wasm",import.meta.url)).href';
-
 let assetsPromise: Promise<TinyImageWorkerAssets> | undefined;
-let ocrPromise: Promise<BaseOcr> | undefined;
 let webpReadyPromise: Promise<WebPCodec> | undefined;
 let opencvReadyPromise: Promise<void> | undefined;
 
@@ -90,126 +84,6 @@ async function ensureOpenCv(): Promise<void> {
     })();
   }
   return opencvReadyPromise;
-}
-
-function configureOrt(assets: TinyImageWorkerAssets): void {
-  let glue = assets.ortGlueText;
-  if (!glue.includes(GLUE_REQUIRE_NEEDLE) || !glue.includes(GLUE_WASM_URL_NEEDLE)) {
-    throw new Error("ONNX Runtime glue format is not recognized");
-  }
-  glue = glue.replace(
-    GLUE_REQUIRE_NEEDLE,
-    'var require=globalThis.__tinyImageGlueRequire,n=require("worker_threads");',
-  );
-  glue = glue.replaceAll(GLUE_WASM_URL_NEEDLE, '"file:///ort-wasm-simd-threaded.wasm"');
-  const globalScope = globalThis as { __tinyImageGlueRequire?: NodeRequire };
-  globalScope.__tinyImageGlueRequire = createRequire(join(tmpdir(), "tiny-image-worker.cjs"));
-  const env = ort.env.wasm as unknown as {
-    wasmBinary?: Uint8Array;
-    numThreads?: number;
-    wasmPaths?: { mjs: string };
-  };
-  env.wasmBinary = assets.ortWasmBytes;
-  env.numThreads = 1;
-  env.wasmPaths = {
-    mjs: `data:text/javascript;base64,${Buffer.from(glue).toString("base64")}`,
-  };
-}
-
-async function ensureOcr(): Promise<BaseOcr> {
-  if (!ocrPromise) {
-    ocrPromise = (async () => {
-      const assets = await loadAssets();
-      await ensureOpenCv();
-      configureOrt(assets);
-      const sessions = new Map<string, ort.InferenceSession>();
-      const virtualSession = {
-        create: async (path: string, options: ort.InferenceSession.SessionOptions) => {
-          const cached = sessions.get(path);
-          if (cached) return cached;
-          const bytes =
-            path === assets.detectionPath
-              ? assets.detectionBytes
-              : path === assets.recognitionPath
-                ? assets.recognitionBytes
-                : undefined;
-          if (!bytes) throw new Error(`Unknown OCR model: ${path}`);
-          const session = await ort.InferenceSession.create(bytes, options);
-          sessions.set(path, session);
-          return session;
-        },
-      };
-      class FileUtils extends FileUtilsBase {
-        static override async read(file: string): Promise<string> {
-          if (file === assets.dictionaryPath) return assets.dictionaryText;
-          throw new Error(`OCR dictionary file is not embedded: ${file}`);
-        }
-      }
-      class ImageRaw extends ImageRawBase {
-        static async open(): Promise<ImageRaw> {
-          throw new Error("OCR ImageRaw.open is not supported in the embedded worker");
-        }
-
-        async resize(options: { width?: number; height?: number } = {}): Promise<ImageRaw> {
-          const targetWidth =
-            options.width !== undefined
-              ? Math.max(1, Math.round(options.width))
-              : options.height !== undefined
-                ? Math.max(1, Math.round((this.width * options.height) / this.height))
-                : this.width;
-          const targetHeight =
-            options.height !== undefined
-              ? Math.max(1, Math.round(options.height))
-              : options.width !== undefined
-                ? Math.max(1, Math.round((this.height * options.width) / this.width))
-                : this.height;
-          const image = new Jimp({
-            data: Buffer.from(this.data),
-            width: this.width,
-            height: this.height,
-          }) as unknown as JimpImage;
-          image.resize({
-            w: targetWidth,
-            h: targetHeight,
-            mode: ResizeStrategy.BICUBIC,
-          });
-          return new ImageRaw({
-            data: new Uint8ClampedArray(image.bitmap.data),
-            width: image.bitmap.width,
-            height: image.bitmap.height,
-          });
-        }
-
-        async write(): Promise<ImageRaw> {
-          throw new Error("OCR ImageRaw.write is not supported");
-        }
-
-        async drawBox(): Promise<ImageRaw> {
-          return this;
-        }
-      }
-      registerBackend({
-        FileUtils,
-        ImageRaw,
-        InferenceSession: virtualSession,
-        splitIntoLineImages,
-        defaultModels: {
-          detectionPath: assets.detectionPath,
-          recognitionPath: assets.recognitionPath,
-          dictionaryPath: assets.dictionaryPath,
-        },
-      });
-      const ocr = await BaseOcr.create({
-        models: {
-          detectionPath: assets.detectionPath,
-          recognitionPath: assets.recognitionPath,
-          dictionaryPath: assets.dictionaryPath,
-        },
-      });
-      return ocr;
-    })();
-  }
-  return ocrPromise;
 }
 
 async function decodeToJimp(data: Uint8Array, mimeType: string): Promise<JimpImage> {
@@ -317,25 +191,29 @@ async function processOcr(request: Extract<TinyImageWorkerRequest, { op: "ocr" }
       mode: ResizeStrategy.BICUBIC,
     });
   }
-  const ocr = await ensureOcr();
-  let result: Awaited<ReturnType<BaseOcr["detect"]>>;
+  const tier: TinyImageOcrModelTier = request.tier === "tiny" ? "tiny" : "small";
+  await ensureOpenCv();
+  let recognized: TinyOcrLine[];
   try {
-    result = await ocr.detect({
-      data: new Uint8ClampedArray(image.bitmap.data),
+    const assets = await loadAssets();
+    const engine = await ensureTinyOcrEngine(assets);
+    recognized = await engine.recognize({
+      data: new Uint8Array(image.bitmap.data),
       width: image.bitmap.width,
       height: image.bitmap.height,
+      tier,
     });
   } catch (cause) {
     throw tinyImageError("TINY_IMAGE_OCR_FAILED", "Offline text recognition failed", cause);
   }
-  const detWidth = result.resizedImageWidth || image.bitmap.width;
-  const detHeight = result.resizedImageHeight || image.bitmap.height;
+  const detWidth = image.bitmap.width;
+  const detHeight = image.bitmap.height;
   const lines: SandboxTinyImageOcrLine[] = [];
-  for (const item of result.texts) {
-    const text = String(item.text ?? "").trim();
-    if (!text || !Array.isArray(item.box) || item.box.length === 0) continue;
-    const xs = item.box.map((point) => Number((point as number[])[0]));
-    const ys = item.box.map((point) => Number((point as number[])[1]));
+  for (const item of recognized) {
+    const text = item.text.trim();
+    if (!text || item.points.length === 0) continue;
+    const xs = item.points.map((point) => point.x);
+    const ys = item.points.map((point) => point.y);
     if (
       !xs.every((value) => Number.isFinite(value)) ||
       !ys.every((value) => Number.isFinite(value))
@@ -363,12 +241,12 @@ async function processOcr(request: Extract<TinyImageWorkerRequest, { op: "ocr" }
       originalHeight,
     );
     if (right <= left || bottom <= top) continue;
-    const rawConfidence = Number(item.mean);
-    const confidence = Number.isFinite(rawConfidence) ? Math.max(0, Math.min(1, rawConfidence)) : 0;
     lines.push({
       text,
       box: { x: left, y: top, width: right - left, height: bottom - top },
-      confidence,
+      confidence: Number.isFinite(item.confidence)
+        ? Math.max(0, Math.min(1, item.confidence))
+        : 0,
     });
   }
   lines.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x);

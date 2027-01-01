@@ -456,6 +456,10 @@ export const TID_CHAT_ASSISTANT_SECTION_TAB = "chat-assistant-section-tab";
 export const TID_SETTINGS_LOCALE_SELECT_TRIGGER = "settings-locale-select-trigger";
 /** 设置页通用分区的界面语言下拉项（动态后缀为 locale preference） */
 export const TID_SETTINGS_LOCALE_SELECT_ITEM = "settings-locale-select-item";
+/** 设置页通用分区的离线文字识别档位下拉触发器 */
+export const TID_SETTINGS_OCR_MODEL_TIER_SELECT_TRIGGER = "settings-ocr-model-tier-select-trigger";
+/** 设置页通用分区的离线文字识别档位下拉项（动态后缀为档位） */
+export const TID_SETTINGS_OCR_MODEL_TIER_SELECT_ITEM = "settings-ocr-model-tier-select-item";
 /** 用户/工作区 MCP 列表行（动态后缀为 MCP runtime 名称） */
 export const TID_MCP_SERVER_ROW = "mcp-server-row";
 /** 插件 MCP 列表行（动态后缀为 MCP runtime 名称） */

@@ -38,6 +38,8 @@ export type TinyImageWorkerRequest =
       mimeType: TinyImageMimeType;
       region?: TinyImageWorkerRegion;
       scale: number;
+      /** 本次识别使用的 PP-OCRv6 模型档位；由端口在发起时读取当前偏好。 */
+      tier: "tiny" | "small";
     }
   | {
       id: number;

@@ -113,6 +113,7 @@ import {
   zcodeWorkspaceUpdateOffPeakToolPolicyResultSchema,
   zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema,
   zcodeWorkspaceUpdateWebSearchPolicyResultSchema,
+  zcodeWorkspaceUpdateOcrModelTierResultSchema,
   type AgentLaneResourceSample,
   type ProcessResourceCliLane,
   type ZCodeMcpTelemetryEvent,
@@ -1598,6 +1599,19 @@ export function createZCodeAgentService(
         } catch (error) {
           // 旧 CLI 没有该 policy 方法时保持缺省（无搜索源，WebSearch 不暴露）；
           // 其它错误不能吞掉设置同步失败。
+          if (!isProtocolMethodNotFoundError(error)) throw error;
+        }
+        try {
+          await params.client.request(
+            zcodeProtocolMethods.workspaceUpdateOcrModelTier,
+            {
+              workspace: buildWorkspaceRef(params.workspace),
+              tier: params.preferences.ocrModelTier === "tiny" ? "tiny" : "small",
+            },
+            zcodeWorkspaceUpdateOcrModelTierResultSchema,
+          );
+        } catch (error) {
+          // 旧 CLI 没有该配置方法时按默认 small 识别；其它错误不能吞掉设置同步失败。
           if (!isProtocolMethodNotFoundError(error)) throw error;
         }
       });
@@ -3494,6 +3508,7 @@ export function createZCodeAgentService(
         automationEnabled: preferences.automationEnabled === true,
         webSearchEnabled: preferences.webSearchEnabled !== false,
         webSearchProviderOrder: preferences.webSearchProviderOrder,
+        ocrModelTier: preferences.ocrModelTier === "tiny" ? "tiny" : "small",
       };
       latestAppRuntimePreferences = normalizedPreferences;
       const activeClients = [...activeClientsByWorkspaceKey.values()];

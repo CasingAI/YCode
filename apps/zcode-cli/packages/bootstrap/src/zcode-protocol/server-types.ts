@@ -157,6 +157,8 @@ export interface ZCodeProtocolAgentServerContext {
      * 缺省 false：未同步或旧 Host 不认识该字段时不注册 Cron 四工具。
      */
     automationEnabled: boolean;
+    /** 离线 OCR 模型档位（docs/specs/sandbox-tiny-image.md）；缺省 small。 */
+    ocrModelTier?: "tiny" | "small";
     /**
      * Host 同步的网络搜索 Provider 策略（docs/specs/web-search-provider-capability.md）。
      * 缺省 false：未同步或旧 Host 不认识该字段时不暴露 WebSearch 工具（fail-closed）。

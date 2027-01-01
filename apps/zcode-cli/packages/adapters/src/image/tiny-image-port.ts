@@ -27,11 +27,14 @@ import {
 
 const ALLOWED_MIME = new Set<TinyImageMimeType>(["image/png", "image/jpeg", "image/webp"]);
 
-export function createTinyImageProcessorAdapter(): SandboxTinyImagePort {
-  return new TinyImageProcessorAdapter();
+export function createTinyImageProcessorAdapter(options: {
+  getOcrModelTier?: () => "tiny" | "small";
+} = {}): SandboxTinyImagePort {
+  return new TinyImageProcessorAdapter(options.getOcrModelTier ?? (() => "small"));
 }
 
 class TinyImageProcessorAdapter implements SandboxTinyImagePort {
+  constructor(private readonly getOcrModelTier: () => "tiny" | "small") {}
   async inspect(
     request: { data: Uint8Array },
     options: { signal?: AbortSignal } = {},
@@ -156,6 +159,7 @@ class TinyImageProcessorAdapter implements SandboxTinyImagePort {
           mimeType: request.mimeType,
           region,
           scale,
+          tier: this.getOcrModelTier() === "tiny" ? "tiny" : "small",
         },
         { signal: options.signal },
       );

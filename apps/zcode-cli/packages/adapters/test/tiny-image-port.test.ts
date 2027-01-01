@@ -442,3 +442,27 @@ test("真实工作线程：排队任务可单独取消，不影响正在执行�
   });
   assert.deepEqual([afterCancel.width, afterCancel.height], [5, 6]);
 });
+
+test("真实工作线程：离线 OCR 按档位切换 Tiny 与 Small，切换后下一次识别生效", async () => {
+  let tier: "tiny" | "small" = "tiny";
+  const port = createTinyImageProcessorAdapter({ getOcrModelTier: () => tier });
+  const fixture = await createTextPngFixture("SWITCH 789");
+
+  const tiny = await port.ocr({ data: fixture.bytes, mimeType: "image/png" });
+  assert.equal(tiny.text.replace(/\s+/g, " ").includes("SWITCH"), true);
+  assert.equal(tiny.text.replace(/\s+/g, " ").includes("789"), true);
+  assert.equal(tiny.lines.length >= 1, true);
+
+  tier = "small";
+  const small = await port.ocr({ data: fixture.bytes, mimeType: "image/png" });
+  assert.equal(small.text.replace(/\s+/g, " ").includes("SWITCH"), true);
+  assert.equal(small.text.replace(/\s+/g, " ").includes("789"), true);
+  assert.equal(small.lines.length >= 1, true);
+  assert.equal(small.width, fixture.width);
+  assert.equal(small.height, fixture.height);
+
+  tier = "tiny";
+  const backToTiny = await port.ocr({ data: fixture.bytes, mimeType: "image/png" });
+  assert.equal(backToTiny.text.replace(/\s+/g, " ").includes("SWITCH"), true);
+  assert.equal(backToTiny.lines.length >= 1, true);
+});

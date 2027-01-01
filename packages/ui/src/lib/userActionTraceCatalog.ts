@@ -95,6 +95,7 @@ export const SETTINGS_USER_ACTION_FEATURES = {
   ],
   "settings.storage": ["change_data_directory"],
   "settings.memory": ["toggle_memory", "refresh_memory", "change_memory_scope"],
+  "settings.ocr": ["change_ocr_model_tier"],
   "settings.webSearch": ["toggle_web_search", "reorder_web_search_providers"],
   "settings.browser": [
     "toggle_browser_use",

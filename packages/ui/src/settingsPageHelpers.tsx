@@ -3,6 +3,7 @@ import type {
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
   LocalePreference,
+  OcrModelTier,
   ZCodeInteractionBehavior,
 } from "@zcode/shared";
 import {
@@ -14,6 +15,8 @@ import type { IPlatformService } from "@zcode/shared";
 import {
   TID_SETTINGS_LOCALE_SELECT_ITEM,
   TID_SETTINGS_LOCALE_SELECT_TRIGGER,
+  TID_SETTINGS_OCR_MODEL_TIER_SELECT_ITEM,
+  TID_SETTINGS_OCR_MODEL_TIER_SELECT_TRIGGER,
   testId,
 } from "@zcode/shared";
 import {
@@ -42,6 +45,7 @@ export { createSettingsPageConfig, resolveSettingsSectionForPlatform };
 
 const TASK_AUTO_ARCHIVE_DAY_OPTIONS = [3, 7, 14, 30] as const;
 const ZCODE_INTERACTION_BEHAVIOR_OPTIONS: readonly ZCodeInteractionBehavior[] = ["queue", "guide"];
+const OCR_MODEL_TIER_OPTIONS: readonly OcrModelTier[] = ["tiny", "small"];
 
 export function GeneralSectionContent({
   localePreference,
@@ -69,6 +73,7 @@ export function GeneralSectionContent({
   zcodeInteractionBehavior,
   askUserQuestionAutoResolutionEnabled = true,
   modelIoFullRetentionEnabled = false,
+  ocrModelTier = "small",
   onDataBaseDirChange,
   onSelectDataBaseDir,
   onTerminalInheritSystemProfileChange = async () => {},
@@ -86,6 +91,7 @@ export function GeneralSectionContent({
   onZCodeInteractionBehaviorChange,
   onAskUserQuestionAutoResolutionEnabledChange = async () => {},
   onModelIoFullRetentionEnabledChange = async () => {},
+  onOcrModelTierChange = async () => {},
   onOpenDataMigration,
 }: {
   localePreference: LocalePreference;
@@ -114,6 +120,7 @@ export function GeneralSectionContent({
   zcodeInteractionBehavior: ZCodeInteractionBehavior;
   askUserQuestionAutoResolutionEnabled?: boolean;
   modelIoFullRetentionEnabled?: boolean;
+  ocrModelTier?: OcrModelTier;
   onDataBaseDirChange: (dir: string) => Promise<void>;
   onSelectDataBaseDir: () => Promise<string | null>;
   onTerminalInheritSystemProfileChange: (enabled: boolean) => Promise<void>;
@@ -131,6 +138,7 @@ export function GeneralSectionContent({
   onZCodeInteractionBehaviorChange: (behavior: ZCodeInteractionBehavior) => Promise<void>;
   onAskUserQuestionAutoResolutionEnabledChange?: (enabled: boolean) => Promise<void>;
   onModelIoFullRetentionEnabledChange?: (enabled: boolean) => Promise<void>;
+  onOcrModelTierChange?: (tier: OcrModelTier) => Promise<void>;
   onOpenDataMigration: () => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -522,6 +530,37 @@ export function GeneralSectionContent({
                 void onModelIoFullRetentionEnabledChange(checked);
               }}
             />
+          }
+        />
+        <SettingsRow
+          label={intl.formatMessage({ id: "settings.ocrModelTier" })}
+          description={intl.formatMessage({ id: "settings.ocrModelTierDescription" })}
+          control={
+            <Select
+              value={ocrModelTier}
+              onValueChange={(value) => {
+                void onOcrModelTierChange(value as OcrModelTier);
+              }}
+            >
+              <SelectTrigger
+                size="lg"
+                className="w-[260px] min-w-0 justify-between"
+                data-testid={TID_SETTINGS_OCR_MODEL_TIER_SELECT_TRIGGER}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {OCR_MODEL_TIER_OPTIONS.map((tier) => (
+                  <SelectItem
+                    key={tier}
+                    value={tier}
+                    data-testid={testId(TID_SETTINGS_OCR_MODEL_TIER_SELECT_ITEM, tier)}
+                  >
+                    {intl.formatMessage({ id: `settings.ocrModelTier.${tier}` })}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           }
         />
       </SettingsGroupCard>

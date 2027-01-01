@@ -2528,6 +2528,11 @@ const enUS: Record<string, string> = {
   "settings.modelIoFullRetention": "Keep complete model I/O",
   "settings.modelIoFullRetentionDescription":
     "Keep complete model requests and responses without compression, size limits, or automatic deletion.",
+  "settings.ocrModelTier": "Offline OCR quality",
+  "settings.ocrModelTierDescription":
+    "Local text recognition for screenshots and images, Small by default. Tiny is faster; Small is more accurate. Changes take effect on the next recognition.",
+  "settings.ocrModelTier.tiny": "Tiny (faster)",
+  "settings.ocrModelTier.small": "Small (more accurate)",
   "settings.experimental.title": "Experimental features",
   "settings.independentDatabase": "Use independent database",
   "settings.independentDatabaseDescription":

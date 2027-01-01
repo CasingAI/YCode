@@ -2450,6 +2450,28 @@ export type ZCodeWorkspaceUpdateWebSearchPolicyResult = z.infer<
   typeof zcodeWorkspaceUpdateWebSearchPolicyResultSchema
 >;
 
+// 离线 OCR 模型档位（docs/specs/sandbox-tiny-image.md）：由 Host AppSettings 同步到 CLI；
+// 旧 CLI method-not-found 时 Host 降级忽略，CLI 侧按默认 small 处理。
+export const zcodeWorkspaceUpdateOcrModelTierParamsSchema = z
+  .object({
+    workspace: zcodeWorkspaceRefSchema,
+    tier: z.enum(["tiny", "small"]),
+  })
+  .strict();
+export type ZCodeWorkspaceUpdateOcrModelTierParams = z.infer<
+  typeof zcodeWorkspaceUpdateOcrModelTierParamsSchema
+>;
+
+export const zcodeWorkspaceUpdateOcrModelTierResultSchema = z
+  .object({
+    workspace: zcodeWorkspaceRefSchema,
+    tier: z.enum(["tiny", "small"]),
+  })
+  .strict();
+export type ZCodeWorkspaceUpdateOcrModelTierResult = z.infer<
+  typeof zcodeWorkspaceUpdateOcrModelTierResultSchema
+>;
+
 export const zcodePermissionRequestParamsSchema = z
   .object({
     requestId: nonEmptyString,
@@ -3749,6 +3771,7 @@ export const zcodeProtocolMethods = {
   workspaceUpdateDynamicWorkflowPolicy: "workspace/updateDynamicWorkflowPolicy",
   // 网络搜索 Provider 策略：同 Dynamic Workflow 的同步模式（docs/specs/web-search-provider-capability.md）。
   workspaceUpdateWebSearchPolicy: "workspace/updateWebSearchPolicy",
+  workspaceUpdateOcrModelTier: "workspace/updateOcrModelTier",
   // LLM 执行面在 CLI，直连不可行；消费仅 services 内部
   // （commit message），待 v4 workspace 查询/命令面覆盖后移除。
   workspaceGenerateText: "workspace/generateText",

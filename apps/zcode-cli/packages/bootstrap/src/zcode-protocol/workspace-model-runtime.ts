@@ -78,6 +78,9 @@ export async function createWorkspaceZCodeApp(
   return context.deps.createZCodeApp({
     ...options,
     platform: context.deps.platform,
+    resolveTinyImageOcrModelTier:
+      options.resolveTinyImageOcrModelTier ??
+      (() => (context.appRuntimePreferences.ocrModelTier === "tiny" ? "tiny" : "small")),
     providerRuntimeHeadersPort,
     chatGPTPlanTransport: createChatGPTPlanTransport(context),
     // WebSearch 策略（开关+排序）在 app 创建/恢复边界快照绑定：已活跃会话不随后续

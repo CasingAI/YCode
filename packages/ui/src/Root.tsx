@@ -319,6 +319,7 @@ function RootInner({
         dynamicWorkflowEnabled: appSettings.dynamicWorkflowEnabled === true,
         automationEnabled: appSettings.automationEnabled === true,
         webSearchEnabled: appSettings.webSearchEnabled !== false,
+        ocrModelTier: appSettings.ocrModelTier === "tiny" ? "tiny" : "small",
         ...(appSettings.webSearchProviderOrder === undefined
           ? {}
           : { webSearchProviderOrder: appSettings.webSearchProviderOrder }),
@@ -341,6 +342,7 @@ function RootInner({
     appSettings?.dynamicWorkflowEnabled,
     appSettings?.automationEnabled,
     appSettings?.webSearchEnabled,
+    appSettings?.ocrModelTier,
     appSettings?.webSearchProviderOrder,
     services.zcodeAgentService,
   ]);

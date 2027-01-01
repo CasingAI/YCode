@@ -114,8 +114,6 @@
     "@ai-sdk/anthropic": "3.0.81",
     "@ai-sdk/openai": "^3.0.58",
     "@ai-sdk/openai-compatible": "^2.0.58",
-    "@gutenye/ocr-common": "1.4.9",
-    "@gutenye/ocr-models": "1.4.2",
     "@jsquash/webp": "1.5.0",
     "@modelcontextprotocol/client": "2.0.0",
     "@techstark/opencv-js": "4.9.0-release.3",

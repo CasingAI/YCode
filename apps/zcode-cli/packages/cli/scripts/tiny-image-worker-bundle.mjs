@@ -56,14 +56,16 @@ export function tinyImageWorkerOutfile(cliDirectory) {
 
 function resolveTinyImageAssets(cliDirectory) {
   const requireFromAdapters = createRequire(resolve(cliDirectory, "../adapters/package.json"));
-  const modelsEntry = requireFromAdapters.resolve("@gutenye/ocr-models/node");
-  const modelsDir = dirname(modelsEntry);
+  const modelsDir = resolve(cliDirectory, "../adapters/assets/ppocrv6");
   const ortDist = dirname(requireFromAdapters.resolve("onnxruntime-web/wasm"));
   const webpRoot = dirname(requireFromAdapters.resolve("@jsquash/webp/package.json"));
   return {
-    detectionBytes: resolve(modelsDir, "assets/ch_PP-OCRv4_det_infer.onnx"),
-    recognitionBytes: resolve(modelsDir, "assets/ch_PP-OCRv4_rec_infer.onnx"),
-    dictionaryText: resolve(modelsDir, "assets/ppocr_keys_v1.txt"),
+    tinyDetectionBytes: resolve(modelsDir, "tiny_det.onnx"),
+    tinyRecognitionBytes: resolve(modelsDir, "tiny_rec.onnx"),
+    tinyDictionaryText: resolve(modelsDir, "tiny_dict.txt"),
+    smallDetectionBytes: resolve(modelsDir, "small_det.onnx"),
+    smallRecognitionBytes: resolve(modelsDir, "small_rec.onnx"),
+    smallDictionaryText: resolve(modelsDir, "small_dict.txt"),
     ortGlueText: resolve(ortDist, "ort-wasm-simd-threaded.mjs"),
     ortWasmBytes: resolve(ortDist, "ort-wasm-simd-threaded.wasm"),
     webpDecodeWasm: resolve(webpRoot, "codec/dec/webp_dec.wasm"),
@@ -86,9 +88,12 @@ function createTinyImageAssetsPlugin(assetFiles) {
       });
       builder.onLoad({ filter: /.*/, namespace: "tiny-image-assets-module" }, () => ({
         contents: `
-import detectionBytes from "embedded:detectionBytes";
-import recognitionBytes from "embedded:recognitionBytes";
-import dictionaryText from "embedded:dictionaryText";
+import tinyDetectionBytes from "embedded:tinyDetectionBytes";
+import tinyRecognitionBytes from "embedded:tinyRecognitionBytes";
+import tinyDictionaryText from "embedded:tinyDictionaryText";
+import smallDetectionBytes from "embedded:smallDetectionBytes";
+import smallRecognitionBytes from "embedded:smallRecognitionBytes";
+import smallDictionaryText from "embedded:smallDictionaryText";
 import ortGlueText from "embedded:ortGlueText";
 import ortWasmBytes from "embedded:ortWasmBytes";
 import webpDecodeWasm from "embedded:webpDecodeWasm";
@@ -97,12 +102,24 @@ import webpEncodeSimdWasm from "embedded:webpEncodeSimdWasm";
 
 export async function loadTinyImageWorkerAssets() {
   return {
-    detectionPath: "embedded://ocr/detection.onnx",
-    recognitionPath: "embedded://ocr/recognition.onnx",
-    dictionaryPath: "embedded://ocr/dictionary.txt",
-    detectionBytes,
-    recognitionBytes,
-    dictionaryText,
+    ocrModels: {
+      tiny: {
+        detectionPath: "embedded://ocr/tiny/detection.onnx",
+        recognitionPath: "embedded://ocr/tiny/recognition.onnx",
+        dictionaryPath: "embedded://ocr/tiny/dictionary.txt",
+        detectionBytes: tinyDetectionBytes,
+        recognitionBytes: tinyRecognitionBytes,
+        dictionaryText: tinyDictionaryText,
+      },
+      small: {
+        detectionPath: "embedded://ocr/small/detection.onnx",
+        recognitionPath: "embedded://ocr/small/recognition.onnx",
+        dictionaryPath: "embedded://ocr/small/dictionary.txt",
+        detectionBytes: smallDetectionBytes,
+        recognitionBytes: smallRecognitionBytes,
+        dictionaryText: smallDictionaryText,
+      },
+    },
     ortGlueText,
     ortWasmBytes,
     webpDecodeWasm,
@@ -120,7 +137,11 @@ export async function loadTinyImageWorkerAssets() {
       builder.onLoad({ filter: /.*/, namespace }, (args) => {
         const file = assetFiles[args.path];
         if (!file) throw new Error(`Unknown embedded TinyImage asset: ${args.path}`);
-        if (args.path === "dictionaryText" || args.path === "ortGlueText") {
+        if (
+          args.path === "tinyDictionaryText" ||
+          args.path === "smallDictionaryText" ||
+          args.path === "ortGlueText"
+        ) {
           return { contents: readFileSync(file, "utf8"), loader: "text" };
         }
         if (!loaded.has(args.path)) loaded.set(args.path, readFileSync(file));

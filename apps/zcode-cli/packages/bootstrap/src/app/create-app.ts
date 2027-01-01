@@ -388,7 +388,9 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         videoCacheRootDir: join(storageRoot, "cli", "video-cache"),
       });
     const imageProcessorPort = options.imageProcessorPort ?? createJimpImageProcessorAdapter();
-    const tinyImagePort = options.tinyImagePort ?? createTinyImageProcessorAdapter();
+    const tinyImagePort =
+      options.tinyImagePort ??
+      createTinyImageProcessorAdapter({ getOcrModelTier: options.resolveTinyImageOcrModelTier });
     const messageEnabled = isMessageEnabled(options.env ?? process.env);
     const sessionMailboxPort =
       options.sessionMailboxPort ??

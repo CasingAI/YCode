@@ -34,6 +34,7 @@ const nonEmptyStringSchema = z.string().trim().min(1);
 export const localeSchema = z.enum(["zh-CN", "en-US"]);
 const localePreferenceSchema = z.enum(["system", "zh-CN", "en-US"]);
 const zcodeInteractionBehaviorSchema = z.enum(["queue", "guide"]);
+export const ocrModelTierSchema = z.enum(["tiny", "small"]);
 const electronReleaseChannelSchema = z.enum(["stable", "preview"]);
 const desktopZoomLevelSchema = z.number().int().min(-3).max(5);
 const desktopWindowSizeSchema = z.object({
@@ -446,6 +447,7 @@ const appSettingsObjectSchema = z.object({
   askUserQuestionAutoResolutionEnabled: z.boolean().default(true),
   modelIoRecordingEnabled: z.boolean().default(true),
   modelIoFullRetentionEnabled: z.boolean().default(false),
+  ocrModelTier: ocrModelTierSchema.default("small"),
   sessionArtifactAutoCleanupEnabled: z.boolean().default(false),
   // 会话产物占用提示默认开启；default 只对缺省字段生效，显式存过 false 的用户保持关闭。
   sessionStorageWarningEnabled: z.boolean().default(true),
@@ -524,6 +526,7 @@ export const appSettingsPatchSchema = z.object({
   askUserQuestionAutoResolutionEnabled: z.boolean().optional(),
   modelIoRecordingEnabled: z.boolean().optional(),
   modelIoFullRetentionEnabled: z.boolean().optional(),
+  ocrModelTier: ocrModelTierSchema.optional(),
   sessionArtifactAutoCleanupEnabled: z.boolean().optional(),
   sessionStorageWarningEnabled: z.boolean().optional(),
   dynamicWorkflowEnabled: z.boolean().optional(),

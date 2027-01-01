@@ -50,6 +50,7 @@ import {
 } from "./server-operations.js";
 import { listChildProcesses, resolveSessionTitle } from "./process-child-processes.js";
 import { ProtocolRuntimeResources } from "./runtime-resources.js";
+import { updateOcrModelTier } from "./ocr-model-tier.js";
 import {
   readWorkspacePresentation,
   testProviderModelConnectivity,
@@ -256,6 +257,8 @@ export class ZCodeProtocolAgentServer {
         dynamicWorkflowEnabled: false,
         // 定时任务（Cron）模型工具开关：缺省关闭，等 Host 同步用户 opt-in。
         automationEnabled: false,
+        // 离线 OCR 模型档位：缺省 small，等 Host 同步用户选择。
+        ocrModelTier: "small",
         // 网络搜索 Provider 策略：缺省关闭（fail-closed），等 Host 同步。
         webSearchEnabled: false,
         webSearchProviderOrder: undefined,
@@ -671,6 +674,8 @@ export class ZCodeProtocolAgentServer {
         return await updateDynamicWorkflowPolicy(this.context, request.params);
       case zcodeProtocolMethods.workspaceUpdateWebSearchPolicy:
         return await updateWebSearchPolicy(this.context, request.params);
+      case zcodeProtocolMethods.workspaceUpdateOcrModelTier:
+        return await updateOcrModelTier(this.context, request.params);
       case zcodeProtocolMethods.workspaceGenerateText:
         return await this.withWorkspaceGenerateTextSignal(request, (signal) =>
           generateWorkspaceText(this.context, request.params, signal),

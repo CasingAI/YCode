@@ -150,7 +150,8 @@ export function useSettings() {
         typeof patch.modelIoFullRetentionEnabled === "boolean" ||
         typeof patch.dynamicWorkflowEnabled === "boolean" ||
         typeof patch.webSearchEnabled === "boolean" ||
-        patch.webSearchProviderOrder !== undefined
+        patch.webSearchProviderOrder !== undefined ||
+        patch.ocrModelTier !== undefined
       ) {
         const preferences = {
           askUserQuestionAutoResolutionEnabled:
@@ -167,6 +168,9 @@ export function useSettings() {
             settingsStore.snapshot.settings?.dynamicWorkflowEnabled === true,
           webSearchEnabled:
             patch.webSearchEnabled ?? settingsStore.snapshot.settings?.webSearchEnabled !== false,
+          ocrModelTier:
+            patch.ocrModelTier ??
+            (settingsStore.snapshot.settings?.ocrModelTier === "tiny" ? "tiny" : "small"),
           ...(patch.webSearchProviderOrder !== undefined
             ? { webSearchProviderOrder: patch.webSearchProviderOrder }
             : settingsStore.snapshot.settings?.webSearchProviderOrder !== undefined

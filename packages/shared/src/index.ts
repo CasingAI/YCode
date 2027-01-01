@@ -22,6 +22,7 @@ export type {
   Locale,
   LocalePreference,
   ZCodeInteractionBehavior,
+  OcrModelTier,
   TabId,
   TabState,
   ResourceUsageCategory,

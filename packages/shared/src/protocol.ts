@@ -180,6 +180,9 @@ export type LocalePreference = "system" | Locale;
 /** ZCode 运行中继续输入时的交互行为 */
 export type ZCodeInteractionBehavior = "queue" | "guide";
 
+/** 离线 OCR 模型档位：tiny 更快，small 更准；默认 small。 */
+export type OcrModelTier = "tiny" | "small";
+
 /** 桌面端 Electron 自动更新发布通道。 */
 export type ElectronReleaseChannel = "stable" | "preview";
 
@@ -517,6 +520,8 @@ export interface AppSettings {
   modelIoRecordingEnabled?: boolean;
   /** 是否完整保留 Model I/O；开启后不轮转、不限额重置、不压缩或裁剪，鉴权信息仍会脱敏。 */
   modelIoFullRetentionEnabled?: boolean;
+  /** 离线 OCR 模型档位；缺省 small（Tiny 与 Small 两档完整模型随客户端内置）。 */
+  ocrModelTier?: OcrModelTier;
   /** 会话压缩/归档成功后是否自动清理可归属产物；默认关闭。 */
   sessionArtifactAutoCleanupEnabled?: boolean;
   /** 是否提示会话产物占用超预期；缺省开启以兼容旧配置。关闭后不再扫描也不再显示横幅。 */

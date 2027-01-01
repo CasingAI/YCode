@@ -193,6 +193,8 @@ export interface ZCodeAppOptions {
   sqliteReadPort?: SqliteReadPort;
   imageProcessorPort?: ImageProcessorPort;
   tinyImagePort?: SandboxTinyImagePort;
+  /** 当前离线 OCR 档位提供者；缺省 small，协议入口绑定到 context 偏好。 */
+  resolveTinyImageOcrModelTier?: () => "tiny" | "small";
   pdfDocumentPort?: PdfDocumentPort;
   artifactStore?: ToolArtifactStorePort;
   contextSourcePort?: ContextSourcePort;
