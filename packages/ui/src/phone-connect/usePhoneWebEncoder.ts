@@ -13,7 +13,6 @@
 import { useEffect } from "react";
 import type {
   PhoneConnectStreamInfo,
-  PhoneConnectStreamTargetConfig,
   PhoneConnectVideoChunk,
   PhoneConnectWebEncoderControl,
 } from "@zcode/services";
@@ -21,82 +20,12 @@ import { useOptionalServices } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { logger } from "@/logger.js";
 import { PhoneScreenDecoder } from "@/phone-connect/PhoneScreenDecoder.js";
-import {
-  streamCodecCandidates,
-  type PhoneWebStreamCodec,
-} from "@/phone-connect/phoneStreamDebugModel.js";
+import { createPhoneWebEncoder } from "@/phone-connect/phoneWebEncoderSelection.js";
 
 /** 原始 WFD 流订阅标识（与桌面本地 PC 预览的订阅隔离）。 */
 const WEB_ENCODER_SUBSCRIPTION_ID = "web-encoder";
 /** 原始流断开重试/解码错误时请求关键帧。 */
 const MIN_KEYFRAME_REQUEST_MS = 250;
-
-type ParsedEncoderConfig = VideoEncoderConfig & {
-  avc?: { format: "annexb" };
-  hevc?: { format: "annexb" };
-};
-
-interface EncoderChoice {
-  outputCodec: PhoneWebStreamCodec;
-  config: ParsedEncoderConfig;
-}
-
-function autoBitrate(width: number, height: number, fps: number): number {
-  const raw = Math.round(width * height * fps * 0.1);
-  return Math.max(400_000, Math.min(12_000_000, raw));
-}
-
-async function pickEncoderConfig(
-  target: PhoneConnectStreamTargetConfig,
-  width: number,
-  height: number,
-): Promise<EncoderChoice> {
-  const bitrate =
-    target.bitrateKbps > 0 ? target.bitrateKbps * 1000 : autoBitrate(width, height, target.fps);
-  const base: Omit<ParsedEncoderConfig, "codec"> = {
-    width,
-    height,
-    bitrate,
-    framerate: target.fps,
-    latencyMode: "realtime",
-  };
-  const h264: ParsedEncoderConfig[] = [
-    { ...base, codec: "avc1.640034", avc: { format: "annexb" } },
-    { ...base, codec: "avc1.42001f", avc: { format: "annexb" } },
-  ];
-  const hevc: ParsedEncoderConfig[] = [
-    { ...base, codec: "hev1.1.6.L150.B0", hevc: { format: "annexb" } },
-  ];
-  // AV1 使用 Main profile、level 5.1（覆盖最大允许分辨率）、8 bit。
-  const av1: ParsedEncoderConfig[] = [{ ...base, codec: "av01.0.12M.08" }];
-  const configsByCodec: Record<PhoneWebStreamCodec, ParsedEncoderConfig[]> = {
-    av1,
-    hevc,
-    h264,
-  };
-
-  // 自动编码按 AV1 → HEVC → H.264 顺序尝试；不再回退到兼容性更差的旧编码兜底。
-  const candidates = streamCodecCandidates(target.codec).flatMap((codec) => configsByCodec[codec]);
-
-  for (const config of candidates) {
-    try {
-      const support = await VideoEncoder.isConfigSupported(config);
-      if (!support.supported) continue;
-      const outputCodec: EncoderChoice["outputCodec"] = config.codec.startsWith("avc")
-        ? "h264"
-        : config.codec.startsWith("hev") || config.codec.startsWith("hvc")
-          ? "hevc"
-          : "av1";
-      return { outputCodec, config };
-    } catch {
-      // 当前配置字符串/参数不被环境接受：继续尝试下一个候选。
-    }
-  }
-  if (target.codec === "auto") throw new Error("当前环境不支持 AV1、HEVC 或 H.264 编码");
-  if (target.codec === "av1") throw new Error("当前环境不支持 AV1 编码");
-  if (target.codec === "hevc") throw new Error("当前环境不支持 HEVC 编码");
-  throw new Error("当前环境不支持 H.264 编码");
-}
 
 function createScalerCanvas(width: number, height: number): OffscreenCanvas | HTMLCanvasElement {
   if (typeof OffscreenCanvas !== "undefined") return new OffscreenCanvas(width, height);
@@ -302,25 +231,43 @@ export function usePhoneWebEncoder(options: { enabled: boolean }): void {
       const width = control.target.width > 0 ? control.target.width : source.width;
       const height = control.target.height > 0 ? control.target.height : source.height;
       try {
-        const choice = await pickEncoderConfig(control.target, width, height);
-        if (disposed || generation !== encoderGeneration) return;
-        if (startingEncoderKey === key) startingEncoderKey = null;
-        reportError(null);
-        const newEncoder = new VideoEncoder({
-          output: (chunk) => handleEncodedChunk(generation, newEncoder, chunk),
-          error: (cause) => handleEncoderError(generation, newEncoder, cause),
+        const choice = await createPhoneWebEncoder(control.target, width, height, {
+          isConfigSupported: (config) => VideoEncoder.isConfigSupported(config),
+          createConfiguredEncoder: async (config) => {
+            let newEncoder: VideoEncoder | null = null;
+            const created = new VideoEncoder({
+              output: (chunk) => {
+                if (newEncoder) handleEncodedChunk(generation, newEncoder, chunk);
+              },
+              error: (cause) => {
+                if (newEncoder) handleEncoderError(generation, newEncoder, cause);
+              },
+            });
+            newEncoder = created;
+            try {
+              created.configure(config);
+              return created;
+            } catch (cause: unknown) {
+              try {
+                created.close();
+              } catch {
+                // 已关闭。
+              }
+              throw cause;
+            }
+          },
         });
-        try {
-          newEncoder.configure(choice.config);
-        } catch (cause: unknown) {
+        if (disposed || generation !== encoderGeneration) {
           try {
-            newEncoder.close();
+            if (choice.encoder.state !== "closed") choice.encoder.close();
           } catch {
             // 已关闭。
           }
-          throw cause;
+          return;
         }
-        encoder = newEncoder;
+        if (startingEncoderKey === key) startingEncoderKey = null;
+        reportError(null);
+        encoder = choice.encoder;
         encoderInfo = { key, width, height, outputCodec: choice.outputCodec };
         failedKey = null;
         forceKeyframe = true;

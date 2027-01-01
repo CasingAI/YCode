@@ -99,7 +99,7 @@ sequenceDiagram
 - HTTP 响应头固定 `Content-Type: application/octet-stream`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；无可用手机互联服务时返回 404，鉴权失败由既有中间件返回 401。
 - 远控的 `configureApp` 同时注册文件下载路由与手机视频拉流路由；视频路由的活动会话随监听关闭、`stop()`、`resetToken()` 一起结束，重建监听时重新创建会话表。
 - 桌面端 `phoneConnectService` 的远端 attachment 包装隐藏 `onVideo`（订阅后不产生事件），本地桌面 attachment 保留原事件；`openStream`/`closeStream` 的按连接隔离逻辑保持不变。远端视频会话使用 Host 的 Web 压缩源（`streamConfig` 归 Host，`source:"web"`），不直接读取 daemon `stream_config`；daemon 已移除串流参数命令。
-- Web 编码器桥接（`IPhoneConnectService` 成员）：`onWebEncoderControl` / `getWebEncoderControl()`（Host→渲染进程控制：`{running, target, source, requestKeyframeId}`）、`submitWebVideoMeta(meta|null)`、`submitWebVideoChunk([seq, keyframe, Uint8Array])`、`reportWebEncoderError(error|null)`（渲染进程→Host）。桌面渲染进程由 `usePhoneWebEncoder` 挂载（仅桌面实例）；Web 压缩流支持 AV1、HEVC 与 H.264（不使用 VP8），`auto` 按 AV1、HEVC、H.264 顺序选择当前环境可用编码；浏览器端 `PhoneScreenDecoder` 支持 `h264`/`hevc` Annex-B 与 `av1`，显式指定编码不可用时明确报错。
+- Web 编码器桥接（`IPhoneConnectService` 成员）：`onWebEncoderControl` / `getWebEncoderControl()`（Host→渲染进程控制：`{running, target, source, requestKeyframeId}`）、`submitWebVideoMeta(meta|null)`、`submitWebVideoChunk([seq, keyframe, Uint8Array])`、`reportWebEncoderError(error|null)`（渲染进程→Host）。桌面渲染进程由 `usePhoneWebEncoder` 挂载（仅桌面实例）；Web 压缩流支持 AV1、HEVC 与 H.264（不使用 VP8），`auto` 按 AV1、HEVC、H.264 顺序选择当前环境可用编码；编码选择在运行时先查询 WebCodecs 支持，再实际创建并配置编码器，查询不支持、查询抛错或配置失败都继续尝试下一个候选（H.264 先 High 再 Baseline），只有配置成功才启用；显式指定编码只尝试该编码，不可用或配置失败时明确报错且不改用其他编码。多显卡环境不按显卡型号指定适配器，由 Chromium 使用当前活跃 GPU 的 WebCodecs 能力；当前活跃 GPU 不支持某编码硬件时由 WebCodecs 按配置使用软件编码。浏览器端 `PhoneScreenDecoder` 支持 `h264`/`hevc` Annex-B 与 `av1`，显式指定编码不可用时明确报错。
 - 浏览器端视频通道投影在服务对象上以 Symbol `PHONE_CONNECT_VIDEO_META_BRIDGE = Symbol.for("ycode.phoneConnectVideoMetaBridge")` 暴露流信息桥 `{subscribe(listener): {dispose()}}`，监听流内 meta 帧（`{codec,width,height}`）；与错误桥同理挂在 Symbol 上，避免普通属性被 RPC 代理当作方法调用。流信息桥是界面消费远端视频流的唯一流信息来源。
 
 ## 验收与证据
@@ -111,6 +111,7 @@ sequenceDiagram
 3. HTTP 拉流：无 Cookie 401；有 Cookie 返回流式响应，帧顺序满足流信息在关键帧之前；请求取消/连接断开后订阅立即释放；远控停止、令牌轮换、监听关闭会结束活动响应并释放全部订阅；无服务返回 404；多观看会话共享 watcher，最后一个释放才断开手机流。
 4. WebRTC 双通道：桌面端接受 `zcode-rpc` 与 `zcode-phone-video` 各一条，拒绝重复、未知 label、非可靠有序通道；视频通道关闭或出错不影响 `zcode-rpc` 与 RPC 服务；视频通道收到 `subscribe` 才打开手机订阅，`unsubscribe`/通道关闭/peer 关闭释放；真实 Node peer 完成双通道 offer-answer、大帧分片重组与双向控制帧。
 5. 远端 attachment：RPC 上订阅手机互联 `onVideo` 不再收到任何视频帧；桌面本地 attachment 仍能收到原始 WFD 帧；`openStream`/`closeStream` 订阅隔离与断连释放保持通过；Web 视频会话收到的是 Host 的 Web 压缩流（默认目标 360×800、帧率 6，帧率范围 1～60，码率与编码可配），桌面 PC 预览与 AI 截图/坐标始终为 WFD 原始分辨率；桌面 PC 本地预览（手机面板与 AI 只读侧边预览）只解码原始流，不做视频编码，并限制画布刷新不超过 6fps；压缩设置调整面板只在 Web 端手机预览界面出现，桌面客户端界面不显示。
+5a. Web 压缩编码器选择：`auto` 按 AV1、HEVC、H.264（H.264 先 High 再 Baseline）逐个查询支持并实际配置；某候选查询不支持、查询抛错或配置失败时继续下一个并关闭失败编码器；显式编码只尝试该编码，不支持或配置失败明确报错且不改用其他编码；所有候选失败报对应错误。
 6. 浏览器端选择与回退：无 WebRTC 时走 HTTP 拉流；视频通道可用时优先视频通道；通道打开/关闭时自动切换并重新从关键帧开始；HTTP 断流自动重连，401/404 停止重连；关闭预览/页面隐藏/连接换代立即中断并清理；解码器在流信息晚于首个关键帧时仍能解码。
 7. 远端流信息以流内 meta 为准：状态广播 `stream` 为手机原始 HEVC、流内 meta 为 Web 压缩 AV1/HEVC/H.264 时，Web 端手机互联面板（弹窗与「正在操作手机」只读预览）与浏览器预览均按流内 meta 配置解码器，不出现关键帧/编码校验错误；流内 meta 变化同步生效（新关键帧不会被按旧编码解码）；状态广播 `stream` 变化不重置已按流内 meta 配置的解码器；本地桌面无流信息桥时仍按状态广播配置。
 8. 非安全上下文（局域网普通 HTTP）也会尝试 WebRTC；缺少 `randomUUID` 时用安全随机数生成合法临时标识；浏览器不支持 WebRTC 时只保留原 WebSocket 与 HTTP 视频拉流。

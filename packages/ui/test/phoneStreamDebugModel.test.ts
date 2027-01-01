@@ -131,10 +131,15 @@ test("Web 压缩编码支持 AV1，自动按 AV1、HEVC、H.264 顺序选择且�
     "phoneStreamDebug.error.codec",
   );
   const encoderSource = readFileSync(
+    new URL("../src/phone-connect/phoneWebEncoderSelection.ts", import.meta.url),
+    "utf8",
+  );
+  const hookSource = readFileSync(
     new URL("../src/phone-connect/usePhoneWebEncoder.ts", import.meta.url),
     "utf8",
   );
   assert.match(encoderSource, /streamCodecCandidates\(target\.codec\)/);
   assert.match(encoderSource, /av01\.0\.12M\.08/);
+  assert.match(hookSource, /createPhoneWebEncoder\(/);
   assert.doesNotMatch(encoderSource, /vp8/i, "Web 压缩编码器不得再使用 VP8");
 });
